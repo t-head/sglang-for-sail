@@ -94,6 +94,7 @@ def _light_perf(key, *, server=False, budget=False):
         ],
     }
     if server:
+        light["cases"][0]["warmup_per_shape"] = True
         light["cases"][1]["engine"] = "one_batch_server"
     if budget:
         light["kv_cache_tokens"] = 262144

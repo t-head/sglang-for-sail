@@ -36,11 +36,16 @@ run both shapes against it. Keep the engine, input shape, dummy-weight setting,
 cache mode and throughput checks in the policy. Do not create a copy of the
 serving arguments for the benchmark.
 
-For `one_batch`, set `tiers.light_perf.kv_cache_tokens` when long, unchunked
-prefill needs more activation memory than automatic KV cache sizing leaves
-available. The budget applies only to the benchmark. It must cover the largest
-batch of input and output tokens across all cases. Omit it if the serving
-recipe already sets `--max-total-tokens`.
+For `one_batch`, CI bounds the KV cache using the batch size, longest input
+and requested output length. It reserves an extra page per request and rounds
+the total up to a multiple of 4096 tokens to leave room for activations.
+An explicit `--max-total-tokens` in the recipe or `tiers.light_perf.kv_cache_tokens`
+in the policy takes precedence. Specify only one. A tier budget must cover
+every shape in that tier. Server benchmarks keep the serving cache size.
+
+For a `one_batch` prefill sweep, set `warmup_per_shape: true` on the case to
+warm up each input length before timing it. Warmup results are discarded.
+By default only the first shape is warmed up.
 
 ## 2. Recipe Boundaries (What Must Never Appear in Recipes)
 

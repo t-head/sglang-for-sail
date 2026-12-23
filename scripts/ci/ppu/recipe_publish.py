@@ -74,6 +74,7 @@ LIGHT_PERF_THROUGHPUT_METRICS = {
     "median_decode_throughput",
     "input_throughput",
     "output_throughput",
+    "overall_throughput",
 }
 
 

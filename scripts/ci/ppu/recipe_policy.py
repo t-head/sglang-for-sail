@@ -36,7 +36,7 @@ from ppu_recipe import (
 ALLOWED_CACHE_MODES = frozenset({"sanity_throughput_guard", "prefix_reuse_bench"})
 LIGHT_PERF_METRICS = {
     "one_batch": {"prefill_throughput", "median_decode_throughput"},
-    "one_batch_server": {"input_throughput", "output_throughput"},
+    "one_batch_server": {"input_throughput", "output_throughput", "overall_throughput"},
 }
 
 
@@ -146,6 +146,20 @@ def default_checkpoint(policy: Mapping[str, Any]) -> str:
     path = _recipe_path(policy, context="container", base_dir=serving.REPO_ROOT)
     recipe = serving._load_yaml(path)
     return recipe["ppu"].get("hf_model_id") or recipe["model"]["model_id"]
+
+
+def _one_batch_kv_budget(shape, flags):
+    # Direct one_batch prefill is unchunked. Leave room for activations instead
+    # of allowing the serving cache to fill all available device memory.
+    # Round each sequence up for paged allocation and reserve one extra page
+    # per request. Keep the aggregate on a 4K token boundary for pool alignment.
+    page = int(flags.get("--page-size") or 128)
+    if page <= 0:
+        raise ValidationError("one_batch requires a positive --page-size")
+    length = max(shape["input_len"]) + shape["output_len"]
+    pages_per_request = (length + page - 1) // page + 1
+    tokens = shape["batch_size"] * pages_per_request * page
+    return ((tokens + 4095) // 4096) * 4096
 
 
 def resolve_test_from_doc(
@@ -270,6 +284,10 @@ def resolve_test_from_doc(
 
     if tier == "light_perf" and eff_layers is not None:
         raise ValidationError("light_perf requires the full model")
+    if benchmark_engine == "one_batch" and kv_cache_tokens is None:
+        flags = {name: value for name, value, _ in ordered}
+        if "--max-total-tokens" not in flags:
+            kv_cache_tokens = _one_batch_kv_budget(case["input"], flags)
     if kv_cache_tokens is not None:
         if any(flag == "--max-total-tokens" for flag, _, _ in ordered):
             raise ValidationError(
@@ -786,7 +804,14 @@ def _validate_light_perf(
         keys = {"id", "input", "threshold"}
         _check_keys(
             case,
-            allowed=keys | {"engine", "cache", "variant", "preset"},
+            allowed=keys
+            | {
+                "engine",
+                "cache",
+                "variant",
+                "preset",
+                "warmup_per_shape",
+            },
             required=keys,
             context=location,
         )
@@ -841,6 +866,14 @@ def _validate_light_perf(
             )
         ):
             raise ValidationError(f"{location}: expected positive, distinct shapes")
+        if "warmup_per_shape" in case and (
+            type(case["warmup_per_shape"]) is not bool
+            or engine != "one_batch"
+            or shape["output_len"] != 1
+        ):
+            raise ValidationError(
+                f"{location}: warmup_per_shape requires a boolean and one_batch prefill"
+            )
         if "kv_cache_tokens" in tier:
             budget = tier["kv_cache_tokens"]
             needed = shape["batch_size"] * (max(lengths) + shape["output_len"])
@@ -888,7 +921,12 @@ def _validate_light_perf(
             not isinstance(metric, str)
             or metric not in LIGHT_PERF_METRICS[engine]
             or (
-                metric in ("median_decode_throughput", "output_throughput")
+                metric
+                in (
+                    "median_decode_throughput",
+                    "output_throughput",
+                    "overall_throughput",
+                )
                 and shape["output_len"] <= 1
             )
             or type(allowed_drop) not in (int, float)

@@ -70,6 +70,7 @@ tiers:
     dummy_weights: true
     cases:
       - id: qwen3_8_27b_bf16_tp2_prefill
+        warmup_per_shape: true
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
         threshold:
           metric: prefill_throughput

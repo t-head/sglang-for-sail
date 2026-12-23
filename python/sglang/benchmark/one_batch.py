@@ -57,6 +57,7 @@ import multiprocessing
 import os
 import time
 from array import array
+from multiprocessing.connection import wait as wait_for_sentinels
 from types import SimpleNamespace
 from typing import Optional, Tuple
 
@@ -65,7 +66,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed import bootstrap
@@ -74,6 +75,7 @@ from sglang.srt.distributed.parallel_state import (
     destroy_model_parallel,
 )
 from sglang.srt.entrypoints.engine import _set_envs_and_config
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
@@ -112,6 +114,7 @@ from sglang.srt.utils import (
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
+from sglang.srt.utils.common import ceil_align
 
 
 def _init_process_global_configs() -> None:
@@ -1126,36 +1129,26 @@ def latency_test(
     # Load the model
     model_runner, tokenizer = load_model(server_args, port_args, gpu_id, tp_rank)
 
-    # Prepare inputs for warm up
-    reqs = prepare_synthetic_inputs_for_latency_test(
-        bench_args.batch_size[0], bench_args.input_len[0]
-    )
-
-    # Warm up
-    rank_print("Warmup ...")
-    latency_test_run_once(
-        bench_args.run_name,
-        model_runner,
-        rank_print,
-        reqs,
-        bench_args.batch_size[0],
-        bench_args.input_len[0],
-        min(32, bench_args.output_len[0]),  # shorter decoding to speed up the warmup
-        log_decode_step=0,
-        profile=False,
-        profile_record_shapes=False,
-        profile_activities=("CPU", "GPU"),
-        profile_prefix="",
-        profile_stage="all",
-        tp_rank=tp_rank,
-        profile_start_step=None,
-        profile_steps=None,
-    )
-
-    rank_print("Benchmark ...")
-
     custom_inputs = _read_prompts_from_file(bench_args.prompt_filename, rank_print)
     custom_inputs = [tokenizer.encode(p.strip()) for p in custom_inputs]
+    result_list = _run_latency_sweep(
+        bench_args, model_runner, rank_print, tp_rank, custom_inputs
+    )
+
+    # Write results in jsonlines format on rank 0.
+    if tp_rank == 0 and bench_args.result_filename:
+        with open(bench_args.result_filename, "a") as fout:
+            for result in result_list:
+                fout.write(json.dumps(result) + "\n")
+
+    if cfg.tp_size > 1:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inputs):
+    warmup_per_shape = envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.get()
+    warmed_shapes = set()
     custom_input_len = len(custom_inputs)
 
     # Run the sweep
@@ -1183,6 +1176,33 @@ def latency_test(
                     [bs_aligned_inputs[-1]] * (bs - custom_input_len)
                 )
 
+        shape = (bs, il, ol)
+        if not warmed_shapes or (warmup_per_shape and shape not in warmed_shapes):
+            rank_print(f"Warmup {shape} ...")
+            # Keep the default synthetic warmup and bound its decode cost.
+            # The forward pass mutates requests, so never reuse them for timing.
+            reqs = prepare_synthetic_inputs_for_latency_test(
+                bs, il, bs_aligned_inputs if warmup_per_shape else None
+            )
+            latency_test_run_once(
+                bench_args.run_name,
+                model_runner,
+                rank_print,
+                reqs,
+                bs,
+                il,
+                min(32, ol),
+                log_decode_step=0,
+                profile=False,
+                profile_record_shapes=False,
+                profile_activities=("CPU", "GPU"),
+                profile_prefix="",
+                profile_stage="all",
+                tp_rank=tp_rank,
+            )
+            warmed_shapes.add(shape)
+            rank_print("Benchmark ...")
+
         reqs = prepare_synthetic_inputs_for_latency_test(bs, il, bs_aligned_inputs)
         ret = latency_test_run_once(
             bench_args.run_name,
@@ -1205,15 +1225,52 @@ def latency_test(
         if ret is not None:
             result_list.append(ret)
 
-    # Write results in jsonlines format on rank 0.
-    if tp_rank == 0 and bench_args.result_filename:
-        with open(bench_args.result_filename, "a") as fout:
-            for result in result_list:
-                fout.write(json.dumps(result) + "\n")
+    return result_list
 
-    if cfg.tp_size > 1:
-        destroy_model_parallel()
-        destroy_distributed_environment()
+
+def _benchmark_graph_config(cfg, batch_sizes):
+    # Explicit JSON takes precedence over the per-phase convenience flags.
+    config = cfg.cuda_graph_config
+    merged = (
+        config.to_dict() if isinstance(config, CudaGraphConfig) else dict(config or {})
+    )
+    decode = dict(merged.get(Phase.DECODE) or {})
+    max_bs = max(batch_sizes)
+    if cfg.attn_cp_size > 1:
+        # CP filters out unaligned decode buckets. In particular, replacing
+        # a CP8 recipe's limit with a batch-one prefill leaves no buckets.
+        requested = decode.get("max_bs") or cfg.cuda_graph_max_bs_decode
+        max_bs = requested or ceil_align(max_bs, cfg.attn_cp_size)
+    decode["max_bs"] = max_bs
+    merged[Phase.DECODE] = decode
+    # Resolved arguments will not go through the JSON parser again.
+    if getattr(cfg, "_resolution_finished", False):
+        return CudaGraphConfig.from_dict(merged)
+    return merged
+
+
+def _wait_for_tp_workers(workers, local_rank_start):
+    # A failed rank can leave earlier ranks blocked in a collective. Observe
+    # exits in completion order instead of joining workers in rank order.
+    pending = {
+        proc.sentinel: (rank, proc)
+        for rank, proc in enumerate(workers, start=local_rank_start)
+    }
+    try:
+        while pending:
+            for sentinel in wait_for_sentinels(pending):
+                rank, proc = pending.pop(sentinel)
+                proc.join()
+                if proc.exitcode != 0:
+                    raise RuntimeError(
+                        f"one_batch TP rank {rank} exited with code {proc.exitcode}"
+                    )
+    finally:
+        for _, proc in pending.values():
+            if proc.is_alive():
+                proc.kill()
+        for _, proc in pending.values():
+            proc.join()
 
 
 def main(server_args, bench_args):
@@ -1223,30 +1280,9 @@ def main(server_args, bench_args):
 
     load_plugins()
 
-    # The decode phase has to capture the batch sizes this run benchmarks, and
-    # the per-phase convenience knob loses to an explicit --cuda-graph-config
-    # JSON (resolution applies that last), so the size is merged into that JSON.
-    if getattr(server_args, "_resolution_finished", False):
-        # A record the caller already resolved: nothing will parse a raw dict
-        # again, so the declaration has to be the finished typed config.
-        merged = resolution_result(server_args, "cuda_graph_config")
-        merged = (
-            merged.to_dict()
-            if isinstance(merged, CudaGraphConfig)
-            else dict(merged or {})
-        )
-        decode = dict(merged.get(Phase.DECODE) or {})
-        decode["max_bs"] = max(bench_args.batch_size)
-        merged[Phase.DECODE] = decode
-        graph_config = CudaGraphConfig.from_dict(merged)
-    else:
-        explicit = server_args.cuda_graph_config
-        if isinstance(explicit, CudaGraphConfig):
-            explicit = explicit.to_dict()
-        graph_config = dict(explicit or {})
-        decode = dict(graph_config.get(Phase.DECODE) or {})
-        decode["max_bs"] = max(bench_args.batch_size)
-        graph_config[Phase.DECODE] = decode
+    graph_config = _benchmark_graph_config(
+        resolving_view(server_args), bench_args.batch_size
+    )
     declare_resolution(
         server_args, "benchmark.one_batch", cuda_graph_config=graph_config
     )
@@ -1292,10 +1328,7 @@ def main(server_args, bench_args):
                 proc.start()
                 workers.append(proc)
 
-        for proc in workers:
-            proc.join()
-
-        proc.terminate()
+        _wait_for_tp_workers(workers, local_rank_start)
 
 
 def cli_main():
