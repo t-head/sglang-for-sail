@@ -331,7 +331,6 @@ class TestLightPerf(unittest.TestCase):
         src = DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml"
         policy = _load_yaml(src)
         light = policy["tiers"]["light_perf"]
-        del light["kv_cache_tokens"]
         prefill, decode = light["cases"]
         decode["threshold"] = {
             "metric": "steady_state_output_throughput",
@@ -355,6 +354,10 @@ class TestLightPerf(unittest.TestCase):
             self.assertEqual(first["benchmark_engine"], "one_batch")
             self.assertTrue(first["dummy_weights"])
             self.assertIn("--load-format", first["argv"])
+            self.assertEqual(
+                first["argv"][first["argv"].index("--max-total-tokens") + 1],
+                str(light["kv_cache_tokens"]),
+            )
             self.assertNotIn("--model-loader-extra-config", first["argv"])
             self.assertEqual(second["benchmark_engine"], "one_batch_server")
             self.assertFalse(second["dummy_weights"])

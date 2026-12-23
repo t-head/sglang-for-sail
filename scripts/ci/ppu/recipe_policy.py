@@ -265,7 +265,8 @@ def resolve_test_from_doc(
             benchmark_engine = _light_perf_engine(
                 case.get("engine", tier_cfg["engine"]), case["threshold"]["metric"]
             )
-            kv_cache_tokens = tier_cfg.get("kv_cache_tokens")
+            if benchmark_engine == "one_batch":
+                kv_cache_tokens = tier_cfg.get("kv_cache_tokens")
             if eff_cache is None:
                 eff_cache = case.get("cache")
 
@@ -897,13 +898,6 @@ def _validate_light_perf(
             raise ValidationError(
                 f"{location}: warmup_per_shape requires a boolean and one_batch prefill"
             )
-        if "kv_cache_tokens" in tier:
-            budget = tier["kv_cache_tokens"]
-            needed = shape["batch_size"] * (max(lengths) + shape["output_len"])
-            if engine != "one_batch" or type(budget) is not int or budget < needed:
-                raise ValidationError(
-                    f"{location}: kv_cache_tokens requires one_batch and at least {needed} tokens"
-                )
         threshold = _check_keys(
             case["threshold"],
             allowed={
@@ -917,6 +911,13 @@ def _validate_light_perf(
         )
         metric = threshold["metric"]
         engine = _light_perf_engine(engine, metric)
+        if "kv_cache_tokens" in tier and metric != STEADY_STATE_METRIC:
+            budget = tier["kv_cache_tokens"]
+            needed = shape["batch_size"] * (max(lengths) + shape["output_len"])
+            if engine != "one_batch" or type(budget) is not int or budget < needed:
+                raise ValidationError(
+                    f"{location}: kv_cache_tokens requires one_batch and at least {needed} tokens"
+                )
         if "baseline_established" in threshold:
             if threshold["baseline_established"] is not False or set(threshold) != {
                 "metric",
