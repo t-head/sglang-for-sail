@@ -717,6 +717,8 @@ class KimiK3MoE(nn.Module):
         self._mega_top_k = config.num_experts_per_token
         if self._use_mega_moe:
             assert self.use_latent_moe and config.hidden_act == "situ"
+            if _is_sail and envs.SGLANG_SAIL_ULTRA_EP_PPU.get():
+                self.experts._kimi_ultra_ep = True
             assert (
                 config.activation_situ_beta,
                 config.activation_situ_linear_beta,
@@ -1072,7 +1074,7 @@ class KimiK3MoE(nn.Module):
             and k3_ar_fusion.moe_front_all_gather_fits(num_tokens, shard[1])
         )
 
-    def _mega_moe_buffer(self):
+    def _mega_moe_buffer(self, num_experts=None):
         from sglang.srt.layers.moe.mega_moe import (
             _get_mega_moe_symm_buffer,
             _mega_moe_mma_type,
@@ -1080,7 +1082,7 @@ class KimiK3MoE(nn.Module):
 
         return _get_mega_moe_symm_buffer(
             get_parallel().moe_ep_group.device_group,
-            num_experts=self.experts.num_experts,
+            num_experts=num_experts or self.experts.num_experts,
             num_max_tokens_per_rank=(
                 envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
             ),
@@ -1155,8 +1157,6 @@ class KimiK3MoE(nn.Module):
             f"the env var to cover the per-rank rows"
         )
         mma_type = _mega_moe_mma_type(self.experts)
-        buf = self._mega_moe_buffer()
-
         topk_ids_dtype = torch.int32
         if num_tokens > 0:
             topk_ids_in = topk_output.topk_ids.to(topk_ids_dtype)
@@ -1168,6 +1168,17 @@ class KimiK3MoE(nn.Module):
             topk_weights_in = routed_input.new_empty(
                 (0, self._mega_top_k), dtype=torch.float32
             )
+
+        placement = None
+        if _is_sail and hasattr(self.experts, "_ppu_mega_ultra_ep"):
+            from sglang.srt.hardware_backend.sail.kimi_k3 import prepare_prefill
+
+            placement = prepare_prefill(self.experts, topk_ids_in, self._mega_moe_buffer)
+        if placement is None:
+            buf = self._mega_moe_buffer()
+        else:
+            topk_ids_in = placement.ids
+            buf = placement.buffer
 
         valid_rows = None
         if not is_sail() and valid_token_count is not None and mma_type == "mxf4xmxf4":
@@ -1195,12 +1206,16 @@ class KimiK3MoE(nn.Module):
             buf.topk_weights,
         )
         if is_sail():
-            deep_gemm.mega_moe_pre_dispatch(
-                *dispatch_args,
-                num_tokens=num_tokens,
-                group_size=32,
-                mma_type=_ppu_mega_moe_mma_type(mma_type),
-            )
+            try:
+                deep_gemm.mega_moe_pre_dispatch(
+                    *dispatch_args,
+                    num_tokens=num_tokens,
+                    group_size=32,
+                    mma_type=_ppu_mega_moe_mma_type(mma_type),
+                )
+            finally:
+                if placement is not None:
+                    placement.ready.current_stream_wait()
         elif mma_type == "mxf4xmxf4":
             # The SGLang dispatcher writes FP8; packed E2M1 uses DeepGEMM.
             deep_gemm.mega_moe_pre_dispatch(
@@ -1251,6 +1266,8 @@ class KimiK3MoE(nn.Module):
             if not is_sail():
                 # PPU MegaMoE entries do not accept the community token hint.
                 situ_kwargs["global_num_tokens"] = _mega_moe_global_tokens_hint(buf)
+            if placement is not None:
+                situ_kwargs.update(placement.weights)
             mega_moe_kernel(
                 y,
                 self.experts.mega_l1_weights,
@@ -4390,6 +4407,18 @@ class KimiK3LinearForCausalLM(nn.Module):
             )
         return hidden_states
 
+    @property
+    def postprocess_cp_output(self):
+        if (
+            _is_sail
+            and not self.capture_aux_hidden_states
+            and envs.SGLANG_SAIL_CP_GATHER_LAST_TOKENS.get()
+        ):
+            from sglang.srt.hardware_backend.sail.kimi_k3 import postprocess_cp_output
+
+            return functools.partial(postprocess_cp_output, self)
+        return None
+
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
         """Prefill CP under CP-TP group sharing: embed every token on the first
         pipeline rank so the runner can shard the rows; a later pipeline rank
@@ -5027,6 +5056,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
     @property
     def logits_processor(self):
         return self.language_model.logits_processor
+
+    @property
+    def postprocess_cp_output(self):
+        return self.language_model.postprocess_cp_output
 
     def get_pp_proxy_dspark_hidden_size(self) -> int:
         if self.language_model is None:

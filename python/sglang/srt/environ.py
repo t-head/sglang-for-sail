@@ -3113,6 +3113,11 @@ class Envs:
     SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8 = EnvBoolWithAlias(
         True, deprecated_name="SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8"
     )
+    # Kimi K3.1 on PPU. Each optimization has an independent stock fallback.
+    SGLANG_SAIL_CP_GATHER_LAST_TOKENS = EnvBool(False)
+    SGLANG_SAIL_ULTRA_EP_PPU = EnvBool(False)
+    SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK = EnvBool(False)
+
     # Shared SAIL PLA switch for eligible GDN/KDA prefill and existing
     # decode/MTP paths. PPU initialization defaults it to True; explicit 0
     # selects Triton. Unsupported PLA shapes, mapped MIS outputs, checkpoints
