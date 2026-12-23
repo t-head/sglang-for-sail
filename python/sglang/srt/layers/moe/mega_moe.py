@@ -37,6 +37,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
     run_sm90_mega_routed,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
@@ -338,6 +339,20 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+def _wait_for_pending_layersplit_kv_broadcast() -> None:
+    """Wait on GPU for any in-flight LayerSplit KV broadcast before MegaMoE.
+
+    MegaMoE fused kernels require whole-grid CTA progress and can deadlock if
+    an async LayerSplit PCCL broadcast is still occupying SMs on
+    ``kv_broadcast_stream``. Inserts a GPU-side stream wait (non-blocking on
+    CPU) whenever ``pending_remote_kv_broadcast`` is active, and is a no-op
+    otherwise.
+    """
+    kv_pool = get_token_to_kv_pool()
+    if getattr(kv_pool, "pending_remote_kv_broadcast", False):
+        torch.cuda.current_stream().wait_stream(kv_pool.kv_broadcast_stream)
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -352,6 +367,8 @@ def forward_mega_moe(
         return forward_flydsl_mega_moe(
             moe, hidden_states, forward_batch, input_ids_global
         )
+
+    _wait_for_pending_layersplit_kv_broadcast()
 
     num_tokens = hidden_states.shape[0]
     fused_shared = moe.mega_shared_l1_weights is not None
