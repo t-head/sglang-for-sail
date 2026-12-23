@@ -687,6 +687,9 @@ class Resources(_FlagGroupBase):
     # Sail/PPU lock-free symmetric IPC collective manager (created lazily by
     # hardware_backend.sail.sail_ipc_collectives).
     sail_ipc_collective_manager: Any = None
+    # Sail/PPU KDA ReplaySSM lazy-commit scratch & async-commit registries
+    # (created lazily by kernels.jit.kda_replayssm_ppu; drained/cleared on reset).
+    sail_kda_replayssm_state: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -734,6 +737,8 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Active SAIL K3.1 fused o_proj GEMM+RS call handle (set by model scope).
+        "k31_o_proj_rs_call": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
@@ -1787,6 +1792,9 @@ def reset_context() -> None:
             "Cannot reset_context() while Sail IPC workspaces remain open; "
             "destroy process groups or call sail_ipc_collective_manager.close_all() first."
         )
+    sail_kda_state = _CONTEXT.resources.sail_kda_replayssm_state
+    if sail_kda_state is not None:
+        sail_kda_state.reset()
     _CONTEXT._server_args = None
     _CONTEXT._config_bags = None
     _CONTEXT._overrides_log = []

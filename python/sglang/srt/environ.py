@@ -2877,6 +2877,68 @@ class Envs:
     # Opt-in: shard SAIL DSA TARGET_VERIFY indexer requests across attention-TP ranks,
     # gather logical TopK indices, and map through each rank's compact page table.
     SGLANG_SAIL_DSA_VERIFY_TP_SHARD = EnvBool(False)
+    # Kimi-K3.1 / M890P opt-in optimization switches: 48 default-disabled flags
+    # (42 EnvBool(False), 4 EnvInt(0), 2 EnvStr("0")) + 6 gated threshold EnvInts
+    # = 54 (all disabled by default so stock release/v1.0.0 is unchanged).
+    # Dense W8A8 & fused KDA [f_a|b] / DFlash MLP quantization extensions:
+    SGLANG_SAIL_KIMI_DENSE_W8A8_EXTRA = EnvBool(False)
+    SGLANG_SAIL_PER_TOKEN_QUANT_FP8_REG = EnvBool(False)
+    SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8 = EnvBool(False)
+    SGLANG_SAIL_DFLASH_MLP_W8A8 = EnvBool(False)
+    SGLANG_SAIL_DFLASH_FC_W8A8 = EnvBool(False)
+    # CP16 Prefill communication & fused Kimi-K3.1 PPU kernels:
+    SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER = EnvBool(False)
+    SGLANG_SAIL_CP_RANK_MAJOR_KDA = EnvBool(False)
+    SGLANG_SAIL_CP_GATHER_LAST_TOKENS = EnvBool(False)
+    SGLANG_SAIL_CP_COMPACT_LAST_TOKENS = EnvBool(False)
+    SGLANG_SAIL_CP_LAYER0_MLP_RS = EnvBool(False)
+    SGLANG_SAIL_FUSE_INTERLEAVE_QUANT_FP8 = EnvBool(False)
+    SGLANG_SAIL_FUSE_KDA_GATE_NORM_INTERLEAVE_FP8 = EnvBool(False)
+    SGLANG_SAIL_FUSED_SITU_QUANT_FP8 = EnvBool(False)
+    SGLANG_SAIL_KDA_SPLIT_QKV_CONV1D = EnvBool(False)
+    SGLANG_SAIL_KDA_PREFILL_OVERLAP_FB = EnvBool(False)
+    SGLANG_SAIL_KDA_DECODE_OVERLAP = EnvBool(False)
+    SGLANG_SAIL_ATTN_RES_CUDA_JIT = EnvBool(False)
+    SGLANG_SAIL_K31_FUSE_O_PROJ_RS = EnvBool(False)
+    SGLANG_SAIL_K31_O_PROJ_RS_RESERVE_SM_MIN_M = EnvInt(960)
+    SGLANG_SAIL_K31_O_PROJ_RS_SMALL_M_RESERVED_SMS = EnvInt(1)
+    SGLANG_SAIL_K31_MLA_GATE_VERIFY_160_OVERLAP = EnvBool(False)
+    SGLANG_SAIL_K31_MLA_GATE_VERIFY_160_LATE = EnvBool(False)
+    SGLANG_SAIL_SHARED_GATE_UP_RESERVED_SMS = EnvInt(0)
+    SGLANG_SAIL_DECODE_QUANT_BEFORE_AG = EnvBool(False)
+    SGLANG_SAIL_DECODE_QUANT_BEFORE_AG_MIN_ROWS = EnvInt(32)
+    SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT = EnvBool(False)
+    SGLANG_SAIL_MEGA_MOE_ALLOW_INT32_IDS = EnvBool(False)
+    SGLANG_SAIL_MEGA_MOE_EPLB_RESERVED_SMS = EnvInt(0)
+    SGLANG_SAIL_ULTRA_EP_PPU = EnvBool(False)
+    SGLANG_SAIL_ULTRA_EP_PPU_REDUNDANT_PER_RANK = EnvInt(16)
+    SGLANG_SAIL_ULTRA_EP_PPU_MIN_TOKENS_PER_RANK = EnvInt(512)
+    # FlashKDA ReplaySSM TC-WY verify, zero-SMEM conv1d, lazy commit & gated norm:
+    SGLANG_SAIL_KDA_VERIFY_TC_WY = EnvInt(0)
+    SGLANG_SAIL_KDA_CONV1D_VERIFY = EnvBool(False)
+    SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT = EnvBool(False)
+    SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT_MIN_BS = EnvInt(24)
+    SGLANG_SAIL_KDA_COMMIT_OVERLAP = EnvBool(False)
+    SGLANG_SAIL_KDA_COMMIT_MAX_CTAS = EnvInt(0)
+    SGLANG_SAIL_KDA_SELECTIVE_SLOT_FLUSH = EnvBool(False)
+    SGLANG_SAIL_RMS_NORM_GATED = EnvBool(False)
+    # 1M DSA Indexer / Split BF16 TopK / Persistent Metadata / Draft Direct Window:
+    SGLANG_SAIL_DSA_SPLIT_TOPK_BF16 = EnvBool(False)
+    SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M = EnvBool(False)
+    SGLANG_SAIL_DSA_PREFILL_TOPK_V2 = EnvBool(False)
+    SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD = EnvStr("0")
+    SGLANG_SAIL_DSA_PERSISTENT_METADATA = EnvBool(False)
+    SGLANG_SAIL_DSA_VERIFY_PAGE_GRID_OPT = EnvBool(False)
+    SGLANG_SAIL_DSA_SKIP_REDUNDANT_SHARD_REFRESH = EnvBool(False)
+    SGLANG_SAIL_DFLASH_DIRECT_WINDOW_INDICES = EnvBool(False)
+    # DFlash2 temp>0 zero-sync exact sampling (TP8 cert Top-64 + sparse Q + Tier-2 graph):
+    SGLANG_SAIL_DFLASH_SAMP_TIER1A = EnvBool(False)
+    SGLANG_SAIL_DFLASH_SAMP_SPARSE_Q = EnvBool(False)
+    SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK = EnvBool(False)
+    SGLANG_SAIL_DFLASH_SAMP_TIER2_NOSYNC = EnvBool(False)
+    SGLANG_SAIL_DFLASH_SAMP_TIER2_GRAPH = EnvBool(False)
+    SGLANG_SAIL_DFLASH_FAST_ZERO_FALLBACK = EnvStr("0")
+    SGLANG_SAIL_DFLASH_TIER2_BIND_LOGITS = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
 

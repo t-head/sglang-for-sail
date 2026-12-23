@@ -1240,6 +1240,7 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
+    inplace_logits: bool = False,
 ) -> torch.Tensor:
     from sglang.srt.utils import is_cuda
 
@@ -1284,7 +1285,11 @@ def build_speculative_verify_target_probs(
                 repeated_top_ps = torch.repeat_interleave(
                     sampling_info.top_ps, draft_token_num, dim=0
                 )
-                scaled_logits = next_token_logits / expanded_temperature
+                scaled_logits = (
+                    next_token_logits.div_(expanded_temperature)
+                    if inplace_logits and next_token_logits.is_floating_point()
+                    else next_token_logits / expanded_temperature
+                )
                 if is_cuda() and getattr(sampling_info, "sampling_seed", None) is None:
                     adjusted_top_ps = _adjust_top_p_for_top_k(
                         topk_logits, scaled_logits, repeated_top_ps[:, None]
@@ -1296,14 +1301,24 @@ def build_speculative_verify_target_probs(
                         - torch.logsumexp(scaled_logits, dim=-1)
                     )
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
+                if not inplace_logits:
+                    del scaled_logits
                 topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
 
             target_probs = topk_probs.new_zeros(next_token_logits.shape)
             target_probs.scatter_(1, topk_indices, topk_probs)
+            del topk_logits, topk_indices, topk_probs
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        scaled = (
+            next_token_logits.div_(expanded_temperature)
+            if inplace_logits and next_token_logits.is_floating_point()
+            else next_token_logits / expanded_temperature
+        )
+        target_probs = F.softmax(scaled, dim=-1)
+        if not inplace_logits:
+            del scaled
         if need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,

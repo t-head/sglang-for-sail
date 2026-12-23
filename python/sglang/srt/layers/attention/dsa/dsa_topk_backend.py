@@ -217,16 +217,30 @@ class DSATopKBackend(Enum):
         # exactly this case (see dsa_drop_wide_page_table), so once the shape
         # matches we commit to v2 and never silently fall back to the legacy
         # page_size=1 path from here.
+        sail_paged_bf16_v2 = (
+            is_sail()
+            and self.is_sgl_kernel()
+            and envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get()
+            and logits.dtype == torch.bfloat16
+            and logits.stride(1) == 1
+            and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+            and logits.data_ptr() % 16 == 0
+        )
         if (
-            self.should_use_topk_v2()
+            (self.should_use_topk_v2() or sail_paged_bf16_v2)
             and topk_transform_method == TopkTransformMethod.PAGED
             and row_starts is None
             and batch_idx_list is None
             and 0 < topk <= 2048
+            and attn_metadata.real_page_table is not None
             and lengths.shape[0]
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
         ):
+            if sail_paged_bf16_v2:
+                return _topk_transform_v2_paged_bf16(
+                    logits, lengths, topk, attn_metadata
+                )
             if is_sail() and logits.dtype == torch.bfloat16:
                 logits = _sail_topk_fp32(logits)
             return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
@@ -264,6 +278,57 @@ class DSATopKBackend(Enum):
         # A prefill-CP (interleave) shard, whose rows are the rank's token shard,
         # takes the packed kernel only with `packed_extend_topk`; otherwise it
         # stays on legacy.
+        sail_prefill_topk_v2 = (
+            is_sail()
+            and self.is_sgl_kernel()
+            and envs.SGLANG_SAIL_DSA_PREFILL_TOPK_V2.get()
+        )
+        if sail_prefill_topk_v2:
+            row_to_batch = _resolve_packed_row_to_batch(
+                attn_metadata=attn_metadata,
+                batch_idx_list=batch_idx_list,
+                cu_seqlens_q_topk=cu_seqlens_q_topk,
+                num_rows=logits.shape[0],
+                device=logits.device,
+                allow_cp_list=True,
+            )
+            if (
+                topk_transform_method == TopkTransformMethod.PAGED
+                and 0 < topk <= 2048
+                and attn_metadata.real_page_table is not None
+                and lengths.shape[0] == logits.shape[0]
+                and logits.stride(1) == 1
+                and row_to_batch is not None
+                and row_to_batch.shape[0] == logits.shape[0]
+            ):
+                if (
+                    logits.dtype == torch.bfloat16
+                    and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+                    and logits.data_ptr() % 16 == 0
+                ):
+                    return _topk_transform_v2_packed_bf16(
+                        logits,
+                        lengths,
+                        topk,
+                        attn_metadata,
+                        row_starts=row_starts,
+                        row_to_batch=row_to_batch,
+                    )
+                if (
+                    logits.dtype == torch.float32
+                    and logits.stride(0) % 4 == 0
+                    and logits.data_ptr() % 16 == 0
+                    and row_starts is not None
+                ):
+                    return _topk_transform_v2_packed(
+                        logits,
+                        lengths,
+                        topk,
+                        attn_metadata,
+                        row_starts=row_starts,
+                        row_to_batch=row_to_batch,
+                    )
+
         if batch_idx_list is None:
             row_to_batch = attn_metadata.token_to_batch_idx
         elif isinstance(batch_idx_list, torch.Tensor):
@@ -615,6 +680,124 @@ def _topk_transform_v2_paged(
     page_size = attn_metadata.page_size
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
     topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
+    return out
+
+
+def _topk_transform_v2_paged_bf16(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+) -> torch.Tensor:
+    """Fused BF16 paged top-k + compact page-table transform on SAIL."""
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2_bf16
+
+    num_rows = logits.shape[0]
+    assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
+    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    topk_transform_paged_v2_bf16(
+        logits,
+        lengths.to(torch.int32).contiguous(),
+        attn_metadata.real_page_table,
+        out,
+        attn_metadata.page_size,
+    )
+    return out
+
+
+def _resolve_packed_row_to_batch(
+    *,
+    attn_metadata,
+    batch_idx_list: Optional[List[int]],
+    cu_seqlens_q_topk: Optional[torch.Tensor],
+    num_rows: int,
+    device: torch.device,
+    allow_cp_list: bool,
+) -> Optional[torch.Tensor]:
+    """Map each score row to its request row index in ``real_page_table``."""
+    if isinstance(batch_idx_list, torch.Tensor):
+        return batch_idx_list if batch_idx_list.shape[0] == num_rows else None
+    if isinstance(batch_idx_list, list):
+        if not allow_cp_list or len(batch_idx_list) == 0:
+            return None
+        if len(batch_idx_list) == 1:
+            return torch.full(
+                (num_rows,), int(batch_idx_list[0]), dtype=torch.int32, device=device
+            )
+        if (
+            cu_seqlens_q_topk is None
+            or cu_seqlens_q_topk.shape[0] != len(batch_idx_list) + 1
+        ):
+            return None
+        q_lens = (cu_seqlens_q_topk[1:] - cu_seqlens_q_topk[:-1]).to(
+            dtype=torch.int32, device=device
+        )
+        return torch.repeat_interleave(
+            torch.as_tensor(batch_idx_list, dtype=torch.int32, device=device),
+            q_lens,
+            output_size=num_rows,
+        )
+    # batch_idx_list is None
+    if (
+        attn_metadata.token_to_batch_idx is not None
+        and attn_metadata.token_to_batch_idx.shape[0] == num_rows
+    ):
+        return attn_metadata.token_to_batch_idx
+    if not allow_cp_list:
+        return None
+    if (
+        attn_metadata.real_page_table is not None
+        and attn_metadata.real_page_table.shape[0] == 1
+    ):
+        return torch.zeros((num_rows,), dtype=torch.int32, device=device)
+    if cu_seqlens_q_topk is not None and cu_seqlens_q_topk.shape[0] >= 2:
+        q_lens = (cu_seqlens_q_topk[1:] - cu_seqlens_q_topk[:-1]).to(
+            dtype=torch.int32, device=device
+        )
+        return torch.repeat_interleave(
+            torch.arange(q_lens.shape[0], dtype=torch.int32, device=device),
+            q_lens,
+            output_size=num_rows,
+        )
+    return None
+
+
+def _topk_transform_v2_packed_bf16(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+    row_starts: Optional[torch.Tensor],
+    row_to_batch: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused packed-row BF16 top-k + compact page-table transform on SAIL."""
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_packed_v2_bf16
+
+    num_rows = logits.shape[0]
+    assert (
+        logits.dtype == torch.bfloat16
+        and logits.stride(1) == 1
+        and (num_rows <= 1 or logits.stride(0) % 8 == 0)
+    ), (
+        f"v2 bf16 packed top-k expects bf16 scores with unit col stride and "
+        f"16B-aligned row stride, got {logits.dtype=} {logits.stride()=}"
+    )
+    assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
+
+    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    topk_transform_packed_v2_bf16(
+        logits,
+        lengths.to(torch.int32).contiguous(),
+        attn_metadata.real_page_table,
+        out,
+        attn_metadata.page_size,
+        row_starts=(
+            None if row_starts is None else row_starts.to(torch.int32).contiguous()
+        ),
+        row_to_batch=(
+            None if row_to_batch is None else row_to_batch.to(torch.int32).contiguous()
+        ),
+    )
     return out
 
 

@@ -9,6 +9,7 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.srt.environ import envs
 from sglang.srt.utils import (
     cdiv,
     cpu_has_amx_support,
@@ -16,8 +17,10 @@ from sglang.srt.utils import (
     is_npu,
     next_power_of_2,
 )
+from sglang.srt.utils.device import is_sail
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 _use_cpu = is_cpu() and cpu_has_amx_support()
 
 # Maximum rows per Triton block for layernorm gated kernel
@@ -329,6 +332,33 @@ class LayerNormGatedFunction(torch.autograd.Function):
     ):
         x_shape_og = x.shape
         g_shape_og = g.shape
+        if (
+            _is_sail
+            and envs.SGLANG_SAIL_RMS_NORM_GATED.get()
+            and not any(ctx.needs_input_grad)
+            and is_rms_norm
+            and residual is None
+            and bias is None
+            and not prenorm
+            and not residual_in_fp32
+            and activation in ("silu", "swish", "sigmoid")
+        ):
+            from sglang.kernels.ops.attention.fla.rms_norm_gated_ppu import (
+                try_rms_norm_gated_ppu,
+            )
+
+            fast_y = try_rms_norm_gated_ppu(
+                x=x,
+                g=g,
+                weight=weight,
+                bias=bias,
+                eps=eps,
+                activation=activation,
+                residual_in_fp32=residual_in_fp32,
+                inplace=False,
+            )
+            if fast_y is not None:
+                return fast_y
         # reshape input data into 2D tensor
         x = x.reshape(-1, x.shape[-1])
         # A column slice of a fused projection can't be viewed as [rows, D];

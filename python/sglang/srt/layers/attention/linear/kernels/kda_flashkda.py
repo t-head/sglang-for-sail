@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from numbers import Integral
 from typing import TYPE_CHECKING, Optional
 
@@ -11,6 +12,8 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
 )
 from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.log_utils import print_info_once
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -136,6 +139,109 @@ class FlashKDAKernel(LinearAttnKernelBase):
     # Tracked batches always take the Triton fallback, which forwards the
     # fp32 snapshot arguments (see _triton_fallback).
     supports_track_state_snapshot: bool = True
+    # FlashKDA applies sigmoid(beta) inside the kernel, so prefill callers can
+    # pass raw pre-sigmoid beta logits with beta_is_raw=True.
+    supports_raw_beta: bool = True
+    # SAIL native ReplaySSM TC-WY target_verify supports the safe (lower-bounded) gate.
+    supports_safe_gate_verify: bool = True
+
+    def target_verify(
+        self,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        intermediate_states_buffer: torch.Tensor,
+        intermediate_state_indices: torch.Tensor,
+        cache_steps: int,
+        retrieve_parent_token: Optional[torch.Tensor],
+        lower_bound: Optional[float] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """SAIL native ReplaySSM TC-WY target_verify for dense draft chains."""
+        num_heads = q.shape[2]
+        if (
+            q.ndim == 4
+            and a.ndim == 3
+            and a.shape == (q.shape[0], q.shape[1], num_heads * 128)
+        ):
+            a = a.view(q.shape)
+        tc_wy_mode = envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get()
+        if kwargs.get("native_correction") is not None:
+            if retrieve_parent_token is not None or lower_bound is None:
+                raise ValueError("SAIL ReplaySSM requires a linear safe-gate chain")
+            if (
+                tc_wy_mode > 0
+                and is_sail()
+                and ssm_states.dtype == torch.bfloat16
+                and 1 <= cache_steps <= 8
+                and q.ndim == 4
+                and q.shape[0] == 1
+                and q.shape[3] == 128
+            ):
+                from sglang.kernels.jit.kda_replayssm_ppu import (
+                    target_verify as sail_target_verify,
+                )
+
+                if not getattr(self, "_tc_wy_replayssm_logged", False):
+                    logger.info(
+                        "SAIL KDA WY Tensor-Core ReplaySSM verify active: H=%s T=%s mode=%s",
+                        num_heads,
+                        cache_steps,
+                        "fast_bf16" if tc_wy_mode == 2 else "exact_split_bf16",
+                    )
+                    self._tc_wy_replayssm_logged = True
+                return sail_target_verify(
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    correction=kwargs["native_correction"],
+                    key=kwargs["native_key"],
+                    decay=kwargs["native_decay"],
+                    lower_bound=lower_bound,
+                    retrieve_parent_token=retrieve_parent_token,
+                    fast_bf16=(tc_wy_mode == 2),
+                    allow_lazy=bool(kwargs.get("allow_lazy", True)),
+                )
+            raise ValueError(
+                "SAIL native KDA ReplaySSM verify requires SGLANG_SAIL_KDA_VERIFY_TC_WY > 0, "
+                "BF16 ssm_states, 1 <= cache_steps <= 8, and [1, seq_len, H, 128] q layout."
+            )
+        from sglang.srt.layers.attention.linear.kernels.kda_triton import (
+            TritonKDAKernel,
+        )
+
+        return TritonKDAKernel().target_verify(
+            A_log=A_log,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            intermediate_states_buffer=intermediate_states_buffer,
+            intermediate_state_indices=intermediate_state_indices,
+            cache_steps=cache_steps,
+            retrieve_parent_token=retrieve_parent_token,
+            lower_bound=lower_bound,
+            **kwargs,
+        )
 
     def decode(
         self,
@@ -318,10 +424,12 @@ class FlashKDAKernel(LinearAttnKernelBase):
         scale = head_dim**-0.5
 
         # FlashKDA applies sigmoid internally; invert only the already-activated
-        # Kimi beta path.
+        # Kimi beta path. When beta_is_raw=True and beta is already BF16,
+        # avoid any extra cast kernel launch.
         if not beta_is_raw:
             beta = torch.logit(beta.float().clamp_(1e-7, 1.0 - 1e-7))
-        beta = beta.to(torch.bfloat16)
+        if beta.dtype != torch.bfloat16:
+            beta = beta.to(torch.bfloat16)
 
         # flash_kda wants A_log [H] fp32 and dt_bias [H, K] fp32. The model
         # stores A_log as [1, 1, H, 1] and dt_bias as 1D [H*K], so reshape both.

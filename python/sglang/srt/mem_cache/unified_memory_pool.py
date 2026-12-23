@@ -41,6 +41,7 @@ class UnifiedMambaSlotAllocator:
         take: Callable[[int], Optional[torch.Tensor]],
         fits: Callable[[int], bool],
         estimate: Callable[[], int],
+        temporal: Optional[torch.Tensor] = None,
     ):
         self._multi_ended_allocator = mea
         # Slots are taken and priced through the chain allocator owning the
@@ -49,6 +50,7 @@ class UnifiedMambaSlotAllocator:
         self._fits = fits
         self._estimate = estimate
         self._device = device
+        self._kda_temporal = temporal
 
     # -- translation (owns the v<->p mapping) --
 
@@ -98,13 +100,72 @@ class UnifiedMambaSlotAllocator:
 
     # -- slot management (delegates to the Band) --
 
+    def _translate_valid_kda_slots(self, slots) -> Optional[torch.Tensor]:
+        from sglang.kernels.jit.kda_replayssm_ppu import coerce_integer_slot_indices
+
+        slot_vec = coerce_integer_slot_indices(slots)
+        if slot_vec is None:
+            return None
+        if slot_vec.numel() == 0:
+            return slot_vec
+        try:
+            valid = slot_vec[slot_vec >= 0]
+            if valid.numel() == 0:
+                return valid
+            return self.translate(valid.to(device=self._device))
+        except Exception:
+            return None
+
     def alloc(self, need_size: int):
+        from sglang.srt.mem_cache.memory_pool import (
+            _flush_pending_kda_for_slot_op,
+            _has_pending_kda_lazy_or_events,
+        )
+
+        if _has_pending_kda_lazy_or_events():
+            # Flush all pending lazy KDA commits before _take so any unified
+            # band relayout sees committed physical states.
+            _flush_pending_kda_for_slot_op(
+                self._device,
+                temporal=self._kda_temporal,
+            )
+            slots = self._take(need_size)  # VIRTUAL ids
+            if slots is not None:
+                _flush_pending_kda_for_slot_op(
+                    self._device,
+                    temporal=self._kda_temporal,
+                    slots=self._translate_valid_kda_slots(slots),
+                )
+            return slots
         return self._take(need_size)  # VIRTUAL ids
 
     def free(self, free_index: torch.Tensor, *, owned: bool = False):
+        from sglang.srt.mem_cache.memory_pool import (
+            _flush_pending_kda_for_slot_op,
+            _has_pending_kda_lazy_or_events,
+        )
+
+        if _has_pending_kda_lazy_or_events():
+            # Translate virtual -> physical BEFORE freeing invalidates v2p.
+            _flush_pending_kda_for_slot_op(
+                self._device,
+                temporal=self._kda_temporal,
+                slots=self._translate_valid_kda_slots(free_index),
+            )
         return self._multi_ended_allocator.free(free_index, owned=owned)
 
     def clear(self):
+        from sglang.srt.mem_cache.memory_pool import (
+            _flush_pending_kda_for_slot_op,
+            _has_pending_kda_lazy_or_events,
+        )
+
+        if _has_pending_kda_lazy_or_events():
+            _flush_pending_kda_for_slot_op(
+                self._device,
+                temporal=self._kda_temporal,
+                reset_all=True,
+            )
         return self._multi_ended_allocator.clear()
 
     def alloc_group_begin(self, num_reqs: int):
@@ -132,13 +193,21 @@ def _wire_mamba_slot_allocator(
 ) -> UnifiedMambaSlotAllocator:
     """Install Mamba slot allocation and host capacities."""
     state_pool = state.pool
+    mamba_cache = getattr(state_pool, "mamba_cache", None)
     slot_allocator = UnifiedMambaSlotAllocator(
         mamba_end,
         device=device,
         take=take,
         fits=fits,
         estimate=estimate,
+        temporal=getattr(mamba_cache, "temporal", None),
     )
+    # Fail-closed marker: Unified Memory Pool can relocate physical state units
+    # via band relayout (arena.move_units), so KDA lazy-commit / async commit
+    # overlap stay disabled whenever this allocator owns the state pool.
+    state_pool._is_unified_mamba_pool = True
+    if mamba_cache is not None:
+        mamba_cache._is_unified_mamba_pool = True
     state.slots = slot_allocator
     state_pool.host_capacity_tokens = state_pool.size
     state_pool.host_capacity_bytes = (
