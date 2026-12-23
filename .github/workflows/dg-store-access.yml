@@ -1,0 +1,71 @@
+name: Recipe storage access check
+on:
+  workflow_call:
+    secrets:
+      STORE:
+        required: true
+      PPU_CI_K8S_RUNTIME_DIGEST:
+        required: false
+      PPU_CI_RECIPE_IMAGE_REPO:
+        required: false
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Soda4542/dg-nas-probe-1223'
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [ZW-M890P, OAM-810E]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 24
+    env:
+      PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          path: .ppu-infra
+          sparse-checkout: cluster-run
+          persist-credentials: false
+      - name: Test CPU runner access and resolve the pinned Recipe image
+        id: prepare
+        env:
+          PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ secrets.STORE }}
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        run: python3 -IB scripts/ci/ppu/dg_access_probe.py prepare
+      - name: Test access inside the standard single-node worker
+        id: cluster
+        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=${{ matrix.board }}
+          image: ${{ steps.prepare.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/scripts/ci/ppu/dg_access_probe.py worker
+          timeout_minutes: '18'
+          host_volumes: ${{ steps.prepare.outputs.host_volumes }}
+          dmesg_policy: never
+          log_dir: ${{ steps.prepare.outputs.log_dir }}
+          container_options: |
+            shm_size: "128Gi"
+      - name: Clean up test files and verify permissions
+        if: always()
+        run: python3 -IB scripts/ci/ppu/dg_access_probe.py finish
