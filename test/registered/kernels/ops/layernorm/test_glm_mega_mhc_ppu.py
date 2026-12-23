@@ -143,9 +143,7 @@ class TestGlmMegaMHCPPU(CustomTestCase):
                 tp_size=2, moe_ep_size=2, attn_cp_size=2, attn_dp_size=1, tp_group=None
             ):
                 self.assertIsNone(attempt(fixture.norm.weight, 1e-5))
-            with get_exec().deterministic.override(
-                enable_deterministic_inference=True
-            ):
+            with get_exec().deterministic.override(enable_deterministic_inference=True):
                 self.assertIsNone(attempt(fixture.norm.weight, 1e-5))
             with envs.SGLANG_DISABLE_GLM_MEGA_MHC.override(True):
                 self.assertIsNone(attempt(fixture.norm.weight, 1e-5))

@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 from ppu_recipe import (
+    ALLOWED_PRESET_SLOTS,
     DEFAULT_AUTHORING_DOC,
     DEFAULT_MATRIX_DOC,
     DEFAULT_POLICY_ROOT,
@@ -2722,6 +2723,7 @@ exit 1
             "image_tag",
             "image_digest",
             "skip_wheel_build",
+            "hardware_filter",
         ):
             self.assertIn(key, dispatch_inputs)
             default = str(dispatch_inputs[key].get("default", ""))
@@ -2735,6 +2737,7 @@ exit 1
             "image_tag",
             "image_digest",
             "skip_wheel_build",
+            "hardware_filter",
         ):
             self.assertIn(key, call_inputs)
             default = str(call_inputs[key].get("default", ""))
@@ -2747,6 +2750,7 @@ exit 1
         )
         call_secrets = workflow["on"]["workflow_call"]["secrets"]
         recipe_env = workflow["jobs"]["recipe-sanity"]["env"]
+        recipe_810e_env = workflow["jobs"]["recipe-sanity-810e"]["env"]
         pr_workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(
                 encoding="utf-8"
@@ -2760,6 +2764,7 @@ exit 1
             )
             expected_expr = f"${{{{ secrets.{secret_key} }}}}"
             self.assertEqual(recipe_env[secret_key], expected_expr)
+            self.assertEqual(recipe_810e_env[secret_key], expected_expr)
             self.assertEqual(pr_fast_secrets[secret_key], expected_expr)
 
     def test_nightly_model_sanity_throttles_concurrency(self):
@@ -2774,8 +2779,253 @@ exit 1
         strategy = workflow["jobs"]["recipe-sanity"]["strategy"]
         self.assertEqual(
             strategy["max-parallel"],
-            "${{ inputs.tier == 'fast_sanity' && 32 || 4 }}",
+            "${{ inputs.tier == 'fast_sanity' && 8 || 4 }}",
         )
+        self.assertEqual(
+            workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
+            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
+        )
+        strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
+        self.assertEqual(
+            strategy_810e["max-parallel"],
+            "${{ inputs.tier == 'fast_sanity' && 4 || 2 }}",
+        )
+        self.assertEqual(
+            workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
+            "${{ inputs.tier == 'fast_sanity' && 135 || 360 }}",
+        )
+        conc_group = workflow["concurrency"]["group"]
+        self.assertIn("sglang-ppu-nightly-m890", conc_group)
+        self.assertIn("sglang-ppu-nightly-810e", conc_group)
+        self.assertIn("sglang-ppu-nightly-invalid-", conc_group)
+        self.assertIn("recipe-sanity-finish", workflow["jobs"])
+        self.assertIn(
+            "jobs.recipe-sanity-finish.outputs.result",
+            workflow["on"]["workflow_call"]["outputs"]["sanity-result"]["value"],
+        )
+
+    def test_fast_sanity_decouples_queue_timeout_from_exec_deadline(self):
+        import hashlib
+
+        result = dict(fast_result(), model="glm-5.3")
+        for label, extra_env, fin_epoch, expected_rc, exp_queue_min, exp_deadline in (
+            ("single_fast", {}, 5401, 0, "90", "5401"),
+            ("single_fast_overrun_1801s", {}, 5402, 1, "90", "5401"),
+            (
+                "model_sanity",
+                {"TIER": "model_sanity"},
+                5401,
+                0,
+                "330",
+                "19803",
+            ),
+            (
+                "bad_queue_timeout",
+                {"PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES": "0"},
+                5401,
+                1,
+                None,
+                None,
+            ),
+            (
+                "bad_exec_timeout",
+                {"PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES": "abc"},
+                5401,
+                1,
+                None,
+                None,
+            ),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                workspace = root / "checkout"
+                staging = root / "staging"
+                retained = root / "retained"
+                tools = root / "bin"
+                backend = workspace / ".ppu-infra/cluster-run/scripts"
+                payloads = workspace / "wheels"
+                eval_wheels = workspace / "evalscope-wheels"
+                for folder in (
+                    staging,
+                    retained,
+                    tools,
+                    backend,
+                    payloads,
+                    eval_wheels,
+                ):
+                    folder.mkdir(parents=True)
+                scripts = workspace / "scripts/ci/ppu"
+                shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
+                shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+                shutil.copytree(
+                    REPO_ROOT / "test/ppu/recipes", workspace / "test/ppu/recipes"
+                )
+                shutil.copytree(
+                    REPO_ROOT / "test/ppu/golden", workspace / "test/ppu/golden"
+                )
+                (scripts / "recipe_bundle.py").write_text("# stub\n")
+                (payloads / "recipe-manifest.json").write_text(
+                    json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
+                )
+                (eval_wheels / "dummy.whl").write_text("wheel\n")
+                whl_sum = hashlib.sha256(b"wheel\n").hexdigest()
+                (eval_wheels / "SHA256SUMS").write_text(f"{whl_sum}  dummy.whl\n")
+                tier = extra_env.get("TIER", "fast_sanity")
+                summary = {
+                    "outcome": "pass",
+                    "parser_checked": True,
+                    "sse_verified": True,
+                    "cold_start_s": 3.0,
+                    "queue_s": 0,
+                    "layer_override": None,
+                    "config_digest": result["config_digest"],
+                }
+                if tier == "model_sanity":
+                    summary.pop("layer_override", None)
+                    summary.update(
+                        {
+                            "eval_s": 16,
+                            "bench_s": 1,
+                            "gsm8k_count": 1319,
+                            "gsm8k_correct": 1278,
+                            "gsm8k_score": 0.9689,
+                            "golden_score": 0.9689,
+                            "accuracy_within_band": True,
+                            "baseline_established": True,
+                            "kv_gauge_zero_verified": True,
+                            "c1_passed": True,
+                            "c16_passed": True,
+                            "cache_mode": "sanity_throughput_guard",
+                        }
+                    )
+                (workspace / "fixture.json").write_text(json.dumps(summary))
+                (tools / "git").write_text(
+                    '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                    f"*) echo {result['source_sha']};; esac\n"
+                )
+                pod_proto = {
+                    "status": {
+                        "conditions": [
+                            {
+                                "type": "PodScheduled",
+                                "status": "True",
+                                "lastTransitionTime": "1970-01-01T01:00:01Z",
+                            }
+                        ],
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://registry.internal/team/sglang"
+                                + result["runtime_image"],
+                            }
+                        ],
+                    }
+                }
+                (root / "pod.json").write_text(json.dumps(pod_proto))
+                (tools / "kubectl").write_text(
+                    f"""#!/bin/bash
+if [[ "$*" == *" -o name"* ]]; then
+  exit 0
+fi
+if [[ "$*" == *"get pods"* && "$*" == *"-o json"* ]]; then
+  job_label=$(printf '%s\\n' "$@" | sed -n 's/^ppu-job=//p' | head -n1)
+  {sys.executable} -c '
+import copy, json, sys
+proto = json.load(open(sys.argv[1]))
+p = copy.deepcopy(proto)
+p["metadata"] = {{"name": f"{{sys.argv[2]}}-worker-0"}}
+print(json.dumps({{"items": [p]}}))
+' "{root / "pod.json"}" "$job_label"
+  exit 0
+fi
+if [[ "$*" == *"get pod "* && "$*" == *"-o json"* ]]; then
+  cat "{root / "pod.json"}"
+  exit 0
+fi
+"""
+                )
+                (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
+                (tools / "date").write_text(
+                    '#!/bin/bash\nif [[ "${1:-}" == "+%s" ]]; then echo 3630; else /bin/date "$@"; fi\n'
+                )
+                for tool in tools.iterdir():
+                    tool.chmod(0o700)
+                captured = root / "captured.json"
+                (backend / "submit.sh").write_text(
+                    f'printf "%s" "$INPUT_TIMEOUT_MINUTES" > "{root / "submit_timeout"}"\n'
+                    'printf "job_status=scheduled\\nstart_time=3\\ndeadline=19803\\nqueue_duration_seconds=0\\n" >> "$GITHUB_OUTPUT"\n'
+                )
+                (backend / "monitor.sh").write_text(
+                    f'{sys.executable} -c \'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"start": os.environ["JOB_START_TIME"], "deadline": os.environ["JOB_DEADLINE"]}}))\' "{captured}"\n'
+                    'printf "queue_duration_seconds=3598\\n" >> "$GITHUB_OUTPUT"\n'
+                    f"if (( {fin_epoch} > JOB_DEADLINE )); then\n"
+                    '  echo job_status=timeout >> "$GITHUB_OUTPUT"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
+                    'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
+                    'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+                )
+                (backend / "cleanup.sh").write_text(
+                    'unlink "$SOURCE_STAGE_DIR"\nrmdir "$(dirname "$SOURCE_STAGE_DIR")"\n'
+                )
+                proc = subprocess.run(
+                    ["bash", str(scripts / "run_recipe_cluster.sh")],
+                    cwd=workspace,
+                    env={
+                        **os.environ,
+                        "PATH": os.pathsep.join(
+                            (
+                                str(tools),
+                                str(Path(sys.executable).parent),
+                                os.environ["PATH"],
+                            )
+                        ),
+                        "TIER": "fast_sanity",
+                        "MODEL_KEY": "glm-5.3",
+                        "RECIPE_PPU_COUNT": "8",
+                        "GITHUB_OUTPUT": str(root / "gha-output"),
+                        "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
+                        "GITHUB_WORKSPACE": str(workspace),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "GITHUB_RUN_ID": "12",
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "PPU_CI_K8S_CONFIG_SHA256": "",
+                        "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(retained),
+                        "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(retained),
+                        "PPU_CI_K8S_STAGE_ROOT": str(staging),
+                        "PPU_CI_SOURCE_SHA": result["source_sha"],
+                        "PPU_CI_JIT_ROOT": str(root / "jit"),
+                        "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                        "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
+                        "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
+                        + result["runtime_image"],
+                        "PPU_CI_GSM8K_PATH": "/datasets/gsm8k",
+                        **extra_env,
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if exp_queue_min is None:
+                    self.assertEqual(proc.returncode, expected_rc)
+                    self.assertFalse((root / "submit_timeout").exists())
+                else:
+                    self.assertEqual(
+                        proc.returncode, expected_rc, proc.stdout + proc.stderr
+                    )
+                    self.assertEqual(
+                        (root / "submit_timeout").read_text(), exp_queue_min
+                    )
+                    mon = json.loads(captured.read_text())
+                    self.assertEqual(mon, {"start": "3", "deadline": exp_deadline})
+                    pub = json.loads((workspace / "ppu-public/recipe.json").read_text())
+                    if expected_rc == 0:
+                        self.assertEqual(pub["outcome"], "pass")
+                        self.assertEqual(pub["queue_s"], 3598)
+                    else:
+                        self.assertEqual(pub["outcome"], "fail")
 
     def test_ppu_workflows_declare_minimal_secrets_and_fork_checkout_policy(self):
         import yaml
@@ -2797,7 +3047,7 @@ exit 1
             self.assertEqual(str(cfg.get("required", "")).lower(), "false", key)
             self.assertFalse(key.startswith("PPU_CI_NOTIFY_"))
 
-        expected_counts = {"pr-test-ppu.yml": 4, "nightly-test-ppu.yml": 3}
+        expected_counts = {"pr-test-ppu.yml": 4, "nightly-test-ppu.yml": 4}
         for filename, expected_candidate_count in expected_counts.items():
             wf = yaml.load(
                 (REPO_ROOT / ".github/workflows" / filename).read_text(
@@ -3005,7 +3255,93 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertIn("`multi_node_ep` (4x8)", catalog_section)
         self.assertIn("`pd_disagg` (prefill)", catalog_section)
         self.assertIn("`pd_disagg` (decode)", catalog_section)
+        self.assertIn("| — (baseline) |", catalog_section)
+        self.assertNotIn("`default` (baseline)", catalog_section)
+        self.assertNotIn("| `fast_sanity` |", catalog_section)
+        self.assertNotIn("| `model_sanity` |", catalog_section)
         self.assertEqual(ppu_recipe_main(["render-matrix", "--check"]), 0)
+
+    def test_rejects_ci_tier_names_as_preset_slots(self):
+        self.assertTrue(
+            {"fast_sanity", "model_sanity"}.isdisjoint(ALLOWED_PRESET_SLOTS)
+        )
+        base = _load_yaml(REPO_ROOT / "test/ppu/recipes/Qwen/Qwen3.8-27B.yaml")
+        for bad_slot in ("fast_sanity", "model_sanity"):
+            doc = copy.deepcopy(base)
+            doc["presets"] = {bad_slot: {"args": ["--mem-fraction-static", "0.85"]}}
+            with self.assertRaisesRegex(
+                ValidationError, rf"unknown preset slot '{bad_slot}'"
+            ):
+                validate_serving_recipe_structure(doc, context="bad_preset_slot")
+
+    def test_resolved_diff_reads_legacy_base_preset_slots_while_rejecting_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_dir = root / "base"
+            head_dir = root / "head"
+            shutil.copytree(REPO_ROOT / "test/ppu", base_dir / "test/ppu")
+            shutil.copytree(REPO_ROOT / "test/ppu", head_dir / "test/ppu")
+
+            base_rec_path = base_dir / "test/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+            base_rec = _load_yaml(base_rec_path)
+            w8a8_args = list(base_rec["variants"]["w8a8_810e"]["extra_args"])
+            self.assertEqual(w8a8_args[-2:], ["--mem-fraction-static", "0.9"])
+            base_rec["variants"]["w8a8_810e"]["extra_args"] = w8a8_args[:-2]
+            dp_ep_preset = copy.deepcopy(base_rec["presets"]["dp_ep_low_latency"])
+            base_rec["presets"] = {
+                "fast_sanity": {
+                    "hardware": "zhenwu_810e",
+                    "variants": ["w8a8_810e"],
+                    "args": ["--mem-fraction-static", "0.9"],
+                },
+                "model_sanity": dp_ep_preset,
+            }
+            base_rec_path.write_text(
+                yaml.safe_dump(base_rec, sort_keys=False), encoding="utf-8"
+            )
+
+            base_pol_path = (
+                base_dir / "test/ppu/policy/models/minimax-m3-810e-w8a8.yaml"
+            )
+            base_pol = _load_yaml(base_pol_path)
+            base_pol["tiers"]["fast_sanity"]["preset"] = "fast_sanity"
+            for stage in base_pol["tiers"]["model_sanity"]["stages"]:
+                stage["preset"] = "model_sanity"
+            base_pol_path.write_text(
+                yaml.safe_dump(base_pol, sort_keys=False), encoding="utf-8"
+            )
+
+            diff_md = render_resolved_diff_markdown(
+                base_root=base_dir,
+                head_root=head_dir,
+                only_when_changed=True,
+            )
+            self.assertNotIn("<unresolved:", diff_md)
+            self.assertNotIn("`invalid`", diff_md)
+            self.assertNotIn(
+                "MiniMax-M3.yaml (default, zhenwu_m890, baseline)", diff_md
+            )
+            self.assertNotIn("policy:minimax-m3-810e-w8a8", diff_md)
+            self.assertIn(
+                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, fast_sanity)", diff_md
+            )
+            self.assertIn(
+                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, model_sanity)", diff_md
+            )
+            self.assertIn(
+                "MiniMax-M3.yaml (w8a8_810e, zhenwu_810e, dp_ep_low_latency)", diff_md
+            )
+
+            bad_head = root / "bad_head"
+            shutil.copytree(base_dir / "test/ppu", bad_head / "test/ppu")
+            with self.assertRaisesRegex(
+                ValidationError, r"unknown preset slot '(fast_sanity|model_sanity)'"
+            ):
+                render_resolved_diff_markdown(
+                    base_root=base_dir,
+                    head_root=bad_head,
+                    only_when_changed=False,
+                )
 
     def test_glm53_reference_exemplar_expands_all_variants_and_four_scenarios(self):
         glm_path = REPO_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
@@ -3545,7 +3881,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                 "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 16},
                 "tp": 16,
             }
-            glm_doc["presets"]["model_sanity"] = {
+            glm_doc["presets"]["eval_longctx"] = {
                 "hardware": "zhenwu_m890",
                 "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": 1},
                 "tp": 1,
@@ -3561,7 +3897,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "preset": None,
                 },
                 "glm-5.3-tp16": {"preset": "tp8"},
-                "glm-5.3-tp1": {"preset": "model_sanity"},
+                "glm-5.3-tp1": {"preset": "eval_longctx"},
             }
             for slug, overrides in extra_policies.items():
                 pol = copy.deepcopy(base_pol)
@@ -6557,6 +6893,132 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
+    def test_oam_810e_whole_node_caps_memory_at_1600gi(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = dict(fast_result(), model="glm-5.3")
+            root = Path(temp)
+            workspace = root / "checkout"
+            staging = root / "staging"
+            retained = root / "retained"
+            tools = root / "bin"
+            backend = workspace / ".ppu-infra/cluster-run/scripts"
+            payloads = workspace / "wheels"
+            for folder in (staging, retained, tools, backend, payloads):
+                folder.mkdir(parents=True)
+            scripts = workspace / "scripts/ci/ppu"
+            shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
+            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            (scripts / "recipe_bundle.py").write_text("# Verified separately\n")
+            (payloads / "recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
+            )
+            summary = {
+                "outcome": "pass",
+                "parser_checked": True,
+                "sse_verified": True,
+                "cold_start_s": 3.0,
+                "queue_s": 0,
+                "layer_override": None,
+                "config_digest": result["config_digest"],
+            }
+            (workspace / "fixture.json").write_text(json.dumps(summary))
+            (tools / "git").write_text(
+                '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                f"*) echo {result['source_sha']};; esac\n"
+            )
+            kube_content = json.dumps(
+                {
+                    "status": {
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://registry.internal/team/sglang"
+                                + result["runtime_image"],
+                            }
+                        ]
+                    }
+                }
+            )
+            (tools / "kubectl").write_text(
+                f"#!/bin/bash\nif [[ \"$*\" == *'get pod '* ]]; then echo '{kube_content}'; fi\n"
+            )
+            (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o700)
+            captured_opts = root / "captured-container-options.txt"
+            (backend / "submit.sh").write_text(
+                f'printf "%s" "$CONTAINER_OPTIONS" > "{captured_opts}"\n'
+                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
+            )
+            (backend / "monitor.sh").write_text(
+                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
+                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
+                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+            )
+            (backend / "cleanup.sh").write_text(
+                'unlink "$SOURCE_STAGE_DIR"\necho job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+            )
+            cases = [
+                (
+                    "glm-5.3-flash-810e-w8a8",
+                    "OAM-810E",
+                    "16",
+                    'shm_size: "128Gi"\nmemory: "1600Gi"',
+                ),
+                ("kimi-k2.6-810e-w4a8", "OAM-810E", "8", 'shm_size: "128Gi"'),
+                ("glm-5.3", "ZW-M890P", "8", 'shm_size: "128Gi"'),
+            ]
+            for idx, (model_key, board, ppu_count, expected_opts) in enumerate(
+                cases, 1
+            ):
+                with self.subTest(model=model_key, board=board, ppu_count=ppu_count):
+                    (workspace / "ppu-public/recipe.json").unlink(missing_ok=True)
+                    captured_opts.unlink(missing_ok=True)
+                    export_env = {
+                        "PATH": os.pathsep.join(
+                            (
+                                str(tools),
+                                str(Path(sys.executable).parent),
+                                os.environ["PATH"],
+                            )
+                        ),
+                        "TIER": "fast_sanity",
+                        "MODEL_KEY": model_key,
+                        "PPU_CI_BOARD": board,
+                        "RECIPE_PPU_COUNT": ppu_count,
+                        "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
+                        "GITHUB_WORKSPACE": str(workspace),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "GITHUB_RUN_ID": str(200 + idx),
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "PPU_CI_K8S_CONFIG_SHA256": "",
+                        "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(retained),
+                        "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(retained),
+                        "PPU_CI_K8S_STAGE_ROOT": str(staging),
+                        "PPU_CI_SOURCE_SHA": result["source_sha"],
+                        "PPU_CI_JIT_ROOT": str(root / "jit"),
+                        "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                        "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
+                        "PPU_CI_DSV4_FLASH_MODEL_REVISION": "d" * 40,
+                        "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
+                        + result["runtime_image"],
+                    }
+                    process = subprocess.run(
+                        ["bash", str(scripts / "run_recipe_cluster.sh")],
+                        cwd=workspace,
+                        env=export_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(
+                        process.returncode, 0, process.stdout + process.stderr
+                    )
+                    self.assertEqual(
+                        captured_opts.read_text(encoding="utf-8"), expected_opts
+                    )
+
     def test_cluster_keepalive_emits_safe_heartbeat_and_cleans_up_sleep(self):
         import signal
         import time
@@ -7051,6 +7513,387 @@ class PresetCatalogContractTest(unittest.TestCase):
                     self.assertIn("approved=true", out_text)
                 else:
                     self.assertNotIn("approved=true", out_text)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_hardware_filter_selector_plan_and_finish_isolation(self):
+        import yaml
+
+        def run_select(*extra_args: str) -> dict:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "scripts/ci/ppu/recipe_select.py"),
+                    *extra_args,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        all_items = run_select("model_sanity")["include"]
+        m890_items = run_select("model_sanity", "--hardware", "zhenwu_m890")["include"]
+        e810_items = run_select("model_sanity", "--hardware", "zhenwu_810e")["include"]
+        self.assertEqual(
+            run_select("model_sanity", "--hardware", "all")["include"], all_items
+        )
+        self.assertTrue(m890_items)
+        self.assertTrue(e810_items)
+        self.assertTrue(all(item.get("board") != "OAM-810E" for item in m890_items))
+        self.assertTrue(all(item.get("board") == "OAM-810E" for item in e810_items))
+        self.assertEqual(len(m890_items) + len(e810_items), len(all_items))
+        with self.assertRaisesRegex(ValueError, "unsupported hardware filter"):
+            select("model_sanity", "", hardware="invalid")
+
+        wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        plan_step = next(
+            s["run"] for s in wf["jobs"]["plan"]["steps"] if s.get("id") == "plan"
+        )
+        finish_step = next(
+            s["run"]
+            for s in wf["jobs"]["recipe-sanity-finish"]["steps"]
+            if s.get("id") == "summary"
+        )
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+
+        def exec_plan(
+            hw_filter: str,
+            *,
+            event_name: str = "workflow_dispatch",
+            tier: str = "model_sanity",
+            model_filter: str = "",
+            pr_head: str = "",
+            wheel_id: str = "",
+            workflow_ref: str = "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
+        ) -> tuple[subprocess.CompletedProcess, dict]:
+            with tempfile.TemporaryDirectory() as raw_root:
+                out = Path(raw_root) / "out"
+                out.write_text("", encoding="utf-8")
+                env = {
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TIER": tier,
+                    "INPUT_REF": "",
+                    "INPUT_TARGET_REF": "",
+                    "MODEL_FILTER": model_filter,
+                    "HARDWARE_FILTER": hw_filter,
+                    "IMAGE_TAG": "v0.5.23-test",
+                    "IMAGE_DIGEST": "",
+                    "APPROVED_SHA": sha,
+                    "PR_HEAD": pr_head,
+                    "PR_NUMBER": "",
+                    "EVENT_NAME": event_name,
+                    "WORKFLOW_REF": workflow_ref,
+                    "SKIP_BUILD": "true",
+                    "WHEEL_RUN": "",
+                    "WHEEL_ID": wheel_id,
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                    "GITHUB_OUTPUT": str(out),
+                }
+                proc = subprocess.run(
+                    ["bash", "-c", plan_step],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                parsed = (
+                    dict(line.split("=", 1) for line in out.read_text().splitlines())
+                    if out.read_text().strip()
+                    else {}
+                )
+                return proc, parsed
+
+        bad_proc, _ = exec_plan("810e")
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertIn("require hardware_filter", bad_proc.stderr)
+
+        # Nightly dispatches reject "all" and invalid pools; blank defaults to zhenwu_m890.
+        nightly_refs = (
+            "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
+            "t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/sail_ci_cd",
+        )
+        for bad_hw in ("all", "810e"):
+            for ev in ("workflow_dispatch", "schedule"):
+                for mf in ("", " , ", "deepseek-v4-flash-810e-w8a8"):
+                    for wref in nightly_refs:
+                        with self.subTest(bad_hw=bad_hw, ev=ev, mf=mf, wref=wref):
+                            bad_nightly, _ = exec_plan(
+                                bad_hw,
+                                event_name=ev,
+                                model_filter=mf,
+                                workflow_ref=wref,
+                            )
+                            self.assertNotEqual(bad_nightly.returncode, 0)
+                            self.assertIn("require hardware_filter", bad_nightly.stderr)
+
+        e810_proc, e810_out = exec_plan("zhenwu_810e")
+        self.assertEqual(e810_proc.returncode, 0, e810_proc.stdout + e810_proc.stderr)
+        self.assertEqual(e810_out["hardware"], "zhenwu_810e")
+        self.assertEqual(e810_out["has_m890"], "false")
+        self.assertEqual(e810_out["has_810e"], "true")
+        self.assertEqual(json.loads(e810_out["models"])["include"], [])
+        self.assertEqual(
+            json.loads(e810_out["models_810e"])["include"],
+            json.loads(e810_out["all_models"])["include"],
+        )
+
+        m890_proc, m890_out = exec_plan("zhenwu_m890")
+        self.assertEqual(m890_proc.returncode, 0, m890_proc.stdout + m890_proc.stderr)
+        self.assertEqual(m890_out["hardware"], "zhenwu_m890")
+        self.assertEqual(m890_out["has_m890"], "true")
+        self.assertEqual(m890_out["has_810e"], "false")
+        self.assertEqual(json.loads(m890_out["models_810e"])["include"], [])
+
+        # Blank hardware_filter on Nightly defaults to zhenwu_m890 (matches concurrency group)
+        # and rejects an 810E-only model_filter rather than crossing pools.
+        for ev in ("workflow_dispatch", "schedule"):
+            for wref in nightly_refs:
+                with self.subTest(ev=ev, wref=wref):
+                    blank_proc, blank_out = exec_plan(
+                        "", event_name=ev, workflow_ref=wref
+                    )
+                    self.assertEqual(
+                        blank_proc.returncode,
+                        0,
+                        blank_proc.stdout + blank_proc.stderr,
+                    )
+                    self.assertEqual(blank_out["hardware"], "zhenwu_m890")
+                    self.assertEqual(blank_out["has_810e"], "false")
+                    self.assertEqual(blank_out["all_models"], m890_out["all_models"])
+        cross_pool_proc, _ = exec_plan(
+            "",
+            event_name="workflow_dispatch",
+            model_filter="deepseek-v4-flash-810e-w8a8",
+        )
+        self.assertNotEqual(cross_pool_proc.returncode, 0)
+
+        # pr-test-ppu.yml workflow_dispatch and PR runs (with numeric wheel_id) keep both pools.
+        pr_disp_proc, pr_disp_out = exec_plan(
+            "",
+            event_name="workflow_dispatch",
+            workflow_ref="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/test",
+        )
+        self.assertEqual(
+            pr_disp_proc.returncode, 0, pr_disp_proc.stdout + pr_disp_proc.stderr
+        )
+        self.assertEqual(pr_disp_out["hardware"], "")
+        self.assertEqual(pr_disp_out["has_m890"], "true")
+        self.assertEqual(pr_disp_out["has_810e"], "true")
+
+        pr_proc, pr_out = exec_plan(
+            "", event_name="pull_request_target", pr_head=sha, wheel_id="111"
+        )
+        self.assertEqual(pr_proc.returncode, 0, pr_proc.stdout + pr_proc.stderr)
+        self.assertEqual(pr_out["artifact"], "111")
+        self.assertEqual(pr_out["skip_wheel_install"], "false")
+        self.assertEqual(pr_out["hardware"], "")
+        self.assertEqual(pr_out["has_m890"], "true")
+        self.assertEqual(pr_out["has_810e"], "true")
+        m890_models = {
+            m["model"] for m in json.loads(m890_out["all_models"])["include"]
+        }
+        e810_models = {
+            m["model"] for m in json.loads(e810_out["all_models"])["include"]
+        }
+        self.assertTrue(m890_models)
+        self.assertTrue(e810_models)
+        self.assertTrue(m890_models.isdisjoint(e810_models))
+
+        # Legacy un-rebased PR compat: blank hardware_filter must NOT pass --hardware.
+        with tempfile.TemporaryDirectory() as raw_root:
+            ws = Path(raw_root) / "ws"
+            (ws / "scripts/ci/ppu").mkdir(parents=True)
+            (ws / "scripts/ci/ppu/recipe_image.py").write_text(
+                (REPO_ROOT / "scripts/ci/ppu/recipe_image.py").read_text(
+                    encoding="utf-8"
+                ),
+                encoding="utf-8",
+            )
+            (ws / "scripts/ci/ppu/recipe_select.py").write_text(
+                "import sys\n"
+                "assert '--hardware' not in sys.argv, f'unexpected --hardware: {sys.argv}'\n"
+                'print(\'{"include":[{"model":"glm-5.3","ppu_count":8}]}\')\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "ci@example.com"], cwd=ws, check=True
+            )
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=ws, check=True)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "--no-gpg-sign", "-q", "-m", "stub"],
+                cwd=ws,
+                check=True,
+            )
+            stub_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+            out = Path(raw_root) / "out"
+            out.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", plan_step],
+                cwd=ws,
+                env={
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TIER": "fast_sanity",
+                    "INPUT_REF": "",
+                    "INPUT_TARGET_REF": "",
+                    "MODEL_FILTER": "",
+                    "HARDWARE_FILTER": "",
+                    "IMAGE_TAG": "",
+                    "IMAGE_DIGEST": "",
+                    "APPROVED_SHA": stub_sha,
+                    "PR_HEAD": "",
+                    "PR_NUMBER": "",
+                    "EVENT_NAME": "workflow_dispatch",
+                    "SKIP_BUILD": "true",
+                    "WHEEL_RUN": "",
+                    "WHEEL_ID": "111",
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_SHA": stub_sha,
+                    "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                    "GITHUB_OUTPUT": str(out),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        for m_res, e_res, h_m, h_e, exp in (
+            ("success", "skipped", "true", "false", "success"),
+            ("skipped", "success", "false", "true", "success"),
+            ("success", "success", "true", "true", "success"),
+            ("success", "failure", "true", "true", "failure"),
+            ("success", "cancelled", "true", "true", "cancelled"),
+            ("skipped", "skipped", "false", "false", "failure"),
+        ):
+            with (
+                self.subTest(m=m_res, e=e_res),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                out = Path(raw_root) / "out"
+                out.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-c", finish_step],
+                    env={
+                        **os.environ,
+                        "M890_RESULT": m_res,
+                        "E810_RESULT": e_res,
+                        "HAS_M890": h_m,
+                        "HAS_810E": h_e,
+                        "GITHUB_OUTPUT": str(out),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0 if exp == "success" else 1)
+                self.assertIn(f"result={exp}", out.read_text(encoding="utf-8"))
+
+    def test_recipe_container_uses_local_hf_home_and_cleans_up(self):
+        container_script = REPO_ROOT / "scripts/ci/ppu/recipe_container.sh"
+        for should_fail in (False, True):
+            with (
+                self.subTest(should_fail=should_fail),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                root = Path(raw_root)
+                source = root / "source"
+                scripts = source / "scripts/ci/ppu"
+                scripts.mkdir(parents=True)
+                shutil.copy2(container_script, scripts / "recipe_container.sh")
+                (scripts / "check_dependencies.py").write_text(
+                    "import pathlib, sys\n"
+                    "if sys.argv[1] == 'snapshot':\n"
+                    "    pathlib.Path(sys.argv[2]).write_text('{}', encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                (scripts / "ppu_recipe.py").write_text(
+                    "import json, os, pathlib, sys\n"
+                    "hf_home = pathlib.Path(os.environ['HF_HOME'])\n"
+                    "hf_home.mkdir(parents=True, exist_ok=True)\n"
+                    "(hf_home / 'marker.txt').write_text('ok', encoding='utf-8')\n"
+                    "record = {\n"
+                    "    'HF_HOME': os.environ.get('HF_HOME'),\n"
+                    "    'HF_MODULES_CACHE': os.environ.get('HF_MODULES_CACHE'),\n"
+                    "    'HF_HUB_CACHE': os.environ.get('HF_HUB_CACHE'),\n"
+                    "    'HUGGINGFACE_HUB_CACHE': os.environ.get('HUGGINGFACE_HUB_CACHE'),\n"
+                    "}\n"
+                    "pathlib.Path(os.environ['PPU_CI_ARTIFACT_DIR'], 'hf-env.json').write_text(\n"
+                    "    json.dumps(record), encoding='utf-8'\n"
+                    ")\n"
+                    "if os.environ.get('TEST_FAIL_VALIDATE') == '1':\n"
+                    "    raise SystemExit(7)\n",
+                    encoding="utf-8",
+                )
+                artifacts = root / "artifacts"
+                artifacts.mkdir()
+                jit = root / "jit"
+                jit.mkdir()
+                tmpdir = root / "local-tmp"
+                tmpdir.mkdir()
+                hf_cache_root = root / "shared-hf-cache"
+                (hf_cache_root / "hub").mkdir(parents=True)
+                env = {
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TMPDIR": str(tmpdir),
+                    "PPU_CI_ARTIFACT_DIR": str(artifacts),
+                    "PPU_CI_RECIPE_SOURCE_DIR": str(source),
+                    "PPU_CI_RECIPE_JIT_DIR": str(jit),
+                    "PPU_CI_HF_CACHE_ROOT": str(hf_cache_root),
+                    "PPU_CI_SKIP_WHEEL_INSTALL": "true",
+                    "TEST_FAIL_VALIDATE": "1" if should_fail else "0",
+                }
+                proc = subprocess.run(
+                    ["bash", str(scripts / "recipe_container.sh"), "validate"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    7 if should_fail else 0,
+                    proc.stdout + proc.stderr,
+                )
+                recorded = json.loads(
+                    (artifacts / "hf-env.json").read_text(encoding="utf-8")
+                )
+                hf_home = Path(recorded["HF_HOME"])
+                self.assertEqual(hf_home.parent.resolve(), tmpdir.resolve())
+                self.assertEqual(
+                    Path(recorded["HF_MODULES_CACHE"]), hf_home / "modules"
+                )
+                self.assertEqual(recorded["HF_HUB_CACHE"], str(hf_cache_root / "hub"))
+                self.assertEqual(
+                    recorded["HUGGINGFACE_HUB_CACHE"], str(hf_cache_root / "hub")
+                )
+                self.assertFalse((artifacts / "hf-cache").exists())
+                self.assertFalse(hf_home.exists())
 
 
 if __name__ == "__main__":

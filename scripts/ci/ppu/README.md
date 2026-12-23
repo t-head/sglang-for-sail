@@ -6,7 +6,7 @@ The release branch owns the SGLang serving recipes, test policies and chip-speci
 - **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. It runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
 - **Legacy single-device sanity** runs EAGLE3 and DFlash on both board types when explicitly requested. Each test reports its original result and the runner retains the raw output privately.
 
-For release PRs, a maintainer with write access must apply `run-ci` and `run-ci-ppu` for Fast Sanity or `run-ci-ppu-nightly` for Model Sanity. The labels may arrive in either order. A rerun rechecks the PR timeline. After a new push, remove and reapply the workload label to approve the current head. Apply the same labels to fork PRs after reviewing the exact revision. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+For release PRs, a maintainer with write access must apply `run-ci-ppu` for Fast Sanity or `run-ci-ppu-nightly` for Model Sanity (do **not** add `run-ci` in `t-head/sglang-for-sail`, as `run-ci` targets upstream NVIDIA GPU runners). A rerun rechecks the PR timeline. After a new push, remove and reapply the workload label to approve the current head. Apply the same labels to fork PRs after reviewing the exact revision. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
 
 The PR workflow finish job requires Linux infrastructure selftests, the native build, runner preflight and Recipe Fast Sanity for changes in PPU scope. PR-triggered workflows use the protected base branch's workflow and the approved head SHA as the test source. To run the separate single-device workflow on the release branch after it lands, dispatch the same workflow in legacy-only mode.
 
@@ -33,7 +33,7 @@ The runner uses the pinned T-Head Cluster Run backend. Each Recipe job requests 
 | `PPU_CI_GSM8K_PATH` | Offline EvalScope GSM8K dataset directory |
 | `PPU_CI_JIT_ROOT` | Node-local persistent JIT cache root |
 | `PPU_CI_K8S_STAGE_ROOT` | Cluster Run's shared source staging directory in the CPU runner view |
-| `PPU_CI_PRIVATE_RESULTS_ROOT` | Private results archive root in the CPU runner view; Recipe runs are archived under `sglang/logs/sglang-for-sail/<run_id>-<attempt>/<source_sha_12>/<tier>/<model_key>` |
+| `PPU_CI_PRIVATE_RESULTS_ROOT` | Private results archive root in the CPU runner view. |
 | `PPU_CI_K8S_PRIVATE_WORKER_ROOT` | Worker view of the task-scoped private scratch directory (`PPU_CI_K8S_HOST_SCRATCH_ROOT`) |
 | `PPU_CI_K8S_RUNTIME_DIGEST` | Optional manifest reference for the designated release runtime tag |
 | `PPU_CI_RUNTIME_IMAGE` | Existing single-device test image |
