@@ -4996,6 +4996,17 @@ class DeepseekV4Model(nn.Module):
         eng_prefetch_stream = self.engram_wkv_stream
         eng_first = eng_later = None
         eng_later_kv = None
+        fuse_second_engram_post = (
+            _is_sail
+            and envs.SGLANG_OPT_PPU_DSV41_SECOND_ENGRAM_POST_GATE.get()
+            and forward_batch.batch_size == 64
+            and tail is None
+            and not use_tail_graph
+        )
+        if fuse_second_engram_post:
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            fuse_second_engram_post = not is_batch_invariant_mode_enabled()
         if (
             eng_prefetch_stream is not None
             and not cp_extend
@@ -5011,9 +5022,26 @@ class DeepseekV4Model(nn.Module):
                 if later.supports_wkv_lookahead():
                     eng_first, eng_later = layer_ids
         for i in range(self.start_layer, self.end_layer):
+            engram_fused = False
             if _is_cuda:
                 layer = self.layers[i]
                 if (
+                    fuse_second_engram_post
+                    and i == eng_later
+                    and eng_later_kv is not None
+                ):
+                    fused_state = hc_boundary.materialize_second_engram(
+                        hidden_states,
+                        forward_batch,
+                        layer.engram,
+                        eng_later_kv,
+                        eng_prefetch_stream,
+                        local_input_ids,
+                    )
+                    if fused_state is not None:
+                        hidden_states = state = fused_state
+                        engram_fused = True
+                if not engram_fused and (
                     (
                         (tail is not None or use_tail_graph)
                         and i == self.late_layer_start
@@ -5147,7 +5175,7 @@ class DeepseekV4Model(nn.Module):
                         else None
                     )
             engram = self.layers[i].engram
-            if engram is not None:
+            if engram is not None and not engram_fused:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 prepared_kv = None

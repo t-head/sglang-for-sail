@@ -408,6 +408,66 @@ def materialize(hidden_states, batch, *, consume=True, next=None):
     return result
 
 
+def materialize_second_engram(hidden_states, batch, engram, prepared_kv, stream, ids):
+    """Consume the preceding FFN post only if its local Engram gate can fuse."""
+    from sglang.kernels.ops.embeddings.engram_gate import (
+        can_fuse_second_engram_post_gate,
+        fused_engram_post_gate,
+    )
+
+    residual_stream = residual_batch.stream_of(batch)
+    residual_stream.check(hidden_states)
+    pending = residual_stream.pending
+    if (
+        pending is None
+        or pending.owed is not None
+        or not isinstance(pending.update, HcUpdate)
+    ):
+        return None
+    layer = pending.update.layer
+    if (
+        pending.update.attention
+        or not layer.boundary_pre_from_prev
+        or not layer.boundary_mhc_fusions
+    ):
+        return None
+
+    if isinstance(pending.value, MhcExpertPair):
+        routed, shared = pending.value
+    elif isinstance(pending.value, torch.Tensor):
+        routed, shared = pending.value, None
+    else:
+        return None
+    state = residual_stream.residual
+    x = getattr(state, "streams", None)
+    image_ids = ids if engram.image_token_id is not None else None
+    if not isinstance(x, torch.Tensor) or not can_fuse_second_engram_post_gate(
+        x, routed, shared, prepared_kv, engram.q_weight, engram.k_weight, image_ids
+    ):
+        return None
+    pre, post, comb = mhc._compute_triplet(
+        layer.ffn_hc, x, state.stats_stream, state.stats, state.batch
+    )
+    consumer = torch.cuda.current_stream()
+    consumer.wait_stream(stream)
+    prepared_kv.record_stream(consumer)
+    result = fused_engram_post_gate(
+        x,
+        routed,
+        shared,
+        post,
+        comb,
+        prepared_kv,
+        engram.q_weight,
+        engram.k_weight,
+        engram.eps,
+        engram.clamp_value,
+        image_ids,
+        engram.image_token_id,
+    )
+    return residual_stream.write(mhc.HcState(result, pre))
+
+
 def stages(config, layer_id, *, layer=None):
     from sglang.srt.layers.layer_boundary.layout import token_axis_sizes
 

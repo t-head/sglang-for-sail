@@ -304,5 +304,109 @@ class TestMoeSourceRows(unittest.TestCase):
                 call.release()
 
 
+class TestSecondEngramPostGate(unittest.TestCase):
+    def make_pending(self, *, defer_shared=True):
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.layers.moe.mega_moe import MhcExpertPair
+
+        x = torch.ones(2, 4, 8, dtype=torch.bfloat16)
+        routed = torch.ones_like(x[:, 0])
+        shared = torch.full_like(routed, 0.5)
+        layer = SimpleNamespace(
+            boundary_pre_from_prev=True, boundary_mhc_fusions=True, ffn_hc=object()
+        )
+        stream = ResidualStream(boundary.ReadState(x))
+        update = boundary.HcUpdate(layer, False)
+        value = MhcExpertPair(routed, shared) if defer_shared else routed
+        handle = stream.record(value, update)
+        engram = SimpleNamespace(
+            q_weight=object(),
+            k_weight=object(),
+            eps=1e-6,
+            clamp_value=1e-6,
+            image_token_id=None,
+        )
+        return stream, handle, engram, routed, shared
+
+    def test_consume_pending_once_after_wkv_handoff(self):
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        for defer_shared in (False, True):
+            with self.subTest(defer_shared=defer_shared):
+                stream, handle, engram, routed, shared = self.make_pending(
+                    defer_shared=defer_shared
+                )
+                batch = SimpleNamespace(residual_stream=stream)
+                old_state, contribution = stream.residual, stream.pending
+                prefetch_stream, kv = object(), Mock()
+                consumer = Mock()
+                pre, post, comb, fused = (object() for _ in range(4))
+                order = Mock()
+                order.attach_mock(consumer.wait_stream, "wait")
+                order.attach_mock(kv.record_stream, "record")
+                with (
+                    patch.object(torch.cuda, "current_stream", return_value=consumer),
+                    patch.object(
+                        engram_gate,
+                        "can_fuse_second_engram_post_gate",
+                        return_value=True,
+                    ),
+                    patch.object(
+                        mhc, "_compute_triplet", return_value=(pre, post, comb)
+                    ),
+                    patch.object(
+                        engram_gate, "fused_engram_post_gate", return_value=fused
+                    ) as gate,
+                ):
+                    order.attach_mock(gate, "gate")
+                    result = boundary.materialize_second_engram(
+                        handle, batch, engram, kv, prefetch_stream, None
+                    )
+                    self.assertEqual(
+                        [c[0] for c in order.mock_calls], ["wait", "record", "gate"]
+                    )
+                    consumer.wait_stream.assert_called_once_with(prefetch_stream)
+                    kv.record_stream.assert_called_once_with(consumer)
+                    expected_shared = shared if defer_shared else None
+                    for got, want in zip(
+                        gate.call_args.args[:6],
+                        (old_state.streams, routed, expected_shared, post, comb, kv),
+                    ):
+                        self.assertIs(got, want)
+                    self.assertIs(result.streams, fused)
+                    self.assertIs(result.pre, pre)
+                    self.assertIsNone(stream.pending)
+                    self.assertIsNone(contribution.value)
+                    self.assertIsNone(
+                        boundary.materialize_second_engram(
+                            result, batch, engram, kv, prefetch_stream, None
+                        )
+                    )
+                    gate.assert_called_once()
+
+    def test_unsupported_fusion_passes_unmodified_pair_to_mhc_fallback(self):
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        stream, handle, engram, routed, shared = self.make_pending()
+        batch = SimpleNamespace(residual_stream=stream)
+        contribution = stream.pending
+        contribution.update.post = Mock(return_value=object())
+        with patch.object(
+            engram_gate, "can_fuse_second_engram_post_gate", return_value=False
+        ):
+            self.assertIsNone(
+                boundary.materialize_second_engram(
+                    handle, batch, engram, None, None, None
+                )
+            )
+        self.assertIs(stream.pending, contribution)
+        self.assertTrue(torch.equal(routed, torch.ones_like(shared)))
+        post = contribution.update.post
+        self.assertIs(boundary.materialize(handle, batch), post.return_value)
+        post.assert_called_once()
+        self.assertIs(post.call_args.args[0], handle)
+        self.assertIsNone(stream.pending)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,15 @@ register_kernel(
 
 __all__ = []
 
+register_kernel(
+    KernelSpec(
+        op="embeddings.fused_engram_post_gate",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.embeddings.engram_gate:fused_engram_post_gate",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_kernel(
