@@ -222,6 +222,8 @@ def mega_moe_namespace():
         "NamedTuple": NamedTuple,
         "Optional": Optional,
         "MEGA_MOE_INPUT_TAG": MEGA_MOE_INPUT_TAG,
+        "PPU_MHC_ROUTED_MXFP4_TAG": "_ppu_mhc_routed_mxfp4",
+        "envs": ENV_NS["envs"],
         "_is_sail": True,
         "_device_sm": 89,
         "SM80_INT8_MMA_TYPE": "int8",
@@ -257,6 +259,10 @@ def mega_moe_namespace():
 class TestMegaMoeDirectWrite(CustomTestCase):
     def setUp(self):
         self.ns = mega_moe_namespace()
+        flag = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4
+        enabled = flag.override(True)
+        enabled.__enter__()
+        self.addCleanup(enabled.__exit__, None, None, None)
         self.buf = BufFake()
         self.moe = SimpleNamespace(
             buf=self.buf,
@@ -339,6 +345,13 @@ class TestMegaMoeDirectWrite(CustomTestCase):
     def test_target_declines_attention_tp_gt_one(self):
         self.ns["get_parallel"] = lambda: SimpleNamespace(attn_tp_size=2)
         self.assertIsNone(self._target(rows=8))
+
+    def test_target_obeys_routed_mxfp4_switch(self):
+        flag = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4
+        with flag.override(False):
+            self.assertIsNone(self._target(rows=8))
+        with flag.override(True):
+            self.assertIsNotNone(self._target(rows=8))
 
     def test_target_accepts_attention_tp_one(self):
         self.ns["get_parallel"] = lambda: SimpleNamespace(attn_tp_size=1)

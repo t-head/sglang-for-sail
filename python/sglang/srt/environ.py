@@ -198,7 +198,8 @@ class _DeprecatedEnvFallback:
         self.deprecated_name = deprecated_name
 
     def get(self) -> Any:
-        if not self.is_set():
+        # is_set() below includes aliases. Check only the canonical key here.
+        if not super().is_set():
             fallback = os.getenv(self.deprecated_name)
             if fallback is not None:
                 warnings.warn(
@@ -2262,6 +2263,7 @@ class Envs:
     # Fuse the pending mHC post (including a deferred shared-expert add) with the
     # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
     SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
+    SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_LOOKAHEAD = EnvBool(True)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2279,6 +2281,8 @@ class Envs:
     # needs --dsv4-attn-backend flashmla_mega (auto resolves to flashmla) and
     # SGLANG_DSV4_KV_LAYOUT=auto or v41_new (the default v4 is not interleaved).
     SGLANG_SAIL_DSPARK_MEGA_ATTN = EnvBool(_default_sail)
+    # Emit pre-quantized MXFP4 activations and E8M0 scales on SAIL SM89+.
+    SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4 = EnvBool(_default_sail)
     # Emit per-token FP8 (E4M3 + FP32 row scale) alongside BF16 from MegaMHC on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8 = EnvBool(_default_sail)
     # Fuse the MegaMHC boundary on the actual SAIL interleave CP prefill batch.

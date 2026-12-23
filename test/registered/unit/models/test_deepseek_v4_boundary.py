@@ -51,6 +51,7 @@ class TestHcConsumer(unittest.TestCase):
         model.start_layer, model.end_layer = 0, 2
         model.pp_group = SimpleNamespace(world_size=1)
         model.engram_hasher = model.late_layer_start = None
+        model.engram_wkv_stream = None
         model.dspark_layers_to_capture = [1]
         positions = torch.arange(3)
         batch = SimpleNamespace(
@@ -128,6 +129,7 @@ class TestHcConsumer(unittest.TestCase):
                 model.hc_pre_from_prev_sublayer = True
                 model.late_layer_start = None
                 model.decoder_replay_tail = None
+                model.engram_wkv_stream = None
                 model.dspark_layers_to_capture = []
                 model.engram_hasher = Mock(
                     return_value=torch.zeros(T, 2, dtype=torch.int64)
@@ -309,7 +311,11 @@ class TestMoeSourceRows(unittest.TestCase):
     def test_cp_operand_is_released_before_return_and_v41_uses_contiguous_rows(self):
         from sglang.srt.layers.layer_boundary.layout import TokenAxis
 
-        layer = SimpleNamespace(boundary_mhc_fusions=False, mlp=SimpleNamespace())
+        layer = SimpleNamespace(
+            boundary_mhc_fusions=False,
+            boundary_pre_from_prev=False,
+            mlp=SimpleNamespace(),
+        )
         rows = TransportRows(
             Layout.sharded_over(TokenAxis.ATTN_CP, axis_sizes={TokenAxis.ATTN_CP: 2}),
             Layout.sharded_over(axis_sizes={TokenAxis.ATTN_CP: 2}),
@@ -358,6 +364,7 @@ class TestMoeSourceRows(unittest.TestCase):
 
         layer = SimpleNamespace(
             boundary_mhc_fusions=False,
+            boundary_pre_from_prev=False,
             mlp=SimpleNamespace(),
             config=SimpleNamespace(model_type="deepseek_v4"),
         )

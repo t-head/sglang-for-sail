@@ -58,6 +58,27 @@ def can_use_mega_mhc_decode(forward_batch) -> bool:
     )
 
 
+@functools.cache
+def _supports_routed_mxfp4_backend() -> bool:
+    if not (_is_sail and get_device_sm() >= 89):
+        return False
+    kernel = _mega_mhc_kernel()
+    signature = getattr(kernel, "__doc__", None) or ""
+    if "y_fp4:" not in signature or "y_fp4_sf:" not in signature:
+        return False
+    import deep_gemm
+
+    ext = getattr(deep_gemm, "_C", None)
+    return bool(getattr(ext, "mega_moe_supports_prequant_fp4", False))
+
+
+def supports_routed_mxfp4_fusion() -> bool:
+    return (
+        envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.get()
+        and _supports_routed_mxfp4_backend()
+    )
+
+
 def _mega_mhc_supported() -> bool:
     if not ENABLE_JIT_DEEPGEMM:
         return False

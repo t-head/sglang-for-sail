@@ -471,6 +471,10 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
 
 
 MEGA_MOE_INPUT_TAG = "_mega_moe_input_in_buffer"
+PPU_MHC_ROUTED_MXFP4_TAG = "_ppu_mhc_routed_mxfp4"
+# Above 2048 rows per rank, multi-rank pre-dispatch is interconnect-bound while
+# Mega-mHC is local-HBM-bound, so skip the extra y_fp4 write on large prefills.
+MAX_PPU_MHC_ROUTED_MXFP4_ROWS = 2048
 
 
 class MegaMoeInput(NamedTuple):
@@ -505,6 +509,31 @@ def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
 
 
+def ppu_mega_moe_mxfp4_target(moe: DeepseekV2MoE, rows: int, device: torch.device):
+    from sglang.kernels.ops.layernorm.mhc_mega import supports_routed_mxfp4_fusion
+
+    if (
+        rows <= 0
+        or rows > MAX_PPU_MHC_ROUTED_MXFP4_ROWS
+        or not _is_sail
+        or not supports_routed_mxfp4_fusion()
+        or not get_moe_a2a_backend().is_megamoe()
+        or not is_mega_moe_experts_ready(moe.experts)
+        or _mega_moe_mma_type(moe.experts) != "mxf4xmxf4"
+    ):
+        return None
+    buf = _mega_moe_buffer(moe)
+    if rows > buf.num_max_tokens_per_rank:
+        return None
+    y_fp4 = buf.x[:rows]
+    if y_fp4.dtype != torch.uint8 or not y_fp4.is_contiguous():
+        return None
+    y_fp4_sf = torch.empty(
+        (rows, moe.config.hidden_size // 32), dtype=torch.uint8, device=device
+    )
+    return buf, y_fp4, y_fp4_sf
+
+
 def mega_moe_input_target(
     moe: DeepseekV2MoE, hidden_states: torch.Tensor, forward_batch
 ) -> Optional[MegaMoeInput | MegaMoeFp4Input]:
@@ -525,7 +554,11 @@ def mega_moe_input_target(
         from sglang.kernels.ops.layernorm.mhc_mega import mega_mhc_capabilities
 
         _, has_mxfp4 = mega_mhc_capabilities()
-        if not (has_mxfp4 and should_use_mega_gate(moe, hidden_states, forward_batch)):
+        if not (
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.get()
+            and has_mxfp4
+            and should_use_mega_gate(moe, hidden_states, forward_batch)
+        ):
             return None
         buf = _mega_moe_buffer(moe)
         num_tokens = hidden_states.shape[0]
@@ -775,9 +808,18 @@ def run_mega_routed_experts(
     # Both FP8 types go through the JIT pre-dispatch below, which folds the scale
     # in-kernel; scaling here as well would apply it twice.
     jit_pre_dispatch = not _is_sail and mma_type in ("fp8xfp4", "fp8xfp8")
+    sail_fuse_topk_scale = (
+        _is_sail
+        and mma_type == "mxf4xmxf4"
+        and bool(
+            getattr(
+                getattr(deep_gemm, "_C", None), "mega_moe_supports_topk_scale", False
+            )
+        )
+    )
     if routed_scaling_factor != 1.0:
         assert not routing_in_buffer
-        if not jit_pre_dispatch:
+        if not jit_pre_dispatch and not sail_fuse_topk_scale:
             topk_weights_in = topk_weights_in * routed_scaling_factor
 
     if mma_type == SM80_INT8_MMA_TYPE:
@@ -802,8 +844,26 @@ def run_mega_routed_experts(
             and routing_in_buffer
             and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
         ):
+            mxfp4_tag = getattr(hidden_states, PPU_MHC_ROUTED_MXFP4_TAG, None)
+            prequant_x_sf = (
+                mxfp4_tag[2]
+                if (
+                    mxfp4_tag is not None
+                    and mma_type == "mxf4xmxf4"
+                    and mxfp4_tag[0] is buf
+                    and mxfp4_tag[1] == num_tokens
+                )
+                else None
+            )
+            pre_kwargs = (
+                {"prequant_x_sf": prequant_x_sf} if prequant_x_sf is not None else {}
+            )
+            if sail_fuse_topk_scale and routed_scaling_factor != 1.0:
+                pre_kwargs["topk_scale"] = float(routed_scaling_factor)
             deep_gemm.mega_moe_pre_dispatch(
-                hidden_states.contiguous(),
+                hidden_states
+                if prequant_x_sf is not None
+                else hidden_states.contiguous(),
                 topk_ids_in.contiguous(),
                 topk_weights_in.contiguous(),
                 buf.x,
@@ -813,6 +873,7 @@ def run_mega_routed_experts(
                 num_tokens=num_tokens,
                 group_size=0 if mma_type == "fp8xfp8_channelwise" else 32,
                 mma_type=_ppu_mega_moe_mma_type(mma_type),
+                **pre_kwargs,
             )
         if mma_type != "mxf4xmxf4":
             mega_kwargs = {}

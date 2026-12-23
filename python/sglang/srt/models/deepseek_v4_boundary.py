@@ -220,6 +220,9 @@ class HcReadCall(HcRead):
                 if self.attention
                 else mhc.mega_moe_input_of(self.layer, self.batch)
             ),
+            ppu_routed_mxfp4_target=(
+                None if self.attention else mhc.ppu_routed_mxfp4_target_of(self.layer)
+            ),
             extend=mhc.is_local_extend(self.batch),
         )
 
@@ -419,6 +422,7 @@ def materialize_engram(
     hash_ids,
     input_ids,
     cp_all_tokens=False,
+    prepared_kv=None,
 ):
     """Fuse the pending mHC post into the Engram gate on SAIL and return the
     post-Engram state, or None for the regular path. Only a finalized,
@@ -446,7 +450,7 @@ def materialize_engram(
     y = pending.value
     shared = None
     if isinstance(y, DeferredSharedOutput):
-        if not get_moe_a2a_backend().is_megamoe():
+        if prepared_kv is not None or not get_moe_a2a_backend().is_megamoe():
             return None
         y, shared = y.routed, y.shared
     if not isinstance(y, torch.Tensor):
@@ -495,6 +499,7 @@ def materialize_engram(
         input_ids=input_ids,
         cp_all_tokens=cp_all_tokens,
         post_fusion=(y, shared, post_mix, comb),
+        **({"prepared_kv": prepared_kv} if prepared_kv is not None else {}),
     )
     result = mhc.HcState(new_residual, pre)
     stream.write(result)
