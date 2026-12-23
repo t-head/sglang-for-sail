@@ -49,7 +49,8 @@ and requested output length. It reserves an extra page per request and rounds
 the total up to a multiple of 4096 tokens to leave room for activations.
 An explicit `--max-total-tokens` in the recipe or `tiers.light_perf.kv_cache_tokens`
 in the policy takes precedence. Specify only one. A tier budget must cover
-every shape in that tier. Server benchmarks keep the serving cache size.
+every direct `one_batch` shape. A steady-state decode case in the same job
+uses the serving recipe's cache size.
 
 For a `one_batch` prefill sweep, set `warmup_per_shape: true` on the case to
 warm up each input length before timing it. Warmup results are discarded.
