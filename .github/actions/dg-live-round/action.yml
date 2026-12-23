@@ -12,7 +12,7 @@ inputs:
     description: Pinned Recipe image
   mounts:
     required: true
-    description: Standard Recipe JIT mount
+    description: One private output mount for this run
   logs:
     required: true
     description: Runner-private log directory
@@ -21,7 +21,7 @@ runs:
   steps:
     - name: Run FP8 GEMMs in fresh private JIT directories
       id: ppu
-      uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+      uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
       with:
         launch_mode: each-node
         nnodes: '0'

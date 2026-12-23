@@ -104,32 +104,27 @@ def prepare():
         os.access(root, os.X_OK),
         flush=True,
     )
-    require(
-        root.is_dir() and os.access(root, os.R_OK | os.W_OK | os.X_OK),
-        "CPU cannot read/write snapshot root",
-    )
-    with tempfile.TemporaryDirectory(prefix=".dg-check-", dir=root) as scratch:
-        test = Path(scratch)
-        (test / "a").write_bytes(b"probe")
-        os.link(test / "a", test / "b")
-        (test / "pointer").symlink_to("b")
-        (test / "pointer").replace(test / "current")
-        require(
-            (test / "current").read_bytes() == b"probe", "CPU publication check failed"
-        )
-    print("CPU access, hard link and pointer switch passed")
+    ready = root.is_dir() and os.access(root, os.R_OK | os.W_OK | os.X_OK)
+    if ready:
+        with tempfile.TemporaryDirectory(prefix=".dg-check-", dir=root) as scratch:
+            test = Path(scratch)
+            (test / "a").write_bytes(b"probe")
+            os.link(test / "a", test / "b")
+            (test / "pointer").symlink_to("b")
+            (test / "pointer").replace(test / "current")
+            require(
+                (test / "current").read_bytes() == b"probe",
+                "CPU publication check failed",
+            )
+        print("CPU access, hard link and pointer switch passed")
+    else:
+        print("CPU cannot read/write snapshot root. Only check the worker mount.")
     config_dir = config.staging_root(infra) / config.CONFIG_NAME
     settings = config.load_settings(config_dir, ENV["PPU_CI_K8S_CONFIG_SHA256"])
     cfg = {**ENV, **settings}
     resolved = recipe_image.resolve_target(cfg)
     digest = resolved["expected_digest"]
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "unpinned runtime")
-    jit = cfg["PPU_CI_JIT_ROOT"]
-    require(
-        jit.startswith("/") and not any(c in jit for c in ":,\r\n"), "invalid JIT mount"
-    )
-    pod_root = Path(cfg["PPU_CI_K8S_PRIVATE_WORKER_ROOT"])
-    require(pod_root.is_absolute() and ".." not in pod_root.parts, "invalid Pod root")
     private = config_dir / "output/retained"
     require(
         private.is_dir()
@@ -157,7 +152,10 @@ def prepare():
     printf '%s' "$deepgemm_seed_publish" > "$2"
     """
     marker = runner / "dg-approval"
-    run_hook(command, env, component, private, marker)
+    if ready:
+        run_hook(command, env, component, private, marker)
+    else:
+        (ROOT / ".dg-check-access").write_text(str(root))
     raw = Path(
         tempfile.mkdtemp(prefix="dg-live-" + ENV["GITHUB_RUN_ID"] + "-", dir=private)
     )
@@ -167,16 +165,24 @@ def prepare():
                 raw=str(raw),
                 digest=digest,
                 root=str(root),
-                target=marker.read_text(),
+                target=marker.read_text() if ready else None,
                 component=str(component),
             )
         )
     )
-    HANDOFF.write_text(str(pod_root / raw.name))
+    # The worker's default NAS mounts are read-only. Expose only the single
+    # disposable output directory, with no additional JIT or cache write mount.
+    require(
+        raw.is_absolute()
+        and raw.resolve() == raw
+        and not any(c in str(raw) for c in ":,\r\n"),
+        "invalid output mount",
+    )
+    HANDOFF.write_text("/dg-case-output")
     with open(ENV["GITHUB_OUTPUT"], "a") as outputs:
         for k, v in (
             ("image", resolved["pull_ref"]),
-            ("mounts", jit + ":/recipe-jit"),
+            ("mounts", str(raw) + ":/dg-case-output:rw"),
             ("logs", logs),
         ):
             print("::add-mask::" + v, flush=True)
@@ -187,9 +193,12 @@ def prepare():
 def worker(phase):
     output = Path(HANDOFF.read_text()) / phase
     output.mkdir(mode=0o700)
-    root = Path((ROOT / ".ppu-deepgemm-seed/ROOT").read_text().strip())
+    check = ROOT / ".dg-check-access"
+    config = check if check.exists() else ROOT / ".ppu-deepgemm-seed/ROOT"
+    root = Path(config.read_text().strip())
+    readonly_mount = root.is_dir() and bool(os.statvfs(root).f_flag & os.ST_RDONLY)
     if (
-        not root.is_dir()
+        not readonly_mount
         or not os.access(root, os.R_OK | os.X_OK)
         or os.access(root, os.W_OK)
     ):
@@ -197,12 +206,18 @@ def worker(phase):
             json.dumps(
                 dict(
                     directory=root.is_dir(),
+                    readonly_mount=readonly_mount,
                     readable=os.access(root, os.R_OK | os.X_OK),
                     writable=os.access(root, os.W_OK),
                 )
             )
         )
         raise SystemExit("worker must have read-only access")
+    with os.scandir(root) as entries:
+        next(entries, None)
+    (output / "storage-read-only").touch()
+    if check.exists():
+        return
     sys.path.insert(0, str(RUNTIME))
     import deepgemm_snapshot as dg
     import recipe_deepgemm_cache as cache
@@ -312,7 +327,7 @@ def finish(state, phase):
     output = Path(state["raw"]) / phase
     if (output / "unsafe-storage").exists():
         access = json.loads((output / "unsafe-storage").read_text())
-        for key in ("directory", "readable", "writable"):
+        for key in ("directory", "readable", "writable", "readonly_mount"):
             print("PPU access", key, access[key] is True)
         raise SystemExit(
             "Shared store is missing, unreadable or writable in the worker"
@@ -332,6 +347,9 @@ def finish(state, phase):
                 )
                 print("Case error types", case, errors[-3:])
         raise SystemExit("Cluster Run did not pass. Skipping publication.")
+    require((output / "storage-read-only").is_file(), "no worker access evidence")
+    print("PPU cache mount read-only and listable", flush=True)
+    require(state["target"], "CPU store unavailable. No kernels run or published.")
     base = json.loads((output / "baseline.json").read_text())
     store = dg.namespace(
         Path(state["root"]), *base["build"].splitlines(), ENV["PPU_CI_BOARD"]
