@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.arg_groups.kv_cache_hook import handle_page_major_kv_layout
 from sglang.srt.environ import envs
+from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers import utils as manager_utils
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -56,7 +57,7 @@ class _StopLoop(Exception):
 
 
 class _PPStage:
-    """A last PP stage running the real `event_loop_pp` with stand-ins: chunk 1 of A
+    """A PP stage running the real `event_loop_pp` with stand-ins: chunk 1 of A
     takes row R, then A is aborted and B takes R at once; `log` keeps host order."""
 
     def __init__(
@@ -68,11 +69,13 @@ class _PPStage:
         write_row,
         reads_end_early,
         log=None,
+        graph=False,
     ):
         self.log = [] if log is None else log
         # Whether the forward publishes the end of its shared reads, or the
         # barrier falls back to waiting for the whole forward.
         self.reads_end_early = reads_end_early
+        self.graph = graph
         self._write_row = write_row
         self._launch_forward = launch_forward
         self._plan = iter(["A, chunk 1", "B"])
@@ -132,9 +135,10 @@ class _PPStage:
         read_done, self.done[batch] = self._launch_forward(batch)
         runner = self.scheduler.model_worker.last_shared_read_runner
         runner.shared_read_done_event = read_done if self.reads_end_early else None
-        return SimpleNamespace(), None
+        return GenerationBatchResult(can_run_cuda_graph=self.graph), self.done[batch]
 
     def _take_output(self, next_first_rank_mb_id, next_mb_id):
+        self.log.append(("host", "exchange", self.scheduler.launch_event))
         batch = self.scheduler.mbs[next_mb_id]
         if batch is None:
             return None, None, None
@@ -162,7 +166,7 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
         enter_scope(self, published_topology(role="scheduler", pp_size=2))
         enter_scope(self, envs.SGLANG_FORCE_COARSE_WAR_BARRIER.override(False))
 
-    def _run(self, reads_end_early):
+    def _run(self, reads_end_early, *, graph=False, first_rank=False):
         log = []
         stage = _PPStage(
             schedule_stream=_LoggingStream("schedule", log),
@@ -174,9 +178,43 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
             write_row=lambda owner: None,
             reads_end_early=reads_end_early,
             log=log,
+            graph=graph,
         )
+        if first_rank:
+            scheduler = stage.scheduler
+            scheduler.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=False)
+            scheduler._pp_send_reqs_to_next_stage = lambda reqs: []
+            scheduler._pp_send_proxy_to_next_stage = lambda result: None
         stage.run()
         return log
+
+    def test_sail_ipc_orders_pp_exchange_after_the_current_graph(self):
+        # Each slot must wait for its own graph, even when processing the
+        # previous slot's result. Eager and non-IPC runs keep their overlap.
+        def check(*, expect_wait, first_rank=False, sail=True, ipc=True, graph=True):
+            with (
+                self.subTest(first_rank=first_rank, sail=sail, ipc=ipc, graph=graph),
+                mock.patch.object(pp_mod, "is_sail", return_value=sail),
+                envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(ipc),
+                get_parallel().override(tp_size=8, attn_tp_size=8, moe_tp_size=8),
+            ):
+                log = self._run(
+                    reads_end_early=True, graph=graph, first_rank=first_rank
+                )
+                launches = [i for i, op in enumerate(log) if op[1] == "launch"]
+                exchanges = [i for i, op in enumerate(log) if op[1] == "exchange"]
+                self.assertEqual(len(launches), 2)
+                self.assertEqual(len(exchanges), 2)
+                for start, end in zip(launches, exchanges):
+                    self.assertLess(start, end)
+                    wait = ("schedule", "wait", log[end][2])
+                    self.assertEqual(wait in log[start:end], expect_wait)
+
+        check(expect_wait=True, first_rank=True)
+        check(expect_wait=True)
+        check(expect_wait=False, graph=False)
+        check(expect_wait=False, ipc=False)
+        check(expect_wait=False, sail=False)
 
     def test_row_reuse_waits_for_the_running_chunk(self):
         for reads_end_early, waited in (

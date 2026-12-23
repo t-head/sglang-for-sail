@@ -42,7 +42,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_npu, is_sail
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -167,6 +167,15 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+        sail_ipc_output_stream = None
+        if (
+            is_sail()
+            and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
+            and get_parallel().pp_size == 2
+            and get_parallel().tp_size > 1
+            and self.spec_algorithm.is_none()
+        ):
+            sail_ipc_output_stream = self.pp_comm_stream or self.schedule_stream
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -227,6 +236,14 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    # Both stages exchange outputs. Keep the relay and its TP
+                    # gather from racing this slot's graph collectives.
+                    if (
+                        sail_ipc_output_stream is not None
+                        and not exchange_outputs_before_forward
+                        and result.can_run_cuda_graph
+                    ):
+                        sail_ipc_output_stream.wait_event(self.launch_event)
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
