@@ -225,6 +225,51 @@ def _use_deep_gemm_hc_prenorm() -> bool:
     return ENABLE_JIT_DEEPGEMM
 
 
+def sail_single_call_prenorm_supported() -> bool:
+    """Whether the single FP32-weight prenorm ABI may run on this device.
+
+    The DeepGEMM helper treats a single FP32 weight tensor (instead of a
+    ``(high, low)`` tuple) as a request for the one-call projection that also
+    emits the row square sums. That ABI is validated on SAIL SM89 (890) only.
+    ZW810E (SM80) is expected to support single-call prenorm, but this path has
+    not been validated on hardware, so SM80 stays on the compensated hi/lo
+    two-call projection.
+    """
+    platform = get_platform()
+    return platform.is_sail and platform.device_sm >= 89
+
+
+# The target PPU DeepGEMM single-call prenorm kernel is JIT-built from an
+# (N=mix, K) weight and asserts the shape it can dispatch at build time
+# (common_tf32.hpp): the mix width must be ``n <= 32 and n % 8 == 0`` and the
+# reduction must be a multiple of the kernel's 64-wide K block. It reads bf16
+# rows, an fp32 weight and fp32 outputs, and overwrites both output buffers.
+# Because ``N = hc_mult * (hc_mult + 2)``, only hc_mult = 2 (N=8) and hc_mult = 4
+# (N=24) map onto the {8, 16, 24, 32} set the kernel accepts; every other
+# hc_mult has no dispatchable shape and must fall back before the call.
+_SINGLE_CALL_N_MAX = 32
+_SINGLE_CALL_N_ALIGN = 8
+_SINGLE_CALL_K_ALIGN = 64
+
+
+def sail_single_call_prenorm_shape_supported(mix: int, k: int) -> bool:
+    """Whether the single-call TF32 prenorm kernel can dispatch an (N=mix, K=k)
+    weight on this DeepGEMM wheel.
+
+    Mirrors the wheel's build-time assertions: ``n <= 32 and n % 8 == 0`` for the
+    mix width and ``k % 64 == 0`` for the reduction. A shape outside this set -- or
+    a non-positive K, which would be a degenerate reduction -- is rejected by the
+    kernel rather than silently mis-computed, so callers check this and fall back
+    to the Triton path before calling.
+    """
+    return (
+        0 < mix <= _SINGLE_CALL_N_MAX
+        and mix % _SINGLE_CALL_N_ALIGN == 0
+        and 0 < k
+        and k % _SINGLE_CALL_K_ALIGN == 0
+    )
+
+
 def _use_tilelang_mhc_pre() -> bool:
     return envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() and not is_hip()
 
@@ -2792,9 +2837,6 @@ def hc_mix_stats_sinkhorn_deepgemm(
     assert x_flat.dtype == torch.bfloat16 and x_flat.is_contiguous()
     m, k = x_flat.shape
     mix = (2 + hc_mult) * hc_mult
-    slices = 1 if is_sail() else _hc_mix_deepgemm_slices(m)
-    high, low = weight_parts
-    assert high.shape == low.shape == (mix, k)
     dev = x_flat.device
     pre = torch.empty((m, hc_mult), dtype=torch.float32, device=dev)
     post = torch.empty_like(pre)
@@ -2802,21 +2844,58 @@ def hc_mix_stats_sinkhorn_deepgemm(
     if m == 0:
         return pre, post, comb
 
-    alloc_buffer = torch.zeros if is_sail() else torch.empty
-    mix_hi = alloc_buffer((slices, m, mix), dtype=torch.float32, device=dev)
-    mix_lo = alloc_buffer((slices, m, mix), dtype=torch.float32, device=dev)
-    sq = alloc_buffer((slices, m), dtype=torch.float32, device=dev)
-    if not is_sail() and current_arch().is_sm(10):
-        tf32_hc_prenorm_gemm_dual(x_flat, high, low, mix_hi, mix_lo, sq, slices)
+    if not isinstance(weight_parts, tuple):
+        # SAIL SM89 single call: the PPU kernel consumes the FP32 mix weight,
+        # rounds it to TF32 on load, and emits the projection and the row square
+        # sums in one pass with a single K split (it overwrites its buffers).
+        # This trades the NVIDIA hi/lo compensation for one projected pass.
+        fn = weight_parts
+        # ZW810E (SM80) is expected to support single-call prenorm, but this path
+        # has not been validated on hardware, so keep it behind device_sm >= 89.
+        # Use an explicit raise (not assert): `python -O` strips asserts and this
+        # is a platform isolation check, not an internal invariant.
+        if not sail_single_call_prenorm_supported():
+            raise ValueError(
+                "single-call FP32-weight prenorm requires SAIL device_sm >= 89; "
+                "pass the hi/lo (high, low) weight tuple instead."
+            )
+        # N is derived from hc_mult and K from the actual input; the wheel only
+        # dispatches N <= 32 with N % 8 == 0 and K % 64 == 0. Reject the rest
+        # with an explicit error so a direct caller cannot reach the kernel with
+        # a size it would abort on.
+        if not sail_single_call_prenorm_shape_supported(mix, k):
+            raise ValueError(
+                f"single-call TF32 prenorm cannot dispatch mix={mix}, k={k}: the "
+                "wheel requires mix <= 32, mix % 8 == 0 and k % 64 == 0; use the "
+                "hi/lo (high, low) weight tuple or fall back to Triton."
+            )
+        assert fn.dtype == torch.float32 and fn.shape == (mix, k) and fn.is_contiguous()
+        slices = 1
+        mix_part = torch.empty((slices, m, mix), dtype=torch.float32, device=dev)
+        sq = torch.empty((slices, m), dtype=torch.float32, device=dev)
+        tf32_hc_prenorm_gemm(x_flat, fn, mix_part, sq, slices)
+        residual_part = None
     else:
-        tf32_hc_prenorm_gemm(x_flat, high, mix_hi, sq, slices)
-        # The SAIL kernel accumulates sq; the second projection must recompute
-        # it from zero rather than adding a second copy of the same square sum.
-        if is_sail():
-            sq.zero_()
-        tf32_hc_prenorm_gemm(x_flat, low, mix_lo, sq, slices)
+        slices = 1 if is_sail() else _hc_mix_deepgemm_slices(m)
+        high, low = weight_parts
+        assert high.shape == low.shape == (mix, k)
+        alloc_buffer = torch.zeros if is_sail() else torch.empty
+        mix_part = alloc_buffer((slices, m, mix), dtype=torch.float32, device=dev)
+        residual_part = alloc_buffer((slices, m, mix), dtype=torch.float32, device=dev)
+        sq = alloc_buffer((slices, m), dtype=torch.float32, device=dev)
+        if not is_sail() and current_arch().is_sm(10):
+            tf32_hc_prenorm_gemm_dual(
+                x_flat, high, low, mix_part, residual_part, sq, slices
+            )
+        else:
+            tf32_hc_prenorm_gemm(x_flat, high, mix_part, sq, slices)
+            # The SAIL kernel accumulates sq; the second projection must
+            # recompute it from zero rather than adding the same square sum.
+            if is_sail():
+                sq.zero_()
+            tf32_hc_prenorm_gemm(x_flat, low, residual_part, sq, slices)
     _hc_mix_reduce_sinkhorn_kernel[(m,)](
-        mix_hi,
+        mix_part,
         sq,
         hc_scale,
         hc_base,
@@ -2831,7 +2910,7 @@ def hc_mix_stats_sinkhorn_deepgemm(
         NUM_SLICES=slices,
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
-        part_mix_residual_ptr=mix_lo,
+        part_mix_residual_ptr=residual_part,
         num_warps=1,
     )
     return pre, post, comb

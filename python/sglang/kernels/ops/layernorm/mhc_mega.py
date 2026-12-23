@@ -58,6 +58,56 @@ def can_use_mega_mhc_decode(forward_batch) -> bool:
     )
 
 
+@functools.cache
+def _has_mega_mhc_shared_expert() -> bool:
+    if _mega_mhc_kernel() is None:
+        return False
+    import deep_gemm
+
+    extension = getattr(deep_gemm, "_C", None)
+    return bool(getattr(extension, "mega_mhc_supports_shared_expert", False))
+
+
+def can_defer_mega_mhc_shared_add(forward_batch, x, sinkhorn_iters: int) -> bool:
+    if not (
+        envs.SGLANG_OPT_DSV41_MEGA_MHC_SHARED_ADD.get()
+        and _is_sail
+        and get_device_sm() == 89
+        and x.ndim == 2
+        and x.shape[0] > 0
+        and x.shape[1] == 5120
+        and x.dtype == torch.bfloat16
+        and sinkhorn_iters == 20
+        and forward_batch is not None
+        and _has_mega_mhc_shared_expert()
+    ):
+        return False
+    return can_use_mega_mhc_decode(forward_batch) or can_use_mega_mhc_prefill(
+        forward_batch
+    )
+
+
+@functools.cache
+def _supports_routed_mxfp4_backend() -> bool:
+    if not (_is_sail and get_device_sm() >= 89):
+        return False
+    kernel = _mega_mhc_kernel()
+    signature = getattr(kernel, "__doc__", None) or ""
+    if "y_fp4:" not in signature or "y_fp4_sf:" not in signature:
+        return False
+    import deep_gemm
+
+    ext = getattr(deep_gemm, "_C", None)
+    return bool(getattr(ext, "mega_moe_supports_prequant_fp4", False))
+
+
+def supports_routed_mxfp4_fusion() -> bool:
+    return (
+        envs.SGLANG_OPT_DSV41_MEGA_MHC_ROUTED_MXFP4.get()
+        and _supports_routed_mxfp4_backend()
+    )
+
+
 def _mega_mhc_supported() -> bool:
     if not ENABLE_JIT_DEEPGEMM:
         return False
@@ -144,6 +194,8 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    *,
+    shared_expert=None,
     y_token_sf=None,
     y_fp4=None,
     y_fp4_sf=None,
@@ -174,6 +226,8 @@ def mhc_mega_boundary(
     # Optional outputs are forwarded only when set, so an older wheel that lacks
     # them never sees an unexpected keyword.
     extra_kwargs = {}
+    if shared_expert is not None:
+        extra_kwargs["shared_expert"] = shared_expert
     if y_token_sf is not None:
         assert y_fp8 is not None and y_gemm_sf is None and moe_input is None
         extra_kwargs["y_token_sf"] = y_token_sf
@@ -237,6 +291,8 @@ def try_mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    *,
+    shared_expert=None,
     y_token_sf=None,
     y_fp4=None,
     y_fp4_sf=None,
@@ -271,6 +327,18 @@ def try_mhc_mega_boundary(
         return None
     if not _mega_mhc_supported():
         return None
+    if shared_expert is not None:
+        if (
+            not _has_mega_mhc_shared_expert()
+            or hidden != 5120
+            or sinkhorn_iters != 20
+            or shared_expert.shape != x.shape
+            or shared_expert.device != x.device
+            or shared_expert.dtype != x.dtype
+            or not shared_expert.is_contiguous()
+            or shared_expert.data_ptr() % 16 != 0
+        ):
+            return None
     # 810E (AC_PPU0010) supports BF16 output only; the capability probe gates it.
     if _is_sail and get_device_sm() < 89 and (y_fp8 is not None or y_fp4 is not None):
         return None
@@ -335,6 +403,7 @@ def try_mhc_mega_boundary(
         y_fp8=y_fp8,
         y_gemm_sf=y_gemm_sf,
         moe_input=moe_input,
+        shared_expert=shared_expert,
         y_token_sf=y_token_sf,
         y_fp4=y_fp4,
         y_fp4_sf=y_fp4_sf,

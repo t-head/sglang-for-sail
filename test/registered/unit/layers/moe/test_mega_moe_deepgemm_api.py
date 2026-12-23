@@ -903,6 +903,80 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "expert bias"):
                 method.process_weights_after_loading(SimpleNamespace())
 
+    def test_ppu_mxfp4_target_gates(self):
+        from sglang.kernels.ops.layernorm import mhc_mega
+
+        moe = SimpleNamespace(config=SimpleNamespace(hidden_size=5120), experts=object())
+        buf = SimpleNamespace(
+            num_max_tokens_per_rank=4096,
+            x=torch.empty((2048, 2560), dtype=torch.uint8),
+        )
+        with (
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(mhc_mega, "supports_routed_mxfp4_fusion", return_value=True),
+            patch.object(mega_moe, "get_moe_a2a_backend") as backend,
+            patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
+            patch.object(mega_moe, "_mega_moe_mma_type", return_value="mxf4xmxf4") as mma,
+            patch.object(mega_moe, "_mega_moe_buffer", return_value=buf),
+        ):
+            backend.return_value.is_megamoe.return_value = True
+            target = mega_moe.ppu_mega_moe_mxfp4_target
+            device = torch.device("cpu")
+            for rows in (0, 2049):
+                self.assertIsNone(target(moe, rows, device))
+            owner, packed, sf = target(moe, 2048, device)
+            self.assertIs(owner, buf)
+            self.assertEqual(packed.data_ptr(), buf.x.data_ptr())
+            self.assertEqual(sf.shape, (2048, 160))
+            self.assertEqual(sf.dtype, torch.uint8)
+            buf.num_max_tokens_per_rank = 32
+            self.assertIsNone(target(moe, 33, device))
+            mma.return_value = "fp8xmxfp4"
+            self.assertIsNone(target(moe, 32, device))
+            mma.return_value = "mxf4xmxf4"
+            buf.x = buf.x.float()
+            self.assertIsNone(target(moe, 32, device))
+
+    def test_ppu_mxfp4_tag_identity_and_single_scale(self):
+        dg = self.deep_gemm
+        dg.mega_moe_pre_dispatch = MagicMock()
+        dg.fp4_fp4_mega_moe = MagicMock()
+        dg.fp8_fp4_mega_moe = MagicMock()
+        experts = SimpleNamespace(mega_l1_weights=object(), mega_l2_weights=object())
+        buf = SimpleNamespace(x=object(), x_sf=object(), topk_idx=object(), topk_weights=object())
+        x = torch.zeros((2, 5120), dtype=torch.bfloat16)
+        ids = torch.tensor([[0, 1], [1, 0]])
+        weights = torch.tensor([[0.5, 0.25], [0.75, 0.25]])
+        sf = torch.zeros((2, 160), dtype=torch.uint8)
+        setattr(x, mega_moe.PPU_MHC_ROUTED_MXFP4_TAG, (buf, 2, sf))
+        with (
+            patch.dict(sys.modules, {"deep_gemm": dg}),
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(mega_moe, "_mega_moe_global_tokens_hint", return_value=None),
+            patch.object(mega_moe, "_mega_moe_mma_type") as mma,
+            patch.object(mega_moe, "_configure_mega_moe_deep_gemm_num_sms", side_effect=lambda _: nullcontext()),
+        ):
+            for capable in (False, True):
+                dg._C = SimpleNamespace(mega_moe_supports_topk_scale=capable)
+                for case, rows in (("original", x), ("view", x[:]), ("clone", x.clone()),
+                                   ("owner", x), ("count", x), ("format", x)):
+                    with self.subTest(case=case, capable=capable):
+                        mma.return_value = "fp8xmxfp4" if case == "format" else "mxf4xmxf4"
+                        n = 1 if case == "count" else 2
+                        target = SimpleNamespace(**vars(buf)) if case == "owner" else buf
+                        dg.mega_moe_pre_dispatch.reset_mock()
+                        mega_moe.run_mega_routed_experts(
+                            experts, rows, ids[:n], weights[:n], hidden_size=5120,
+                            intermediate_size=128, top_k=2, num_tokens=n,
+                            routed_scaling_factor=2.0, buf=target,
+                        )
+                        dg.mega_moe_pre_dispatch.assert_called_once()
+                        sent = dg.mega_moe_pre_dispatch.call_args
+                        self.assertIs(sent.kwargs.get("prequant_x_sf"), sf if case == "original" else None)
+                        fused = capable and case != "format"
+                        self.assertEqual(sent.kwargs.get("topk_scale"), 2.0 if fused else None)
+                        torch.testing.assert_close(sent.args[2], weights[:n] * (1 if fused else 2))
+
     @unittest.skipIf(
         is_sail(),
         "the PPU MegaMoE path takes per-layer MMA types and its own DeepGEMM APIs",
