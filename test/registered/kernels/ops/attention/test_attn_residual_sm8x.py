@@ -203,5 +203,40 @@ class TestKimiK3AttentionResidualSM8x(CustomTestCase):
             self.assertFalse(_use_sm8x_fused(4096))
 
 
+class TestKimiK3AttentionResidualSM8xLaunchConfig(CustomTestCase):
+    def test_large_token_batch_uses_8_warps_for_all_nvb(self):
+        captured = []
+
+        class _FakeKernel:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    captured.append((grid, kwargs["BLOCK_ROWS"], kwargs["num_warps"]))
+
+                return _launch
+
+        cw = torch.empty(_H, dtype=torch.bfloat16)
+        out_weight = torch.empty(_H, dtype=torch.bfloat16)
+        with patch(
+            "sglang.kernels.ops.attention.attn_res._aggregate_sm8x_kernel",
+            _FakeKernel(),
+        ):
+            for nvb in (1, 2, 3, 4, 8):
+                captured.clear()
+                prefix = torch.empty(256, _H, dtype=torch.bfloat16)
+                bank = torch.empty(256, 9, _H, dtype=torch.bfloat16)
+                attn_res_fused_sm8x(prefix, bank, nvb, cw, out_weight, _EPS)
+                self.assertEqual(captured, [((256,), 1, 8)])
+
+            captured.clear()
+            prefix_small = torch.empty(17, _H, dtype=torch.bfloat16)
+            bank_small = torch.empty(17, 9, _H, dtype=torch.bfloat16)
+            attn_res_fused_sm8x(prefix_small, bank_small, 1, cw, out_weight, _EPS)
+            self.assertEqual(captured, [((17,), 1, 4)])
+
+            captured.clear()
+            attn_res_fused_sm8x(prefix_small, bank_small, 2, cw, out_weight, _EPS)
+            self.assertEqual(captured, [((17,), 4, 8)])
+
+
 if __name__ == "__main__":
     unittest.main()
