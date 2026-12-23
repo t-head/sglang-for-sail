@@ -1,0 +1,138 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: glm-5.3-flash-mxfp4, tokenizer: glm-5.3-flash-mxfp4}
+  hf_model_id: T-HEAD/GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  golden_model_key: glm_5_3_flash_mxfp4
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+model:
+  model_id: zai-org/GLM-5.3-Flash
+  base_args: []
+variants:
+  # Doc 2.2.3 Zhenwu M890 MXFP4-FP8 PD disaggregation
+  default:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: prefill}
+    args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --attn-cp-size
+      - "8"
+      - --ep-size
+      - "8"
+      - --moe-a2a-backend
+      - megamoe
+      - --enable-w4a4-mxfp4-megamoe
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --kv-cache-dtype
+      - bfloat16
+      - --mem-fraction-static
+      - "0.9"
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --cuda-graph-max-bs-decode
+      - "16"
+      - --disable-prefill-cuda-graph
+      - --max-running-requests
+      - "16"
+      - --num-continuous-decode-steps
+      - "1"
+      - --chunked-prefill-size
+      - "32768"
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-decode-extra-slots
+      - "8"
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+      SGLANG_DSA_TOPK_NO_SIMT: "1"
+      SGLANG_DSA_USE_DSV4_BF16_TOPK: "1"
+      SGLANG_HOST_IP: "{kv_ip}"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPGEMM_DENSE: "1"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: decode}
+    args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --ep-size
+      - "8"
+      - --moe-a2a-backend
+      - deepep
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --kv-cache-dtype
+      - bfloat16
+      - --mem-fraction-static
+      - "0.8"
+      - --max-running-requests
+      - "120"
+      - --disable-overlap-schedule
+      - --disable-custom-all-reduce
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --speculative-algorithm
+      - EAGLE
+      - --speculative-num-steps
+      - "5"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "6"
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-decode-extra-slots
+      - "8"
+      - --disaggregation-transfer-backend
+      - mooncake
+    env:
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+      SGLANG_DSA_TOPK_NO_SIMT: "1"
+      SGLANG_DSA_USE_DSV4_BF16_TOPK: "1"
+      SGLANG_HOST_IP: "{kv_ip}"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPGEMM_DENSE: "1"
+notes:
+  - Doc 2.2.3 Zhenwu M890 MXFP4-FP8 PD disaggregation; Prefill TP8 CP8 EP8 (MegaMoE), Decode TP8 DP8 EP8 + MTP.
+  - The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and --disaggregation-transfer-backend mooncake, prefill --disaggregation-bootstrap-port {kv_port}, and SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added.
+  - Removed from the doc per schema; --host/--port/--disable-radix-cache and cache-path env vars.
+  - Doc 2.2.3 Prefill/Decode envs do not set MC_LOG_LEVEL/MC_NUM_QP_PER_EP/MC_TE_METRIC; those appear only in the doc 3.1.3 Zhenwu 810E PD scenario.

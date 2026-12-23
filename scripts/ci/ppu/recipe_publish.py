@@ -13,8 +13,8 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from recipe_diagnostics import PHASES  # noqa: E402
-from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES, TEST_CASE  # noqa: E402
+from recipe_diagnostics import PHASES
+from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES, TEST_CASE
 
 MODEL_POLICY_ROOT = Path(__file__).resolve().parents[3] / "test/ppu/policy/models"
 
@@ -69,10 +69,7 @@ PERFORMANCE_METRICS = {
     "ttft_mean_ms": ("lower", "ms"),
     "tpot_mean_ms": ("lower", "ms"),
 }
-STEADY_STATE_METRIC = "steady_state_output_throughput"
 LIGHT_PERF_THROUGHPUT_METRICS = {
-    STEADY_STATE_METRIC,
-    "overall_throughput",
     "prefill_throughput",
     "median_decode_throughput",
     "input_throughput",
@@ -161,6 +158,7 @@ def _recipe_variant_metadata(
         fields[key] = _unquote_yaml_scalar(value)
 
     top_golden: str | None = None
+    var_golden: str | None = None
     top_asset: str | None = None
     var_asset: str | None = None
     section: str | None = None
@@ -240,10 +238,15 @@ def _recipe_variant_metadata(
                     rest = vm.group(2).strip()
                     if rest.startswith("{"):
                         for key, value in re.findall(
-                            r"""(?:^|,)\s*['"]?(hardware|precision|golden_model_key)['"]?\s*:\s*([^,}]+)""",
+                            r"""(?:^|,)\s*['"]?(hardware|precision)['"]?\s*:\s*([^,}]+)""",
                             rest[1:],
                         ):
                             add_field(key, value)
+                        inline = re.search(
+                            r"""['"]?golden_model_key['"]?\s*:\s*([^,}]+)""", rest
+                        )
+                        if inline:
+                            var_golden = _unquote_yaml_scalar(inline.group(1)) or None
                         inline_a = re.search(
                             r"""['"]?model['"]?\s*:\s*([^,}]+)""", rest
                         )
@@ -268,11 +271,16 @@ def _recipe_variant_metadata(
                 if var_child_indent is None or indent <= var_child_indent:
                     var_child_indent = indent
                     field = re.match(
-                        r"""^['"]?(hardware|precision|golden_model_key)['"]?\s*:\s*(.*)$""",
-                        stripped,
+                        r"""^['"]?(hardware|precision)['"]?\s*:\s*(.*)$""", stripped
                     )
                     if field:
                         add_field(*field.groups())
+                        continue
+                    gm = re.match(
+                        r"""^['"]?golden_model_key['"]?\s*:\s*(.+)$""", stripped
+                    )
+                    if gm:
+                        var_golden = _unquote_yaml_scalar(gm.group(1)) or None
                         continue
                     assets_m = re.match(r"""^['"]?assets['"]?\s*:\s*(.*)$""", stripped)
                     if assets_m:
@@ -290,10 +298,7 @@ def _recipe_variant_metadata(
                             var_assets_indent = indent
     if not found_variant:
         raise ValueError("unknown recipe variant")
-    # Older recipes own the Golden key at ppu or variant level.
-    if top_golden and "golden_model_key" not in fields:
-        fields["golden_model_key"] = top_golden
-    return var_asset or top_asset, fields
+    return var_golden or top_golden or var_asset or top_asset, fields
 
 
 def _read_recipe(policy_path: Path, recipe_rel: str) -> str:
@@ -322,18 +327,10 @@ def _policy_header(policy_path: Path, *, with_golden: bool = False) -> dict[str,
     hardware = scalars.get("hardware")
     golden_key = None
     # Legacy board-only checks can run with just the policy directory staged.
-    if hardware is None or with_golden or "golden_model_key" in scalars:
-        asset, fields = _recipe_variant_metadata(
+    if hardware is None or with_golden:
+        golden_key, fields = _recipe_variant_metadata(
             _read_recipe(policy_path, recipe_rel), variant
         )
-        legacy_key = fields.get("golden_model_key")
-        golden_key = scalars.get("golden_model_key", legacy_key or asset)
-        if legacy_key and golden_key != legacy_key:
-            raise ValueError("policy Golden key conflicts with recipe")
-        if golden_key is not None and not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_.-]*", golden_key
-        ):
-            raise ValueError("invalid policy golden_model_key")
         board = fields.get("hardware")
         if board is None:
             # Mirror serving precision inference for hardware-neutral variants.
@@ -374,6 +371,8 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
     golden_path: Path | None = None
     expected_golden_score: float | None = None
     if golden_key:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", golden_key):
+            raise ValueError("invalid recipe golden key")
         candidate = repo_root / "test/ppu/golden" / f"accuracy_{golden_key}_{chip}.json"
         if candidate.is_symlink():
             raise ValueError("symlink golden file is forbidden")
@@ -381,7 +380,7 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
             if not candidate.is_file():
                 raise ValueError("invalid golden file")
             doc = json.loads(candidate.read_text(encoding="utf-8"))
-            score = doc.get("score") if isinstance(doc, dict) else None
+            score = doc.get("score")
             if (
                 not isinstance(doc, dict)
                 or doc.get("schema_version") != 2
@@ -414,7 +413,8 @@ def _yaml_block(text, key):
     ]
     indent = min((len(line) - len(line.lstrip()) for line in lines), default=0)
     _extract_top_scalars("\n".join(line[indent:] for line in lines))
-    matches = [i for i, line in enumerate(lines) if line == " " * indent + key + ":"]
+    keys = {" " * indent + name + ":" for name in (key, f'"{key}"', f"'{key}'")}
+    matches = [i for i, line in enumerate(lines) if line in keys]
     if len(matches) != 1:
         raise ValueError("missing or ambiguous performance policy block")
     start = matches[0] + 1
@@ -518,10 +518,20 @@ def _performance_contract(policy_path):
     key = contract["golden_model_key"]
     if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
         raise ValueError("invalid performance golden key")
-    tier = _yaml_block(
-        _yaml_block(policy_path.read_text(encoding="utf-8"), "tiers"), "e2e_perf"
-    )
-    nodes = _yaml_block(_yaml_block(tier, "pd"), "nodes")
+    policy_text = policy_path.read_text(encoding="utf-8")
+    tier = _yaml_block(_yaml_block(policy_text, "tiers"), "e2e_perf")
+    deployment = _performance_yaml_scalars(tier, blocks={"pd", "stages"}).get("pd")
+    if deployment == "":
+        # Older policies embed the allocation directly under e2e_perf.pd.
+        pd = _yaml_block(tier, "pd")
+    elif isinstance(deployment, str) and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*", deployment
+    ):
+        recipe = _read_recipe(policy_path, _extract_top_scalars(policy_text)["recipe"])
+        pd = _yaml_block(_yaml_block(recipe, "deployments"), deployment)
+    else:
+        raise ValueError("invalid performance deployment")
+    nodes = _yaml_block(pd, "nodes")
     names, ranks, widths = set(), set(), []
     for line in nodes.splitlines():
         node = re.fullmatch(
@@ -992,14 +1002,18 @@ def validate(payload):
             raise ValueError("passing nightly result did not meet golden gate")
 
 
-def _mtp_rows(throughput):
-    for name, result in sorted(throughput.items()):
-        if result["metric"] == STEADY_STATE_METRIC:
-            for row in result["rows"]:
-                yield name, row
-
-
 def write_light_perf_throughput(output, throughput):
+    collecting = [
+        name
+        for name, data in sorted(throughput.items())
+        if data.get("baseline_established") is False
+    ]
+    if collecting:
+        output.write(
+            "**Baseline collection only.** No regression threshold was applied to "
+            + ", ".join(f"`{name}`" for name in collecting)
+            + ".\n\n"
+        )
     output.write(
         "| Case | Batch size | Input tokens | Output tokens | Metric | Throughput (token/s) |\n"
         "| --- | ---: | ---: | ---: | --- | ---: |\n"
@@ -1011,21 +1025,6 @@ def write_light_perf_throughput(output, throughput):
                 f"{row['output_len']} | `{result['metric']}` | {row['tokens_per_s']:.2f} |\n"
             )
     output.write("\n")
-    mtp_rows = list(_mtp_rows(throughput))
-    if mtp_rows:
-        output.write(
-            "### Speculative decoding\n\n"
-            "| Case | Input tokens | Samples | Output (token/s) | Mean accept length | "
-            "Draft acceptance | Steady-state window (s) |\n"
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
-        )
-        for name, row in mtp_rows:
-            output.write(
-                f"| `{name}` | {row['input_len']} | {row['samples']} | "
-                f"{row['output_throughput']:.2f} | {row['acc_length']:.3f} | "
-                f"{row['spec_accept_rate']:.2%} | {row['steady_state_window_s']:.3f} |\n"
-            )
-        output.write("\n")
 
 
 def validate_light_perf_throughput(throughput, case_status):
@@ -1039,42 +1038,29 @@ def validate_light_perf_throughput(throughput, case_status):
     for result in throughput.values():
         if (
             type(result) is not dict
-            or set(result) != {"metric", "rows"}
+            or set(result)
+            not in (
+                {"metric", "rows"},
+                {"metric", "rows", "baseline_established"},
+            )
+            or (
+                "baseline_established" in result
+                and result["baseline_established"] is not False
+            )
             or result["metric"] not in LIGHT_PERF_THROUGHPUT_METRICS
             or type(result["rows"]) is not list
             or not result["rows"]
         ):
             raise ValueError("invalid Light Perf throughput metric")
-        steady = result["metric"] == STEADY_STATE_METRIC
-        integer_fields = (*shape_fields, "samples") if steady else shape_fields
-        value_fields = {"tokens_per_s"}
-        if steady:
-            value_fields.update(
-                {"output_throughput", "acc_length", "steady_state_window_s"}
-            )
-        fields = {*integer_fields, *value_fields}
-        if steady:
-            fields.add("spec_accept_rate")
         for row in result["rows"]:
             if (
                 type(row) is not dict
-                or set(row) != fields
+                or set(row) != {*shape_fields, "tokens_per_s"}
                 or any(
-                    type(row[key]) is not int or row[key] <= 0 for key in integer_fields
+                    type(row[key]) is not int or row[key] <= 0 for key in shape_fields
                 )
-                or any(
-                    type(row[key]) not in (int, float)
-                    or not 0 <= row[key] < math.inf
-                    or (steady and row[key] == 0)
-                    for key in value_fields
-                )
-                or (
-                    steady
-                    and (
-                        type(row["spec_accept_rate"]) not in (int, float)
-                        or not 0 <= row["spec_accept_rate"] <= 1
-                    )
-                )
+                or type(row["tokens_per_s"]) not in (int, float)
+                or not 0 <= row["tokens_per_s"] < math.inf
             ):
                 raise ValueError("invalid Light Perf throughput measurement")
 

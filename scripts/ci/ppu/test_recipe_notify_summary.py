@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -994,7 +995,12 @@ class SGLangNotificationTest(unittest.TestCase):
     def test_nightly_collector_handles_multinode_job_name(self):
         import ppu_notify_nightly as nightly
 
-        model = "qwen3.8-2.4t-mxfp4"
+        model = "deepseek-v4-pro"
+        golden_path = (
+            Path(__file__).resolve().parents[3]
+            / "test/ppu/golden/accuracy_deepseek_v4_pro_mxfp4_890p.json"
+        )
+        golden = json.loads(golden_path.read_text(encoding="utf-8"))
         source = "a" * 40
         environment = {
             "GITHUB_WORKFLOW_REF": "t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/sail_ci_cd",
@@ -1017,10 +1023,10 @@ class SGLangNotificationTest(unittest.TestCase):
             "route": "prebuilt-image",
             "private_retention": True,
             "outcome": "pass",
-            "gsm8k_score": 0.9757,
-            "golden_score": 0.9757,
-            "gsm8k_correct": 1287,
-            "gsm8k_count": 1319,
+            "gsm8k_score": golden["score"],
+            "golden_score": golden["score"],
+            "gsm8k_correct": golden["score_num"],
+            "gsm8k_count": golden["dataset"]["num_expected"],
             "accuracy_within_band": True,
             "baseline_established": True,
             "kv_gauge_zero_verified": True,
@@ -1205,6 +1211,12 @@ class SGLangNotificationTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            # Copy only policy and recipe inputs to simulate a pending baseline.
+            source_ppu = Path(__file__).resolve().parents[3] / "test/ppu"
+            fixture_ppu = root / "test/ppu"
+            for directory in ("policy/models", "recipes"):
+                shutil.copytree(source_ppu / directory, fixture_ppu / directory)
+            environment["PPU_CI_POLICY_ROOT"] = str(fixture_ppu / "policy/models")
             evidence = root / f"model_sanity-{model}-1" / "recipe.json"
             evidence.parent.mkdir()
             evidence.write_text(json.dumps(payload))

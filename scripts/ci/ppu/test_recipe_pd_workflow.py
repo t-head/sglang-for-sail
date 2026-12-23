@@ -675,7 +675,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
         )
         with mock.patch.object(
             recipe_select,
-            "resolve_recipe",
+            "resolve_test",
             side_effect=ValueError("private raw command"),
         ):
             selected = recipe_select.select("e2e_perf", MODEL)

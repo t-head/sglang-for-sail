@@ -1,0 +1,168 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: glm-5.3-fp8-channelwise, tokenizer: glm-5.3-fp8-channelwise}
+  hf_model_id: T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  golden_model_key: glm_5_3_fp8_channelwise
+  served_name: glm-5.3-fp8-channelwise
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+  external_env: [DG_USE_MOE_DYNAMIC_TILE]
+model:
+  model_id: zai-org/GLM-5.3
+  base_args: []
+variants:
+  # Doc 2.1.3 Zhenwu M890 FP8-Channelwise PD disaggregation: Prefill TP8+EP8+CP8, Decode TP8+DP8+EP8 (context 100k)
+  default:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: prefill}
+    args:
+      - --trust-remote-code
+      - --log-level
+      - info
+      - --enable-cache-report
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+      - --tp-size
+      - "8"
+      - --page-size
+      - "64"
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --speculative-algorithm
+      - EAGLE
+      - --speculative-attention-mode
+      - decode
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
+      - --disable-custom-all-reduce
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --disaggregation-mode
+      - prefill
+      - --mem-fraction-static
+      - "0.85"
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse
+      - --dsa-decode-backend
+      - flashmla_kv
+      - --enable-prefill-cp
+      - --chunked-prefill-size
+      - "32768"
+      - --disable-prefill-cuda-graph
+      - --disable-overlap-schedule
+      - --ep-size
+      - "8"
+      - --cp-strategy
+      - interleave
+      - --attn-cp-size
+      - "8"
+      - --enable-request-time-stats-logging
+    env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      MC_LOG_LEVEL: TRACE
+      MC_NUM_QP_PER_EP: "4"
+      MC_TE_METRIC: "1"
+      NCCL_DEBUG: INFO
+      NCCL_DEBUG_SUBSYS: INIT
+      SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER: "1"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_DSA_TOPK_NO_SIMT: "1"
+      SGLANG_DSA_USE_DSV4_BF16_TOPK: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: decode}
+    args:
+      - --trust-remote-code
+      - --log-level
+      - info
+      - --enable-cache-report
+      - --dist-timeout
+      - "60000"
+      - --watchdog-timeout
+      - "60000"
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --tp-size
+      - "8"
+      - --page-size
+      - "64"
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --speculative-algorithm
+      - EAGLE
+      - --speculative-attention-mode
+      - decode
+      - --speculative-num-steps
+      - "2"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "3"
+      - --disable-custom-all-reduce
+      - --reasoning-parser
+      - glm45
+      - --tool-call-parser
+      - glm47
+      - --disaggregation-mode
+      - decode
+      - --mem-fraction-static
+      - "0.9"
+      - --prefill-attention-backend
+      - fa3
+      - --decode-attention-backend
+      - flashmla
+      - --cuda-graph-max-bs-decode
+      - "32"
+      - --max-running-requests
+      - "1280"
+      - --enable-dp-lm-head
+      - --stream-interval
+      - "64"
+      - --attn-dp-size
+      - "8"
+      - --disable-prefill-cuda-graph
+    env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      MC_LOG_LEVEL: TRACE
+      MC_NUM_QP_PER_EP: "4"
+      MC_TE_METRIC: "1"
+      NCCL_DEBUG: INFO
+      NCCL_DEBUG_SUBSYS: INIT
+      SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER: "1"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+notes:
+  - Doc 2.1.3 Zhenwu M890 FP8-Channelwise PD disaggregation (context 100k). The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and --disaggregation-transfer-backend mooncake, prefill --disaggregation-bootstrap-port {kv_port}, and SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added per schema.
+  - Removed from the doc per schema; --host/--port/--disable-radix-cache/--enable-metrics, cache-path/NIC env vars, and SGLANG_WARMUP_TIMEOUT; DG_USE_MOE_DYNAMIC_TILE is declared in ppu.external_env.

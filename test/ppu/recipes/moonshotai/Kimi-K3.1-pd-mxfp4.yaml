@@ -1,0 +1,169 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: kimi-k3.1-pro-mxfp4, tokenizer: kimi-k3.1-pro-mxfp4}
+  hf_model_id: moonshotai/Kimi-K3.1-Pro
+  golden_model_key: kimi_k31_pro_mxfp4
+  served_name: kimi-k3.1-pro-mxfp4
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+model:
+  model_id: moonshotai/Kimi-K3.1-Pro
+  base_args: []
+variants:
+  # Doc 2.1.3 PD disaggregation: Zhenwu M890 MXFP4 (Prefill CP8-EP8-PP2 2 nodes x8, Decode TP32-DP4-EP32+DCP8+DFLASH 4 nodes x8)
+  default:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 2, devices_per_node: 8, role: prefill}
+    args:
+      - --trust-remote-code
+      - --tp-size
+      - "8"
+      - --attn-cp-size
+      - "8"
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --ep-size
+      - "8"
+      - --moe-a2a-backend
+      - megamoe
+      - --pp-size
+      - "2"
+      - --pp-async-batch-depth
+      - "1"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --max-total-tokens
+      - "101024"
+      - --max-running-requests
+      - "96"
+      - --mem-fraction-static
+      - "0.98"
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse_q8
+      - --dsa-decode-backend
+      - flashmla_sparse_q8
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --linear-attn-backend
+      - flashkda
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --speculative-algorithm
+      - DFLASH
+      - --speculative-draft-model-path
+      - RadixArk/Kimi-K3.1-Dflash2-Preview
+      - --speculative-draft-attention-backend
+      - flashmla
+      - --speculative-num-draft-tokens
+      - "6"
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_K3_FUSED_FRONT: "0"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8: "1"
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "2048"
+      SGLANG_PP_LAYER_PARTITION: "47,46"
+      SGLANG_PP_LAST_STAGE_STREAM_ORDERING: "1"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3600"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3600"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 4, devices_per_node: 8, role: decode}
+    args:
+      - --trust-remote-code
+      - --tp-size
+      - "32"
+      - --attn-dp-size
+      - "4"
+      - --enable-dp-lm-head
+      - --dcp-size
+      - "8"
+      - --dcp-comm-backend
+      - a2a
+      - --ep-size
+      - "32"
+      - --moe-a2a-backend
+      - megamoe
+      - --nnodes
+      - "4"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --max-running-requests
+      - "128"
+      - --mem-fraction-static
+      - "0.7"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --attention-backend
+      - dsa
+      - --dsa-prefill-backend
+      - flashmla_sparse_q8
+      - --dsa-decode-backend
+      - flashmla_sparse_q8
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --linear-attn-backend
+      - flashkda
+      - --enable-shared-experts-attn-tp
+      - --dist-timeout
+      - "3600"
+      - --watchdog-timeout
+      - "3600"
+      - --speculative-algorithm
+      - DFLASH
+      - --speculative-draft-model-path
+      - RadixArk/Kimi-K3.1-Dflash2-Preview
+      - --speculative-draft-attention-backend
+      - flashmla
+      - --speculative-num-draft-tokens
+      - "6"
+      - --enable-linear-replayssm-spec
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-transfer-backend
+      - mooncake
+    env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_K3_FUSED_FRONT: "0"
+      SGLANG_OPT_USE_TOPK_V2: "1"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8: "1"
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "2048"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+      SGLANG_DISAGGREGATION_WAITING_TIMEOUT: "3600"
+      SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: "3600"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+notes:
+  - Kimi-K3.1-Pro best-practice doc 2.1.3 Zhenwu M890 MXFP4 PD disaggregation (Prefill CP8-EP8-PP2 + DFLASH 2 nodes x8, Decode DCP8-DP4-EP32 + DFLASH 4 nodes x8).
+  - The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and --disaggregation-transfer-backend mooncake, prefill --disaggregation-bootstrap-port {kv_port}, and SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added per schema.
+  - Removed from the doc per schema; --model-path/--served-model-name/--host/--port/--disable-radix-cache, SGLANG_WARMUP_TIMEOUT, and the disallowed-prefix NCCL_SOCKET_IFNAME/GLOO_SOCKET_IFNAME env vars; the draft model path variable $MODEL_PATH_DFLASH is written as the public HF repo RadixArk/Kimi-K3.1-Dflash2-Preview.

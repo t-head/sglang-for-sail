@@ -6,43 +6,42 @@ ppu:
   hf_model_id: moonshotai/Kimi-K3
   golden_model_key: kimi_k3_mxfp4
   topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
+  external_env:
+    - DG_USE_MOE_DYNAMIC_TILE
+    - DEEPEP_NUM_MAX_ICN_PEERS
+    - DEEPEP_COMBINE_TOKEN_BALANCED
 model:
   model_id: moonshotai/Kimi-K3
   base_args:
     - --trust-remote-code
-    - --max-total-tokens
-    - "101024"
-    - --mem-fraction-static
-    - "0.98"
-    - --max-running-requests
-    - "96"
     - --prefill-attention-backend
     - fa3
     - --decode-attention-backend
     - flashmla
     - --linear-attn-backend
     - flashkda
-    - --mamba-radix-cache-strategy
-    - extra_buffer
-    - --reasoning-parser
-    - kimi_k3
-    - --tool-call-parser
-    - kimi_k3
+    - --dist-timeout
+    - "3600"
     - --watchdog-timeout
     - "3600"
 variants:
+  # Doc 2.1.1 Zhenwu M890 MXFP4 Prefill: TP16-EP16 (short sequence, 2 nodes x 8 devices)
   default:
     precision: mxfp4
     hardware: zhenwu_m890
     extra_args:
       - --tp-size
       - "16"
+      - --max-total-tokens
+      - "101024"
+      - --mem-fraction-static
+      - "0.98"
+      - --max-running-requests
+      - "96"
       - --ep-size
       - "16"
       - --moe-a2a-backend
-      - deepep
-      - --moe-runner-backend
-      - deep_gemm
+      - megamoe
       - --nnodes
       - "2"
       - --node-rank
@@ -50,61 +49,50 @@ variants:
       - --dist-init-addr
       - "{master_addr}:{master_port}"
     extra_env:
+      DEEPEP_NUM_MAX_ICN_PEERS: "16"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
-  mxfp4_fp8:
-    precision: mxfp4_fp8
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED: "1"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8: "1"
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "2048"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+  # Doc 2.1.1 Zhenwu M890 MXFP4 Prefill: TP4-PP4 (long sequence, 2 nodes 16 devices)
+  prefill_tp4pp4:
+    precision: mxfp4
     hardware: zhenwu_m890
-    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
-    assets: {model: kimi-k3-mxfp4-fp8, tokenizer: kimi-k3-mxfp4-fp8}
-    hf_model_id: T-HEAD/Kimi-K3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
-    golden_model_key: kimi_k3_mxfp4_fp8
-    served_name: kimi-k3-mxfp4-fp8
+    topology: {kind: multi_node, nodes: 2, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
     extra_args:
       - --tp-size
-      - "16"
-      - --ep-size
-      - "16"
-      - --moe-a2a-backend
-      - deepep
-      - --moe-runner-backend
-      - deep_gemm
-      - --nnodes
-      - "2"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
-    extra_env:
-      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
-  w4a8_810e:
-    precision: w4a8_int8
-    hardware: zhenwu_810e
-    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
-    assets: {model: kimi-k3-810e-w4a8, tokenizer: kimi-k3-810e-w4a8}
-    hf_model_id: T-HEAD/Kimi-K3-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken
-    golden_model_key: kimi_k3_w4a8_810e
-    served_name: kimi-k3-810e-w4a8
-    extra_args:
-      - --tp-size
-      - "16"
+      - "4"
       - --pp-size
-      - "2"
+      - "4"
+      - --max-total-tokens
+      - "101024"
+      - --mem-fraction-static
+      - "0.98"
+      - --max-running-requests
+      - "96"
       - --pp-async-batch-depth
       - "1"
-      - --ep-size
-      - "16"
-      - --nnodes
-      - "2"
-      - --node-rank
-      - "{node_rank}"
-      - --dist-init-addr
-      - "{master_addr}:{master_port}"
-presets:
-  decode_ep:
+      - --moe-runner-backend
+      - deep_gemm
+      - --chunked-prefill-size
+      - "4096"
+    extra_env:
+      SGLANG_PP_LAST_STAGE_STREAM_ORDERING: "1"
+      SGLANG_PP_LAYER_PARTITION: "24,23,23,23"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED: "1"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8: "1"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+  # Doc 2.1.2 Zhenwu M890 MXFP4 Decode: TP32-DP4-EP32 (4 nodes 32 devices)
+  mxfp4_decode:
+    precision: mxfp4
     hardware: zhenwu_m890
-    variants: [default, mxfp4_fp8]
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    args:
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
       - --tp-size
       - "32"
       - --ep-size
@@ -112,17 +100,148 @@ presets:
       - --attn-dp-size
       - "4"
       - --enable-dp-lm-head
-      - --moe-a2a-backend
-      - deepep
       - --mem-fraction-static
       - "0.88"
-      - --max-running-requests
-      - "128"
       - --cuda-graph-backend-prefill
       - disabled
+      - --moe-a2a-backend
+      - megamoe
+      - --max-running-requests
+      - "128"
       - --nnodes
       - "4"
       - --node-rank
       - "{node_rank}"
       - --dist-init-addr
       - "{master_addr}:{master_port}"
+    extra_env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8: "1"
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "2048"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+  # Doc 2.1.2 Zhenwu M890 MXFP4 Decode: TP32-DP4-EP32 + DSpark (4 nodes 32 devices)
+  mxfp4_decode_dspark:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    extra_args:
+      - --tp-size
+      - "32"
+      - --ep-size
+      - "32"
+      - --attn-dp-size
+      - "4"
+      - --enable-dp-lm-head
+      - --mem-fraction-static
+      - "0.88"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --moe-a2a-backend
+      - megamoe
+      - --max-running-requests
+      - "128"
+      - --nnodes
+      - "4"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-draft-model-path
+      - RadixArk/Kimi-K3-DSpark
+      - --speculative-draft-attention-backend
+      - fa3
+      - --speculative-dspark-block-size
+      - "7"
+      - --enable-linear-replayssm-spec
+    extra_env:
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8: "1"
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: "2048"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+  # Doc 3.1.1 Zhenwu 810E INT4-W4A16 Prefill: TP8-PP4 (long sequence, 2 nodes 32 devices, 16 devices per node)
+  w4a16_prefill_810e:
+    precision: int4_w4a16
+    hardware: zhenwu_810e
+    requires_assets_map: true
+    topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: kimi-k3-int4-w4a16, tokenizer: kimi-k3-int4-w4a16}
+    golden_model_key: kimi_k3_int4_w4a16_810e
+    served_name: kimi-k3-810e-w4a16
+    extra_args:
+      - --tp-size
+      - "8"
+      - --pp-size
+      - "4"
+      - --pp-async-batch-depth
+      - "1"
+      - --chunked-prefill-size
+      - "4096"
+      - --max-total-tokens
+      - "101024"
+      - --max-running-requests
+      - "96"
+      - --mem-fraction-static
+      - "0.98"
+    extra_env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED: "1"
+      SGLANG_PP_LAYER_PARTITION: "24,23,23,23"
+      SGLANG_PP_LAST_STAGE_STREAM_ORDERING: "1"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+  # Doc 3.1.2 Zhenwu 810E INT4-W4A16 Decode: TP32-EP32 + DSpark (2 nodes 32 devices, 16 devices per node)
+  w4a16_810e:
+    precision: int4_w4a16
+    hardware: zhenwu_810e
+    requires_assets_map: true
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    assets: {model: kimi-k3-int4-w4a16, tokenizer: kimi-k3-int4-w4a16}
+    golden_model_key: kimi_k3_int4_w4a16_810e
+    served_name: kimi-k3-810e-w4a16
+    extra_args:
+      - --tp-size
+      - "32"
+      - --ep-size
+      - "32"
+      - --max-running-requests
+      - "128"
+      - --mem-fraction-static
+      - "0.9"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-draft-model-path
+      - RadixArk/Kimi-K3-DSpark
+      - --speculative-draft-attention-backend
+      - fa3
+      - --speculative-dspark-block-size
+      - "7"
+      - --enable-linear-replayssm-spec
+    extra_env:
+      DEEPEP_NUM_MAX_ICN_PEERS: "16"
+      DEEPEP_COMBINE_TOKEN_BALANCED: "1"
+      DG_USE_MOE_DYNAMIC_TILE: "1"
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD: "0"
+      SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S: "3600"
+notes:
+  - Best-practice doc 2.1.1/2.1.2 Zhenwu M890 MXFP4 Prefill/Decode (with DSpark variants) and 3.1.1/3.1.2 Zhenwu 810E INT4-W4A16 Prefill/Decode are synced as variants; PD disaggregation is in Kimi-K3-pd-mxfp4.yaml and Kimi-K3-pd-w4a16.yaml.
+  - The launcher supplies GLOO_SOCKET_IFNAME and NCCL_SOCKET_IFNAME. The recipe sets the DeepEP peer limit for the documented TP layout.
+  - The draft model path variable is written as the public HF repo RadixArk/Kimi-K3-DSpark; multi_node variants use multi_node topology (multi-node launch flags are injected by the runner), while other multi-node variants use multi_node_ep with --nnodes/--node-rank/--dist-init-addr kept.
+  - Zhenwu 810E serves the doc's standalone INT4-W4A16 checkpoint ($MODEL_PATH_INT4_W4A16, obtainable from the official mailbox); multi_node 810E layouts use 16 devices per node.

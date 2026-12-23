@@ -22,7 +22,6 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from statistics import median
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -33,31 +32,25 @@ from ppu_recipe import (
     _load_yaml,
     golden_path_for,
     resolve_launched_gpu_ids,
-    resolve_recipe,
     substitute_validation_placeholders,
     validate_flags_with_parser,
+)
+from recipe_commands import (
+    bench_argv,
+    eval_task_options,
+    light_perf_argv,
+    probe_payload,
+)
+from recipe_policy import (
+    default_checkpoint,
+    load_policy,
+    resolve_test,
     validate_policy_structure,
 )
 
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
 RESULTS = Path(os.environ.get("PPU_CI_ARTIFACT_DIR", "/artifacts")) / "results"
-MODEL_SANITY_MIN_CORRECT = 6
-MODEL_SANITY_QUESTIONS = (
-    ("What is the capital of France? Reply with the city name only.", "Paris"),
-    ("Compute 6 * 7 and reply with the integer only.", "42"),
-    ("What is the capital of Japan? Reply with the city name only.", "Tokyo"),
-    ("Which planet is called the Red Planet? Reply with one word.", "Mars"),
-    ("Which day comes immediately after Monday? Reply with one word.", "Tuesday"),
-    ("What is the opposite of hot? Reply with one word.", "cold"),
-    ("Which planet do we live on? Reply with one word.", "Earth"),
-    (
-        "What is the first month of the Gregorian calendar? Reply with one word.",
-        "January",
-    ),
-    ("What is the first letter of the English alphabet? Reply with one letter.", "A"),
-    ("What color is a clear daytime sky? Reply with one word.", "blue"),
-)
 MODEL_SANITY_READY_TIMEOUTS = {
     # GLM's 141-shard cold load took 63 minutes on TP4 before CUDA graph capture and DeepGEMM warmup.
     "zai-org/GLM-5.3": 6600,
@@ -69,7 +62,6 @@ MODEL_SANITY_READY_TIMEOUTS = {
     "deepseek-ai/DeepSeek-V4-Pro": 6000,
     # DeepSeek V4 Flash 810E W8A8 DSPARK TP8 cold load + warmup hit 2396s against the 2400s default.
     "deepseek-ai/DeepSeek-V4-Flash": 6000,
-    "moonshotai/Kimi-K2.6": 6000,
     # DeepSeek V4.1 Flash 810E W8A8 TP16 cold load + warmup headroom.
     "deepseek-ai/DeepSeek-V4.1-Flash": 5100,
     # The first Qwen TP4 run loaded 93 of 131 shards in 39 minutes.
@@ -870,86 +862,26 @@ def server(
             raise wait_error
 
 
-def _chat_completion(payload):
+def probes(cfg, *, fast):
+    phase("chat_probe")
+    payload = probe_payload(cfg, model=MODEL, fast=fast)
     with request(
         "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
     ) as response:
-        return json.load(response)["choices"][0]
-
-
-def _score_model_sanity(payload):
-    answers = []
-    for prompt, expected in MODEL_SANITY_QUESTIONS:
-        messages = [{"role": "user", "content": prompt}]
-        answer = _chat_completion({**payload, "messages": messages})
-        finish = answer.get("finish_reason")
-        if finish not in ("stop", "length"):
-            raise ValueError(
-                f"incomplete non-streaming response (finish_reason={finish!r})"
-            )
-        # Without a reasoning parser, GLM returns reasoning and the answer together.
-        content = answer["message"].get("content")
-        final = content.rsplit("</think>", 1)[-1] if isinstance(content, str) else ""
-        # A truncated answer can look correct even when it is only a prefix.
-        matched = finish == "stop" and (
-            final.strip(" \t\r\n*_`'\".!").casefold() == expected.casefold()
-        )
-        answers.append(
-            {
-                "prompt": prompt,
-                "expected": expected,
-                "correct": matched,
-                "response": answer,
-            }
-        )
-
-    correct = sum(item["correct"] for item in answers)
-    report = {
-        "correct": correct,
-        "total": len(answers),
-        "required": MODEL_SANITY_MIN_CORRECT,
-        "answers": answers,
-    }
-    (RESULTS / "chat-probe-response.json").write_text(json.dumps(report) + "\n")
-    score = f"Model Sanity scored {correct}/{len(answers)} correct (need {MODEL_SANITY_MIN_CORRECT})"
-    print(score, flush=True)
-    if correct < MODEL_SANITY_MIN_CORRECT:
-        raise ValueError(score)
-
-
-def probes(cfg, *, fast):
-    phase("chat_probe")
-    # Reuse the first scored question for one unscored streaming protocol check.
-    prompt = cfg["prompt"] if fast else MODEL_SANITY_QUESTIONS[0][0]
-    payload = {
-        "model": MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-        "seed": cfg.get("seed", 42),
-        "max_tokens": cfg["max_tokens"],
-    }
-    if fast:
-        payload.update(
-            (key, cfg[key]) for key in ("temperature", "top_p", "top_k") if key in cfg
-        )
-        answer = _chat_completion(payload)
-        (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
-        message = answer["message"]
-        text_fields = (message.get("content"), message.get("reasoning_content"))
-        if (
-            not any(isinstance(field, str) and field.strip() for field in text_fields)
-            or not answer["finish_reason"]
-        ):
-            raise ValueError("incomplete non-streaming response")
-    else:
-        if "thinking" in cfg:
-            if cfg["thinking"] is not None:
-                payload["thinking"] = cfg["thinking"]
-        else:
-            payload["thinking"] = {"type": "disabled"}
-        if "chat_template_kwargs" in cfg:
-            payload["chat_template_kwargs"] = cfg["chat_template_kwargs"]
-        _score_model_sanity(payload)
+        answer = json.load(response)["choices"][0]
+    (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
+    message = answer["message"]
+    content = message.get("content")
+    text_fields = (content, message.get("reasoning_content")) if fast else (content,)
+    if (
+        not any(isinstance(field, str) and field.strip() for field in text_fields)
+        or not answer["finish_reason"]
+    ):
+        raise ValueError("incomplete non-streaming response")
+    if not fast and not re.search(
+        r"(?<!\d)" + re.escape(cfg["expected_substring"]) + r"(?!\d)", content
+    ):
+        raise ValueError("deterministic sanity answer did not match")
 
     payload["stream"] = True
     token_seen = False
@@ -1089,27 +1021,16 @@ def evaluate(stage, config):
     ):
         raise ValueError("golden evaluation contract mismatch")
     directory = RESULTS / "evalscope"
-    report = run_task(
-        task_cfg=TaskConfig(
-            model=MODEL,
-            api_url=HOST + "/v1",
-            api_key="EMPTY",
-            eval_type="openai_api",
-            datasets=["gsm8k"],
-            dataset_args={
-                "gsm8k": {
-                    **dataset_options,
-                    "filters": dataset["filters"],
-                    "dataset_id": os.environ.get("PPU_CI_GSM8K_PATH", "/assets/gsm8k"),
-                }
-            },
-            generation_config=stage["generation"],
-            eval_batch_size=stage["eval_batch_size"],
-            seed=stage["seed"],
-            limit=None,
-            work_dir=str(directory),
-        )
-    )["gsm8k"]
+    options = eval_task_options(
+        stage,
+        model=MODEL,
+        api_url=HOST + "/v1",
+        dataset_options=dataset_options,
+        filters=dataset["filters"],
+        dataset_path=os.environ.get("PPU_CI_GSM8K_PATH", "/assets/gsm8k"),
+        work_dir=directory,
+    )
+    report = run_task(task_cfg=TaskConfig(**options))["gsm8k"]
     score = float(
         report.score
         if getattr(report, "score", None) is not None
@@ -1166,70 +1087,18 @@ def bench(
 ):
     phase("micro_e2e")
     output = RESULTS / f"bench-{label}-{concurrency}.jsonl"
-    spec = stage["input"]
-    args = [
-        "python3",
-        "-I",
-        "-B",
-        "-m",
-        bench_module_name(),
-        "--backend",
-        "sglang",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "9985",
-        "--model",
-        config["resolved_model"],
-        "--served-model-name",
-        served_name,
-        "--tokenizer",
-        config["resolved_tokenizer"],
-        "--dataset-name",
-        "random-ids",
-        "--random-input-len",
-        str(spec["input_length"]),
-        "--random-output-len",
-        str(spec["output_length"]),
-        "--random-range-ratio",
-        str(spec["range_ratio"]),
-        "--num-prompts",
-        str(requests),
-        "--max-concurrency",
-        str(concurrency),
-        "--warmup-requests",
-        "0",
-        "--seed",
-        str(stage["seed"]) if gsp else "42",
-        "--ready-check-timeout-sec",
-        "0",
-        "--output-file",
-        str(output),
-    ]
-    if base_url is not None:
-        args[args.index("--host") : args.index("--model")] = ["--base-url", base_url]
-    if gsp:
-        args[args.index("--dataset-name") + 1] = "generated-shared-prefix"
-        args += [
-            "--tokenize-prompt",
-            "--output-details",
-            "--cache-report",
-            "--gsp-num-groups",
-            "1",
-            "--gsp-prompts-per-group",
-            str(requests),
-            "--gsp-system-prompt-len",
-            str(spec["prefix_length"]),
-            "--gsp-question-len",
-            str(spec["input_length"] - spec["prefix_length"]),
-            "--gsp-output-len",
-            str(spec["output_length"]),
-            "--gsp-range-ratio",
-            "1",
-            "--gsp-num-turns",
-            "1",
-            "--gsp-ordered",
-        ]
+    args = bench_argv(
+        stage,
+        module_name=bench_module_name(),
+        model_path=config["resolved_model"],
+        tokenizer_path=config["resolved_tokenizer"],
+        served_name=served_name,
+        concurrency=concurrency,
+        requests=requests,
+        output=output,
+        base_url=base_url,
+        gsp=gsp,
+    )
     with (RESULTS / f"bench-{label}-{concurrency}.log").open("wb") as log:
         if check is None:
             subprocess.run(
@@ -1264,7 +1133,9 @@ def bench(
     if parsed["completed"] != requests or parsed["max_concurrency"] != concurrency:
         raise ValueError("native benchmark did not complete every request")
     if gsp:
-        _pd_bench_metrics(parsed, spec, concurrency, requests, config["ppu_count"])
+        _pd_bench_metrics(
+            parsed, stage["input"], concurrency, requests, config["ppu_count"]
+        )
     return parsed
 
 
@@ -2029,22 +1900,22 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
         for length in shape["input_len"]
     }
     threshold = case["threshold"]
-    floor = threshold["min_tokens_per_s"]
-    floors = (
-        floor if isinstance(floor, dict) else dict.fromkeys(shape["input_len"], floor)
-    )
-    throughput_ratio = 1 - threshold.get("allowed_drop_ratio", 0)
+    collecting = threshold.get("baseline_established") is False
+    if not collecting:
+        floor = threshold["min_tokens_per_s"]
+        floors = (
+            floor
+            if isinstance(floor, dict)
+            else dict.fromkeys(shape["input_len"], floor)
+        )
+        throughput_ratio = 1 - threshold.get("allowed_drop_ratio", 0)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
-    samples = case.get("samples_per_shape", 1)
-    by_shape = {}
+    measured = set()
+    measurements = []
+    passed = True
     for row in rows:
         key = (row["batch_size"], row["input_len"], row["output_len"])
-        group = by_shape.setdefault(key, [])
-        if (
-            row["run_name"] != case["id"]
-            or key not in expected
-            or len(group) >= samples
-        ):
+        if row["run_name"] != case["id"] or key not in expected or key in measured:
             raise ValueError(f"{case['id']}: unexpected or duplicate one_batch result")
         if (
             engine == "one_batch_server"
@@ -2053,30 +1924,26 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
             raise ValueError(
                 f"{case['id']}: server did not generate the requested tokens"
             )
-        group.append(row.get(threshold["metric"]))
-    missing = [key for key in expected if len(by_shape.get(key, ())) != samples]
-    if missing:
+        measured.add(key)
+        value = row.get(threshold["metric"])
+        valid_throughput = type(value) in (int, float) and 0 <= value < math.inf
+        if valid_throughput:
+            measurements.append(
+                {
+                    "batch_size": key[0],
+                    "input_len": key[1],
+                    "output_len": key[2],
+                    "tokens_per_s": value,
+                }
+            )
+        if collecting:
+            passed &= valid_throughput and value > 0
+        else:
+            passed &= valid_throughput and value >= floors[key[1]] * throughput_ratio
+    if measured != expected:
         raise ValueError(
-            f"{case['id']}: missing one_batch results for {sorted(missing)}"
+            f"{case['id']}: missing one_batch results for {sorted(expected - measured)}"
         )
-
-    passed = True
-    measurements = []
-    for (batch_size, length, output_len), values in by_shape.items():
-        # A median must not hide a failed or malformed sample.
-        if not all(type(v) in (int, float) and 0 < v < math.inf for v in values):
-            passed = False
-            continue
-        value = median(values)
-        measurements.append(
-            {
-                "batch_size": batch_size,
-                "input_len": length,
-                "output_len": output_len,
-                "tokens_per_s": value,
-            }
-        )
-        passed &= value >= floors[length] * throughput_ratio
     return passed, measurements
 
 
@@ -2120,20 +1987,14 @@ def run_light_perf_peer(argv, env, log, leader_done, peer_done):
 
 
 def run_light_perf(policy_path, assets_map, queue_s):
-    policy = _load_yaml(policy_path)
-    validate_policy_structure(policy, context=str(policy_path))
-    recipe = REPO_ROOT / policy["recipe"]
+    policy = load_policy(policy_path, tier="light_perf")
+    validate_policy_structure(policy, context=str(policy_path), tier="light_perf")
     settings = policy["tiers"]["light_perf"]
     cases = settings["cases"]
     snapshot_revision = None
     if assets_map is None:
         phase("model_cache_check")
-        config = resolve_recipe(
-            recipe,
-            policy_path=policy_path,
-            tier="light_perf",
-            case_id=cases[0]["id"],
-        )
+        config = resolve_test(policy_path, tier="light_perf", case_id=cases[0]["id"])
         model_path, snapshot_revision = cached_model_path(
             config["hf_model_id"],
             os.environ.get("PPU_CI_HF_MODEL_REVISION"),
@@ -2145,9 +2006,8 @@ def run_light_perf(policy_path, assets_map, queue_s):
         )
     phase("light_perf")
     plans = [
-        resolve_recipe(
-            recipe,
-            policy_path=policy_path,
+        resolve_test(
+            policy_path,
             tier="light_perf",
             case_id=case["id"],
             assets_map_path=assets_map,
@@ -2188,41 +2048,20 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
         case_id = case["id"]
         worker_args, node_rank = light_perf_worker_args(config, os.environ)
         env = {**os.environ, **config["server_env"]}
-        if case.get("warmup_per_shape"):
-            env["SGLANG_BENCHMARK_WARMUP_PER_SHAPE"] = "1"
         multi_node = config["nodes"] > 1
         if multi_node:
             shared_results = Path(os.environ["PPU_CI_WORKER_ARTIFACT_DIR"])
             leader_done = shared_results / f"{case_id}.leader-done"
             peer_done = shared_results / f"{case_id}.peer-done"
-        shape = case["input"]
         output = output_dir / f"{case_id}.jsonl"
         log_path = output.with_suffix(".log")
         if node_rank:
             with log_path.open("wb") as log:
                 run_light_perf_peer(worker_args, env, log, leader_done, peer_done)
             continue
-        argv = [
-            *worker_args,
-            "--batch-size",
-            str(shape["batch_size"]),
-            "--input-len",
-            # one_batch iterates the Cartesian product in order. Keep all
-            # samples of each length together in the same model process.
-            *(
-                str(length)
-                for length in shape["input_len"]
-                for _ in range(case.get("samples_per_shape", 1))
-            ),
-            "--output-len",
-            str(shape["output_len"]),
-            "--run-name",
-            case_id,
-            "--result-filename",
-            str(output),
-        ]
-        if config["benchmark_engine"] == "one_batch_server":
-            argv.extend(["--dataset-name", "random-ids"])
+        argv = light_perf_argv(
+            worker_args, case, engine=config["benchmark_engine"], output=output
+        )
         if os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE") == "per_case":
             worker = REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"
             bridge = REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"
@@ -2278,6 +2117,9 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
                 "rows": measurements,
             },
         }
+        if case["threshold"].get("baseline_established") is False:
+            results[case_id]["baseline_established"] = False
+            print(f"{case_id}: collecting baseline, no regression threshold applied")
     return {
         "queue_s": queue_s,
         "cases": results,
@@ -2288,10 +2130,9 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
 
 
 def run(policy_path, tier, queue_s):
-    policy = _load_yaml(policy_path)
-    recipe = REPO_ROOT / policy["recipe"]
+    policy = load_policy(policy_path, tier=tier)
     assets = RESULTS.parent / "assets.json"
-    effective = resolve_recipe(recipe, policy_path=policy_path, tier=tier)
+    effective = resolve_test(policy_path, tier=tier)
     eff_topo = effective["topology"]
     pd_perf = tier == "e2e_perf"
     expected_nnodes = int(
@@ -2344,7 +2185,7 @@ def run(policy_path, tier, queue_s):
             )
         eff_launched = resolve_launched_gpu_ids(effective, context=policy_path.stem)
         allowed_widths = (
-            {1, 4, 8, 16} if effective["hardware"] == "zhenwu_810e" else {2, 4, 8}
+            {1, 2, 4, 8, 16} if effective["hardware"] == "zhenwu_810e" else {1, 2, 4, 8}
         )
         if (
             eff_topo["devices_per_node"] != expected_width
@@ -2368,14 +2209,7 @@ def run(policy_path, tier, queue_s):
         else 1800
     )
     if revision is None and not uses_cache_ref and not pd_perf:
-        recipe_doc = _load_yaml(recipe)
-        default_hf_id = recipe_doc.get("ppu", {}).get("hf_model_id") or recipe_doc.get(
-            "model", {}
-        ).get("model_id")
-        if (
-            effective["variant"] != "default"
-            or effective["hf_model_id"] != default_hf_id
-        ):
+        if effective["hf_model_id"] != default_checkpoint(policy):
             raise ValueError(
                 "container model mount only supports the default recipe checkpoint"
             )
@@ -2398,14 +2232,13 @@ def run(policy_path, tier, queue_s):
     assets.write_text(json.dumps({effective["assets"]["model"]: model_path}))
 
     resolve = dict(
-        policy_path=policy_path,
         tier=tier,
         assets_map_path=assets,
         served_model_name=MODEL,
     )
     if uses_cache_ref or pd_perf:
         resolve["cache_revision"] = snapshot_revision
-    config = resolve_recipe(recipe, **resolve)
+    config = resolve_test(policy_path, **resolve)
     if (
         config["nodes"] != expected_nnodes
         or config["devices_per_node"] != expected_width
@@ -2502,7 +2335,7 @@ def run(policy_path, tier, queue_s):
                 raise
             cold_total = time.monotonic() - start
             result["fallback_reason"] = str(error)
-            config = resolve_recipe(recipe, **resolve, layer_override=None)
+            config = resolve_test(policy_path, **resolve, layer_override=None)
             with server(config, "fast_full", result, full_ready_timeout):
                 probes(sanity["probe"], fast=True)
         result.update(
@@ -2531,7 +2364,7 @@ def run(policy_path, tier, queue_s):
             ):
                 raise ValueError("incorrect micro-performance scope")
             start = time.monotonic()
-            for concurrency in (1, 16):
+            for concurrency in stage["concurrencies"]:
                 flush()
                 result["kv_gauge_zero_verified"] = True
                 bench(

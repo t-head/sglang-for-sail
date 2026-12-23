@@ -1,0 +1,133 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: minimax-m3.1-flash-fp8, tokenizer: minimax-m3.1-flash-fp8}
+  hf_model_id: T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
+  topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+model:
+  model_id: MiniMaxAI/MiniMax-M3.1-Flash
+  base_args: []
+variants:
+  # Doc 2.1.3 PD disaggregation: Zhenwu M890 FP8-Channelwise (Prefill TP8+DP8 1 node, Decode TP8+EP8+DP8+DSPARK 1 node)
+  default:
+    precision: fp8
+    hardware: zhenwu_m890
+    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
+    extra_args: []
+presets:
+  pd_prefill:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: prefill}
+    args:
+      - --trust-remote-code
+      - --dtype
+      - bfloat16
+      - --tp-size
+      - "8"
+      - --mem-fraction-static
+      - "0.9"
+      - --attention-backend
+      - fa3
+      - --moe-runner-backend
+      - deep_gemm
+      - --page-size
+      - "128"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --watchdog-timeout
+      - "3600"
+      - --dist-timeout
+      - "3600"
+      - --cuda-graph-backend-prefill=disabled
+      - --reasoning-parser
+      - minimax-m3
+      - --tool-call-parser
+      - minimax-m3
+      - --tokenizer-worker-num
+      - "8"
+      - --chunked-prefill-size
+      - "32768"
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-use-block-verification
+      - --disaggregation-mode
+      - prefill
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+      - --disaggregation-bootstrap-port
+      - "{kv_port}"
+    env:
+      SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED: "1"
+      SGLANG_SYNC_TOKEN_IDS_ACROSS_TP: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+  pd_decode:
+    variants: [default]
+    topology: {kind: pd_disagg, nodes: 1, devices_per_node: 8, role: decode}
+    args:
+      - --trust-remote-code
+      - --dtype
+      - bfloat16
+      - --tp-size
+      - "8"
+      - --mem-fraction-static
+      - "0.9"
+      - --attention-backend
+      - fa3
+      - --moe-runner-backend
+      - deep_gemm
+      - --page-size
+      - "128"
+      - --kv-cache-dtype
+      - fp8_e4m3
+      - --watchdog-timeout
+      - "3600"
+      - --dist-timeout
+      - "3600"
+      - --cuda-graph-backend-prefill=disabled
+      - --reasoning-parser
+      - minimax-m3
+      - --tool-call-parser
+      - minimax-m3
+      - --tokenizer-worker-num
+      - "8"
+      - --speculative-algorithm
+      - DSPARK
+      - --speculative-use-block-verification
+      - --max-running-requests
+      - "512"
+      - --cuda-graph-max-bs-decode
+      - "64"
+      - --moe-dense-tp-size
+      - "1"
+      - --attn-dp-size
+      - "8"
+      - --enable-dp-lm-head
+      - --ep-size
+      - "8"
+      - --moe-a2a-backend
+      - deepep
+      - --deepep-mode
+      - auto
+      - --disaggregation-mode
+      - decode
+      - --disaggregation-transfer-backend
+      - mooncake
+      - --disaggregation-ib-device
+      - "{ib_devices}"
+    env:
+      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
+      SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+      SGLANG_SYNC_TOKEN_IDS_ACROSS_TP: "1"
+      MOONCAKE_PROTOCOL: rdma
+      SGLANG_HOST_IP: "{kv_ip}"
+notes:
+  - MiniMax-M3.1-Flash best-practice doc 2.1.3 Zhenwu M890 FP8-Channelwise PD disaggregation (one 8-device node for P and D each; attention TP matches on both sides).
+  - The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and prefill --disaggregation-bootstrap-port {kv_port} plus SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added per schema.
+  - Model paths, endpoints, cache settings and warmup timeouts are controlled outside the recipe.

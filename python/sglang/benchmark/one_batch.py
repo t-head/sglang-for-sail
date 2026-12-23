@@ -74,7 +74,6 @@ from sglang.srt.distributed.parallel_state import (
     destroy_model_parallel,
 )
 from sglang.srt.entrypoints.engine import _set_envs_and_config
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
@@ -514,6 +513,20 @@ class TreeCacheNamespace(SimpleNamespace):
         pass
 
 
+def _prepare_prefill_batch(batch: ScheduleBatch, model_runner):
+    batch.prepare_for_extend()
+    _maybe_prepare_mlp_sync_batch(batch, model_runner)
+    # The benchmark bypasses the scheduler that transfers staged prefill IDs.
+    if (
+        batch.input_ids is None
+        and getattr(batch, "prefill_input_ids_cpu", None) is not None
+    ):
+        batch.input_ids = batch.prefill_input_ids_cpu.to(
+            batch.device, non_blocking=True
+        )
+        batch.prefill_input_ids_cpu = None
+
+
 @torch.no_grad
 def extend(reqs, model_runner):
     # Create dummy tree_cache for benchmarks (no prefix caching, just allocation)
@@ -533,16 +546,7 @@ def extend(reqs, model_runner):
         enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
-    batch.prepare_for_extend()
-    _maybe_prepare_mlp_sync_batch(batch, model_runner)
-    if (
-        batch.input_ids is None
-        and getattr(batch, "prefill_input_ids_cpu", None) is not None
-    ):
-        batch.input_ids = batch.prefill_input_ids_cpu.to(
-            batch.device, non_blocking=True
-        )
-        batch.prefill_input_ids_cpu = None
+    _prepare_prefill_batch(batch, model_runner)
 
     forward_batch = ForwardBatch.init_new(
         batch,
@@ -653,8 +657,7 @@ class _SpecBenchRunner:
             enable_overlap=False,
             spec_algorithm=self.spec_algorithm,
         )
-        batch.prepare_for_extend()
-        _maybe_prepare_mlp_sync_batch(batch, self._model_runner)
+        _prepare_prefill_batch(batch, self._model_runner)
         result = self.model_worker.forward_batch_generation(batch)
         return self._apply_result(batch, result, is_decode=False)
 
@@ -1123,26 +1126,36 @@ def latency_test(
     # Load the model
     model_runner, tokenizer = load_model(server_args, port_args, gpu_id, tp_rank)
 
-    custom_inputs = _read_prompts_from_file(bench_args.prompt_filename, rank_print)
-    custom_inputs = [tokenizer.encode(p.strip()) for p in custom_inputs]
-    result_list = _run_latency_sweep(
-        bench_args, model_runner, rank_print, tp_rank, custom_inputs
+    # Prepare inputs for warm up
+    reqs = prepare_synthetic_inputs_for_latency_test(
+        bench_args.batch_size[0], bench_args.input_len[0]
     )
 
-    # Write results in jsonlines format on rank 0.
-    if tp_rank == 0 and bench_args.result_filename:
-        with open(bench_args.result_filename, "a") as fout:
-            for result in result_list:
-                fout.write(json.dumps(result) + "\n")
+    # Warm up
+    rank_print("Warmup ...")
+    latency_test_run_once(
+        bench_args.run_name,
+        model_runner,
+        rank_print,
+        reqs,
+        bench_args.batch_size[0],
+        bench_args.input_len[0],
+        min(32, bench_args.output_len[0]),  # shorter decoding to speed up the warmup
+        log_decode_step=0,
+        profile=False,
+        profile_record_shapes=False,
+        profile_activities=("CPU", "GPU"),
+        profile_prefix="",
+        profile_stage="all",
+        tp_rank=tp_rank,
+        profile_start_step=None,
+        profile_steps=None,
+    )
 
-    if cfg.tp_size > 1:
-        destroy_model_parallel()
-        destroy_distributed_environment()
+    rank_print("Benchmark ...")
 
-
-def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inputs):
-    warmup_per_shape = envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.get()
-    warmed_shapes = set()
+    custom_inputs = _read_prompts_from_file(bench_args.prompt_filename, rank_print)
+    custom_inputs = [tokenizer.encode(p.strip()) for p in custom_inputs]
     custom_input_len = len(custom_inputs)
 
     # Run the sweep
@@ -1170,33 +1183,6 @@ def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inp
                     [bs_aligned_inputs[-1]] * (bs - custom_input_len)
                 )
 
-        shape = (bs, il, ol)
-        if not warmed_shapes or (warmup_per_shape and shape not in warmed_shapes):
-            rank_print(f"Warmup {shape} ..." if warmup_per_shape else "Warmup ...")
-            # Keep the default synthetic warmup and bound its decode cost.
-            # The forward pass mutates requests, so never reuse them for timing.
-            reqs = prepare_synthetic_inputs_for_latency_test(
-                bs, il, bs_aligned_inputs if warmup_per_shape else None
-            )
-            latency_test_run_once(
-                bench_args.run_name,
-                model_runner,
-                rank_print,
-                reqs,
-                bs,
-                il,
-                min(32, ol),
-                log_decode_step=0,
-                profile=False,
-                profile_record_shapes=False,
-                profile_activities=("CPU", "GPU"),
-                profile_prefix="",
-                profile_stage="all",
-                tp_rank=tp_rank,
-            )
-            warmed_shapes.add(shape)
-            rank_print("Benchmark ...")
-
         reqs = prepare_synthetic_inputs_for_latency_test(bs, il, bs_aligned_inputs)
         ret = latency_test_run_once(
             bench_args.run_name,
@@ -1219,7 +1205,15 @@ def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inp
         if ret is not None:
             result_list.append(ret)
 
-    return result_list
+    # Write results in jsonlines format on rank 0.
+    if tp_rank == 0 and bench_args.result_filename:
+        with open(bench_args.result_filename, "a") as fout:
+            for result in result_list:
+                fout.write(json.dumps(result) + "\n")
+
+    if cfg.tp_size > 1:
+        destroy_model_parallel()
+        destroy_distributed_environment()
 
 
 def main(server_args, bench_args):

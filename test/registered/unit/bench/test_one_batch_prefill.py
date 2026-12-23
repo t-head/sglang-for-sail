@@ -1,45 +1,52 @@
-"""Check one_batch warmups without loading a model."""
+"""CPU coverage for input preparation in the one-batch benchmark."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.benchmark import one_batch
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestOneBatchBenchmark(CustomTestCase):
-    def test_warmup_per_shape(self):
-        args = one_batch.BenchArgs(input_len=(4, 8, 8), output_len=(1,))
-        for enabled, expected in [
-            (False, [4, 4, 8, 8]),
-            (True, [4, 4, 8, 8, 8]),
-        ]:
-            with self.subTest(enabled=enabled):
-                with (
-                    envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.override(enabled),
-                    patch.object(
-                        one_batch,
-                        "prepare_synthetic_inputs_for_latency_test",
-                        side_effect=lambda *unused: object(),
-                    ),
-                    patch.object(
-                        one_batch,
-                        "latency_test_run_once",
-                        side_effect=range(len(expected)),
-                    ) as run,
-                ):
-                    results = one_batch._run_latency_sweep(
-                        args, None, lambda *_: None, 0, []
-                    )
+class TestOneBatchPrefill(CustomTestCase):
+    def test_materializes_staged_ids_after_mlp_sync(self):
+        ids = torch.tensor([11, 12, 13])
+        batch = SimpleNamespace(device="cpu", input_ids=None)
 
-                calls = run.call_args_list
-                self.assertEqual([call.args[5] for call in calls], expected)
-                self.assertEqual(len({call.args[3] for call in calls}), len(expected))
-                self.assertEqual(results, [1, 3, 4] if enabled else [1, 2, 3])
+        def prepare_for_extend():
+            batch.prefill_input_ids_cpu = ids
+
+        def check_sync(prepared, _):
+            self.assertIs(prepared.prefill_input_ids_cpu, ids)
+            self.assertIsNone(prepared.input_ids)
+
+        batch.prepare_for_extend = prepare_for_extend
+        with patch.object(
+            one_batch, "_maybe_prepare_mlp_sync_batch", side_effect=check_sync
+        ) as sync:
+            one_batch._prepare_prefill_batch(batch, None)
+
+        sync.assert_called_once_with(batch, None)
+        torch.testing.assert_close(batch.input_ids, ids)
+        self.assertIsNone(batch.prefill_input_ids_cpu)
+
+    def test_preserves_existing_input_ids(self):
+        ids = torch.tensor([21, 22])
+        batch = SimpleNamespace(
+            device="cpu",
+            prepare_for_extend=lambda: None,
+            input_ids=ids,
+            prefill_input_ids_cpu=torch.tensor([31, 32]),
+        )
+        with patch.object(one_batch, "require_mlp_sync", return_value=False):
+            one_batch._prepare_prefill_batch(batch, None)
+
+        self.assertIs(batch.input_ids, ids)
 
 
 if __name__ == "__main__":

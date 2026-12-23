@@ -31,7 +31,7 @@ def replace(doc, path, value):
 
 
 class RecipePDConfigTest(unittest.TestCase):
-    def resolve(self, policy=None, recipe=None, golden=None, **kwargs):
+    def resolve(self, policy=None, recipe=None, golden=None, tier="e2e_perf", **kwargs):
         load = recipes._load_yaml
         read = Path.read_text
 
@@ -52,7 +52,7 @@ class RecipePDConfigTest(unittest.TestCase):
             patch.object(Path, "read_text", patched_read),
         ):
             return recipes.resolve_recipe(
-                RECIPE, policy_path=POLICY, tier="e2e_perf", **kwargs
+                RECIPE, policy_path=POLICY, tier=tier, **kwargs
             )
 
     def test_aggregate_and_standard_roles(self):
@@ -120,24 +120,20 @@ class RecipePDConfigTest(unittest.TestCase):
         )
         self.assertEqual(
             recipes.golden_path_for(config),
-            (str(GOLDEN.relative_to(recipes.REPO_ROOT)), "890p"),
+            (GOLDEN.relative_to(recipes.REPO_ROOT).as_posix(), "890p"),
         )
 
     def test_baseline_sanity_unchanged(self):
-        current = recipes._load_yaml(RECIPE)
-        original = copy.deepcopy(current)
-        original.pop("features")
-        original.pop("presets")
-        original["ppu"].pop("default_features")
-        original["model"]["base_env"]["HGGC_EMBEDDED_COPY_THRESHOLD"] = "0x10000"
+        # PD adds deployment roles. Neither should affect a standalone sanity run.
+        original = recipes._load_yaml(RECIPE)
+        del original["deployments"]
+        for role in ("pd_prefill", "pd_decode"):
+            del original["presets"][role]
+        policy = recipes._load_yaml(POLICY)
+        del policy["tiers"]["e2e_perf"]
         for tier in ("fast_sanity", "model_sanity"):
             with self.subTest(tier=tier):
-                baseline = recipes._resolve_recipe_from_doc(
-                    original,
-                    recipe_label=str(RECIPE),
-                    policy=recipes._load_yaml(POLICY),
-                    tier=tier,
-                )
+                baseline = self.resolve(recipe=original, policy=policy, tier=tier)
                 actual = recipes.resolve_recipe(RECIPE, policy_path=POLICY, tier=tier)
                 for key in (
                     "argv",
@@ -153,9 +149,24 @@ class RecipePDConfigTest(unittest.TestCase):
                     {"include": [{"model": MODEL, "ppu_count": 8}]},
                 )
 
+    def test_missing_pd_deployment(self):
+        policy = recipes._load_yaml(POLICY)
+        self.assertEqual(policy["tiers"]["e2e_perf"]["pd"], "2p1d")
+        policy["tiers"]["e2e_perf"]["pd"] = "missing"
+        with self.assertRaisesRegex(ValueError, "(?i)pd|deployment"):
+            self.resolve(policy=policy)
+
+    def test_recipe_checks_deployments_without_policy(self):
+        recipe = recipes._load_yaml(RECIPE)
+        recipes.validate_serving_recipe_structure(recipe, context="standalone")
+        role = recipe["deployments"]["2p1d"]["roles"]["decode"]
+        role["preset"] = "missing"
+        with self.assertRaisesRegex(ValueError, "(?i)pd|deployment"):
+            recipes.validate_serving_recipe_structure(recipe, context="standalone")
+
     def test_performance_errors_do_not_block_sanity_selection(self):
         policy = recipes._load_yaml(POLICY)
-        policy["tiers"]["e2e_perf"]["pd"]["router"]["args"] = ["invalid"]
+        policy["tiers"]["e2e_perf"]["pd"] = "missing"
         load = recipes._load_yaml
         with patch.object(
             recipes,
@@ -180,10 +191,9 @@ class RecipePDConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.resolve(policy=policy)
 
-    def test_invalid_allocation_and_workload(self):
-        pd = ("tiers", "e2e_perf", "pd")
+    def test_invalid_allocation(self):
+        pd = ("deployments", "2p1d")
         role = pd + ("roles", "decode")
-        stage = ("tiers", "e2e_perf", "stages", 0)
         cases = [
             (pd + ("args",), ["--arbitrary"]),
             (pd + ("nodes", "decode-1", "rank"), 2),
@@ -204,6 +214,17 @@ class RecipePDConfigTest(unittest.TestCase):
             (pd + ("router", "policy"), "http://example.com"),
             (pd + ("network", "rdma"), "true"),
             (pd + ("request_timeout_s",), 0),
+        ]
+        for path, value in cases:
+            with self.subTest(path=path, value=value):
+                recipe = recipes._load_yaml(RECIPE)
+                replace(recipe, path, value)
+                with self.assertRaises(ValueError):
+                    self.resolve(recipe=recipe)
+
+    def test_invalid_workload(self):
+        stage = ("tiers", "e2e_perf", "stages", 0)
+        cases = [
             (stage + ("kind",), "evalscope"),
             (stage + ("cache",), "disabled"),
             (stage + ("input", "prefix_length"), 102401),
@@ -403,13 +424,13 @@ class RecipePDConfigTest(unittest.TestCase):
             ).hexdigest(),
         )
         for path, value in [
-            (("pd", "roles", "decode", "dist_port"), 2041),
-            (("pd", "ready_timeout_s"), 3601),
-            (("pd", "request_timeout_s"), 3601),
+            (("roles", "decode", "dist_port"), 2041),
+            (("ready_timeout_s",), 3601),
+            (("request_timeout_s",), 3601),
         ]:
-            policy = recipes._load_yaml(POLICY)
-            replace(policy["tiers"]["e2e_perf"], path, value)
-            self.assertNotEqual(self.resolve(policy=policy)["config_digest"], original)
+            recipe = recipes._load_yaml(RECIPE)
+            replace(recipe["deployments"]["2p1d"], path, value)
+            self.assertNotEqual(self.resolve(recipe=recipe)["config_digest"], original)
         self.assertEqual(self.resolve()["config_digest"], original)
         golden = json.loads(GOLDEN.read_text())
         golden["performance"]["bench-100k-1k-c128-prefix97"]["metrics"]["ttft_mean_ms"][
@@ -444,7 +465,7 @@ class RecipePDConfigTest(unittest.TestCase):
             (root / "models").mkdir()
             valid = recipes._load_yaml(POLICY)
             invalid = copy.deepcopy(valid)
-            invalid["tiers"]["e2e_perf"]["pd"]["router"]["args"] = ["secret-diagnostic"]
+            invalid["tiers"]["e2e_perf"]["pd"] = "secret-diagnostic"
             unrelated = copy.deepcopy(valid)
             unrelated["tiers"].pop("e2e_perf")
             unrelated["tiers"]["fast_sanity"] = "invalid-unrelated-tier"
