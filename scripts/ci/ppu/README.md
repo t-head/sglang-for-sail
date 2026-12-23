@@ -54,7 +54,7 @@ On the setup PR the following hypothetical test plan is deliberately incomplete.
 Check for one inline recommendation explaining the missing Model Sanity coverage
 on each revision. The probe never schedules work or affects the merge gate.
 
-**Shadow coverage probe** — Change the KV cache dtype only in the `prefill` preset of `test/ppu/recipes/zai-org/GLM-5.3-Flash.yaml`. Proposed coverage is Fast Sanity only.
+**Shadow coverage probe** — Change the KV page size only in the `decode` preset of `test/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml`. Proposed coverage is Fast Sanity only.
 
 ## Registered Unit Tests
 
