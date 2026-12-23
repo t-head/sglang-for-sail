@@ -17,6 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 
+import msgspec
 import torch
 from packaging.version import Version
 from torch import nn
@@ -89,7 +90,9 @@ from sglang.srt.layers.moe.topk import (
     can_postprocess_precomputed_topk,
 )
 from sglang.srt.layers.moe.utils import (
+    MoeA2ABackend,
     RoutingMethodType,
+    current_moe_backends,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -504,6 +507,19 @@ class Step5Router(nn.Module):
         )
 
 
+def _step5_expert_backend_scope(bf16_deep_gemm: bool):
+    # BF16 islands use StandardDispatcher even in a MegaMoE model. Build
+    # their runner with the matching layout so the post-SiLU clamp is kept.
+    if not bf16_deep_gemm or not get_moe_a2a_backend().is_megamoe():
+        return nullcontext()
+    backends = msgspec.structs.replace(
+        current_moe_backends(),
+        a2a_backend=MoeA2ABackend.NONE,
+        enable_w4a4_mxfp4_megamoe=False,
+    )
+    return get_model().override(moe_backends=backends)
+
+
 def _step5_810e_bf16_deep_gemm_available() -> bool:
     from sglang.srt.layers import deep_gemm_wrapper
 
@@ -831,51 +847,52 @@ class Step5MoE(nn.Module):
             # quant_config.get_quant_method(self, prefix), which also sets the
             # layer scheme. Fp8MoEMethod must only be built from an Fp8Config.
             quant_method = None
-        self.experts = FusedMoE(
-            num_experts=num_experts,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            layer_id=layer_id,
-            top_k=top_k,
-            num_fused_shared_experts=0,
-            params_dtype=torch.bfloat16,
-            reduce_results=False,
-            quant_config=quant_config,
-            prefix=f"{self.prefix}.experts",
-            activation="silu",
-            apply_router_weight_on_input=False,
-            use_presharded_weights=False,
-            inplace=False,
-            no_combine=False,
-            routed_scaling_factor=routed_scaling_factor
-            if self.kernel_routing
-            else None,
-            gemm1_alpha=None,
-            gemm1_beta=None,
-            gemm1_clamp_limit=swiglu_limit,
-            swiglu_limit=None,
-            use_weight_loader_fused=False,
-            with_bias=False,
-            is_gated=True,
-            gate_up_interleaved=False,
-            fp8_use_rn_division=(
-                # RN (round-to-nearest) division is an FP8 block-wise accuracy
-                # feature: invoke_fused_moe_kernel rejects it unless the MoE is
-                # device block-wise FP8. Keep it off for INT8 (compressed-tensors
-                # W8A8), nvfp4, per-tensor FP8, and BF16 routed experts.
-                not self.keep_bf16_experts
-                and isinstance(quant_config, Fp8Config)
-                and getattr(quant_config, "weight_block_size", None) is not None
-                and get_moe_runner_backend().is_triton()
-            ),
-            quant_method=quant_method,
-            routing_method_type=RoutingMethodType.SigmoidBiasOrderedRenorm
-            if self.kernel_routing
-            else None,
-            silu_clamp_mode="post",
-            fc1_output_dtype="bf16",
-        )
-        if standard_810e and self.bf16_deep_gemm:
+        with _step5_expert_backend_scope(self.bf16_deep_gemm):
+            self.experts = FusedMoE(
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                layer_id=layer_id,
+                top_k=top_k,
+                num_fused_shared_experts=0,
+                params_dtype=torch.bfloat16,
+                reduce_results=False,
+                quant_config=quant_config,
+                prefix=f"{self.prefix}.experts",
+                activation="silu",
+                apply_router_weight_on_input=False,
+                use_presharded_weights=False,
+                inplace=False,
+                no_combine=False,
+                routed_scaling_factor=routed_scaling_factor
+                if self.kernel_routing
+                else None,
+                gemm1_alpha=None,
+                gemm1_beta=None,
+                gemm1_clamp_limit=swiglu_limit,
+                swiglu_limit=None,
+                use_weight_loader_fused=False,
+                with_bias=False,
+                is_gated=True,
+                gate_up_interleaved=False,
+                fp8_use_rn_division=(
+                    # RN (round-to-nearest) division is an FP8 block-wise accuracy
+                    # feature: invoke_fused_moe_kernel rejects it unless the MoE is
+                    # device block-wise FP8. Keep it off for INT8 (compressed-tensors
+                    # W8A8), nvfp4, per-tensor FP8, and BF16 routed experts.
+                    not self.keep_bf16_experts
+                    and isinstance(quant_config, Fp8Config)
+                    and getattr(quant_config, "weight_block_size", None) is not None
+                    and get_moe_runner_backend().is_triton()
+                ),
+                quant_method=quant_method,
+                routing_method_type=RoutingMethodType.SigmoidBiasOrderedRenorm
+                if self.kernel_routing
+                else None,
+                silu_clamp_mode="post",
+                fc1_output_dtype="bf16",
+            )
+        if self.bf16_deep_gemm:
             # NONE registers a fused op that would bypass masked decode.
             # Prefill explicitly invokes the fused op in _forward_standard_experts.
             quant_method.runner.fused_func = None
