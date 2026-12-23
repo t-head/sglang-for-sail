@@ -37,9 +37,8 @@ _deepgemm_shared_target() {
         *) return 1 ;;
     esac
     [[ -d "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" &&
-       -n "${PPU_CI_DEEPGEMM_SDK:-}" && -n "${PPU_CI_DEEPGEMM_VERSION:-}" ]] || return 1
-    printf '%s/v1/%s/%s/%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" \
-        "$PPU_CI_DEEPGEMM_SDK" "$PPU_CI_DEEPGEMM_VERSION" "$PPU_CI_BOARD"
+       "${EXPECTED_IMAGE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    printf '%s/%s/%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" "$PPU_CI_BOARD" "$EXPECTED_IMAGE_DIGEST"
 }
 
 deepgemm_prepare() {
@@ -86,25 +85,15 @@ deepgemm_prepare() {
         case_path="light_perf/$case_path"
     fi
     if [[ -n "$shared_mode" ]]; then
-        # Stage one verified snapshot per job. Workers copy it into separate JIT dirs.
+        # Only pass the mount location. The Pod resolves its own build before JIT.
         mkdir -m 700 -- "$stage" || return 1
-        # Decide cold eligibility before reading. Another case can publish
-        # between this check and finalize, where the writer merges under lock.
-        if shared_target=$(_deepgemm_shared_target) &&
-            [[ ! -e "$shared_target/current" && ! -L "$shared_target/current" ]]; then
-            mkdir -m 700 -- "$stage/.shared" || return 1
-            shared_mode=shared_update
-        elif python3 -I -B "$_deepgemm_component/deepgemm_snapshot.py" \
-            --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "${PPU_CI_DEEPGEMM_SDK:-}" \
-            --version "${PPU_CI_DEEPGEMM_VERSION:-}" --board "$PPU_CI_BOARD" \
-            "$stage/.shared" >&3; then
+        if [[ "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" == /* && "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" != *[$'\r\n']* ]]; then
+            printf '%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" > "$stage/ROOT" || return 1
             shared_mode=shared
-            [[ -z "$shared_target" ]] || shared_mode=shared_update
-        fi
-        # An unreadable or corrupt active snapshot stays private for this run.
-        if [[ "$shared_mode" == shared_update ]]; then
-            printf '%s\n' "$PPU_CI_DEEPGEMM_SDK" "$PPU_CI_DEEPGEMM_VERSION" > "$stage/.shared/BUILD"
-            publish="shared:$shared_target"
+            if shared_target=$(_deepgemm_shared_target); then
+                shared_mode=shared_update
+                publish="shared:$shared_target"
+            fi
         fi
     fi
     target="$root/.deepgemm-seeds-v2/$scope/$case_path"
@@ -134,7 +123,7 @@ deepgemm_prepare() {
     fi
     if [[ -n "$seed_mode" ]]; then
         mkdir -m 700 -- "$worker_component" || return 1
-        cp -- "$_deepgemm_component"/{worker.sh,worker.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/" || return 1
+        cp -- "$_deepgemm_component"/{worker.sh,worker.py,deepgemm_snapshot.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/" || return 1
         PPU_CI_DEEPGEMM_SEED_MODE=$seed_mode
         deepgemm_seed_publish=$publish
     fi
@@ -145,10 +134,8 @@ _deepgemm_publish_case() {
     local incoming="$raw/deepgemm-cache-export$suffix"
     [[ -d "$incoming" && ! -L "$incoming" ]] || return 0
     if [[ "$deepgemm_seed_publish" == shared:* ]]; then
-        if ! (umask 022; python3 -I -B "$_deepgemm_component/publish_deepgemm_snapshot.py" \
-            --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "$PPU_CI_DEEPGEMM_SDK" \
-            --version "$PPU_CI_DEEPGEMM_VERSION" --board "$PPU_CI_BOARD" \
-            --publish "$incoming" >&3); then
+        if ! (umask 022; python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
+            --publish-shared "$incoming" "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" >&3); then
             echo 'DeepGEMM shared publication unavailable. Recipe passed.' >&3
         fi
     elif ! PPU_CI_REF_TOKEN="$token" python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \

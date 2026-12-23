@@ -8,38 +8,44 @@ Leave `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` unset to keep the per-branch cache.
 
 ## Configure the trusted Recipe runner
 
-Set these variables on the trusted Recipe runner for the pinned worker image.
+Configure only `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT`, an existing canonical absolute
+path. Use the trusted runner environment or a release workflow that accepts
+this field in its pinned private Cluster Run settings. The runner stages
+the path and reader with the job. No SDK or package version needs to be
+configured per repository, branch or image.
 
-| Variable | Value |
-| --- | --- |
-| `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` | Existing absolute, canonical mount of the snapshot store |
-| `PPU_CI_DEEPGEMM_SDK` | Complete `Release version` value from `hgcc --version` inside that image |
-| `PPU_CI_DEEPGEMM_VERSION` | Complete `importlib.metadata.version("deep-gemm")`, including the local build suffix |
-
-The runner already supplies `PPU_CI_BOARD`. Update the build values with the image.
-Use the same underlying store for vLLM SAIL and SGLang, even if the mount paths
-differ. Give the trusted runner finalizing protected pushes write access.
-Use a common storage identity for all publishers so each can acquire the lock,
-hard-link files and prune old revisions. PR jobs need only read access and
-worker Pods need no direct access to the store. Digests detect corruption
-but cannot authenticate an untrusted writer.
+Mount the same store at that path for the runner and Pods. Grant the Pods
+read-only access to the entire tree using a read-only mount or storage
+permissions. Restrict write access to trusted finalizers. A host mount
+alone does not enforce read-only access. A worker that can write to the
+root or selected namespace skips restore and export. These checks catch
+misconfiguration. Storage permissions must enforce isolation independently
+of the worker script. Use a common storage identity for publishers so
+each can lock, hard-link files and prune old revisions. vLLM SAIL can mount
+the same store under another path.
 
 ## How the cache grows
 
-The runner resolves `v1/<sdk>/<deepgemm>/<board>/current`, verifies each file
-against the manifest and stages a copy once per eligible job.
-Each case gets its own writable copy, including separate prefill and decode cases.
-DeepGEMM looks up its native keys and compiles missing kernels locally. A restored
+For a digest-pinned image, the Pod reads the full `Release version` from
+`hgcc --version` and `importlib.metadata.version("deep-gemm")`, including
+the local build suffix. It combines them with the scheduled `PPU_CI_BOARD`
+to resolve `v1/<sdk>/<deepgemm>/<board>/current`. Compatible images can
+share on their first run, without first recording an image digest.
+The worker verifies file checksums while copying into a fresh writable JIT
+directory for each case or rank, including separate prefill and decode cases.
+An unavailable mount, unknown version or failed verification results in a
+private run without publication. DeepGEMM compiles missing keys locally. A restored
 key count measures available kernels, not actual hits.
 
 1. With no `current` pointer, the first eligible writer starts with an empty
    private cache. Its delta includes every kernel compiled by that case.
    An ordinary PR with no snapshot runs privately and leaves the store empty.
-2. Later protected pushes export only keys absent from the staged snapshot.
-   Before exporting any files the worker checks the installed SDK and
-   DeepGEMM builds against the runner settings. A mismatch skips export.
-   No new keys means no export and no new revision.
-3. The trusted runner rechecks the source and destination at finalize. A
+2. Each worker remembers the restored keys and builds in its own temporary
+   directory. Successful eligible runs export only new keys and both build
+   identifiers. The worker checks the versions again before export. A change
+   skips export. No new keys means no export and no new revision.
+3. At finalize the runner validates both build identifiers and supplies its
+   own root and scheduled board. It rechecks publication eligibility. A
    push must test the exact commit on the protected branch. For scheduled
    and manual jobs, the release workflow passes the approval gate's
    `PPU_CI_DEEPGEMM_PROTECTED_SHA`. It must equal the tested SHA. The
@@ -60,12 +66,14 @@ mount for the publisher. Point `TRUSTED_JIT_DIR` at the absolute JIT directory
 from a completed and independently validated warmup. Never ingest PR artifacts.
 The input must contain `cache/kernel.<name>.<32 lowercase hex digits>/` with
 `kernel.cu` and exactly one of `kernel.cubin` or `kernel.hgbin`.
+For these manual commands only, set `sdk` and `library` to the exact builds
+of the source kernels or rollback target.
 
 ```bash
 umask 022
 publisher=(python3 -IB scripts/ci/ppu/deepgemm/publish_deepgemm_snapshot.py
-    --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "$PPU_CI_DEEPGEMM_SDK"
-    --version "$PPU_CI_DEEPGEMM_VERSION" --board "$PPU_CI_BOARD")
+    --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "$sdk"
+    --version "$library" --board "$PPU_CI_BOARD")
 "${publisher[@]}" --publish "$TRUSTED_JIT_DIR"
 # To roll back, select an existing revision printed by a previous publish.
 "${publisher[@]}" --rollback v000000000001
