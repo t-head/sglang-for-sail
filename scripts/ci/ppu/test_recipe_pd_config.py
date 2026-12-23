@@ -115,7 +115,7 @@ class RecipePDConfigTest(unittest.TestCase):
             self.assertIn(key, config)
         self.assertEqual(selector.cluster_topology(POLICY, "e2e_perf"), (4, 8))
         self.assertEqual(
-            selector.select("e2e_perf"),
+            selector.select("e2e_perf", MODEL),
             {"include": [{"model": MODEL, "ppu_count": 8, "nnodes": 4}]},
         )
         self.assertEqual(
