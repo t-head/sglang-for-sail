@@ -5,6 +5,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+from sglang.kernels.ops.attention.linear.gdn_nvtx import profile_gdn_layer
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
 )
@@ -1065,6 +1066,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             retrieve_parent_token
         )
 
+    @profile_gdn_layer
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -1447,6 +1449,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return core_attn_out
 
+    @profile_gdn_layer
     def forward_extend(
         self,
         layer: RadixLinearAttention,

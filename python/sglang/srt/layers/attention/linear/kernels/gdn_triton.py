@@ -3,6 +3,7 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.ops.attention.linear.gdn_nvtx import gdn_range
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
@@ -190,19 +191,28 @@ class TritonGDNKernel(LinearAttnKernelBase):
         self._prepare_triton_capture(
             q, k, v, a, b, A_log, dt_bias, ssm_states, query_start_loc
         )
-        return pla_gdn_prefill(
-            packed_qkv,
-            a,
-            b,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            num_qk_heads=num_qk_heads,
-            num_v_heads=num_v_heads,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-            raw_cu_seqlens=offsets,
-        )
+        with gdn_range(
+            "prefill",
+            "pla",
+            q,
+            ssm_states,
+            len(offsets) - 1,
+            impl="flashqla",
+            offsets=offsets,
+        ):
+            return pla_gdn_prefill(
+                packed_qkv,
+                a,
+                b,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                num_qk_heads=num_qk_heads,
+                num_v_heads=num_v_heads,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                raw_cu_seqlens=offsets,
+            )
 
     def packed_decode(
         self,
@@ -260,23 +270,33 @@ class TritonGDNKernel(LinearAttnKernelBase):
             and replayssm_g is not None
             and replayssm_write_pos is not None
         ):
-            fused_recurrent_linear_replayssm_decode(
-                mixed_qkv=mixed_qkv,
-                a=a,
-                b=b,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                scale=scale,
-                initial_state=ssm_states,
-                d_cache=replayssm_d,
-                k_cache=replayssm_k,
-                g_cache=replayssm_g,
-                out=out,
-                ssm_state_indices=cache_indices,
-                write_pos=replayssm_write_pos,
-                force_flush=replayssm_force_flush,
-                use_qk_l2norm_in_kernel=True,
-            )
+            with gdn_range(
+                "decode",
+                "triton",
+                mixed_qkv,
+                ssm_states,
+                B,
+                impl="replayssm",
+                seqlen=1,
+                ring=replayssm_d,
+            ):
+                fused_recurrent_linear_replayssm_decode(
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    scale=scale,
+                    initial_state=ssm_states,
+                    d_cache=replayssm_d,
+                    k_cache=replayssm_k,
+                    g_cache=replayssm_g,
+                    out=out,
+                    ssm_state_indices=cache_indices,
+                    write_pos=replayssm_write_pos,
+                    force_flush=replayssm_force_flush,
+                    use_qk_l2norm_in_kernel=True,
+                )
             return out.transpose(0, 1)
 
         fused_recurrent_gated_delta_rule_packed_decode(
@@ -383,21 +403,30 @@ class TritonGDNKernel(LinearAttnKernelBase):
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
 
-        return chunk_gated_delta_rule(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            initial_state=recurrent_state,
-            cu_seqlens=query_start_loc,
-            head_first=False,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            **recurrent_state_indices_args,
-            **inplace_update_args,
-            **graph_table_args,
-            **output_args,
-        )
+        with gdn_range(
+            "prefill",
+            "triton",
+            q,
+            ssm_states,
+            query_start_loc.shape[0] - 1 if query_start_loc is not None else q.shape[0],
+            impl="chunk",
+            lengths=kwargs.get("seq_lens_cpu"),
+        ):
+            return chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=recurrent_state,
+                cu_seqlens=query_start_loc,
+                head_first=False,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                **recurrent_state_indices_args,
+                **inplace_update_args,
+                **graph_table_args,
+                **output_args,
+            )
 
     def target_verify(
         self,
