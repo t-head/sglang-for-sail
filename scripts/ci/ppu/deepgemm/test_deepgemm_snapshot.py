@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Filesystem and recipe tests for the shared DeepGEMM protocol."""
 
+import io
 import os
 import subprocess
 import sys
@@ -55,13 +56,46 @@ class SnapshotTest(unittest.TestCase):
         (private / "cache" / key(0) / "kernel.cubin").write_bytes(b"changed")
         writer.verify(*dg.manifest(self.store, versions[-1]))
 
-    def test_conflict_and_failed_switch_preserve_head(self):
+    def test_duplicate_and_conflicting_sources_keep_the_published_kernel(self):
+        original = self.source(1)
+        head = writer.publish(self.store, original)
+        old, manifest = dg.manifest(self.store, head)
+        entry = original / "cache" / key(1)
+        (entry / "kernel.cubin").write_bytes(b"independent build")
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            self.assertEqual(writer.publish(self.store, original), head)
+            self.assertEqual(log.getvalue(), "")
+        (entry / "kernel.cu").write_bytes(b"different source")
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            self.assertEqual(writer.publish(self.store, original), head)
+            self.assertIn(f"source mismatch for {key(1)}", log.getvalue())
+        (self.source(2) / "cache" / key(2)).rename(entry.with_name(key(2)))
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            latest = writer.publish(self.store, original)
+            self.assertIn(f"source mismatch for {key(1)}", log.getvalue())
+        self.assertEqual(writer.revisions(self.store / "snapshots"), [head, latest])
+        new, merged = dg.manifest(self.store, latest)
+        self.assertEqual(set(merged), {key(1), key(2)})
+        self.assertEqual(merged[key(1)], manifest[key(1)])
+        for name in manifest[key(1)]:
+            self.assertTrue((old / key(1) / name).samefile(new / key(1) / name))
+        self.assertEqual(dg.restore(self.store, self.root / "read"), 2)
+
+    def test_duplicate_cannot_mask_corrupt_published_bytes(self):
+        source = self.source(1)
+        head = writer.publish(self.store, source)
+        path, _ = dg.manifest(self.store, head)
+        binary = path / key(1) / "kernel.cubin"
+        binary.unlink()
+        binary.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "verification failed"):
+            writer.publish(self.store, source)
+        self.assertEqual(dg.current(self.store), head)
+
+    def test_failed_switch_preserves_head(self):
         first = self.source(1)
         head = writer.publish(self.store, first)
         self.assertEqual(writer.publish(self.store, first), head)
-        (first / "cache" / key(1) / "kernel.cubin").write_bytes(b"conflict")
-        with self.assertRaises(ValueError):
-            writer.publish(self.store, first)
         with patch.object(writer, "select", side_effect=OSError):
             with self.assertRaises(OSError):
                 writer.publish(self.store, self.source(2))
@@ -158,10 +192,21 @@ class SnapshotTest(unittest.TestCase):
             "--publish",
         ]
         first, second = self.source(1), self.source(2)
+        for source in (first, second):
+            common = source / "cache" / key(3)
+            common.mkdir()
+            (common / "kernel.cu").write_text("shared source")
+            (common / "kernel.cubin").write_text(source.name)
         with subprocess.Popen([*cli, str(first)]) as proc:
             subprocess.run([*cli, str(second)], check=True)
             self.assertEqual(proc.wait(timeout=15), 0)
-        self.assertEqual(dg.restore(self.store, self.root / "private"), 2)
+        self.assertEqual(dg.restore(self.store, self.root / "private"), 3)
+        snapshots = self.store / "snapshots"
+        first, last = writer.revisions(snapshots)
+        shared = Path("cache") / key(3) / "kernel.cubin"
+        self.assertTrue(
+            (snapshots / first / shared).samefile(snapshots / last / shared)
+        )
 
     def test_reader_retries_a_collected_snapshot(self):
         writer.publish(self.store, self.source(1))

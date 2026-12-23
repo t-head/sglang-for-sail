@@ -48,11 +48,16 @@ publisher=(python3 -IB scripts/ci/ppu/deepgemm/publish_deepgemm_snapshot.py
 
 The filesystem must support exclusive directory creation across nodes, hard links,
 relative symlinks and atomic rename within one mount. Under the namespace lock,
-the writer merges new keys with the active revision. It hard-links unchanged
-files, rejects conflicting bytes for the same key, verifies the result, then
-atomically replaces `current` with a link to `snapshots/vNNNNNNNNNNNN`.
-Duplicate inputs leave the active revision unchanged. Treat published files as
-immutable. Editing a hard-linked file in place would change older revisions too.
+the writer re-reads the active revision and adds only missing native keys.
+For an existing key it keeps the original files and checksums, even if an
+independent compiler invocation produced a different binary. A different
+`kernel.cu` digest emits a warning naming the skipped key. Other new keys
+still publish. With no new keys, the active revision stays unchanged.
+
+The writer hard-links existing files, verifies all retained and new files,
+then atomically replaces `current` with a link to `snapshots/vNNNNNNNNNNNN`.
+A corrupt retained file still blocks publication. Never edit a published file
+in place because the change would affect every revision sharing its inode.
 
 Each successful publish keeps the active revision and the two newest other
 published revisions in this namespace. Retention is count-based. It does not
