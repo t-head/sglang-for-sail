@@ -8,8 +8,10 @@ import json
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+from importlib.metadata import version
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -115,6 +117,28 @@ def export(source: Path, target: Path, baseline: Path | None, hits: Path) -> Non
         pending.rename(target)
 
 
+def export_delta(source: Path, target: Path, baseline: Path) -> None:
+    """Export local additions only. Shared snapshots never evict unused keys."""
+    added = keys(source) - keys(baseline)
+    print(f"DeepGEMM shared export_keys={len(added)}")
+    if not added:
+        return
+
+    # Never label a different worker build with the runner's configured versions.
+    compiler = subprocess.check_output(
+        ["hgcc", "--version"], text=True, stderr=subprocess.STDOUT, timeout=10
+    )
+    sdk = re.search(r"(?m)^Release version (\S+)", compiler)
+    expected = (baseline / "BUILD").read_text().splitlines()
+    if not sdk or expected != [sdk[1], version("deep-gemm")]:
+        raise ValueError("worker build differs from the shared snapshot namespace")
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        pending = Path(tmp) / "export"
+        for key in added:
+            copy_kernel(source, pending, key)
+        pending.rename(target)
+
+
 def switch(pending: Path, target: Path, selected: set[str]) -> None:
     manifest = pending / "CURRENT"
     manifest.write_text("".join(f"{key}\n" for key in sorted(selected)))
@@ -173,6 +197,7 @@ if __name__ == "__main__":
     action.add_argument("--restore", action="store_true")
     action.add_argument("--publish", action="store_true")
     action.add_argument("--export", action="store_true")
+    action.add_argument("--export-delta", action="store_true")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--hits", type=Path)
     parser.add_argument("source", type=Path)
@@ -180,6 +205,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.publish:
         publish(args.source, args.target, baseline=args.baseline)
+    elif args.export_delta:
+        if args.baseline is None:
+            parser.error("--export-delta requires --baseline")
+        export_delta(args.source, args.target, args.baseline)
     elif args.export:
         if args.hits is None:
             parser.error("--export requires --hits")

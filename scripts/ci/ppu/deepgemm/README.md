@@ -1,34 +1,59 @@
 # Shared DeepGEMM snapshots for PPU recipes
 
-A trusted offline job can publish DeepGEMM kernels for multiple frameworks.
-Fast Sanity and Light Perf are read-only consumers in this mode. Leave
-`PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` unset to keep the existing per-branch cache.
+Fast Sanity, Light Perf and Nightly (Model Sanity and E2E Perf) can build
+a shared cache as they run. Protected pushes and Nightly jobs testing an
+approved protected commit populate it. PRs and unverified revisions only
+read it. No initial warmup workflow is required.
+Leave `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` unset to keep the per-branch cache.
 
-## Configure a reader
+## Configure the trusted Recipe runner
 
 Set these variables on the trusted Recipe runner for the pinned worker image.
 
 | Variable | Value |
 | --- | --- |
-| `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` | Absolute, canonical read-only mount of the snapshot store |
+| `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` | Existing absolute, canonical mount of the snapshot store |
 | `PPU_CI_DEEPGEMM_SDK` | Complete `Release version` value from `hgcc --version` inside that image |
 | `PPU_CI_DEEPGEMM_VERSION` | Complete `importlib.metadata.version("deep-gemm")`, including the local build suffix |
 
 The runner already supplies `PPU_CI_BOARD`. Update the build values with the image.
 Use the same underlying store for vLLM SAIL and SGLang, even if the mount paths
-differ. Both repositories ship the same offline publisher. Run both trusted
-publishers under one storage identity so that either can acquire the same lock,
-hard-link existing files and prune old revisions. Give CI workers read-only
-mounts. Digests detect corruption but cannot authenticate an untrusted writer.
+differ. Give the trusted runner finalizing protected pushes write access.
+Use a common storage identity for all publishers so each can acquire the lock,
+hard-link files and prune old revisions. PR jobs need only read access and
+worker Pods need no direct access to the store. Digests detect corruption
+but cannot authenticate an untrusted writer.
+
+## How the cache grows
 
 The runner resolves `v1/<sdk>/<deepgemm>/<board>/current`, verifies each file
-against the manifest and stages a copy once per eligible single-node job.
+against the manifest and stages a copy once per eligible job.
 Each case gets its own writable copy, including separate prefill and decode cases.
 DeepGEMM looks up its native keys and compiles missing kernels locally. A restored
-key count measures available kernels, not actual hits. Missing or invalid snapshots
-fall back to private JIT. Even protected pushes cannot publish in this mode.
+key count measures available kernels, not actual hits.
 
-## Publish or roll back
+1. With no `current` pointer, the first eligible writer starts with an empty
+   private cache. Its delta includes every kernel compiled by that case.
+   An ordinary PR with no snapshot runs privately and leaves the store empty.
+2. Later protected pushes export only keys absent from the staged snapshot.
+   Before exporting any files the worker checks the installed SDK and
+   DeepGEMM builds against the runner settings. A mismatch skips export.
+   No new keys means no export and no new revision.
+3. The trusted runner rechecks the source and destination at finalize. A
+   push must test the exact commit on the protected branch. For scheduled
+   and manual jobs, the release workflow passes the approval gate's
+   `PPU_CI_DEEPGEMM_PROTECTED_SHA`. It must equal the tested SHA. The
+   dispatcher's own protected status alone cannot authorize a release build.
+   Workflows without this approval output remain read-only for these events.
+4. Each successful job publishes after result validation. Light Perf requires
+   a passing result for the individual case. Multi-node Model Sanity, E2E Perf
+   and Fast Sanity collect each rank's private delta separately after the
+   job succeeds. Other jobs in the matrix can still be running.
+5. Concurrent producers may compile the same key. Each publisher merges with
+   the latest revision under lock. An unreadable active snapshot disables
+   export for that run. Publication errors leave the Recipe result unchanged.
+
+## Optional manual publication and rollback
 
 Run from the repository root with Python 3.10+ on a trusted host. Use a writable
 mount for the publisher. Point `TRUSTED_JIT_DIR` at the absolute JIT directory

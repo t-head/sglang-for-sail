@@ -9,7 +9,7 @@ deepgemm_worker_prepare() {
     cache_export="$artifact_dir/deepgemm-cache-export${1:+/$1}"
     unset PPU_CI_DEEPGEMM_HITS PPU_CI_DEEPGEMM_INCOMPLETE
     seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
-    if [[ "$seed_mode" == shared ]]; then
+    if [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
         seed_stage="$source_dir/.ppu-deepgemm-seed/.shared"
     fi
     if [[ -n "$seed_mode" ]]; then
@@ -35,19 +35,24 @@ deepgemm_worker_prepare() {
 
 deepgemm_worker_run() {
     python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
-    if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
+    local -a export_args
+    if [[ "$seed_mode" == shared_update ]]; then
+        export_args=(--export-delta --baseline "$seed_stage")
+    elif [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
         if [[ -e "$PPU_CI_DEEPGEMM_INCOMPLETE" ]]; then
             echo 'DeepGEMM case usage incomplete. Skipping cache export.'
             return 0
         fi
-        local export_args=(--export --hits "$PPU_CI_DEEPGEMM_HITS")
+        export_args=(--export --hits "$PPU_CI_DEEPGEMM_HITS")
         if [[ "$seed_mode" == refresh ]]; then
             export_args+=(--baseline "$seed_stage")
         fi
-        mkdir -p -- "${cache_export%/*}" || return 0
-        python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" "${export_args[@]}" \
-            "$DG_JIT_CACHE_DIR" "$cache_export" || true
+    else
+        return 0
     fi
+    mkdir -p -- "${cache_export%/*}" || return 0
+    python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" "${export_args[@]}" \
+        "$DG_JIT_CACHE_DIR" "$cache_export" || echo 'DeepGEMM export skipped.'
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
