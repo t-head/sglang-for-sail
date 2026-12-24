@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from typing import Optional, Tuple, Union
 
 import torch
@@ -23,6 +24,17 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
 )
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
     build_fused_accept_indices,
+)
+from sglang.srt.layers.attention.linear.kernels.kda_flashkda import (
+    FlashKDAKernel,
+    _IS_SAIL,
+    _pla_flashkda_fwd,
+    _pla_fused_conv_forward,
+    _pla_prefill_offsets,
+    _pla_tc03_load,
+    _prefill_history_mode,
+    _tc03_split_indexed,
+    ppu_pla_prefill_gate_open,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import (
@@ -54,6 +66,7 @@ elif is_cpu():
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.runner_utils.prefill_graph import is_in_prefill_graph_scope
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -62,6 +75,25 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_cache_chunk_size,
 )
+
+_fused_conv1d_route = None
+if _pla_fused_conv_forward is not None:
+    try:
+        from pla.prefill.flashkdapro._tc03 import (
+            _fused_conv1d_route,
+            _is_tc03_device,
+            _supports_fused_conv1d_offsets,
+        )
+    except ImportError:
+        # Older PLA builds still use the original eligibility helper.
+        _fused_conv1d_route = None
+
+_fused32_shape_allows_conv = None
+if _fused_conv1d_route is not None and _pla_tc03_load is not None:
+    try:
+        from pla.prefill.flashkdapro._tc03 import _fused32_shape_allows_conv
+    except ImportError:
+        pass
 
 
 def _validate_flashinfer_kda_prefill(
@@ -270,10 +302,6 @@ class KDAKernelDispatcher:
             assert helion_kernel is not None
             self.extend_kernel = helion_kernel
         elif prefill_backend.is_flashkda():
-            from sglang.srt.layers.attention.linear.kernels.kda_flashkda import (
-                FlashKDAKernel,
-            )
-
             self.extend_kernel = FlashKDAKernel()
         elif prefill_backend.is_flashinfer():
             if not is_cuda():
@@ -548,8 +576,6 @@ def _probe_pla_kda_mtp():
 
 class KDAAttnBackend(MambaAttnBackendBase):
     """Attention backend for KDA (Kimi Delta Attention) linear attention."""
-
-    reuse_prefill_initial_state_mask: bool = True
 
     # The verify kernel is varlen and the conv path scatters ragged tokens
     # to its dense layout, so ragged verify graphs are supported.
@@ -1154,6 +1180,129 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         return core_attn_out
 
+    def _fused_conv_offsets(
+        self, forward_batch, metadata, t, h, n, lower_bound, ssm_states
+    ):
+        # Return (fused offsets, capture status, geometry-only split rejection).
+        # None capture status means no probe was made in this call.
+        kernel = self.kernel_dispatcher.effective_extend_kernel(lower_bound, t, n)
+        state_dtype = ssm_states.dtype
+        env_get = os.environ.get
+        if _fused_conv1d_route is None or type(kernel) is not FlashKDAKernel:
+            # Older PLA and adapter kernels keep their original eligibility path.
+            if env_get("PLA_FLASHKDA_FUSED_CONV") == "0":
+                return None, None, False
+            if torch.cuda.is_current_stream_capturing():
+                return None, True, False
+            raw = FlashKDAKernel.fused_conv_offsets(
+                kernel, forward_batch, metadata, t, h, state_dtype, lower_bound
+            )
+            return raw, False, False
+
+        # The runner's mode/scope does not rule out a caller capturing directly.
+        if torch.cuda.is_current_stream_capturing():
+            return None, True, False
+
+        eager = (
+            not torch.compiler.is_compiling()
+            and not is_in_prefill_graph_scope()
+            and type(t) is int
+            and type(h) is int
+            and type(n) is int
+            and type(lower_bound) in (int, float)
+        )
+        # Only the force knobs can make geometry rejected by auto eligible again.
+        if (
+            eager
+            and _fused32_shape_allows_conv is not None
+            and t > 0 and h > 0 and n > 0
+            and lower_bound == -5.0
+            and not _fused32_shape_allows_conv(t, h, n)
+            and env_get("PLA_FLASHKDA_FUSED_CONV") != "1"
+            and env_get("PLA_FLASHKDA_TC03_FUSED32") != "1"
+        ):
+            return None, False, True
+
+        cu = metadata.query_start_loc
+        cu_device = cu.device
+        key = cached = None
+        if eager and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            key = (
+                t,
+                h,
+                n,
+                lower_bound,
+                state_dtype,
+                ssm_states.device,
+                cu_device,
+                cu.data_ptr(),
+                id(kernel),
+                # Include every live veto in the PLA route and both gate names.
+                env_get("PLA_FLASHKDA_FUSED_CONV"),
+                env_get("PLA_FLASHKDA_TC03_FUSED32"),
+                env_get("PLA_FLASHKDA_TC03_WS32"),
+                env_get("PLA_FLASHKDA_TC03_CP"),
+                env_get("PLA_FLASHKDA_TC03_FUSED32_WAVETRIM"),
+                env_get("PLA_FLASHKDA_TC03_IMPL"),
+                env_get("PLA_FLASHKDA_TC03_NSEG"),
+                env_get("SGLANG_SAIL_PLA_CUDA"),
+                env_get("SGLANG_SAIL_FLA_CUDA"),
+            )
+            cached = getattr(metadata, "_kda_fused_conv_fast", None)
+
+        if cached is not None:
+            cached_key, cached_kernel, trusted_offsets, result = cached
+            if (
+                cached_key == key
+                and cached_kernel is kernel
+                and (
+                    trusted_offsets is None
+                    or trusted_offsets is metadata.pla_prefill_host_offsets
+                )
+            ):
+                return result, False, False
+
+        route = _fused_conv1d_route(t, h, n, lower_bound, state_dtype)
+        if route is None:
+            if key is not None:
+                metadata._kda_fused_conv_fast = (key, kernel, None, None)
+            return None, False, False
+        indexed = ppu_pla_prefill_gate_open()
+        if (
+            not indexed
+            and getattr(kernel, "_flashkda_fwd", None) is not _pla_flashkda_fwd
+        ) or not _is_tc03_device(cu_device):
+            return None, False, False
+        if indexed:
+            _, raw = _pla_prefill_offsets(
+                cu,
+                t,
+                forward_batch.extend_seq_lens_cpu,
+                forward_batch.req_pool_indices_cpu,
+                metadata,
+            )
+        else:
+            raw = getattr(kernel, "_raw_cu_seqlens", None)
+        if not raw or raw[-1] != t:
+            return None, False, False
+
+        eligible = _supports_fused_conv1d_offsets(t, h, n, lower_bound, raw, route)
+        result = raw if eligible else None
+        # Cache both verdicts on trusted, immutable indexed offsets. Do not
+        # cache a failure to build those offsets from mutable lengths/slots, or
+        # a result based on an adapter's mutable raw offsets.
+        if key is not None and indexed and type(raw) is tuple:
+            metadata._kda_fused_conv_fast = (key, kernel, raw, result)
+        return result, False, False
+
+    def _prefill_has_initial_state(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        mask = getattr(self.forward_metadata, "prefill_has_initial_state", None)
+        if mask is None:
+            mask = forward_batch.extend_prefix_lens > 0
+            if _IS_SAIL:
+                self.forward_metadata.prefill_has_initial_state = mask
+        return mask
+
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1185,9 +1334,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         b: torch.Tensor,
         **kwargs,
     ):
+        forward_mode = forward_batch.forward_mode
         # MTP / speculative-decode verify is a multi-token-per-seq path with
         # per-step state checkpointing + central rollback; handled separately.
-        if forward_batch.forward_mode.is_target_verify():
+        if forward_mode.is_target_verify():
             return self._forward_target_verify(layer, forward_batch, mixed_qkv, a, b)
 
         if self.prefill_graph_metadata is not None:
@@ -1205,12 +1355,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 b=b,
             )
 
-        query_start_loc = self.forward_metadata.query_start_loc
-        cache_indices = self.forward_metadata.mamba_cache_indices
+        metadata = self.forward_metadata
+        query_start_loc = metadata.query_start_loc
+        cache_indices = metadata.mamba_cache_indices
 
         mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
-        conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
-
+        conv_pool = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
 
         # Normal extend path
@@ -1220,7 +1370,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         physical_num_tokens = mixed_qkv.shape[0]
-        logical_num_tokens = self.forward_metadata.logical_num_tokens
+        logical_num_tokens = metadata.logical_num_tokens
         if logical_num_tokens is None:
             logical_num_tokens = int(query_start_loc[-1])
         if logical_num_tokens < physical_num_tokens:
@@ -1228,36 +1378,181 @@ class KDAAttnBackend(MambaAttnBackendBase):
             a = a[:, :logical_num_tokens]
             b = b[:, :logical_num_tokens]
 
-        if self.forward_metadata.has_mamba_track_mask:
+        track_ssm = metadata.has_mamba_track_mask
+        if track_ssm:
             # Snapshot the conv sliding window at the last track-aligned chunk
             # boundary into the ping-pong track slots (the prefix-cache restore
             # source). The KDA pool stores conv states as [kernel-1, dim], so
             # rows of the raw [tokens, dim] pre-conv input index in directly
             # (GDN needs a transpose here; KDA does not).
-            mamba_cache_params.conv[0][
-                self.forward_metadata.conv_states_mask_indices
-            ] = mixed_qkv[self.forward_metadata.track_conv_indices]
+            conv_pool[metadata.conv_states_mask_indices] = mixed_qkv[
+                metadata.track_conv_indices
+            ]
 
+        lower_bound = layer.lower_bound
+        is_spec_decode = forward_mode.is_draft_extend_v2()
+        raw = capturing = None
+        split_eager = False
+        if (
+            _pla_fused_conv_forward is not None
+            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
+            and lower_bound == -5.0
+            and not track_ssm
+            and self.accept_lens_pool is None
+            and physical_num_tokens == logical_num_tokens
+            and not is_spec_decode
+            and forward_batch.tbo_parent_token_range is None
+            and forward_mode.is_extend()
+            and mixed_qkv.is_cuda
+            and query_start_loc.is_cuda
+        ):
+            t, h = logical_num_tokens, layer.num_v_heads
+            n = query_start_loc.numel() - 1
+            raw, capturing, split_eager = self._fused_conv_offsets(
+                forward_batch, metadata, t, h, n, lower_bound, ssm_states
+            )
+            if raw is not None:
+                channels = 3 * h * 128
+                conv_weight, conv_bias = layer.conv_weights, layer.bias
+                if not (
+                    layer.q_dim == layer.k_dim == layer.v_dim == h * 128
+                    and mixed_qkv.shape == (t, channels)
+                    and mixed_qkv.dtype == conv_pool.dtype == torch.bfloat16
+                    and mixed_qkv.is_contiguous()
+                    and mixed_qkv.storage_offset() == 0
+                    and ssm_states.is_contiguous()
+                    and ssm_states.shape[1:] == (h, 128, 128)
+                    and conv_pool.is_contiguous()
+                    and conv_pool.shape == (ssm_states.shape[0], 3, channels)
+                    and cache_indices.numel() == n
+                    and cache_indices.dtype == query_start_loc.dtype == torch.int32
+                    and cache_indices.is_contiguous()
+                    and query_start_loc.is_contiguous()
+                    and isinstance(conv_weight, torch.Tensor)
+                    and conv_weight.shape == (channels, 4)
+                    and conv_weight.is_contiguous()
+                    and conv_weight.dtype in (torch.float32, torch.bfloat16)
+                    and (
+                        conv_bias is None
+                        or (
+                            isinstance(conv_bias, torch.Tensor)
+                            and conv_bias.shape == (channels,)
+                            and conv_bias.is_contiguous()
+                            and conv_bias.dtype in (torch.float32, torch.bfloat16)
+                        )
+                    )
+                ):
+                    raw = None
+        if raw is not None:
+            q, k, v = mixed_qkv.view(t, 3, h, 128).unbind(1)
+            g = a.reshape(t, h, 128).contiguous()
+            beta = b.reshape(t, h)
+            if beta.dtype != torch.bfloat16:
+                beta = beta.to(torch.bfloat16)
+            a_log = layer.A_log
+            if a_log.ndim != 1:
+                a_log = a_log.reshape(-1)
+            if a_log.dtype != torch.float32:
+                a_log = a_log.float()
+            if not a_log.is_contiguous():
+                a_log = a_log.contiguous()
+            dt_bias = layer.dt_bias
+            if dt_bias.shape != (h, 128):
+                dt_bias = dt_bias.reshape(h, 128)
+            if dt_bias.dtype != torch.float32:
+                dt_bias = dt_bias.float()
+            if not dt_bias.is_contiguous():
+                dt_bias = dt_bias.contiguous()
+            out = v.new_empty((1, t, h, 128))
+            mode = _prefill_history_mode(
+                getattr(forward_batch, "extend_prefix_lens_cpu", None), n
+            )
+            mask = self._prefill_has_initial_state(forward_batch) if mode == 2 else None
+            _pla_fused_conv_forward(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                a_log,
+                dt_bias,
+                out[0],
+                128**-0.5,
+                lower_bound,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                raw,
+                conv_weight,
+                conv_bias,
+                conv_pool,
+                mode,
+                mask,
+            )
+            return out
+
+        indexed = None
+        if (
+            split_eager
+            and layer.q_dim == layer.k_dim == layer.v_dim == h * 128
+            and mixed_qkv.shape == (t, 3 * h * 128)
+            and mixed_qkv.dtype == torch.bfloat16
+            and a.shape in ((1, t, h * 128), (1, t, h, 128))
+            and a.is_contiguous()
+            and b.shape == (1, t, h)
+            and layer.dt_bias is not None
+            and query_start_loc.dtype == cache_indices.dtype == torch.int32
+            and query_start_loc.shape == (n + 1,)
+            and cache_indices.shape == (n,)
+            and query_start_loc.is_contiguous()
+            and cache_indices.is_contiguous()
+            and ssm_states.dtype in (torch.float32, torch.bfloat16)
+            and ssm_states.is_contiguous()
+            and mixed_qkv.device == query_start_loc.device
+            and query_start_loc.device.index == torch.cuda.current_device()
+            and _is_tc03_device(query_start_loc.device)
+            and envs.SGLANG_SAIL_PLA_CUDA.get()
+        ):
+            _, indexed = _pla_prefill_offsets(
+                query_start_loc,
+                t,
+                forward_batch.extend_seq_lens_cpu,
+                forward_batch.req_pool_indices_cpu,
+                metadata,
+            )
+
+        # Split Conv1D needs the transposed write-through view of the real pool.
         qkv = self._convolve_prefill(
-            layer, forward_batch, mixed_qkv, conv_states, cache_indices
+            layer, forward_batch, mixed_qkv, conv_pool.transpose(-1, -2), cache_indices
         )
-        q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
-
-        q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
-        k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
-        v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
+        if indexed is not None:
+            return _tc03_split_indexed(
+                qkv, a, b, layer.A_log, layer.dt_bias, ssm_states, cache_indices,
+                query_start_loc, indexed, t, h,
+            )
+        if (
+            _IS_SAIL
+            and layer.q_dim == layer.k_dim == layer.v_dim
+            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
+        ):
+            width = layer.head_q_dim
+            q, k, v = qkv.view(1, qkv.shape[0], 3, layer.q_dim // width, width).unbind(2)
+        else:
+            q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+            q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
+            k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
+            v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
 
         if a.ndim == 3:
             a = a.unflatten(-1, (-1, layer.head_k_dim))
 
-        track_ssm = self.forward_metadata.has_mamba_track_mask
-        track_chunk_idx = self.forward_metadata.track_chunk_idx
+        track_chunk_idx = metadata.track_chunk_idx
         h_track_buf = None
         if (
             track_ssm
             and track_chunk_idx is not None
             # Same rows as track_ssm_h_batch_src, but known without a GPU sync.
-            and self.forward_metadata.track_ssm_h_src.numel() > 0
+            and metadata.track_ssm_h_src.numel() > 0
         ):
             # fp32 scratch the kernel snapshots the tracked chunk-boundary
             # states into (rows follow the batch; untracked rows stay unread).
@@ -1266,7 +1561,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # Check the kernel the dispatcher will actually run (safe-gate
             # reroute included), not just the configured one.
             extend_kernel = self.kernel_dispatcher.effective_extend_kernel(
-                layer.lower_bound, q.shape[1], query_start_loc.numel() - 1
+                lower_bound, q.shape[1], query_start_loc.numel() - 1
             )
             assert extend_kernel.supports_track_state_snapshot, (
                 f"{type(extend_kernel).__name__} cannot write the fp32 track "
@@ -1285,9 +1580,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # neither needs h. Asking for it unconditionally forced every tracked
         # prefill onto kernels that can emit per-chunk states, which kept the
         # PPU PLA extend kernel out of the dense path entirely.
-        need_intermediate_states = needs_intermediate_states(
-            track_ssm, self.forward_metadata.track_ssm_h_src
-        )
+        track_ssm_h_src = metadata.track_ssm_h_src
+        need_intermediate_states = needs_intermediate_states(track_ssm, track_ssm_h_src)
         core_attn_out, h = self.kernel_dispatcher.extend(
             q=q,
             k=k,
@@ -1299,38 +1593,35 @@ class KDAAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
-            lower_bound=layer.lower_bound,
+            lower_bound=lower_bound,
             beta_is_raw=True,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             req_pool_indices_cpu=forward_batch.req_pool_indices_cpu,
             pla_prefill_metadata=(
-                self.forward_metadata
-                if is_sail()
-                and forward_batch.forward_mode.is_extend()
+                metadata
+                if _IS_SAIL
                 and forward_batch.tbo_parent_token_range is None
+                and forward_mode.is_extend()
                 else None
             ),
+            pla_prefill_capturing=capturing,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             layer_id=layer.layer_id,
             # draft_extend_v2 must stay rollback-able, so kernels that commit state
             # in place (e.g. FlashKDA) must not run for it.
-            is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
+            is_spec_decode=is_spec_decode,
             return_intermediate_states=need_intermediate_states,
             # Which global chunk rows of h the track snapshot will read; lets
             # kernels that cannot materialize per-chunk states (NVIDIA KDA) take the
             # fast path when the snapshot only needs the final state.
-            track_ssm_h_src=(
-                self.forward_metadata.track_ssm_h_src if track_ssm else None
-            ),
+            track_ssm_h_src=track_ssm_h_src if track_ssm else None,
             track_state=h_track_buf,
             track_chunk_idx=(track_chunk_idx if h_track_buf is not None else None),
-            state_checkpoint_cu_starts=self.forward_metadata.state_checkpoint_cu_starts,
-            num_state_checkpoints=self.forward_metadata.num_state_checkpoints,
-            state_checkpoint_every_n_tokens=(
-                self.forward_metadata.state_checkpoint_every_n_tokens
-            ),
-            state_checkpoint_indices=self.forward_metadata.state_checkpoint_indices,
-            track_ssm_h_batch_src=self.forward_metadata.track_ssm_h_batch_src,
+            state_checkpoint_cu_starts=metadata.state_checkpoint_cu_starts,
+            num_state_checkpoints=metadata.num_state_checkpoints,
+            state_checkpoint_every_n_tokens=metadata.state_checkpoint_every_n_tokens,
+            state_checkpoint_indices=metadata.state_checkpoint_indices,
+            track_ssm_h_batch_src=metadata.track_ssm_h_batch_src,
         )
         if track_ssm:
             # Snapshot the SSM state at the last track-aligned chunk boundary
@@ -1343,7 +1634,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 forward_batch,
                 h if need_intermediate_states else None,
                 ssm_states,
-                self.forward_metadata,
+                metadata,
                 h_track_buf=h_track_buf,
             )
 
