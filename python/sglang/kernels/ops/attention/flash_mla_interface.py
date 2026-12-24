@@ -168,6 +168,16 @@ def flash_mla_with_kvcache(
             and k_cache.shape[-1] == _V32_NO_ROPE_BYTES_PER_TOKEN
         ):
             kv_format = "V32_NO_ROPE"
+    optional = dict(
+        use_legacy=use_legacy,
+        kv_format=kv_format,
+        descale_q=descale_q,
+        descale_k=descale_k,
+    )
+    compatible = _filter_kwargs(flash_mla.flash_mla_with_kvcache, optional)
+    for name in ("kv_format", "descale_q", "descale_k"):
+        if optional[name] is not None and name not in compatible:
+            raise TypeError(f"The installed FlashMLA does not support {name}")
     return flash_mla.flash_mla_with_kvcache(
         q=q,
         k_cache=k_cache,
@@ -184,10 +194,7 @@ def flash_mla_with_kvcache(
         extra_indices_in_kvcache=extra_indices_in_kvcache,
         topk_length=topk_length,
         extra_topk_length=extra_topk_length,
-        use_legacy=use_legacy,
-        kv_format=kv_format,
-        descale_q=descale_q,
-        descale_k=descale_k,
+        **compatible,
     )
 
 
@@ -253,6 +260,18 @@ def flash_mla_mega_prefill(
     )
 
 
+def supports_native_fp8_rotated_query() -> bool:
+    return _is_sail and getattr(_mega, "NATIVE_FP8_ROTATED_QUERY", False)
+
+
+def native_fp8_row_capture(q: torch.Tensor):
+    """Identify graphs whose installed FlashMLA supports sparse row snapshots."""
+    if (_is_sail and getattr(_mega, "NATIVE_FP8_CHANNELWISE_OUTPUT", False)
+            and getattr(_mega, "NATIVE_FP8_PREPARED_ROWS", False)):
+        return _mega.native_fp8_capture_id(q), _mega.NativeFP8SparseRows
+    return 0, None
+
+
 def flash_mla_mega_decode(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -269,15 +288,31 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    use_fp8_compute: bool = False,
+    sparse_rows=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    native_params = {}
+    if use_fp8_compute:
+        if not _is_sail or not getattr(_mega, "NATIVE_FP8_CHANNELWISE_OUTPUT", False):
+            raise RuntimeError(
+                "Native FP8 MegaAttention requires FlashMLA-for-sail "
+                "with channelwise FP8 output"
+            )
+        native_params["use_fp8_compute"] = True
+        if sparse_rows is not None:
+            native_params["sparse_rows"] = sparse_rows
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
         n_wv_group=q.shape[1] // 8,
-        q=q,
+        q=(
+            q.view(q.shape[0], 32, 64, 16)
+            if use_fp8_compute and q.dtype == torch.float8_e4m3fn
+            else q
+        ),
         k_cache=kv,
         indices_in_kvcache=indices,
         sm_scale=softmax_scale,
@@ -291,4 +326,5 @@ def flash_mla_mega_decode(
         **_MEGA_FIXED_PARAMS,
         # The PPU MegaAttention has a single kernel set and no ``use_legacy``.
         **_filter_kwargs(_mega.decode, {"use_legacy": use_legacy}),
+        **native_params,
     )
