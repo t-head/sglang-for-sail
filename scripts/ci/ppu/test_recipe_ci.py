@@ -1378,6 +1378,32 @@ class RecipeContractTest(unittest.TestCase):
                     self.assertEqual(report["total"], 10)
                     self.assertEqual(len(report["answers"]), 10)
 
+    def test_model_sanity_scores_only_complete_final_answers(self):
+        # GLM can return the reasoning and final answer in the same content field.
+        responses = [
+            _chat_response("Choosing a city.</think>\n**Paris**"),
+            _chat_response("42", finish="length"),
+            _chat_response("<think>Tokyo</think>Osaka"),
+            _chat_response("Mars</think>"),
+            _chat_response("First draft</think>Rechecking</think>Tuesday."),
+            _chat_response(None, reasoning="cold"),
+            *[_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS[6:]],
+            _chat_stream(),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+            patch("recipe_runner.request", side_effect=responses),
+        ):
+            results.mkdir()
+            probes({"max_tokens": 128}, fast=False)
+            report = json.loads((results / "chat-probe-response.json").read_text())
+        self.assertEqual(report["correct"], 6)
+        self.assertEqual(
+            [item["correct"] for item in report["answers"][:6]],
+            [True, False, False, False, True, False],
+        )
+
     def test_model_sanity_requires_complete_responses(self):
         with (
             tempfile.TemporaryDirectory() as temp,
@@ -1389,11 +1415,15 @@ class RecipeContractTest(unittest.TestCase):
             with patch("recipe_runner.request", side_effect=responses):
                 with self.assertRaisesRegex(ValueError, "incomplete SSE"):
                     probes({"max_tokens": 128}, fast=False)
-            with patch(
-                "recipe_runner.request",
-                return_value=_chat_response("Paris", finish=None),
-            ):
-                with self.assertRaisesRegex(ValueError, "incomplete non-streaming"):
+            for finish in (None, "abort", "tool_calls"):
+                responses = [_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS]
+                responses[-1] = _chat_response("blue", finish=finish)
+                responses.append(_chat_stream())
+                with (
+                    self.subTest(finish=finish),
+                    patch("recipe_runner.request", side_effect=responses),
+                    self.assertRaisesRegex(ValueError, "incomplete non-streaming"),
+                ):
                     probes({"max_tokens": 128}, fast=False)
 
     def test_default_fast_selects_all_models(self):
