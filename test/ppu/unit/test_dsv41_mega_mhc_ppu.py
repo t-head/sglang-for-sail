@@ -6,6 +6,7 @@ The FP32 reference follows DeepGEMM's third-party/tilelang_ops/ref_mhc.py.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,9 +53,14 @@ class TestMegaMHCPPU(CustomTestCase):
         hc_eps,
         norm_eps,
         sinkhorn_iters,
+        *,
+        cp_prefill=False,
+        batch=None,
     ):
         mhc = self.mhc
-        cfg = mhc.HcConfig(4, sinkhorn_iters, hc_eps, rms_eps, x.shape[1], True, False)
+        cfg = mhc.HcConfig(
+            4, sinkhorn_iters, hc_eps, rms_eps, x.shape[1], True, cp_prefill
+        )
         norm = SimpleNamespace(
             weight=weight,
             variance_epsilon=norm_eps,
@@ -65,12 +71,91 @@ class TestMegaMHCPPU(CustomTestCase):
         next_boundary = mhc.make_boundary(norm, accepts_mxfp8=False, hc=hc)
         with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True):
             state = mhc._post_fusion(
-                hc, x, residual, (pre, post, comb), next_boundary, self.batch
+                hc, x, residual, (pre, post, comb), next_boundary, batch or self.batch
             )
         self.assertIs(state.pre, pre)
         self.assertIsInstance(state.input, mhc.HcNormed, "valid inputs must fuse")
         self.assertIsNotNone(state.stats, "the next sublayer must receive its stats")
         return state
+
+    def test_dspark_cross_stage_bf16(self):
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.models import deepseek_v4_boundary as boundary
+
+        mhc = self.mhc
+        args = self.make_inputs(30)
+        x, residual, pre, post, comb, fn, scale, base, weight = args
+        cfg = mhc.HcConfig(4, 20, 1e-6, 1e-6, 5120, True, False)
+        norm = SimpleNamespace(
+            weight=weight,
+            variance_epsilon=1e-6,
+            cast_x_before_out_mul=False,
+            variance_size_override=None,
+        )
+        hc = mhc.HcSubLayer(cfg, fn, scale, base, norm)
+        layer = SimpleNamespace(
+            boundary_mhc_fusions=False,
+            boundary_pre_from_prev=True,
+            ppu_draft_moe_boundary=True,
+            stage_id=1,
+            engram=None,
+            input_layernorm=norm,
+            attn_hc=hc,
+            ffn_hc=hc,
+            mlp=SimpleNamespace(tp_size=1),
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        call = boundary.LayerCall()
+        read = boundary.HcRead(layer, True).bind(batch, call)
+        state = boundary.ReadState(
+            residual, stats=(pre, post, comb), call=call, batch=batch
+        )
+        with (
+            self.envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True),
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+        ):
+            update = boundary.HcUpdate(layer, False)
+            for stage in (1, 2):
+                layer.stage_id = stage
+                result = update.post(x, state, next=read.next_boundary)
+                self.assertIsInstance(result.input, mhc.HcNormed)
+                self.assertIs(result.pre, pre)
+                self.assert_numerics(
+                    self.flatten_result(result), self.reference(args, sinkhorn_iters=20)
+                )
+            layer.stage_id = 0
+            self.assertIsNone(read.next_boundary)
+            layer.stage_id = 1
+            batch.forward_mode = ForwardMode.EXTEND
+            self.assertIsNone(read.next_boundary)
+            batch.forward_mode = ForwardMode.DECODE
+            with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(False):
+                self.assertIsNone(read.next_boundary)
+
+    def test_eager_interleave_cp_matches_reference(self):
+        from sglang.srt.layers import moe
+        from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=InterleaveContextParallelMetadata(),
+        )
+        args = self.make_inputs(65)
+        with (
+            self.envs.SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL.override(True),
+            patch.object(
+                moe, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+        ):
+            actual = self.boundary(
+                *args, 1e-6, 1e-6, 1e-6, 10, cp_prefill=True, batch=batch
+            )
+        self.assert_numerics(self.flatten_result(actual), self.reference(args))
 
     def make_inputs(self, rows):
         torch = self.torch
@@ -89,7 +174,7 @@ class TestMegaMHCPPU(CustomTestCase):
             rand((hidden,)).bfloat16(),
         ]
 
-    def reference(self, args):
+    def reference(self, args, sinkhorn_iters=10):
         torch = self.torch
         x, residual, pre, post, comb, fn, scale, base, weight = args
         updated = (
@@ -112,7 +197,7 @@ class TestMegaMHCPPU(CustomTestCase):
         next_post = mixes[:, 4:8].sigmoid() * 2
         next_comb = mixes[:, 8:].reshape(-1, 4, 4).softmax(-1) + 1e-6
         next_comb /= next_comb.sum(-2, keepdim=True) + 1e-6
-        for _ in range(9):
+        for _ in range(sinkhorn_iters - 1):
             next_comb /= next_comb.sum(-1, keepdim=True) + 1e-6
             next_comb /= next_comb.sum(-2, keepdim=True) + 1e-6
         normalized = (

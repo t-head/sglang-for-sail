@@ -237,6 +237,45 @@ def test_fa3_slot_mapping_handles_metadata_and_padding(monkeypatch, per_query):
     assert out.shape == (3, 1024)
 
 
+@pytest.mark.parametrize(
+    "v900p,flag,expected",
+    [(True, None, True), (True, "0", False), (False, None, False), (False, "1", True)],
+)
+def test_qsa_device_default(monkeypatch, v900p, flag, expected):
+    monkeypatch.setattr(backend_module, "is_sail_v900p", lambda: v900p)
+    monkeypatch.setattr(backend_module, "is_sail", lambda: True)
+    name = "SGLANG_SAIL_QSA_FA3_SPARSE_ATTN"
+    if flag is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, flag)
+    q = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
+    kv = torch.empty(2, 1, 256, dtype=q.dtype)
+    layer = SimpleNamespace(head_dim=256, tp_q_head_num=4)
+    backend = QwenSparseAttnBackend()
+    for op in (None, abs):
+        monkeypatch.setattr(
+            backend_module, "_resolve_ppu_fa3_qsa_with_kvcache", lambda op=op: op
+        )
+        supported = backend._fa3_qsa_supported(q, layer, kv, kv)
+        assert supported == (expected and op is not None)
+
+
+def test_qsa_zigzag_slots_respect_each_blocks_visible_length():
+    if not backend_module.is_sail_v900p():
+        _require_890p()
+    table = torch.tensor([[7, 2, 5], [1, 8, 6]], device="cuda", dtype=torch.int32)
+    cu = torch.tensor([0, 1, 1, 3, 4], device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([1, 0, 3, 2], device="cuda", dtype=torch.int32)
+    indices = torch.tensor(
+        [[0, 1, -1], [1, 0, -1], [2, 0, 1], [1, 0, 2]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    slots = backend_module.resolve_qsa_prefill_slots(indices, table, cu, lengths, 2)
+    assert slots.tolist() == [[7, -1, -1], [2, 7, -1], [5, 7, 2], [8, 1, -1]]
+
+
 def test_fa3_quantized_cache_uses_original_backend(monkeypatch):
     monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
     monkeypatch.setattr(backend_module, "is_sail", lambda: True)
@@ -274,7 +313,8 @@ def test_fa3_graph_slot_mapping_uses_request_pool():
 
 @pytest.mark.parametrize("batch", [1, 3])
 def test_fa3_graph_replay_refreshes_physical_slots(batch, monkeypatch):
-    _require_890p()
+    if not backend_module.is_sail_v900p():
+        _require_890p()
     if backend_module._resolve_ppu_fa3_qsa_with_kvcache() is None:
         pytest.skip("installed FA3 is not built with QSA support")
     monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
@@ -340,7 +380,8 @@ def test_fa3_graph_replay_refreshes_physical_slots(batch, monkeypatch):
 @pytest.mark.parametrize("mode", ["decode", "extend"])
 @pytest.mark.parametrize("heads", [4, 6])
 def test_fa3_sparse_matches_reference(mode, heads, monkeypatch):
-    _require_890p()
+    if not backend_module.is_sail_v900p():
+        _require_890p()
     if backend_module._resolve_ppu_fa3_qsa_with_kvcache() is None:
         pytest.skip("installed FA3 is not built with QSA support")
     torch.manual_seed(43)
@@ -410,7 +451,8 @@ def test_fa3_sparse_matches_reference(mode, heads, monkeypatch):
 @pytest.mark.parametrize("rows", [1, 64, 122, 129])
 def test_fa3_sparse_padded_production_width(rows):
     """Production GQA6, top-k width 2048 and a short causal valid prefix."""
-    _require_890p()
+    if not backend_module.is_sail_v900p():
+        _require_890p()
     fn = backend_module._resolve_ppu_fa3_qsa_with_kvcache()
     if fn is None:
         pytest.skip("installed FA3 is not built with QSA support")

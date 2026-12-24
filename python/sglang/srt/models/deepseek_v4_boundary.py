@@ -181,9 +181,24 @@ class HcReadCall(HcRead):
 
     @property
     def next_boundary(self):
-        if not self.layer.boundary_mhc_fusions or (
-            self.attention and self.layer.engram is not None
-        ):
+        if not self.layer.boundary_mhc_fusions:
+            if not getattr(self.layer, "ppu_draft_moe_boundary", False):
+                return None
+            if not get_moe_a2a_backend().is_megamoe() or not mhc.can_use_mega_mhc_decode(
+                self.batch
+            ):
+                return None
+            if self.attention:
+                # DSPARK consumes normalized BF16 and reuses the attention
+                # coefficients computed by the preceding stage's FFN post.
+                if self.layer.stage_id == 0 or self.layer.engram is not None:
+                    return None
+                return mhc.make_boundary(
+                    self.layer.input_layernorm,
+                    accepts_mxfp8=False,
+                    hc=self.layer.attn_hc,
+                )
+        if self.attention and self.layer.engram is not None:
             return None
         hc = self.layer.attn_hc if self.attention else self.layer.ffn_hc
         return mhc.make_boundary(
@@ -193,6 +208,7 @@ class HcReadCall(HcRead):
             accepts_mxfp8=self.attention
             and self.layer.self_attn.accepts_mxfp8_swizzled_input(),
             hc=hc,
+            v41f_column_major=self.attention and self.layer.self_attn._v41f_qkv_enabled,
             accepts_mxfp8_deepgemm=self.attention
             and self.layer.self_attn.accepts_deepgemm_mxfp8_input(),
             mega_moe_input=(
@@ -227,7 +243,11 @@ class HcReadCall(HcRead):
             mhc.fork_stats_stream(stream)
             quantized = (
                 []
-                if self.attention and layer.self_attn.accepts_mxfp8_swizzled_input()
+                if self.attention
+                and (
+                    isinstance(residual.input, mhc.HcQuantized)
+                    or layer.self_attn.accepts_mxfp8_swizzled_input()
+                )
                 else None
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc

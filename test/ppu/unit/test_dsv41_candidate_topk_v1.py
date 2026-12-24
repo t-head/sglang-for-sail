@@ -61,6 +61,7 @@ class TestCandidateTopkV1(unittest.TestCase):
                     page_table=Mock(name="page_table"),
                     deep_gemm_metadata=Mock(name="deep_gemm_plan"),
                     max_compressed_seq_len=40000,
+                    request_indices=None,
                     compressed_page_size=64,
                     use_topk_v2=use_v2,
                     # Deliberately omit topk_metadata: v1 must never read it.
@@ -87,6 +88,8 @@ class TestCandidateTopkV1(unittest.TestCase):
                     ),
                     "is_hip_runtime": lambda: False,
                     "is_xpu": lambda: False,
+                    "is_sail": lambda: False,
+                    "is_sail_runtime": lambda: False,
                     "_jit_topk_v1_module": Mock(
                         return_value=SimpleNamespace(topk_transform=kernel)
                     ),
@@ -173,6 +176,7 @@ class TestCandidateTopkV1(unittest.TestCase):
             page_table=tensor,
             compressed_page_size=64,
             max_compressed_seq_len=40000,
+            request_indices=None,
             row_chunks=lambda: chunks,
             # No topk_metadata_chunks: the SAIL v1 path needs no plan.
         )
@@ -190,7 +194,9 @@ class TestCandidateTopkV1(unittest.TestCase):
         scored = []
         last_logits = None
 
-        def score(q, cache, weights, lens, table, plan, width):
+        def score(q, cache, weights, lens, table, plan, width, *, bf16, indices):
+            self.assertFalse(bf16)
+            self.assertIsNone(indices)
             nonlocal last_logits
             if last_logits is not None:
                 self.assertIsNone(last_logits(), "previous chunk's logits stayed live")
@@ -225,6 +231,7 @@ class TestCandidateTopkV1(unittest.TestCase):
                     Event=Mock(),
                 ),
             ),
+            "is_sail": lambda: False,
             "get_deep_gemm_decode_data": lambda *args: data,
             "deep_gemm_fp4_paged_mqa_logits": score,
             "topk_transform_paged": topk,

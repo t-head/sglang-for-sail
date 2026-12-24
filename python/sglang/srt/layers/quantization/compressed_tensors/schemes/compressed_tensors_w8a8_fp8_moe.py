@@ -28,7 +28,13 @@ from sglang.srt.layers.quantization.utils import (
     swap_w13_to_w31,
 )
 from sglang.srt.runtime_context import get_exec, process_model_config
-from sglang.srt.utils import get_bool_env_var, is_hip, is_sail, set_weight_attrs
+from sglang.srt.utils import (
+    get_bool_env_var,
+    get_device_sm,
+    is_hip,
+    is_sail,
+    set_weight_attrs,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -105,6 +111,12 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 raise ValueError(
                     "PPU FP8 MegaMoE calls DeepGEMM directly; use "
                     "--moe-runner-backend auto or deep_gemm."
+                )
+            # PPU1.7 FP8 MegaMoE accepts blockwise or MXFP8 scales only.
+            if get_device_sm() == 90:
+                raise ValueError(
+                    "SAIL SM90 DeepGEMM MegaMoE does not support channelwise FP8. "
+                    "Disable --moe-a2a-backend megamoe for this checkpoint."
                 )
             try:
                 from deep_gemm import (  # noqa: F401

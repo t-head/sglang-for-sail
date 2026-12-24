@@ -147,7 +147,12 @@ class NonCudaDecoderMixin:
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
             residual = state.residual
-            quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
+            quantized = (
+                []
+                if isinstance(state.input, mhc.HcQuantized)
+                or self.self_attn.accepts_mxfp8_swizzled_input()
+                else None
+            )
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
             precomputed = state.stats
@@ -226,6 +231,7 @@ class NonCudaDecoderMixin:
                 self._next_layer.input_layernorm,
                 accepts_mxfp8=self._next_layer.self_attn.accepts_mxfp8_swizzled_input(),
                 hc=self._next_layer.attn_hc,
+                v41f_column_major=self._next_layer.self_attn._v41f_qkv_enabled,
                 accepts_mxfp8_deepgemm=self._next_layer.self_attn.accepts_deepgemm_mxfp8_input(),
             )
 

@@ -360,6 +360,23 @@ class ExpertLocationMetadata:
             else logical_to_all_physical_map_cpu.clone()
         )
 
+        # MegaGate consumes int32 maps. Keep the actual device tables in that
+        # format so both synchronous and async EPLB update the captured storage.
+        from sglang.srt.utils import is_sail
+
+        if (
+            is_sail()
+            and logical_to_all_physical_map_padded.is_cuda
+            and get_exec().moe.moe_a2a_backend == "megamoe"
+            and get_exec().moe.ep_dispatch_algorithm == "dynamic"
+        ):
+            logical_to_all_physical_map_padded = (
+                logical_to_all_physical_map_padded.int()
+            )
+            logical_to_all_physical_map_num_valid = (
+                logical_to_all_physical_map_num_valid.int()
+            )
+
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=physical_to_logical_map_cpu,

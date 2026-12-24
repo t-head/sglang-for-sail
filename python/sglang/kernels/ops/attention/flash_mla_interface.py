@@ -19,8 +19,11 @@ import torch
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
 from sglang.srt.utils import is_sail
+from sglang.srt.utils.common import ppu_mega_packed_scales
 
-_is_sail = is_sail()
+# SM90-class PPU MegaAttention emits packed per-32 UE8M0 scales; the consumer
+# (``project_wo_a``) keys off the same predicate, so both sides always agree.
+_channelwise_mega = is_sail() and not ppu_mega_packed_scales()
 
 # MegaAttention only exists from FlashMLA's 2026.09.30 release on; a fork that
 # tracks the pre-Mega interface (e.g. the PPU wheel) exports everything else.
@@ -33,6 +36,10 @@ try:
 except ImportError as e:
     _mega = None
     _mega_import_error = e
+
+_DENSE16_RECEIPT704 = getattr(_mega, "_Dense16Receipt704", None)
+_DENSE16_DECODE704 = getattr(_mega, "decode", None)
+
 
 _MEGA_IMPORT_ERROR = ImportError(
     "This flash_mla has no MegaAttention (fused_norm_rope_attn_rope_cast); "
@@ -68,18 +75,15 @@ def _filter_kwargs(fn, kwargs):
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
 _V32_NO_ROPE_BYTES_PER_TOKEN = 528
 
-# The only RoPE / output-cast configuration MegaAttention accepts: both kernel
-# sets assert every one of these values. PPU builds MegaAttention with
-# FLASHMLA_FUSED_OUTPUT_CHANNELWISE=1, which emits one fp32 scale per
-# (token, wv group) over the 8 heads x 512 contraction dim: PPU DeepGEMM has no
-# per-32 UE8M0 fp8_einsum, so wo_a runs on its per-channel path instead.
+# PPU1.7 and Blackwell emit packed per-32 UE8M0 scales. The earlier
+# channelwise PPU build emits one fp32 scale per token and output group.
 _MEGA_FIXED_PARAMS = dict(
     is_rope_neox_style=False,
     rope_dim=64,
-    num_per_channels=4096 if _is_sail else 32,
-    use_tma_aligned_col_major_sf=not _is_sail,
-    round_sf=not _is_sail,
-    use_packed_ue8m0=not _is_sail,
+    num_per_channels=4096 if _channelwise_mega else 32,
+    use_tma_aligned_col_major_sf=not _channelwise_mega,
+    round_sf=not _channelwise_mega,
+    use_packed_ue8m0=not _channelwise_mega,
 )
 
 # The current (use_legacy=False) decode kernel splits the KV only past this
@@ -269,10 +273,21 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    grouped_wo_a: bool = False,
+    _dense16_ticket=None,
+) -> Tuple[torch.Tensor, ...]:
+    """Return FP8, scales and LSE, plus counts on grouped WO_A wheels."""
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    options = {"use_legacy": use_legacy}
+    if grouped_wo_a and "grouped_wo_a" in (_accepted_kwargs(_mega.decode) or ()):
+        options["grouped_wo_a"] = True
+        if (
+            _dense16_ticket is not None
+            and _mega.decode is _DENSE16_DECODE704
+            and "_dense16_ticket" in _accepted_kwargs(_mega.decode)
+        ):
+            options["_dense16_ticket"] = _dense16_ticket
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -290,5 +305,5 @@ def flash_mla_mega_decode(
         rms_norm_eps=rms_norm_eps,
         **_MEGA_FIXED_PARAMS,
         # The PPU MegaAttention has a single kernel set and no ``use_legacy``.
-        **_filter_kwargs(_mega.decode, {"use_legacy": use_legacy}),
+        **_filter_kwargs(_mega.decode, options),
     )

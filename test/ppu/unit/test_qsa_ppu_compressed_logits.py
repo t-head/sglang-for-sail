@@ -156,9 +156,8 @@ def test_selector_reuses_host_bound_and_keeps_relative_fallback(
         calls.append(("relative", max_row_keys))
         return torch.zeros(query.shape[0], max_row_keys)
 
-    def topk(logits, ks, ke, *, topk):
-        assert ks.tolist() == [0, 0]
-        assert ke.tolist() == [3, 7]
+    def topk(logits, lengths, topk):
+        assert lengths.tolist() == [3, 7]
         return torch.full((logits.shape[0], topk), -1, dtype=torch.int32)
 
     def reject_global(*args, **kwargs):
@@ -171,7 +170,7 @@ def test_selector_reuses_host_bound_and_keeps_relative_fallback(
     monkeypatch.setattr(indexer_module, "deep_gemm_fp8_avg_mqa_prefill", native)
     monkeypatch.setattr(indexer_module, "qsa_mqa_prefill_relative", relative)
     monkeypatch.setattr(indexer_module, "qsa_mqa_prefill", reject_global)
-    monkeypatch.setattr(indexer_module, "qsa_fast_topk", topk)
+    monkeypatch.setattr(indexer_module, "qsa_relative_prefill_topk", topk)
     monkeypatch.setattr(
         indexer_module,
         "expand_qsa_block_indices",
@@ -191,6 +190,35 @@ def test_selector_reuses_host_bound_and_keeps_relative_fallback(
     )
     assert calls == [(expected_backend, 7)]
     assert output.shape == (2, 2051)
+
+
+@pytest.mark.parametrize("width", [256, 512, 1024, 1025, 131328])
+def test_v900p_relative_fp32_topk(width, monkeypatch):
+    """The V900P wheel rejects odd strides. Both layouts must exclude padding."""
+    if not is_sail() or get_device_sm() != 90:
+        pytest.skip("requires V900P")
+    import deep_select
+
+    calls = []
+    topk = deep_select.topk
+
+    def record_topk(*args, **kwargs):
+        calls.append(True)
+        return topk(*args, **kwargs)
+
+    monkeypatch.setattr(deep_select, "topk", record_topk)
+    lengths = torch.tensor(
+        [0, 1, 511, 512, 513, width], device="cuda", dtype=torch.int32
+    ).clamp_max_(width)
+    cols = torch.arange(width, device="cuda")
+    # Distinct FP32 scores collapse to ties if rounded to BF16.
+    scores = (1.0 + cols.float() * 2**-20).expand(len(lengths), -1).contiguous()
+    scores.masked_fill_(cols >= lengths[:, None], float("inf"))
+    actual = indexer_module.qsa_relative_prefill_topk(scores, lengths, 512)
+    assert bool(calls) == (width != 1025)
+    ranks = torch.arange(512, device="cuda", dtype=torch.int32)
+    expected = (lengths[:, None] - 1 - ranks).clamp_min(-1)
+    torch.testing.assert_close(actual.sort(descending=True).values, expected)
 
 
 @pytest.mark.parametrize("rows,keys,dim", [(3, 7, 128), (17, 1100, 128), (7, 777, 64)])

@@ -130,7 +130,15 @@ def init_parallel_runtime(
     local_omp_cpuid = _bind_threads_if_cpu(device=device)
     # Select the local device before communicator allocation and warmup.
     try:
-        torch.get_device_module(device).set_device(get_device().gpu_id)
+        deadline = time.monotonic() + int(os.getenv("DP64_DEVICE_WAIT_SECONDS", "0"))
+        while True:
+            try:
+                torch.get_device_module(device).set_device(get_device().gpu_id)
+                break
+            except RuntimeError as exc:
+                if "device not ready" not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(3)
     except Exception:
         logger.warning(
             "Context: device=%s gpu_id=%s CUDA_VISIBLE_DEVICES=%s tp_rank=%s",

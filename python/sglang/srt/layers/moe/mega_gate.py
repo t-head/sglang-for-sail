@@ -9,12 +9,15 @@ import torch
 from sglang.kernels.ops.moe.mega_gate import bf16_mega_gate
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
     TopKConfig,
     _post_process_topk_ids,
     apply_routing_simulation,
     routing_simulation_enabled,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -22,8 +25,8 @@ from sglang.srt.utils import is_sail, print_info_once
 
 _is_sail = is_sail()
 _FALLBACK_MSG = "MegaGate fallback: the regular router keeps routing"
-# DeepGEMM bf16_mega_gate scores one token block per launch.
-_MEGA_GATE_MAX_ROWS = 2048
+# PPU17 launches multiple token blocks up to mega_gate_layout::kNumMaxTokens.
+_PPU17_MEGA_GATE_MAX_ROWS = 1 << 20
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
 
@@ -84,6 +87,11 @@ def mega_gate_supported(moe) -> bool:
     )
 
 
+def _mega_gate_rows_supported(rows: int) -> bool:
+    limit = _PPU17_MEGA_GATE_MAX_ROWS if _is_sail and _device_sm == 90 else 2048
+    return 0 < rows <= limit
+
+
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
         return False
@@ -96,9 +104,18 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     if mode.is_idle():
         return False
     use_mega_gate = (
-        (mode.is_decode() or mode.is_target_verify())
+        (
+            mode.is_decode()
+            or mode.is_target_verify()
+            or (
+                _is_sail
+                and _device_sm == 90
+                and mode
+                in (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL)
+            )
+        )
         and moe.mega_gate_supported
-        and 0 < hidden_states.shape[0] <= _MEGA_GATE_MAX_ROWS
+        and _mega_gate_rows_supported(hidden_states.shape[0])
         and not get_forward().sp_active
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
@@ -293,3 +310,41 @@ def run_mega_gate(
     return MegaGateRouting(
         weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
     )
+
+
+def maybe_mega_gate_topk(
+    moe,
+    hidden_states: torch.Tensor,
+    input_ids_global: Optional[torch.Tensor] = None,
+) -> Optional[StandardTopKOutput]:
+    """Fused gate + top-k for the regular MoE path (no MegaMoE buffer).
+
+    Returns None whenever the routing contract is not covered, so the caller
+    keeps the separate gate GEMM and top-k. The weights follow the
+    ``select_experts`` convention: already scaled only when the runner fuses
+    the routed scale into top-k."""
+    if not envs.SGLANG_SAIL_USE_MEGA_GATE.get():
+        return None
+    if (
+        not _is_sail
+        or not _mega_gate_rows_supported(hidden_states.shape[0])
+        or get_forward().sp_active
+    ):
+        return None
+    if not moe.mega_gate_supported:
+        print_info_once(_FALLBACK_MSG)
+        return None
+    if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_contiguous():
+        print_info_once(_FALLBACK_MSG)
+        return None
+    # --moe-runner-backend auto resolves per quant method without rewriting the
+    # global flag, so read the backend the expert layer actually built.
+    runner = getattr(getattr(moe, "experts", None), "runner", None)
+    backend = getattr(runner, "runner_backend", None) or get_moe_runner_backend()
+    if not backend.is_deep_gemm():
+        print_info_once(_FALLBACK_MSG)
+        return None
+    routing = run_mega_gate(moe, hidden_states, input_ids_global)
+    if routing is None or routing.in_buffer or routing.topk_ids is None:
+        return None
+    return StandardTopKOutput(routing.topk_weights, routing.topk_ids, None)

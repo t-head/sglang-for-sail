@@ -129,6 +129,8 @@ from sglang.srt.utils.common import (
     BumpAllocator,
     LazyValue,
     add_prefix,
+    bind_or_assign,
+    is_sail,
     log_info_on_rank0,
     make_pp_layers,
     set_weight_attrs,
@@ -596,6 +598,52 @@ class Glm5NextLinearAttention(nn.Module):
 
         self.attn.lower_bound = config.linear_attn_config.get("gate_lower_bound", None)
 
+    def _prepare_sail_fused_decode(self) -> None:
+        if not is_sail() or self.head_dim != 128 or self.conv_size != 4:
+            return
+        layer = self.attn
+        weight = layer.conv_weights
+        seg = self.local_num_heads * self.head_dim
+        if weight.shape != (3 * seg, 4) or weight.dtype != torch.float32:
+            return
+
+        # Keep a persistent output-norm weight view for target-verify kernels,
+        # which support any local head count across reloads and graph capture.
+        old_verify = getattr(layer, "_k3_verify_onorm_args", None)
+        onorm_weight = bind_or_assign(
+            None if old_verify is None else old_verify[0],
+            self.o_norm.weight.detach().float().contiguous(),
+        )
+        layer._k3_verify_onorm_args = (onorm_weight, float(self.o_norm.eps))
+
+        from sglang.kernels.ops.attention import kda_fused_decode
+
+        if self.local_num_heads not in kda_fused_decode.sail_supported_heads():
+            return
+
+        # Captured graphs keep the packed weight and norm buffers across reloads.
+        packed = bind_or_assign(
+            getattr(layer, "_k3_fused_decode_weight", None),
+            weight.detach().reshape(3, seg, 4).transpose(1, 2).contiguous(),
+        )
+        layer._k3_fused_decode_weight = packed
+        fresh = (
+            layer.bias.detach().float().contiguous()
+            if layer.bias is not None
+            else weight.new_zeros(3 * seg),
+            layer.A_log.detach().reshape(-1),
+            self.o_norm.weight.detach().float().contiguous(),
+        )
+        old = getattr(layer, "_k3_fused_decode_args", None)
+        layer._k3_fused_decode_args = (
+            *packed.unbind(0),
+            *(
+                bind_or_assign(None if old is None else old[i], v)
+                for i, v in enumerate(fresh, 3)
+            ),
+            float(self.o_norm.eps),
+        )
+
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
         qkv, _ = self.qkv_proj(hidden_states)
 
@@ -665,15 +713,32 @@ class Glm5NextLinearAttention(nn.Module):
             forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
 
-        core_attn_out = self.attn(
-            forward_batch,
-            mixed_qkv=mixed_qkv,
-            a=forget_gate,
-            b=beta,
+        offer_onorm = (
+            forward_batch.forward_mode.is_decode()
+            and getattr(self.attn, "_k3_fused_decode_args", None) is not None
+        ) or (
+            forward_batch.forward_mode.is_target_verify()
+            and (
+                getattr(self.attn, "_k3_fused_decode_args", None) is not None
+                or getattr(self.attn, "_k3_verify_onorm_args", None) is not None
+            )
         )
-
-        norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
-        core_attn_out = self.o_norm(core_attn_out, norm_gate)
+        if offer_onorm:
+            self.attn._k3_onorm_gate = g_proj_states
+            self.attn._k3_onorm_consumed = False
+        try:
+            core_attn_out = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=forget_gate,
+                b=beta,
+            )
+        finally:
+            if offer_onorm:
+                self.attn._k3_onorm_gate = None
+        if not (offer_onorm and self.attn._k3_onorm_consumed):
+            norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+            core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
         return cp_sequence_to_interleave_order(
@@ -1979,16 +2044,22 @@ class Glm5NextForConditionalGeneration(nn.Module):
         else:
             run_post = True
         if run_post:
-            DeepseekV2WeightLoaderMixin.post_load_weights(
+            Glm5NextForConditionalGeneration.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
-        if self.encoder_only:
+        if getattr(self, "encoder_only", False):
             return
         DeepseekV2WeightLoaderMixin.post_load_weights(
             self, is_nextn=is_nextn, weight_names=weight_names
         )
+        decoder = getattr(self, "model", None)
+        if not is_nextn and decoder is not None and is_sail():
+            for layer in decoder.layers:
+                attention = getattr(layer, "self_attn", None)
+                if isinstance(attention, Glm5NextLinearAttention):
+                    attention._prepare_sail_fused_decode()
 
     def load_kv_cache_scales(self, quantization_param_path: str) -> None:
         if self.model is None:

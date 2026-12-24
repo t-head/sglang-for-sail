@@ -616,7 +616,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # --- capture --------------------------------------------------
         try:
-            with model_capture_mode():
+            with model_capture_mode(decode_max_tokens=self.max_num_token):
                 self.capture()
         except RuntimeError as e:
             raise Exception(

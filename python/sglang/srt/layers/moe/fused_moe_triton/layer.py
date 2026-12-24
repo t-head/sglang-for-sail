@@ -93,6 +93,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
+    get_device_sm,
     is_cpu,
     is_hip,
     is_npu,
@@ -134,6 +135,10 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
                 or runner_backend.is_flashinfer_trtllm_routed()
                 or isinstance(quant_method, Fp8MoEMethod)
                 and runner_backend.is_cutlass()
+            )
+            or (
+                isinstance(quant_method, UnquantizedFusedMoEMethod)
+                and quant_method.runner.runner_backend.is_flashinfer_trtllm_routed()
             )
         )
     )
@@ -198,7 +203,13 @@ def create_moe_dispatcher(
         # StandardDispatcher is created but never invoked.
         # flashinfer_megamoe does its EP all-to-all inside the kernel, so the
         # dispatcher stays a pure noop passthrough.
-        return StandardDispatcher(moe_runner_config)
+        # Mixed-precision models may select a different runner for BF16 layers.
+        # Expert IDs must follow that layer's runner, not the global preference.
+        runner = getattr(quant_method, "runner", None)
+        return StandardDispatcher(
+            moe_runner_config,
+            runner_backend=runner.runner_backend if runner is not None else None,
+        )
     elif (
         a2a_backend.is_deepep()
         or a2a_backend.is_mooncake()
@@ -377,11 +388,16 @@ class FusedMoE(torch.nn.Module):
         enable_qwen35_fp8_deferred_finalize: bool = False,
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
+        fp8_use_rn_division: bool = False,
+        silu_clamp_mode: Optional[str] = None,
+        fc1_output_dtype: Optional[str] = None,
     ):
         super().__init__()
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
 
+        if fp8_use_rn_division and not get_moe_runner_backend().is_triton():
+            raise ValueError("FP8 RN division currently requires the Triton MoE runner")
         self.params_dtype = params_dtype
         self.layer_name = prefix
         self.layer_id = layer_id
@@ -451,6 +467,29 @@ class FusedMoE(torch.nn.Module):
         )
 
         self.quant_config = quant_config
+        # The PPU1.7 dual-fused MoE runs the down GEMM with K =
+        # intermediate_size / moe_tp_size and the arch-9 grouped fused bf16
+        # kernel requires K % 64 == 0.  Keep the checkpoint value so weight
+        # creation can zero the trailing pad the loader never writes.
+        self.intermediate_size_unpadded = self.intermediate_size_per_partition
+        # Mirror UnquantizedFusedMoEMethod.create_moe_runner: --moe-runner-backend
+        # auto plus the PPU platform hook (SGLANG_SAIL_DEEPGEMM_MOE) also lands
+        # on the DeepGEMM runner.
+        will_use_deep_gemm_runner = self.use_deep_gemm or (
+            get_moe_runner_backend().is_auto()
+            and envs.SGLANG_SAIL_DEEPGEMM_MOE.get()
+        )
+        if (
+            will_use_deep_gemm_runner
+            and get_moe_a2a_backend().is_none()
+            and _is_sail
+            and get_device_sm() == 90
+            and quant_config is None
+            and self.intermediate_size_per_partition % 64 != 0
+        ):
+            self.intermediate_size_per_partition = round_up(
+                self.intermediate_size_per_partition, 64
+            )
         self.use_flashinfer_mxfp4_moe = get_moe_runner_backend().is_flashinfer_mxfp4()
         # TODO maybe we should remove this `if`, since `Mxfp4MoEMethod` does another round-up logic
         # Keep the pre-round value: the mxfp4 SM90 CUTLASS post-load processor
@@ -487,6 +526,9 @@ class FusedMoE(torch.nn.Module):
             is_gated=is_gated,
             routing_method_type=routing_method_type,
             gate_up_interleaved=gate_up_interleaved,
+            fp8_use_rn_division=fp8_use_rn_division,
+            silu_clamp_mode=silu_clamp_mode,
+            fc1_output_dtype=fc1_output_dtype,
             layer=self,
         )
 

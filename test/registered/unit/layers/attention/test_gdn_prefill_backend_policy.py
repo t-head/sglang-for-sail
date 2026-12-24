@@ -1,4 +1,3 @@
-import sys
 import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
@@ -107,7 +106,8 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         )
         with (
             envs.SGLANG_SAIL_PLA_CUDA.override(True),
-            patch.dict(sys.modules, {"pla.decode": decode}),
+            patch("sglang.srt.utils.common.is_sail", return_value=True),
+            patch("sglang.srt.utils.common._load_pla_module", return_value=decode),
         ):
             result, result_state = fused_recurrent_gated_delta_rule_packed_decode(
                 qkv, a, b, a_log, dt_bias, 128**-0.5, state, out, indices

@@ -8,6 +8,7 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_sm,
+    get_pla_op,
     is_cuda,
     is_gfx95_supported,
     is_hip,
@@ -574,6 +575,7 @@ def fused_sigmoid_gating_delta_rule_update(
     # decays and updates through FMA, and a BF16 state pool is rounded after
     # every token.
     match_cutedsl_decode: bool = False,
+    out: Optional[torch.Tensor] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -636,8 +638,6 @@ def fused_sigmoid_gating_delta_rule_update(
         scale = k.shape[-1] ** -0.5
     else:
         assert scale > 0, "scale must be positive"
-
-    o = q.new_empty(NK, *v.shape)
 
     # Prepare retrieve_parent_token strides
     if retrieve_parent_token is not None:
@@ -704,9 +704,10 @@ def fused_sigmoid_gating_delta_rule_update(
         for t in (initial_state_source, intermediate_states_buffer)
     )
     sail_pla_supported = not cache_ring and _sail_state_fp32
-    if envs.SGLANG_SAIL_PLA_CUDA.get() and sail_pla_supported:
-        from pla.decode import fused_sigmoid_gating_delta_rule_forward_k_last
-
+    pla_recurrent = get_pla_op(
+        "pla.decode", "fused_sigmoid_gating_delta_rule_forward_k_last"
+    )
+    if pla_recurrent is not None and sail_pla_supported:
         info_once(
             f"USE PPU SAIL CUDA PLA kernel: fused_sigmoid_gating_delta_rule_forward_k_last"
         )
@@ -726,7 +727,7 @@ def fused_sigmoid_gating_delta_rule_update(
                 return None
             return t.to(q.dtype) if not disable_state_update else t
 
-        output = fused_sigmoid_gating_delta_rule_forward_k_last(
+        output = pla_recurrent(
             _sail_gate_cast(A_log),
             a,
             _sail_gate_cast(dt_bias),
@@ -748,6 +749,7 @@ def fused_sigmoid_gating_delta_rule_update(
             cache_steps,
             retrieve_parent_token,
             kda_lower_bound,
+            **({"out": out} if out is not None else {}),
         )
         return output
 
@@ -757,6 +759,11 @@ def fused_sigmoid_gating_delta_rule_update(
             "semantics, or a non-Float32 SSM state from --mamba-ssm-dtype); "
             "using the community Triton recurrent kernel."
         )
+    if out is not None:
+        raise ValueError(
+            "Caller-owned Verify output requires a backend with out support"
+        )
+    o = q.new_empty(NK, *v.shape)
 
     info_once(
         f"USE Community SGLang Triton Kernel: fused_sigmoid_gating_delta_rule_update_kernel"

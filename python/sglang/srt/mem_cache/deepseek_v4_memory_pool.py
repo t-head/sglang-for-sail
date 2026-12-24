@@ -198,7 +198,7 @@ def resolve_compressed_kv_layout(
     return encoding.with_interleaved(kv_layout.is_interleaved)
 
 
-def flashmla_supports_v41_kv_layouts() -> bool:
+def flashmla_supports_v41_kv_layouts(*, standalone_only: bool = False) -> bool:
     """Whether the installed FlashMLA advertises the V4.1 packed KV formats.
 
     The layouts themselves are just bytes per token, so a FlashMLA build without
@@ -220,6 +220,9 @@ def flashmla_supports_v41_kv_layouts() -> bool:
         getattr(flash_mla, "flash_mla_with_kvcache", None)
     ):
         return True
+    if standalone_only:
+        # PPU MegaAttention uses flash_mla even if sgl_kernel is also installed.
+        return False
     try:
         from sgl_kernel.flash_mla import flash_mla_with_kvcache
     except Exception:
@@ -229,10 +232,19 @@ def flashmla_supports_v41_kv_layouts() -> bool:
 
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
-    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
-    AITER attention."""
+    family pool, shared by memory sizing, allocation and projection setup."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
+    # The backend hook restricts flashmla_mega to DeepSeek-V4.1. Keep the
+    # global default and explicit overrides intact, including on older wheels.
+    if (
+        get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+        and is_sail()
+        and get_platform().device_sm == 90
+        and not envs.SGLANG_DSV4_KV_LAYOUT.is_set()
+        and flashmla_supports_v41_kv_layouts(standalone_only=True)
+    ):
+        return KVLayout.V41_NEW, option
     # The PPU MegaAttention reads the interleaved V4.1 rows that SAIL's "auto"
     # already selects; only CUDA MegaAttention needs the block-split layout.
     if (
@@ -623,7 +635,8 @@ class HiSparseC4DevicePool(DeepSeekV4SingleKVPool):
 
 
 # Low-ratio indexer-K pool page, in compressed slots: the DeepGEMM indexer reads
-# K in blocks of at most 128 and sglang's JIT metadata builder asserts 64.
+# K in blocks of at most 128, and its paged sparse logits take their fast
+# contiguous-page path only at 128 (a 128-slot page is 8704 B, 512-aligned).
 def dsv41_index_page_size() -> int:
     from sglang.srt.layers.deep_gemm_wrapper.configurer import (
         DEEPGEMM_PAGED_SPARSE_MQA_LOGITS,

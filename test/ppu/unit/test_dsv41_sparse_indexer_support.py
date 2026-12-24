@@ -5,6 +5,8 @@ kernel numerics and graph replay still require PPU hardware.
 """
 
 import ast
+import functools
+import itertools
 import sys
 import unittest
 from pathlib import Path
@@ -16,6 +18,7 @@ LAYERS = ROOT / "python/sglang/srt/layers"
 
 
 def load_function(path, name, namespace):
+    namespace["functools"] = functools
     nodes = ast.parse(path.read_text()).body
     function = next(
         n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == name
@@ -35,6 +38,34 @@ def load_function(path, name, namespace):
 
 
 class TestDSV41SparseIndexerSupport(unittest.TestCase):
+    def test_prefill_plan_uses_real_rows_before_padding(self):
+        import torch
+
+        plan = load_function(
+            LAYERS / "attention/dsv4/v41_indexer/scoring.py",
+            "prefill_index_plan",
+            {
+                "torch": torch,
+                "itertools": itertools,
+                "async_h2d": torch.tensor,
+                "PrefillIndexPlan": SimpleNamespace,
+            },
+        )
+        inputs = SimpleNamespace(
+            positions=torch.tensor([6, 7, 9, 10, 11, 0, 0, 0]),
+            compress_ratio=4,
+            seq_lens_cpu=[8, 4, 12],
+            rows_per_request=[2, 0, 3],
+            rows_per_request_device=torch.tensor([2, 0, 3], dtype=torch.int32),
+        )
+        with patch.object(
+            torch, "repeat_interleave", wraps=torch.repeat_interleave
+        ) as repeat:
+            result = plan(inputs)
+        self.assertEqual(repeat.call_args.kwargs["output_size"], 5)
+        self.assertEqual(result.request_starts.tolist(), [0, 0, 3, 3, 3, 3, 3, 3])
+        self.assertEqual(result.compress_lens.tolist(), [1, 2, 2, 2, 3, 0, 0, 0])
+
     def supports(self, *, sail, sm, enabled=True, blackwell=False, missing=None):
         deep_gemm = ModuleType("deep_gemm")
         for name in (
@@ -62,6 +93,13 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
         config_name = "sglang.srt.layers.deep_gemm_wrapper.configurer"
         config = ModuleType(config_name)
         config.DEEPGEMM_PAGED_SPARSE_MQA_LOGITS = supported
+        config.DEEPGEMM_SPARSE_MQA_LOGITS = supported
+        environ = ModuleType("sglang.srt.environ")
+        environ.envs = Mock()
+        environ.envs.SGLANG_SAIL_DSV41_DEEP_GEMM_PAGED_SPARSE_MQA.get.return_value = (
+            True
+        )
+        environ.envs.SGLANG_SAIL_DSV41_DEEP_GEMM_SPARSE_MQA.get.return_value = True
         dense = ModuleType(package + ".dense_blocks")
         dense.DenseBlocksBackend = Mock()
         sparse = ModuleType(package + ".sparse_table")
@@ -83,9 +121,16 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                 "logger": Mock(),
             },
         )
+        for name in ("is_sail_deep_gemm_sparse", "has_paged_sparse_mqa_logits"):
+            load_function(
+                LAYERS / "attention/dsv4/v41_indexer/__init__.py",
+                name,
+                factory.__globals__,
+            )
         with patch.dict(
             sys.modules,
             {
+                environ.__name__: environ,
                 config_name: config,
                 dense.__name__: dense,
                 sparse.__name__: sparse,
@@ -250,6 +295,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                     req_rows=tensor,
                     positions=tensor,
                     paged_metadata=metadata,
+                    projected_index_q=None,
                 )
                 inputs.indexer.use_int8 = int8
                 inputs.indexer.queries.return_value = tensor
@@ -284,12 +330,20 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                     "quantize_index_q": Mock(return_value=(tensor, tensor)),
                     "get_index_k_cache": Mock(return_value=tensor),
                 }
+                load_function(scoring_path, "_decode_logits_by_deep_gemm", namespace)
+                load_function(scoring_path, "_call_indexer_queries", namespace)
                 decode = load_function(scoring_path, "decode_score_chunks", namespace)
+                environ = ModuleType("sglang.srt.environ")
+                environ.envs = Mock()
+                environ.envs.SGLANG_SAIL_DSV41_DECODE_INDEXER.get.return_value = (
+                    "deep_gemm"
+                )
                 with patch.dict(
                     sys.modules,
                     {
                         int8_module.__name__: int8_module,
                         fp4_module.__name__: fp4_module,
+                        environ.__name__: environ,
                     },
                 ):
                     outputs = list(

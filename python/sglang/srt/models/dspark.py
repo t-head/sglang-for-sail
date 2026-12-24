@@ -139,7 +139,8 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         and weight.shape[-1] % 16 == 0
     ):
         return _fp8_lm_head_matmul(hidden, lm_head)
-    return torch.matmul(hidden.to(weight.dtype), weight.T)
+    hidden = hidden.to(weight.dtype)
+    return torch.matmul(hidden, weight.T)
 
 
 class VocabShard(msgspec.Struct, frozen=True):

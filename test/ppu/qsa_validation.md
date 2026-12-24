@@ -24,7 +24,13 @@ The optional QSA ports provide two independent switches:
 - `SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=1`: request the separate QSA-enabled FA3
   attention interface when its schema, inputs and cache format are supported.
 
-Both switches default to false. The November 11 measurements enable only the
+On V900P, sparse attention now prefers QSA-enabled FA3 by default for decode
+and prefill, including zigzag CP. An unavailable or incompatible FA3 QSA
+interface falls back to Triton for prefill and packed FA2 for decode.
+Decode uses packed Triton if FA2 is also unavailable.
+Set `SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=0` to
+force the fallback. The indexer remains opt-in on all devices.
+Both switches default to false on other devices. The November 11 measurements enable only the
 first switch; the November 12 validation below enables both. A generic
 `attention_backend=fa3` setting is separate from the QSA FA3 switch.
 

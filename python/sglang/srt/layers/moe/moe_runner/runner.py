@@ -21,6 +21,7 @@ from sglang.srt.layers.moe.utils import (
     register_moe_runner_backend_name,
     resolve_moe_runner_backend,
 )
+from sglang.srt.utils import is_acext_supported
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import DownGemmOverlapArgs
@@ -162,6 +163,10 @@ class MoeRunner:
             # register the hpc_ops fused func before the pool lookup.
             from sglang.srt.layers.moe.moe_runner import hpc_ops  # noqa: F401
         elif runner_backend.is_acext():
+            if not is_acext_supported():
+                raise ValueError("--moe-runner-backend acext requires SAIL SM80")
+            import sglang.srt.layers.moe.moe_runner.acext  # noqa: F401
+
             self.runner_core = None  # Acext only supports fused path
         else:
             raise NotImplementedError(f"Unsupported runner backend: {runner_backend}")

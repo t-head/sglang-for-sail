@@ -713,7 +713,9 @@ struct FusedFrontEpilogueKernel {
     params.routed_stride = static_cast<long long>(routed.stride(0));
 
     // Tunables come from the JSON config table; see kernels/ops/moe/moe_front.py.
-    // cast_vec * 4 bytes per thread must stay inside the 32B vector-load limit.
+    // The shared JIT module instantiates every dispatch case, even for
+    // route-only callers. Limit FP32 loads to 16 B on pre-Blackwell devices.
+    constexpr uint32_t kMaxCastVec = device::kMaxVecBytes / sizeof(fp32_t);
     RuntimeCheck(cast_vec == 2 || cast_vec == 4 || cast_vec == 8, "fused_front_epilogue: cast_vec must be 2, 4 or 8");
     RuntimeCheck(latent % cast_vec == 0, "fused_front_epilogue: cast_vec must divide latent");
 
@@ -726,7 +728,7 @@ struct FusedFrontEpilogueKernel {
     } else if (cast_vec == 4) {       \
       SGL_FRONT_LAUNCH(BS, 4, CF);    \
     } else {                          \
-      SGL_FRONT_LAUNCH(BS, 8, CF);    \
+      SGL_FRONT_LAUNCH(BS, kMaxCastVec, CF); \
     }                                 \
   } while (0)
 #define SGL_FRONT_DISPATCH_BS(CF)     \

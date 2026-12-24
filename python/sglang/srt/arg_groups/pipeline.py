@@ -177,6 +177,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         apply_inkling_prefill_cuda_graph_default,
         apply_muse_glimmer_prefill_cuda_graph_max_bs_default,
         apply_prefill_cp_cuda_graph_default,
+        apply_step5_prefill_cuda_graph_max_bs_default,
         disable_prefill_cuda_graph_for_deepseek_trtllm_mla,
         finalize_cuda_graph_prefill_max_context,
         handle_cuda_graph_config,
@@ -184,6 +185,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(apply_inkling_prefill_cuda_graph_default, server_args)
     run_hook(apply_muse_glimmer_prefill_cuda_graph_max_bs_default, server_args)
+    run_hook(apply_step5_prefill_cuda_graph_max_bs_default, server_args)
 
     # must run before _handle_cuda_graph_config and _handle_data_parallelism
     run_hook(handle_dwdp, server_args)
@@ -219,7 +221,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # PPU acext backend init + token limit (reads the resolved chunked-prefill
     # size, so it must run after handle_gpu_memory_settings).
-    from sglang.srt.arg_groups.platform_hook import handle_ppu_backends
+    from sglang.srt.arg_groups.platform_hook import (
+        handle_ppu_backends,
+        handle_ppu_kda_spec,
+    )
 
     handle_ppu_backends(server_args)
 
@@ -311,6 +316,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 
     run_hook(handle_speculative_decoding, server_args)
+    handle_ppu_kda_spec(server_args)
 
     from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 

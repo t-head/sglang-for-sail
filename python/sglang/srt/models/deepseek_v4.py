@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import inspect
 import logging
+import re
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -24,6 +27,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_WO_NATIVE = os.getenv("DG_EP16_WO_FLASH", "0") == "1"
+_WO_QUANT = os.getenv("DG_EP16_WO_QUANT", "0") == "1"
+_WO_SMALL = os.getenv("DG_EP16_WO_SMALL", "0") == "1"
+_WO_BIG = os.getenv("DG_EP16_WO_BIG", "0") == "1"
+_WO_EP25 = os.getenv("DG_EP25_WO_A", "0") == "1"
+_WO_EP64 = os.getenv("DG_EP64_WO_A", "0") == "1"
+_WO_EP32 = os.getenv("DG_EP32_WO_A", "0") == "1"
+_WO_VERIFY = os.getenv("DG_EP16_WO_VERIFY", "0") == "1"
+_CP8_KV704 = os.environ.get("DG_CP8_KV704", "0")
+
 import sglang.srt.models.deepseek_v2 as deepseek_v2
 from sglang.kernels.ops.attention.dsv4 import (
     fused_norm_rope_inplace,
@@ -41,7 +54,9 @@ from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
 )
+from sglang.kernels.ops.layernorm import mhc_mega
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
+    inverse_rope_quant_fp8_wo_a,
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
@@ -135,6 +150,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
+    ForwardMode,
     PPProxyTensors,
 )
 from sglang.srt.model_executor.forward_context import (
@@ -153,6 +169,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
+    is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
 from sglang.srt.model_loader.weight_utils import (
@@ -209,6 +226,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -224,6 +242,7 @@ from sglang.srt.utils import (
     log_info_on_rank0,
     make_pp_layers,
 )
+from sglang.srt.utils.common import ppu_mega_packed_scales
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
@@ -290,6 +309,17 @@ logger = logging.getLogger(__name__)
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
+
+
+def _ordinary_wo_a_layout() -> bool:
+    return not (
+        envs.SGLANG_OPT_DSV41_WO_A_DIRECT_256.get()
+        or envs.SGLANG_OPT_DSV41_WO_A_PACK_256.get()
+    )
+
+
+if _WO_NATIVE and not _ordinary_wo_a_layout():
+    raise RuntimeError("WO native layout requires the ordinary FlashMLA A output")
 
 
 def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
@@ -625,6 +655,28 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    if (
+        _is_sail
+        and get_platform().is_sm90
+        and o.shape[0] > 0
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        and o.stride(2) == 1
+        # TMA outer strides must be 16-byte aligned (8 BF16 elements).
+        and o.stride(0) % 8 == 0
+        and o.stride(1) % 8 == 0
+        and wo_a.is_contiguous()
+        and wo_a.shape[1] % 8 == 0
+        and wo_a.shape[2] % 8 == 0
+    ):
+        import deep_gemm
+
+        # Write token-major output directly for wo_b, avoiding the contiguous
+        # copy after torch.einsum's group-major batched GEMM.
+        result = torch.empty(
+            (o.shape[0], wo_a.shape[0], wo_a.shape[1]), dtype=o.dtype, device=o.device
+        )
+        deep_gemm.einsum("bhr,hdr->bhd", o, wo_a, result)
+        return result
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
@@ -745,6 +797,103 @@ def _fp8_wo_a_einsum(
         "bhr,hdr->bhd", (o_fp8, o_s), (weight, weight_scale), out, recipe=recipe
     )
     return out
+
+
+def _use_ppu_mega_wo_a_einsum():
+    from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+        supports_mxfp8_einsum,
+    )
+
+    return _FP8_WO_A_GEMM and supports_mxfp8_einsum()
+
+
+def _ppu_mega_wo_a_einsum(result, weight, weight_scale, out, quantize_wo_b):
+    from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import _pack_wo_a_scales
+
+    groups, rank, _ = weight.shape
+    if len(result) == 3:
+        # FlashMLA writes every group with the same M. DeepGEMM permutes
+        # these views back to group-major, including the padded scale tiles.
+        data, sf, _counts = result
+        x = data.transpose(0, 1)
+    else:
+        data, scales = result
+        x = data[:, :groups]
+        sf = _pack_wo_a_scales(scales[:, :groups])
+    rows = x.shape[0]
+    if quantize_wo_b:
+        y = x.new_empty((rows, groups, rank))
+        sfd = sf.new_empty(((rows + 127) // 128, groups * rank // 128, 128))
+        out = (y, sfd)
+    projected = _fp8_wo_a_einsum(
+        x, sf.transpose(0, 1), weight, weight_scale, recipe=(1, 1, 32), out=out
+    )
+    if quantize_wo_b:
+        # F8_128x4 tiles already match WO_B's 2D packed scale storage.
+        return y.flatten(1), sfd.view(-1, groups * rank // 128)
+    return projected
+
+
+def _v41f_has_interface(function, parameters: tuple[str, ...]) -> bool:
+    if not callable(function):
+        return False
+    try:
+        signature = inspect.signature(function)
+    except (TypeError, ValueError):
+        # DeepGEMM exposes pybind signatures in the first line of __doc__.
+        declaration = (function.__doc__ or "").partition("\n")[0]
+        return tuple(re.findall(r"(?:\(|,\s*)(\w+):", declaration)) == parameters
+    try:
+        signature.bind(*parameters)
+    except TypeError:
+        return False
+    return tuple(signature.parameters) == parameters
+
+
+def _v41f_enabled_projections() -> tuple[bool, bool]:
+    qkv_enabled = envs.SGLANG_OPT_V41F_QKV_LORA.get()
+    wv_o_enabled = envs.SGLANG_OPT_V41F_WV_O.get()
+    if not (qkv_enabled or wv_o_enabled) or not ppu_mega_packed_scales():
+        return False, False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if (
+        get_exec().deterministic.enable_deterministic_inference
+        or is_batch_invariant_mode_enabled()
+        or get_lora().enable_lora
+    ):
+        return False, False
+
+    try:
+        import deep_gemm
+    except ImportError:
+        return False, False
+
+    experimental = getattr(deep_gemm, "experimental", None)
+    return (
+        qkv_enabled
+        and _v41f_has_interface(
+            getattr(experimental, "ppu0017_v41f_qkv_lora", None),
+            (
+                "x",
+                "qkv_weight",
+                "q_b_weight",
+                "q_norm_weight",
+                "kv_norm_weight",
+                "positions",
+                "cos_sin",
+                "slots",
+                "q",
+                "cache",
+                "eps",
+            ),
+        ),
+        wv_o_enabled
+        and _v41f_has_interface(
+            getattr(experimental, "ppu0017_v41f_wv_o_proj", None),
+            ("x", "wv_weight", "o_weight", "y"),
+        ),
+    )
 
 
 def _apply_gguf_grouped_wo_a(
@@ -1032,6 +1181,7 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 class MqaAttentionBase(nn.Module):
     # Class-level default for subclasses that read it without running __init__.
     wo_a_fp8: bool = False
+    _wo_ep32: bool = False
 
     def __init__(
         self,
@@ -1051,6 +1201,21 @@ class MqaAttentionBase(nn.Module):
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
+        # Validate the extension ABI and the actual EP group before capture.
+        # An empty expansion keeps old six-argument calls byte-for-byte compatible.
+        self._wo_ep25_args = ()
+        if (
+            _WO_EP25
+            and _WO_NATIVE
+            and _WO_QUANT
+            and self.is_dsv41
+            and get_platform().is_ppu
+            and getattr(get_parallel(), "moe_ep_size", 0) == 16
+        ):
+            import deep_gemm as _ep25_dg
+
+            if getattr(_ep25_dg._C, "supports_ep25_wo_a", False) is True:
+                self._wo_ep25_args = (16,)
 
         self.layer_id = layer_id
         self.dim = config.hidden_size
@@ -1255,10 +1420,12 @@ class MqaAttentionBase(nn.Module):
         if self.attn_tp_size == 1:
             return self.n_local_heads
 
-        if _is_sail:
-            # PPU FlashMLA accepts the native per-rank query width; padding to
-            # 64 heads would mismatch the backend's PPU attn_sink slice
-            # (attn_sink is sharded to n_local_heads there, not padded).
+        if _is_sail and torch.cuda.get_device_capability() != (9, 0):
+            # Older PPU (!= sm90) FlashMLA accepts the native per-rank query
+            # width; padding to 64 heads would mismatch the backend's PPU
+            # attn_sink slice (attn_sink is sharded to n_local_heads there, not
+            # padded). btv1.7 (sm90) flashmla supports the standard padded path,
+            # so it falls through to the padded default below.
             return self.n_local_heads
 
         if get_platform().is_sm120:
@@ -1412,6 +1579,25 @@ class MqaAttentionBase(nn.Module):
                 yield
 
 
+_WqBInput = (
+    torch.Tensor
+    | Mxfp8SwizzledInput
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.dtype]
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _cp8_dense16_types():
+    # Lazy to leave ordinary deployments independent of this optional ABI.
+    from sglang.kernels.ops.attention.flash_mla_interface import _DENSE16_RECEIPT704
+    from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+        DeepseekV4MegaAttnBackend,
+    )
+
+    return DeepseekV4MegaAttnBackend, _DENSE16_RECEIPT704
+
+
 class MQALayer(MqaAttentionBase):
     is_dsv41: bool = False
     use_mega_attention: bool = False
@@ -1563,11 +1749,12 @@ class MQALayer(MqaAttentionBase):
             )
 
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
+        self._v41f_qkv_enabled = self._v41f_wo_enabled = False
+        self._v41f_qkv_weights = self._v41f_wo_weights = None
         self.mega_wo_a = None
         self.mega_wo_a_recipe = (1, 1, 32)
         self.mega_wq_b_permuted = False
-        # The DeepGEMM MXFP8-pair input is a Blackwell path; PPU MegaAttention
-        # feeds wo_a with per-token fp8 and keeps wo_b on its bf16 input.
+        # PPU Block32 checks its own packed weight scales after loading.
         if self.use_mega_attention and not _is_sail:
             self.wo_b.deepgemm_mxfp8_input = (
                 self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
@@ -1590,6 +1777,7 @@ class MQALayer(MqaAttentionBase):
         )
         if _is_hip:
             _hip.init_mqa_layer(self, quant_config)
+        self._init_ppu_projection()
 
         # KV cache write is always fused into the K kernel
         # (`_compute_kv_to_cache`), so the legacy "overlap store cache" flag
@@ -1597,6 +1785,7 @@ class MQALayer(MqaAttentionBase):
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)
+        self._ppu_fp8_wo_a_weight = None
         if self.indexer is not None and hasattr(self.indexer.compressor, "fp4_cos"):
             self.indexer.compressor.fp4_cos = self.cos_cache[:, 0, 0, :]
             self.indexer.compressor.fp4_sin = self.sin_cache[:, 0, 0, :]
@@ -1637,7 +1826,7 @@ class MQALayer(MqaAttentionBase):
                 )
                 self.wq_b.weight_scale_inv.data = sf.contiguous()
                 method.weight_block_size = [16, block_k]
-        elif self.n_local_heads in (64, 128) and self._wq_b_is_ppu_per_channel_fp8():
+        elif self.n_local_heads in (64, 128) and self._wq_b_is_sail_per_channel_fp8():
             # One scale per output row: permuting rows and scales together makes
             # wq_b emit the kernel's [32][heads][16] q directly, so pack_query's
             # strided copy is skipped.
@@ -1645,8 +1834,54 @@ class MQALayer(MqaAttentionBase):
                 param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
             self.mega_wq_b_permuted = True
         G, R = self.n_local_groups, self.o_lora_rank
-        if _is_sail:
-            # PPU DeepGEMM has no per-32 UE8M0 einsum, so MegaAttention emits one
+        if ppu_mega_packed_scales():
+            from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import prepare_wo_a
+
+            # The loader packs block32 scales after model.post_load_weights.
+            # Request interleaving there, once the packed scale exists.
+            if (
+                not self.mega_wq_b_permuted
+                and self.n_local_heads in (64, 128)
+                and self.head_dim == 512
+                and self.q_lora_rank % 128 == 0
+                and getattr(self.wq_b, "orig_dtype", None) == torch.bfloat16
+            ):
+                self.wq_b.ppu_mega_query_heads = self.n_local_heads
+            self.mega_wo_a = prepare_wo_a(self.wo_a.weight.data, G)
+            if self.attn_tp_size == 1 and (G, R, self.n_local_heads, self.head_dim) == (
+                8,
+                1024,
+                64,
+                512,
+            ):
+                from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+                from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                    select_dsv4_kv_layout,
+                )
+
+                qkv, wo = _v41f_enabled_projections()
+                self._v41f_qkv_enabled = (
+                    qkv
+                    and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+                    and select_dsv4_kv_layout()[0] is KVLayout.V41_NEW
+                    and self.fuse_wqa_wkv
+                    and self.q_lora_rank == 1280
+                    and self.qk_rope_head_dim == 64
+                    and self.q_norm.weight.dtype
+                    == self.kv_norm.weight.dtype
+                    == torch.bfloat16
+                    and self.q_norm.variance_epsilon == self.kv_norm.variance_epsilon
+                    and self.compress_ratio in (0, 1, 2)
+                    and (
+                        self.indexer is None
+                        or isinstance(self.indexer, DeepseekV41Indexer)
+                    )
+                )
+                self._v41f_wo_enabled = wo and not self.wo_b.use_decode_attn_tp
+                self._v41f_pending = self._v41f_qkv_enabled or self._v41f_wo_enabled
+            self.mega_wo_a_einsum = _use_ppu_mega_wo_a_einsum()
+        elif _is_sail:
+            # The non-packed PPU backend emits one
             # fp32 scale per (token, wv group) and wo_a runs as per-token x
             # per-channel fp8_einsum. wo_a was dequantized to bf16 on load; requantize
             # it per output channel and permute the contraction dim to the
@@ -1664,7 +1899,201 @@ class MQALayer(MqaAttentionBase):
             wo_a = self.wo_a.weight.view(G, R, -1)
             self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
 
+    _v41f_pending = False
+
+    @torch.no_grad()
+    def _prepare_v41f_projections(self):
+        # The block32 loader interleaves WQ-B after setup_mega_attention.
+        from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+            unpack_ppu_gemm_scales,
+        )
+
+        def weight(linear, rows, cols):
+            w = linear.weight.data
+            sf = getattr(linear, "weight_scale_inv_ppu_packed", None)
+            if (
+                sf is None
+                or sf.dtype != torch.int32
+                or w.dtype != torch.float8_e4m3fn
+                or not w.is_contiguous()
+                or w.shape != (rows, cols)
+                or linear.bias is not None
+            ):
+                return None
+            return w, unpack_ppu_gemm_scales(sf)
+
+        def refresh(previous, tensors):
+            if previous is None:
+                return tensors
+            # Captured graphs keep the original buffer addresses.
+            for dst, src in zip(previous, tensors):
+                dst.copy_(src)
+            return previous
+
+        if self._v41f_wo_enabled:
+            o = weight(self.wo_b, 5120, 8192)
+            if o is not None:
+                wv, packed = self.mega_wo_a
+                sf = unpack_ppu_gemm_scales(packed)
+                self._v41f_wo_weights = refresh(self._v41f_wo_weights, (wv, sf, *o))
+        self._v41f_pending = False
+        if not self._v41f_qkv_enabled or not self._mega_query_is_packed():
+            return
+        a = weight(self.wqkv_a, 1792, 5120)
+        qb = weight(self.wq_b, 32768, 1280)
+        if a is None or qb is None:
+            return
+        if self.indexer is not None:
+            index = weight(self.indexer.wq_b, 4096, 1280)
+            if index is None:
+                return
+            qb = (torch.cat((qb[0], index[0])), torch.cat((qb[1].T, index[1].T), 1).T)
+        # DeepGemm doubles the Q-A RMSNorm weight, but not the KV weight.
+        self._v41f_qkv_weights = refresh(
+            self._v41f_qkv_weights,
+            (*a, *qb, self.q_norm.weight.data * 0.5, self.kv_norm.weight.data),
+        )
+
+    def _can_use_v41f_qkv(self, forward_batch, rows):
+        from sglang.srt.layers.cp.interleave import is_interleave_extend
+
+        if (
+            rows == 0
+            or is_in_breakable_cuda_graph()
+            or in_replay_tail_graph()
+            or forward_batch.forward_mode.is_idle()
+        ):
+            return False
+        if not is_cp_active(forward_batch):
+            return True
+        if (
+            not is_interleave_extend(forward_batch)
+            or not self._v41f_cp_layout_supported
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        metadata = forward_batch.attn_cp_metadata
+        rank_rows = tuple(metadata.per_rank_actual_token or ())
+        logical_rows = tuple(metadata.per_rank_logical_token or rank_rows)
+        return bool(rank_rows) and all(n > 0 for n in rank_rows + logical_rows)
+
+    def _try_v41f_qkv_lora(self, x, x_quant, forward_batch, attn_backend):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.kernels.ops.attention.dsv4.v41f_swa import store_rank_ordered_rows
+
+        rows = x.shape[0]
+        if x.dtype != torch.bfloat16:
+            return None
+        core = attn_backend.get_v41f_qkv_core_metadata()
+        if core is None:
+            return None
+        positions = core.positions
+        if (
+            positions.shape != (rows,)
+            or positions.dtype != torch.int32
+            or not positions.is_contiguous()
+        ):
+            return None
+        pool = get_token_to_kv_pool()
+        if pool.kv_layout != KVLayout.V41_NEW or pool.request_window is not None:
+            return None
+        use_cp = is_cp_active(forward_batch)
+        slots = core.swa_out_cache_loc if use_cp else core.v41f_qkv_slots
+        if slots is None:
+            return None
+        cp = forward_batch.attn_cp_metadata if use_cp else None
+        if use_cp:
+            physical_rows = max(cp.per_rank_actual_token)
+            kernel_slots = core.v41f_local_slots
+            if (
+                slots.numel() != cp.total_seq_lens
+                or kernel_slots is None
+                or kernel_slots.numel() != physical_rows
+                or rows > physical_rows
+            ):
+                return None
+            kernel_slots = kernel_slots[:rows]
+        else:
+            if slots.numel() != rows:
+                return None
+            kernel_slots = slots
+        pool.wait_layer_transfer(self.layer_id)
+        buffer = pool.get_swa_raw_buffer(self.layer_id)
+        page_size = pool.swa_page_size
+        slot_bytes = KVLayout.V41_NEW.bytes_per_token
+        if (
+            buffer.ndim != 2
+            or buffer.dtype != torch.uint8
+            or buffer.stride(1) != 1
+            or buffer.stride(0) % 16 != 0
+            or buffer.shape[1] < page_size * slot_bytes
+        ):
+            return None
+        if use_cp:
+            kernel_cache = buffer.new_empty((1, physical_rows, 1, slot_bytes))
+        else:
+            kernel_cache = buffer.as_strided(
+                (buffer.shape[0], page_size, 1, slot_bytes),
+                (buffer.stride(0), slot_bytes, slot_bytes, 1),
+            )
+        qkv_w, qkv_s, qb_w, qb_s, q_norm, kv_norm = self._v41f_qkv_weights
+        activation = x_quant
+        if activation is None:
+            activation = sglang_per_token_group_quant_fp8(
+                x.contiguous(),
+                group_size=32,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=True,
+            )
+        q = x.new_empty((rows, qb_w.shape[0]))
+        import deep_gemm
+
+        deep_gemm.experimental.ppu0017_v41f_qkv_lora(
+            activation,
+            (qkv_w, qkv_s),
+            (qb_w, qb_s),
+            q_norm,
+            kv_norm,
+            positions,
+            self.mega_cos_sin_cache,
+            kernel_slots,
+            q,
+            kernel_cache,
+            self.eps,
+        )
+        if use_cp:
+            cp_size = len(cp.per_rank_actual_token)
+            with use_symmetric_memory(
+                get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+            ):
+                gathered = buffer.new_empty((cp_size * physical_rows, slot_bytes))
+            attn_cp_all_gather_into_tensor(
+                gathered, kernel_cache.view(physical_rows, slot_bytes)
+            )
+            store_rank_ordered_rows(
+                gathered,
+                slots,
+                cp.gather_index,
+                buffer,
+                physical_rows,
+                cp_size,
+                page_size,
+            )
+        if q.shape[1] == self.n_local_heads * self.head_dim:
+            return q.view(-1, self.n_local_heads, self.head_dim)
+        return q
+
     def accepts_deepgemm_mxfp8_input(self) -> bool:
+        if _is_sail:
+            # Only the PPU Block32 DeepGEMM runner creates this buffer.
+            return (
+                self.use_mega_attention
+                and self.fuse_wqa_wkv
+                and get_platform().is_sm90
+                and getattr(self.wqkv_a, "weight_scale_inv_ppu_packed", None)
+                is not None
+            )
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
 
     def _wq_b_uses_flashinfer_mxfp8(self) -> bool:
@@ -1679,7 +2108,7 @@ class MQALayer(MqaAttentionBase):
             and (backend.is_flashinfer_cutlass() or backend.is_flashinfer_cutedsl())
         )
 
-    def _wq_b_is_ppu_per_channel_fp8(self) -> bool:
+    def _wq_b_is_sail_per_channel_fp8(self) -> bool:
         return _is_sail and isinstance(
             getattr(self.wq_b, "quant_method", None), W8A8Fp8LinearMethod
         )
@@ -1696,7 +2125,7 @@ class MQALayer(MqaAttentionBase):
 
         if forward_batch.forward_mode.is_idle():
             return q.new_zeros(q.shape[0], self.n_local_groups, self.o_lora_rank)
-        if not self.mega_wq_b_permuted:
+        if not self._mega_query_is_packed():
             q = pack_query(q, kernel_num_heads)
         if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
             rows = q.shape[0]
@@ -1715,8 +2144,79 @@ class MQALayer(MqaAttentionBase):
             q, attn_sink, forward_batch, attn_backend, allow_mxfp8_output=True
         )
 
+    def _mega_query_is_packed(self) -> bool:
+        return self.mega_wq_b_permuted or getattr(
+            self.wq_b, "ppu_mega_query_packed", False
+        )
+
     def _mega_mxfp8_output(self, rows: int) -> bool:
         return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
+
+    def _init_ppu_projection(self):
+        sm90 = _is_sail and get_platform().is_sm90 and self.is_dsv41
+        parallel = get_parallel()
+        self._v41f_cp_layout_supported = getattr(parallel, "cp_kv_layout", None) is None
+        self._wo_b_quantizable = (
+            self.n_local_groups == 8
+            and self.o_lora_rank == 1024
+            and self.wo_b.input_is_parallel
+        )
+        self._ppu_fp8_wo = (
+            sm90
+            and not self.use_mega_attention
+            and not self.wo_a_fp8
+            and self.head_dim == 512
+            and self.qk_rope_head_dim == 64
+        )
+        self._mega_cp_prefill = (
+            sm90
+            and envs.SGLANG_OPT_SAIL_DSV41_CP_MEGA_PREFILL.get()
+            and not self.wo_a_fp8
+            and self.attn_tp_size == 1
+            and (self.n_local_heads, self.n_local_groups, self.head_dim) == (64, 8, 512)
+            and self.qk_rope_head_dim == 64
+            and self.compress_ratio in (0, 1, 2)
+        )
+        self._cp8_kv = (
+            sm90
+            and _CP8_KV704 in ("1", "check")
+            and self.use_mega_attention
+            and 0 <= self.layer_id < 20
+            and parallel.attn_cp_size == 8
+        )
+        cp8 = (
+            sm90
+            and self.attn_tp_size == parallel.attn_dp_size == 1
+            and parallel.tp_size == parallel.moe_ep_size == parallel.attn_cp_size == 8
+        )
+        self._ep8_prefill_woq = os.getenv("DG_EP8_PREFILL_WOQ704") == "1"
+        self._cp8_wo = cp8 and os.getenv("DG_CP8_WOQ704") == "1"
+        self._cp8_tail = (
+            cp8 and 20 <= self.layer_id < 40 and os.getenv("DG_CP8_WOTAIL704") == "1"
+        )
+        self._cp8_dense16 = self._cp8_tail and os.getenv("DG_CP8_DENSE16_704") == "1"
+        self._ep8_wo_rows = ()
+        if (
+            sm90
+            and envs.SGLANG_SAIL_DSV41_EP8_FUSED_WO.get()
+            and not _WO_NATIVE
+            and self.attn_tp_size == 1
+            and parallel.moe_ep_size == parallel.attn_dp_size == 8
+            and _ordinary_wo_a_layout()
+            and os.getenv("DG_EP16_VERIFY_GEMM") == "1"
+            and os.getenv("DG_PPU_FP8_1X3", "1") == "1"
+        ):
+            self._ep8_wo_rows = (128, 256) if _WO_SMALL else (256,)
+
+    def _ep8_fused_wo(self, rows: int, forward_batch: ForwardBatch) -> bool:
+        # WO_B can be repacked after initialization or weight reload.
+        return (
+            rows in self._ep8_wo_rows
+            and forward_batch.forward_mode.is_target_verify()
+            and self.wo_b.weight.shape == (5120, 8192)
+            and self.wo_b.input_is_parallel
+            and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None) is not None
+        )
 
     def _mega_core(
         self,
@@ -1728,7 +2228,75 @@ class MQALayer(MqaAttentionBase):
         out: Optional[torch.Tensor | Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         """``out`` is a bf16 tensor or an (fp8, DeepGEMM-packed scale) pair."""
-        data, scale = attn_backend.forward(
+        groups = self.n_local_groups
+        packed = ppu_mega_packed_scales()
+        can_pack = packed and allow_mxfp8_output and out is None
+        can_quantize_wo_b = (
+            can_pack
+            and self._wo_b_quantizable
+            and self.wo_b.weight.shape[1] == 8192
+            and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None) is not None
+        )
+        quantize_wo_b = can_quantize_wo_b and 1 < q.shape[0] <= 192
+        options = {}
+        ep8_fused = can_pack and self._ep8_fused_wo(q.shape[0], forward_batch)
+        use_v41f_wo = (
+            self._v41f_wo_weights is not None
+            and allow_mxfp8_output
+            and out is None
+            and q.shape[0] > 0
+            and not _WO_NATIVE
+            and not ep8_fused
+        )
+        if not use_v41f_wo and quantize_wo_b and q.shape[1] == 64:
+            from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                wo_a_grouped_gemm,
+            )
+
+            if self.mega_wo_a_einsum or callable(wo_a_grouped_gemm()):
+                options["grouped_wo_a"] = True
+
+        def _cp8_tail704_op():
+            # Called only for a packed, grouped, quantize_wo_b (8 groups) result.
+            if not (
+                self._cp8_tail
+                and q.shape == (16, 64, 512)
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and is_cp_active(forward_batch)
+                and getattr(
+                    getattr(attn_backend, "forward_metadata", None),
+                    "late_layer_tail",
+                    None,
+                )
+                is not None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                return None
+            import deep_gemm as _tail_dg
+
+            from sglang.srt.layers.cp.utils import InterleaveCPStrategy, get_cp_strategy
+
+            op = getattr(_tail_dg._C, "ppu0017_try_cp8_wotail704", None)
+            return (
+                op
+                if callable(op) and isinstance(get_cp_strategy(), InterleaveCPStrategy)
+                else None
+            )
+
+        tail_op = ticket = None
+        if (
+            options.get("grouped_wo_a")
+            and q.shape[0] == 16
+            and not self.mega_wo_a_einsum
+            and self._cp8_dense16
+        ):
+            tail_op = _cp8_tail704_op()
+            if tail_op is not None:
+                backend_type, receipt_type = _cp8_dense16_types()
+                if type(attn_backend) is backend_type and receipt_type is not None:
+                    ticket = object()
+                    options["_dense16_ticket"] = ticket
+        result = attn_backend.forward(
             q=q,
             k=q,
             v=q,
@@ -1738,10 +2306,350 @@ class MQALayer(MqaAttentionBase):
             attn_sink=attn_sink,
             save_kv_cache=False,
             cos_sin_cache=self.mega_cos_sin_cache,
+            **options,
         )
-        groups = self.n_local_groups
+        if use_v41f_wo and len(result) == 2:
+            data, sf = result
+            rows = q.shape[0]
+            if (
+                data.dtype == torch.float8_e4m3fn
+                and data.is_contiguous()
+                and data.shape == (rows, 8, 4096)
+                and sf.dtype == torch.int32
+                and sf.shape == (rows, 8, 32)
+                and (rows == 1 or sf.stride(0) == 1)
+                and sf.stride(1) == 32 * sf.stride(2)
+                and sf.stride(2) >= rows
+                and sf.stride(2) % 4 == 0
+            ):
+                import deep_gemm
+
+                wv, wv_sf, wo, wo_sf = self._v41f_wo_weights
+                y = q.new_empty((rows, 5120))
+                deep_gemm.experimental.ppu0017_v41f_wv_o_proj(
+                    (data, sf), (wv, wv_sf), (wo, wo_sf), y
+                )
+                return y
+        if packed and self.mega_wo_a_einsum:
+            # The native warmup reference uses grouped GEMM, not MXFP8 einsum.
+            if ep8_fused:
+                raise RuntimeError(
+                    "EP8 fused WO is incompatible with MXFP8 einsum. "
+                    "Set SGLANG_SAIL_DSV41_EP8_FUSED_WO=0 to keep einsum "
+                    "or SGLANG_OPT_FP8_WO_A_GEMM=0 to select native WO."
+                )
+            return _ppu_mega_wo_a_einsum(result, *self.mega_wo_a, out, quantize_wo_b)
+        if packed and len(result) == 3:
+            from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                project_packed_wo_a,
+            )
+
+            if tail_op is None and options.get("grouped_wo_a"):
+                tail_op = _cp8_tail704_op()
+            if tail_op is not None:
+                x, sf, counts = result
+                dense = isinstance(counts, tuple)
+                if dense:
+                    if not (
+                        ticket is not None
+                        and type(counts) is receipt_type
+                        and len(counts) == 3
+                        and counts[0] is ticket
+                        and counts[1] == id(x)
+                        and counts[2] == id(sf)
+                        and x.shape == (8, 16, 4096)
+                        and sf.shape == (8, 128, 32)
+                    ):
+                        raise RuntimeError("Invalid CP8 grouped WO_A receipt")
+                if dense or (
+                    x.shape == (8, 16, 4096)
+                    and counts.shape == (8,)
+                    and counts.device == x.device
+                    and counts.dtype == torch.int32
+                    and counts.is_contiguous()
+                ):
+                    if not dense:
+                        # A tensor from an unverified producer can be masked.
+                        group_rows = counts.tolist()
+                        if group_rows != [16] * 8:
+                            if any(n < 0 or n > 16 for n in group_rows):
+                                raise ValueError(
+                                    "FlashMLA WO_A group length outside [0, 16]"
+                                )
+                            return project_packed_wo_a(*result, *self.mega_wo_a)
+                    pair = x.new_empty((16 * 8192 + 128 * 64 * 4,), dtype=torch.uint8)
+                    if tail_op(x, sf, *self.mega_wo_a, pair):
+                        return (
+                            pair[: 16 * 8192].view(torch.float8_e4m3fn).view(16, 8192),
+                            pair[16 * 8192 :].view(torch.int32).view(128, 64),
+                        )
+                    if dense:
+                        full = sf.new_full((8,), 16, dtype=torch.int32)
+                        return project_packed_wo_a(x, sf, full, *self.mega_wo_a)
+
+            if (
+                ((_WO_NATIVE and _WO_QUANT and _WO_SMALL) or ep8_fused)
+                and q.shape[0] in (32, 64, 128)
+                and options.get("grouped_wo_a", False)
+                and forward_batch.forward_mode.is_target_verify()
+            ):
+                import deep_gemm as _wo_dg
+
+                x, sf, counts = result
+                m = q.shape[0]
+                hit = False
+                capture = torch.cuda.is_current_stream_capturing()
+                warm = getattr(self, "_wo_small_checked", ())
+                op = getattr(
+                    getattr(_wo_dg, "_C", None),
+                    "ppu0017_try_ep32_wo_a_small"
+                    if self._wo_ep32
+                    else "ppu0017_try_wo_a_small",
+                    None,
+                )
+                if (
+                    op is not None
+                    and x.shape == (8, m, 4096)
+                    and counts.shape == (8,)
+                    and counts.dtype == torch.int32
+                    and counts.device == x.device
+                    and counts.is_contiguous()
+                    and (not capture or not _WO_VERIFY or m in warm)
+                ):
+                    pair = x.new_empty((m * 8192 + 128 * 64 * 4,), dtype=torch.uint8)
+                    # Dense grouped FlashMLA always writes all 8 counts as m.
+                    # Never touch the ordinary masked or arbitrary grouped API.
+                    hit = op(x, sf, *self.mega_wo_a, pair)
+                if hit:
+                    qa = pair[: m * 8192].view(torch.float8_e4m3fn).view(m, 8192)
+                    sa = pair[m * 8192 :].view(torch.int32).view(128, 64)
+                    if _WO_VERIFY and not capture and m not in warm:
+                        if not torch.equal(counts, torch.full_like(counts, m)):
+                            raise RuntimeError(
+                                f"WO_A group lengths changed layer={self.layer_id} m={m}"
+                            )
+                        qr, sr = project_packed_wo_a(*result, *self.mega_wo_a)
+                        if not torch.equal(
+                            qa.view(torch.uint8), qr.view(torch.uint8)
+                        ) or not torch.equal(
+                            sa.view(torch.uint8), sr.view(torch.uint8)
+                        ):
+                            raise RuntimeError(
+                                f"WO_A grouped bytes differ layer={self.layer_id} m={m}"
+                            )
+                        if ep8_fused and not torch.equal(
+                            self._project_wo_b((qa, sa)), self._project_wo_b((qr, sr))
+                        ):
+                            raise RuntimeError("EP8 grouped WO_B mismatch")
+                        self._wo_small_checked = (*warm, m)
+                    return qa, sa
+            return project_packed_wo_a(*result, *self.mega_wo_a)
+        data, scale = result
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
+        if packed:
+            from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import project_wo_a
+
+            # Ordinary FlashMLA layouts only. Keep grouped/small/256 paths
+            # untouched and preserve project_wo_a if the extension declines.
+            if (
+                _WO_BIG
+                and _WO_NATIVE
+                and _WO_QUANT
+                and self.is_dsv41
+                and rows in (512, 1024)
+                and groups == 8
+                and self.o_lora_rank == 1024
+                and allow_mxfp8_output
+                and out is None
+                and not quantize_wo_b
+                and q.shape[1] == 64
+                and forward_batch.forward_mode.is_target_verify()
+                and self.wo_b.input_is_parallel
+                and self.wo_b.weight.shape[1] == 8192
+                and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None) is not None
+            ):
+                import deep_gemm as _wo20_dg
+
+                wo20_op = getattr(
+                    _wo20_dg._C,
+                    "ppu0017_try_ep32_wo_a_flash"
+                    if self._wo_ep32
+                    else "ppu0017_try_wo_a_flash",
+                    None,
+                )
+                if (
+                    self._wo_ep32
+                    and torch.cuda.is_current_stream_capturing()
+                    and not getattr(self, "_wo20_verified_" + str(rows), False)
+                ):
+                    wo20_op = None
+                wo20_buf = o_fp8.new_empty((rows * (8192 + 64 * 4),), dtype=torch.uint8)
+                wo20_hit = wo20_op is not None and wo20_op(
+                    o_fp8, o_s, *self.mega_wo_a, wo20_buf, True, *self._wo_ep25_args
+                )
+                if wo20_hit:
+                    wo20_q = (
+                        wo20_buf[: rows * 8192]
+                        .view(torch.float8_e4m3fn)
+                        .view(rows, 8192)
+                    )
+                    wo20_s = wo20_buf[rows * 8192 :].view(torch.int32).view(rows, 64)
+                    # Validate each captured M separately in the eager warmup.
+                    wo20_key = "_wo20_verified_" + str(rows)
+                    if (
+                        _WO_VERIFY
+                        and not getattr(self, wo20_key, False)
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        from sglang.kernels.ops.quantization.per_token_group_quant_packed_sfa import (
+                            sglang_per_token_group_quant_fp8_packed_ue8m0 as _wo20_quant,
+                        )
+
+                        ref20 = project_wo_a(o_fp8, o_s, *self.mega_wo_a)
+                        bf20 = torch.empty_like(ref20)
+                        if not wo20_op(o_fp8, o_s, *self.mega_wo_a, bf20):
+                            raise RuntimeError(
+                                f"WO20 BF16 declined layer={self.layer_id} m={rows}"
+                            )
+                        q20, s20 = _wo20_quant(ref20.flatten(1))
+                        for name20, x20, y20 in (
+                            ("BF16", ref20, bf20),
+                            ("FP8", q20, wo20_q),
+                            ("UE8M0", s20, wo20_s),
+                        ):
+                            if (
+                                x20.shape != y20.shape
+                                or x20.dtype != y20.dtype
+                                or not torch.equal(
+                                    x20.view(torch.uint8), y20.view(torch.uint8)
+                                )
+                            ):
+                                raise RuntimeError(
+                                    f"WO20 {name20} mismatch layer={self.layer_id} m={rows}"
+                                )
+                        setattr(self, wo20_key, True)
+                    return wo20_q, wo20_s
+
+            if (
+                (_WO_NATIVE or (ep8_fused and q.shape[0] == 256))
+                and self.is_dsv41
+                and groups == 8
+                and self.o_lora_rank == 1024
+                and allow_mxfp8_output
+                and out is None
+                and not quantize_wo_b
+                and rows == 256
+                and q.shape[1] == 64
+                and forward_batch.forward_mode.is_target_verify()
+            ):
+                import deep_gemm as _wo_dg
+
+                native_ops = getattr(_wo_dg, "_C", None)
+                wo_op = getattr(native_ops, "ppu0017_try_wo_a_flash", None)
+                # These are the original WO_B tuple eligibility checks. They
+                # do not enable any grouped or alternate FlashMLA writer.
+                wo_fused = (
+                    (_WO_QUANT or ep8_fused)
+                    and self.wo_b.input_is_parallel
+                    and self.wo_b.weight.shape[1] == 8192
+                    and getattr(self.wo_b, "weight_scale_inv_ppu_packed", None)
+                    is not None
+                )
+                if wo_fused:
+                    if self._wo_ep32:
+                        wo_op = getattr(native_ops, "ppu0017_try_ep32_wo_a_flash", None)
+                    if (
+                        (self._wo_ep32 or (ep8_fused and _WO_VERIFY))
+                        and torch.cuda.is_current_stream_capturing()
+                        and not getattr(self, "_wo_checked", False)
+                    ):
+                        wo_op = None
+                    wo_pair = o_fp8.new_empty(
+                        (256 * (8192 + 64 * 4),), dtype=torch.uint8
+                    )
+                    wo_hit = wo_op is not None and wo_op(
+                        o_fp8, o_s, *self.mega_wo_a, wo_pair, True
+                    )
+                    wo_q = (
+                        wo_pair[: 256 * 8192].view(torch.float8_e4m3fn).view(256, 8192)
+                    )
+                    wo_s = wo_pair[256 * 8192 :].view(torch.int32).view(256, 64)
+                else:
+                    wo_y = o_fp8.new_empty((256, 8, 1024), dtype=torch.bfloat16)
+                    wo_hit = wo_op is not None and wo_op(
+                        o_fp8, o_s, *self.mega_wo_a, wo_y
+                    )
+                if wo_hit:
+                    if (
+                        _WO_VERIFY
+                        and not getattr(self, "_wo_checked", False)
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        # Eager warmup only. Keep the graph free of host reads and validation kernels.
+                        from sglang.kernels.ops.quantization.per_token_group_quant_packed_sfa import (
+                            sglang_per_token_group_quant_fp8_packed_ue8m0 as _wo_quant,
+                        )
+
+                        wo_ref = project_wo_a(o_fp8, o_s, *self.mega_wo_a)
+
+                        def _wo_equal(x, y):
+                            return torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+                        if wo_fused:
+                            wo_y = torch.empty_like(wo_ref)
+                            if not wo_op(o_fp8, o_s, *self.mega_wo_a, wo_y):
+                                raise RuntimeError("WO_A reference shape declined")
+                        if not _wo_equal(wo_ref, wo_y):
+                            raise RuntimeError(
+                                f"WO_A BF16 mismatch layer={self.layer_id}"
+                            )
+                        q0, s0 = _wo_quant(wo_ref.flatten(1))
+                        q1, s1 = (
+                            (wo_q, wo_s) if wo_fused else _wo_quant(wo_y.flatten(1))
+                        )
+                        if not _wo_equal(q0, q1) or not _wo_equal(s0, s1):
+                            raise RuntimeError(
+                                f"WO_B MXFP8 mismatch layer={self.layer_id}"
+                            )
+                        if ep8_fused and not torch.equal(
+                            self._project_wo_b((q1, s1)), self._project_wo_b(wo_ref)
+                        ):
+                            raise RuntimeError("EP8 WO_B mismatch")
+                        self._wo_checked = True
+                    return (wo_q, wo_s) if wo_fused else wo_y
+            # This opts into an FP8 pair only at the projection. Keep FlashMLA's
+            # existing prefill layout and the caller's out-buffer contract.
+            if (
+                can_quantize_wo_b
+                and self._ep8_prefill_woq
+                and rows in (4096, 8192, 16384, 32768, 65536)
+            ):
+                quantize_wo_b = True
+            if (
+                self._cp8_wo
+                and can_quantize_wo_b
+                and q.shape[:2] == (rows, 64)
+                and self.wo_b.weight.shape[0] == 5120
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and is_cp_active(forward_batch)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+                    try_cp8_woq704,
+                )
+                from sglang.srt.layers.cp.utils import (
+                    InterleaveCPStrategy,
+                    get_cp_strategy,
+                )
+
+                if isinstance(get_cp_strategy(), InterleaveCPStrategy):
+                    pair = try_cp8_woq704(o_fp8, o_s, *self.mega_wo_a)
+                    if pair is not None:
+                        return pair
+            return project_wo_a(
+                o_fp8, o_s, *self.mega_wo_a, out=out, quantize_for_wo_b=quantize_wo_b
+            )
         if out is None and allow_mxfp8_output and self._mega_mxfp8_output(rows):
             out = mhc.empty_deepgemm_mxfp8_pair(
                 rows, groups * self.o_lora_rank, data.device
@@ -1842,9 +2750,7 @@ class MQALayer(MqaAttentionBase):
             self.__dict__["_wq_b_quant_kind_cache"] = cached
         return cached or None
 
-    def _normalize_q_lora(
-        self, q: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+    def _normalize_q_lora(self, q: torch.Tensor) -> Tuple[torch.Tensor, _WqBInput]:
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
@@ -1882,20 +2788,33 @@ class MQALayer(MqaAttentionBase):
                     q, self.q_norm.weight, self.q_norm.variance_epsilon
                 )
                 return y, (quant, scale, torch.bfloat16)
+        # Both backends consume the same swizzle. PPU Block32 needs packed
+        # int32 scales, while FlashInfer takes a flat UE8M0 byte array.
+        ppu_packed = (
+            _is_sail
+            and envs.SGLANG_OPT_FUSED_Q_A_RMSNORM_QUANT.get()
+            and get_platform().is_sm90
+            and getattr(self.wq_b, "weight_scale_inv_ppu_packed", None) is not None
+            and self.q_norm.weight.is_contiguous()
+        )
         if (
-            _is_cuda
-            and self.is_dsv41
-            and get_platform().is_blackwell
+            self.is_dsv41
+            and (ppu_packed or (_is_cuda and get_platform().is_blackwell))
             and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
             and q.ndim == 2
             and q.shape[0] > 0
             and q.shape[1] == 1280
             and q.stride(1) == 1
-            and getattr(method, "mxfp8_dense_backend", None)
-            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
             and (
-                getattr(method, "use_mxfp8", False)
-                or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
+                ppu_packed
+                or (
+                    getattr(method, "mxfp8_dense_backend", None)
+                    == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+                    and (
+                        getattr(method, "use_mxfp8", False)
+                        or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
+                    )
+                )
             )
         ):
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -1908,8 +2827,13 @@ class MQALayer(MqaAttentionBase):
                 from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 
                 y, quant, scale = rmsnorm_mxfp8(
-                    q, self.q_norm.weight, self.q_norm.variance_epsilon
+                    q,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    ppu_packed=ppu_packed,
                 )
+                if ppu_packed:
+                    return y, (quant, scale)
                 return y, Mxfp8SwizzledInput(quant, scale)
         q = self.q_norm(q)
         return q, q
@@ -1918,7 +2842,7 @@ class MQALayer(MqaAttentionBase):
         self,
         x: torch.Tensor,
         qkv_a: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+    ) -> Tuple[torch.Tensor, _WqBInput]:
         if qkv_a is not None:
             q = qkv_a[..., : self.q_lora_rank]
         else:
@@ -1927,13 +2851,15 @@ class MQALayer(MqaAttentionBase):
 
     def _compute_q_b(
         self,
-        q: torch.Tensor,
+        q: _WqBInput,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        *,
+        for_mega_prefill: bool = False,
     ) -> torch.Tensor:
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
-        if self.use_mega_attention:
+        if self.use_mega_attention or for_mega_prefill:
             return q
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
@@ -2383,6 +3309,7 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
+        for_mega_prefill: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
@@ -2619,7 +3546,9 @@ class MQALayer(MqaAttentionBase):
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
                 )
             else:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
+                q = self._compute_q_b(
+                    q_for_wqb, positions, q_out, for_mega_prefill=for_mega_prefill
+                )
                 fuse_q_rope = False
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
@@ -2650,26 +3579,49 @@ class MQALayer(MqaAttentionBase):
                     kv = qkv_a[..., self.q_lora_rank :]
                 else:
                     kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )
-                tail = attn_backend.forward_metadata.late_layer_tail
-                global_positions = (
-                    tail.pos_global
-                    if tail is not None
-                    else forward_batch.positions[: kv.shape[0]]
-                )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id=self.layer_id,
-                    swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                    kv=kv,
-                    kv_weight=self.kv_norm.weight.data,
-                    eps=self.eps,
-                    freqs_cis=self.freqs_cis,
-                    positions=global_positions,
-                )
+                packed_swa = False
+                if (
+                    self._cp8_kv
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and attn_backend.forward_metadata.late_layer_tail is None
+                    and not is_in_breakable_cuda_graph()
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    from sglang.kernels.ops.attention.dsv4.cp8_kv704 import (
+                        try_cp8_kv704,
+                    )
+
+                    packed_swa = try_cp8_kv704(
+                        self,
+                        kv,
+                        positions,
+                        forward_batch,
+                        attn_backend,
+                        get_token_to_kv_pool(),
+                        get_parallel(),
+                        _CP8_KV704 == "check",
+                    )
+                if not packed_swa:
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                    tail = attn_backend.forward_metadata.late_layer_tail
+                    global_positions = (
+                        tail.pos_global
+                        if tail is not None
+                        else forward_batch.positions[: kv.shape[0]]
+                    )
+                    get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
+                        layer_id=self.layer_id,
+                        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+                        kv=kv,
+                        kv_weight=self.kv_norm.weight.data,
+                        eps=self.eps,
+                        freqs_cis=self.freqs_cis,
+                        positions=global_positions,
+                    )
                 kv = None
             elif in_replay_tail_graph():
                 assert not fuse_q_rope
@@ -2745,6 +3697,144 @@ class MQALayer(MqaAttentionBase):
                     )
 
         return q, kv
+
+    def _can_mega_cp_prefill(self, x, forward_batch, attn_backend) -> bool:
+        if not (
+            self._mega_cp_prefill
+            and x.dtype == torch.bfloat16
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not get_is_capture_mode()
+            and not is_in_tc_piecewise_cuda_graph()
+            and is_cp_active(forward_batch)
+            and not attn_backend.is_dspark_draft
+            and attn_backend._use_sparse_prefill(
+                forward_batch, num_qo_tokens=x.shape[0]
+            )
+        ):
+            return False
+        from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import is_available
+
+        weight = getattr(self.wo_a, "weight", None)
+        return (
+            is_available(allow_einsum=_FP8_WO_A_GEMM)
+            and weight is not None
+            and weight.dtype == torch.bfloat16
+            and weight.is_cuda
+            and weight.is_contiguous()
+            and weight.shape == (self.n_local_groups * self.o_lora_rank, 4096)
+        )
+
+    def _forward_mega_cp_prefill(self, q, positions, batch, backend, attn_sink):
+        from sglang.srt.layers.attention.dsv4.ppu_mega_prefill import (
+            cos_sin_table,
+            mega_prefill,
+            prepare_wo_a,
+            project_wo_a,
+        )
+
+        weight = self.wo_a.weight
+        cached = getattr(self, "_ppu_mega_wo_a", None)
+        if cached is None:
+            cached = self._ppu_mega_wo_a = prepare_wo_a(weight, self.n_local_groups)
+            if self.layer_id == 0 and get_parallel().attn_cp_rank == 0:
+                logger.info("PPU V4.1 CP MegaAttention prefill active")
+        packed_weight, weight_scales = cached
+        cos_sin = cos_sin_table(self.freqs_cis)
+
+        kv, indices, lengths = backend.gather_sparse_prefill_inputs(
+            batch,
+            backend.forward_metadata.core_attn_metadata,
+            backend.token_to_kv_pool,
+            self.layer_id,
+            self.compress_ratio,
+            q.shape[0],
+        )
+        data, scales = mega_prefill(
+            q,
+            kv,
+            indices,
+            lengths,
+            positions,
+            cos_sin,
+            attn_sink,
+            backend.softmax_scale,
+            self.n_local_groups,
+            self.q_head_norm,
+            self.eps,
+            q_is_packed=self._mega_query_is_packed(),
+        )
+        if _use_ppu_mega_wo_a_einsum():
+            return _ppu_mega_wo_a_einsum(
+                (data, scales), packed_weight, weight_scales, None, False
+            )
+        return project_wo_a(data, scales, packed_weight, weight_scales)
+
+    def _prepare_ppu_fp8_wo_a_weight(self, *, refresh: bool = False):
+        cached = getattr(self, "_ppu_fp8_wo_a_weight", None)
+        if cached is not None and not refresh:
+            return cached
+        weight = getattr(self.wo_a, "weight", None)
+        groups = self.n_local_groups
+        rank = self.o_lora_rank
+        width = self.n_local_heads // groups * self.head_dim
+        if (
+            weight is None
+            or weight.dtype != torch.bfloat16
+            or weight.device.type != "cuda"
+            or weight.shape != (groups * rank, width)
+            or self.n_local_heads % groups
+            or rank % 128
+        ):
+            return None
+
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("PPU FP8 WO-A weights must be prepared before capture")
+
+        from deep_gemm.utils.math import per_block_cast_to_fp8
+
+        weight_fp8, weight_scale = per_block_cast_to_fp8(
+            weight.detach().contiguous(), use_ue8m0=False
+        )
+        weight_fp8 = weight_fp8.view(groups, rank, width)
+        weight_scale = weight_scale.view(groups, rank // 128, width // 128)
+        if cached is None:
+            self._ppu_fp8_wo_a_weight = (weight_fp8, weight_scale)
+        else:
+            # Captured decode graphs retain pointers to these operand buffers.
+            cached[0].copy_(weight_fp8)
+            cached[1].copy_(weight_scale)
+        return self._ppu_fp8_wo_a_weight
+
+    def _try_ppu_fp8_wo_a(self, o, positions, forward_batch, attn_backend):
+        mode = forward_batch.forward_mode
+        if mode.is_decode() or mode.is_target_verify():
+            enabled = _FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get()
+        else:
+            enabled = (
+                (_FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL.get())
+                and mode == ForwardMode.EXTEND
+                and not get_is_capture_mode()
+                and not is_in_tc_piecewise_cuda_graph()
+            )
+        if not (
+            enabled
+            and self._ppu_fp8_wo
+            and not attn_backend.is_dspark_draft
+            and not attn_backend.trtllm_attn
+            and o.dtype == torch.bfloat16
+            and o.shape[0] > 0
+            and o.stride(-1) == 1
+            and o.shape[1:] == (self.n_local_heads, self.head_dim)
+        ):
+            return None
+        cached = self._prepare_ppu_fp8_wo_a_weight()
+        if cached is None:
+            return None
+
+        activation = inverse_rope_quant_fp8_wo_a(
+            o, self.freqs_cis, positions, self.n_local_groups
+        )
+        return _fp8_wo_a_einsum(*activation, *cached, recipe=(1, 128, 128))
 
     def _get_wo_a_channel_einsum_args(
         self, G: int, R: int, D: int
@@ -2937,11 +4027,82 @@ class MQALayer(MqaAttentionBase):
                     q_padded = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
+        # PPU btv1.7 (sm90) flashmla supports the standard padded path; older
+        # PPU (!= sm90) skips q padding and lets the backend slice attn_sink.
+        _ppu_flashmla_unpadded = _is_sail and torch.cuda.get_device_capability() != (
+            9,
+            0,
+        )
         attn_sink = (
-            self._local_attn_sink(kernel_num_heads) if not _is_sail else self.attn_sink
+            self._local_attn_sink(kernel_num_heads)
+            if not _ppu_flashmla_unpadded
+            else self.attn_sink
         )
 
-        if enable_multi_stream:
+        # Reload and draft workers can bypass the post-load precompile hook.
+        if self._v41f_pending:
+            self._prepare_v41f_projections()
+
+        q = None
+        column_major = isinstance(x_quant, mhc.V41FInput)
+        if (
+            self._v41f_qkv_weights is not None
+            and (column_major or x_quant is None)
+            and self._can_use_v41f_qkv(forward_batch, x.shape[0])
+        ):
+            q = self._try_v41f_qkv_lora(x, x_quant, forward_batch, attn_backend)
+            index_q = None
+            if q is not None and q.ndim == 2:
+                q, index_q = q.split(
+                    (
+                        self.n_local_heads * self.head_dim,
+                        q.shape[1] - self.n_local_heads * self.head_dim,
+                    ),
+                    dim=-1,
+                )
+                # MegaAttention accepts the padded token stride from the joint Q projection.
+                q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+            # KV and index sources are configured independently.
+            if (
+                q is not None
+                and self.compress_ratio in (1, 2)
+                and (self.compressor is not None or self.indexer is not None)
+            ):
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=None,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    projected_index_q=index_q,
+                )
+        if column_major:
+            # A fallback linear expects TMA-packed scales, never the raw pair.
+            x_quant = None
+
+        mega_cp_prefill = (
+            q is None
+            and self._v41f_wo_weights is None
+            and not unified
+            and self._can_mega_cp_prefill(x, forward_batch, attn_backend)
+        )
+        if mega_cp_prefill:
+            q, _ = self._forward_prepare(
+                x,
+                positions,
+                forward_batch,
+                attn_backend,
+                x_quant=x_quant,
+                for_mega_prefill=True,
+            )
+            o = self._forward_mega_cp_prefill(
+                q, positions, forward_batch, attn_backend, attn_sink
+            )
+            return self._project_wo_b(o, defer_all_reduce)
+
+        if q is not None:
+            kv = None
+        elif enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
             if _is_hip:
@@ -3005,6 +4166,12 @@ class MQALayer(MqaAttentionBase):
             o = self._forward_mega(
                 q, kernel_num_heads, attn_sink, forward_batch, attn_backend
             )
+            if (
+                self._v41f_wo_weights is not None
+                and isinstance(o, torch.Tensor)
+                and o.shape == (x.shape[0], 5120)
+            ):
+                return o
             return self._project_wo_b(o, defer_all_reduce)
 
         # save_kv_cache = kv is not None selects who writes the ring. When kv is
@@ -3087,6 +4254,12 @@ class MQALayer(MqaAttentionBase):
                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
                 )
             o = o[:, tp_slice, :]
+        if not unified:
+            projected = self._try_ppu_fp8_wo_a(
+                o, positions, forward_batch, attn_backend
+            )
+            if projected is not None:
+                return self._project_wo_b(projected, defer_all_reduce)
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3164,15 +4337,23 @@ class MQALayer(MqaAttentionBase):
                         group_size=128,
                     )
                     output = torch.empty(T, G, R, device=o.device, dtype=torch.bfloat16)
+                    # PPU DeepGemm requires a grouped (3D) SFB: with num_groups
+                    # set, check_sf_layout asserts sf.dim() == 3 and
+                    # sf.size(-3) == G. The blockwise 128x128 scale of the flat
+                    # (G*R, D) weight splits exactly per group (R % 128 == 0),
+                    # so view it as (G, R/128, D/128); recipe (1, 128, 128) makes
+                    # the B-side MN granularity match that blockwise layout
+                    # (A-side stays 1, so SFA handling is unchanged).
+                    w_s = self.wo_a.weight_scale_inv.data
                     deep_gemm.fp8_einsum(
                         "bhr,hdr->bhd",
                         (o_fp8.view(T, G, D), o_s.view(T, G, -1)),
                         (
                             self.wo_a.weight.view(G, R, D),
-                            self.wo_a.weight_scale_inv.data,
+                            w_s.view(G, w_s.shape[0] // G, w_s.shape[-1]),
                         ),
                         output,
-                        recipe=(1, 1, 128),
+                        recipe=(1, 128, 128),
                     )
                 # rely on deep_gemm commit "[DeepGemm] : add int8 einsum"
                 # w8a8 int8 and w4a8 int8 both use int8_einsum
@@ -3398,6 +4579,25 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             alt_streams=alt_streams,
             compress_ratio_override=compress_ratio_override,
         )
+        # EP64 uses the same projection ABI as EP32. Draft layers reuse IDs 0..2.
+        if (
+            (_WO_EP32 or _WO_EP64)
+            and not is_nextn
+            and _WO_NATIVE
+            and _WO_QUANT
+            and _WO_VERIFY
+            and not _WO_EP25
+            and get_platform().is_ppu
+            and self.self_attn.is_dsv41
+            and 0 <= layer_id < 40
+        ):
+            parallel = get_parallel()
+            size = 32 if _WO_EP32 else 64
+            self.self_attn._wo_ep32 = (
+                parallel.moe_ep_size == parallel.attn_dp_size == size
+                and parallel.attn_tp_size == 1
+                and (size == 32 or parallel.attn_cp_size == 1)
+            )
         moe_alt_stream = (
             alt_streams[0]
             if (
@@ -3525,6 +4725,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         )
 
     def refresh_mhc_norm_weight_cache(self):
+        if self.hc_pre_from_prev_sublayer:
+            mhc_mega._ep16_bind_owner(self, self.hc_attn_fn, self.hc_ffn_fn)
         # Cache bf16 norm weights so the fused path does not allocate/cast per forward.
         self._input_layernorm_weight_bf16 = (
             self.input_layernorm.weight.data.bfloat16().contiguous()
@@ -4972,6 +6174,32 @@ class DeepseekV4ForCausalLM(nn.Module):
         },
     )
 
+    @property
+    def _direct_weight_update_error(self) -> Optional[str]:
+        # Use deployment configuration, not the caches on this PP rank, so
+        # all ranks reject direct updates before any parameters are modified.
+        if (
+            _is_sail
+            and getattr(self.config, "model_type", None) == "deepseek_v41"
+            and get_parallel().attn_tp_size == 1
+            and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+            and any(_v41f_enabled_projections())
+        ):
+            return (
+                "load_format='direct' does not refresh the DeepSeek V4.1 "
+                "DeepGEMM projection buffers; use the default load format."
+            )
+        if (
+            getattr(self.config, "engram_layer_ids", None)
+            and envs.SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT.get()
+        ):
+            return (
+                "load_format='direct' does not refresh Engram gate products; "
+                "use the default load format or restart with "
+                "SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT=0."
+            )
+        return None
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         # The loader hands this mapper to every quant config; other formats were
@@ -5427,6 +6655,8 @@ class DeepseekV4ForCausalLM(nn.Module):
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if not is_nextn:
+            mhc_mega._ep16_before_load()
         # PPU keeps wo_a weight scales in the correct layout already; skip setup.
         if self.wo_a_fp8 and not _is_sail:
             self._setup_fp8_wo_a_scales(is_nextn)
@@ -5445,6 +6675,9 @@ class DeepseekV4ForCausalLM(nn.Module):
         for layer_id in range(self.model.start_layer, self.model.end_layer):
             layer = self.model.layers[layer_id]
             self_attn = layer.self_attn
+            self_attn._ppu_mega_wo_a = None
+            if getattr(self_attn, "_ppu_fp8_wo_a_weight", None) is not None:
+                self_attn._prepare_ppu_fp8_wo_a_weight(refresh=True)
             if (
                 self_attn.compress_ratio in (4, 128)
                 and not self_attn.compressor.ape_converted
@@ -5464,8 +6697,7 @@ class DeepseekV4ForCausalLM(nn.Module):
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.mega_moe import (
-            build_mega_moe_shared_weights,
-            should_fuse_mega_moe_shared_experts,
+            prepare_mega_moe_shared_experts,
         )
 
         # The only deployments whose fused-collective gates can fire; registration
@@ -5478,12 +6710,16 @@ class DeepseekV4ForCausalLM(nn.Module):
             register_fused_all_reduce_comm()
 
         for module in self.modules():
-            if isinstance(
-                module, deepseek_v2.DeepseekV2MoE
-            ) and should_fuse_mega_moe_shared_experts(module):
-                module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
-                    build_mega_moe_shared_weights(module.shared_experts)
-                )
+            if isinstance(module, MQALayer) and module._v41f_pending:
+                module._prepare_v41f_projections()
+            if (
+                (_FP8_WO_A_GEMM or envs.SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE.get())
+                and isinstance(module, MQALayer)
+                and module._ppu_fp8_wo
+            ):
+                module._prepare_ppu_fp8_wo_a_weight()
+            if isinstance(module, deepseek_v2.DeepseekV2MoE):
+                prepare_mega_moe_shared_experts(module)
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
@@ -5557,8 +6793,17 @@ class DeepseekV4ForCausalLM(nn.Module):
 
         if _is_sail:
             if quant_config and quant_config.get_name() == "fp8":
-                if quant_config.weight_block_size is None or (
-                    quant_config.is_fp4_experts and "mlp.experts" in name
+                # Only Mxfp4MoEMethod registers w13/w2_weight_scale. PPU SM90
+                # W4A8 keeps the experts packed as FP4 and serves them through
+                # Fp8MoEMethod, which registers w13/w2_weight_scale_inv, so the
+                # suffix has to survive: a renamed tensor resolves to
+                # `experts.w13_weight_scale`, misses params_dict, and
+                # load_weights drops it silently -- the scales would then stay
+                # at their torch.ones init and every group would run at 2^0.
+                if (
+                    quant_config.is_fp4_experts
+                    and "mlp.experts" in name
+                    and not getattr(quant_config, "ppu_w4a8", False)
                 ):
                     name = name.replace(".weight_scale_inv", ".weight_scale")
             else:
@@ -5635,6 +6880,8 @@ class DeepseekV4ForCausalLM(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        if not is_nextn:
+            mhc_mega._ep16_before_load()
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 
@@ -5701,6 +6948,9 @@ class DeepseekV4ForCausalLM(nn.Module):
             assert self.num_fused_shared_experts == 1
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
+        import os as load_os
+
+        sync_load = load_os.getenv("DP64_SYNC_LOAD") == "1"
         with concurrent.futures.ThreadPoolExecutor() as executor:
             futures = []
             weight_names = []
@@ -5721,7 +6971,9 @@ class DeepseekV4ForCausalLM(nn.Module):
                         "SGLANG_OPT_FP8_WO_A_GEMM=0."
                     )
                 try:
-                    use_async_loading = should_async_load(loaded_weight)
+                    use_async_loading = not sync_load and should_async_load(
+                        loaded_weight
+                    )
 
                     name = self.remap_weight_name_to_dpsk_hf_format(
                         name,
@@ -6033,6 +7285,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             for i, layer in enumerate(self.model.layers):
                 if getattr(layer, "engram", None) is not None:
                     layer.engram.embed.finish_load(label=f"layer {i}")
+                    layer.engram.refresh_gate_product()
             self._prewarm_mhc_kernels()
 
     def get_embed_and_head(self):

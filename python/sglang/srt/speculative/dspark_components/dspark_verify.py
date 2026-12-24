@@ -27,6 +27,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     RaggedVerifyWindow,
     ScatterCompactToStrided,
     build_ring_commit_inject_layout,
+    finalize_and_build_tokens,
     scatter_compact_to_strided_into,
 )
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
@@ -63,12 +64,13 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
     sample_simulated_acc_len,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_sail
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
@@ -1143,6 +1145,35 @@ def build_accept_outs(
     tp_sync.sync(sync_site, correct_len)
     tp_sync.sync(sync_site, bonus)
     tp_sync.sync(sync_site, cap_trim_lens)
+
+    # DP verify completes acceptance outside the graph. Preserve the in-graph
+    # buffer writes and the order of all TP broadcasts above.
+    if (
+        _is_sail
+        and out is None
+        and bs > 0
+        and verify_num_draft_tokens == gamma + 1
+        and draft_tokens.is_cuda
+        and draft_tokens.shape == (bs, gamma)
+        and draft_tokens.stride(1) == 1
+        and all(
+            t.device == draft_tokens.device
+            and t.shape == (bs,)
+            and t.is_contiguous()
+            for t in (correct_len, bonus, prefix_lens, cap_trim_lens)
+        )
+    ):
+        commit, new_seq, trim, tokens = finalize_and_build_tokens(
+            draft_tokens, correct_len, bonus, prefix_lens, cap_trim_lens
+        )
+        return AcceptOuts(
+            correct_len=correct_len,
+            bonus=bonus,
+            cap_trim_lens=trim,
+            commit_lens=commit,
+            new_seq_lens=new_seq,
+            out_tokens=tokens,
+        )
 
     finalized = FinalizeAcceptLens.execute(
         correct_len=correct_len,

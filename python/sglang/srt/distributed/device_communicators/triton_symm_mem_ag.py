@@ -24,6 +24,7 @@ from sglang.srt.runtime_context import (
 
 logger = logging.getLogger(__name__)
 
+
 # Each thread moves _NUMEL_PER_THREAD bf16 via one 128-bit multimem op; the
 # grid-strided block count is tunable in [_MIN_BLOCKS, _MAX_BLOCKS].
 _BLOCK_THREADS = 1024

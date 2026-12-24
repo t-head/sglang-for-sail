@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import get_device_sm, is_hip, is_sail
 
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
@@ -21,6 +21,39 @@ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
             f"got {key_groups.shape}"
         )
     return key_groups.float().mean(dim=1).to(key_groups.dtype)
+
+
+def qsa_relative_prefill_topk(
+    logits: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """Rank initialized request-relative rows without allocating zero starts.
+
+    Decode can leave short rows uninitialized. Keep it on fast_topk because
+    the FP32 DeepSelect kernel checks even short rows for NaNs.
+    """
+    if (
+        is_sail()
+        and get_device_sm() == 90
+        and topk == 512
+        and not is_batch_invariant_mode_enabled()
+    ):
+        import deep_select
+
+        # V900P requires aligned row strides and width < MAX_VOCAB_SIZE.
+        alignment = deep_select.get_stride_requirement()[0]
+        if (
+            logits.shape[1] < (1 << 23)
+            and logits.stride(0) * logits.element_size() % alignment == 0
+        ):
+            return deep_select.topk(
+                logits,
+                topk,
+                end=lengths.to(torch.int32).contiguous(),
+                indices_type=torch.int32,
+                idx_oob_fill_value=-1,
+                return_value=False,
+            )[1]
+    return qsa_fast_topk(logits, torch.zeros_like(lengths), lengths, topk)
 
 
 def qsa_fast_topk(

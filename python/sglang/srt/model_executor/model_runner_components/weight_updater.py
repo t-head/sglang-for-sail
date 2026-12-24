@@ -436,6 +436,9 @@ class WeightUpdater:
 
 
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
+    error = getattr(model, "_direct_weight_update_error", None)
+    if error:
+        raise ValueError(error)
     params_dict = dict(model.named_parameters())
     for name, tensor in named_tensors:
         default_weight_loader(params_dict[name], tensor)

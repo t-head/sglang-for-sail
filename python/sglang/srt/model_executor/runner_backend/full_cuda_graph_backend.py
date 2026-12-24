@@ -17,6 +17,7 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import os
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -111,6 +112,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         self._graphs: Dict[Any, torch.cuda.CUDAGraph] = {}
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
+        self._sync_mega_warmup = os.getenv("DP64_SYNC_WARMUP") == "1"
         self._cuda_graph_runner = cuda_graph_runner
         self._device_module = cuda_graph_runner.device_module
         self._tp_group = get_parallel().tp_group
@@ -163,7 +165,13 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
-                output = forward_fn()
+                if warmup_step == 0 and self._sync_mega_warmup:
+                    from sglang.srt.layers.moe.mega_moe_ppu import synchronized_warmup
+
+                    with synchronized_warmup(self._device_module, self._tp_group):
+                        output = forward_fn()
+                else:
+                    output = forward_fn()
             if self._reuse_output_buffer and warmup_step == 1:
                 warmup_output = output
             del output

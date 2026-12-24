@@ -501,6 +501,7 @@ def _resolve_prefill_slots(
     indices,
     slots,
     cu_q,
+    kv_lens,
     slot_table,
     slot_rows,
     topk,
@@ -519,10 +520,35 @@ def _resolve_prefill_slots(
     row = row.to(tl.int64)
     cols = tl.arange(0, BLOCK)
     token = tl.load(indices + row * si_m + cols, mask=cols < topk, other=-1)
-    valid = token >= 0
+    valid = (token >= 0) & (token < tl.load(kv_lens + entry))
     table_row = slot_table + (entry % slot_rows).to(tl.int64) * st_m
     slot = tl.load(table_row + token, mask=valid, other=-1)
     tl.store(slots + row * ss_m + cols, slot, mask=cols < topk)
+
+
+def resolve_qsa_prefill_slots(indices, slot_table, cu_q, kv_lens, max_q):
+    """Map logical positions to pool slots, including both zigzag CP blocks."""
+    total_q = indices.shape[0]
+    num_entries = cu_q.shape[0] - 1
+    topk = indices.shape[-1]
+    assert indices.ndim == 2 and indices.stride(-1) == 1
+    assert slot_table.stride(-1) == 1
+    slots = torch.empty((total_q, topk), dtype=torch.int32, device=indices.device)
+    _resolve_prefill_slots[(max_q, num_entries)](
+        indices,
+        slots,
+        cu_q,
+        kv_lens,
+        slot_table,
+        slot_table.shape[0],
+        topk,
+        indices.stride(0),
+        slots.stride(0),
+        slot_table.stride(0),
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=4,
+    )
+    return slots
 
 
 def sparse_gqa_paged_prefill_triton(
@@ -551,23 +577,8 @@ def sparse_gqa_paged_prefill_triton(
     if total_q == 0 or num_entries == 0:
         return out
     indices = indices[:total_q]
+    slots = resolve_qsa_prefill_slots(indices, slot_table, cu_q, kv_lens, max_q)
     topk = indices.shape[-1]
-    assert indices.ndim == 2 and indices.stride(-1) == 1
-    assert slot_table.stride(-1) == 1
-    slots = torch.empty((total_q, topk), dtype=slot_table.dtype, device=indices.device)
-    _resolve_prefill_slots[(max_q, num_entries)](
-        indices,
-        slots,
-        cu_q,
-        slot_table,
-        slot_table.shape[0],
-        topk,
-        indices.stride(0),
-        slots.stride(0),
-        slot_table.stride(0),
-        BLOCK=triton.next_power_of_2(topk),
-        num_warps=4,
-    )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
@@ -806,6 +817,7 @@ def qwen_sparse_kv_extraction_compact_triton(
 
 __all__ = [
     "pack_qsa_prefill_kv",
+    "resolve_qsa_prefill_slots",
     "qwen_sparse_fa2_cu_seqlens_triton",
     "qwen_sparse_valid_counts_triton",
     "qwen_sparse_kv_extraction_compact_triton",

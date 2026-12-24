@@ -21,6 +21,36 @@ def _inputs_on_cuda(*args, **kwargs) -> bool:
     raise AssertionError("kernel dispatch requires at least one tensor argument")
 
 
+@triton.jit
+def _expand_uniform_rows(
+    lens, requests, causal, repeated, end_lens, rows,
+    WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = row < rows
+    req = row // WIDTH
+    col = row % WIDTH
+    end = tl.load(lens + req, live, other=0)
+    if end_lens is not None:
+        # Target verify starts with prefix lengths. Draft already has end lengths.
+        end += WIDTH
+        tl.store(end_lens + req, end, live & (col == 0))
+    tl.store(causal + row, end - WIDTH + 1 + col, live)
+    tl.store(repeated + row, tl.load(requests + req, live, other=0), live)
+
+
+def expand_uniform_rows(seq_lens, req_pool_indices, width: int, *, verify: bool):
+    """Expand fixed-width target/draft rows in request-major order."""
+    rows = seq_lens.numel() * width
+    causal = seq_lens.new_empty(rows)
+    repeated = req_pool_indices.new_empty(rows)
+    ends = torch.empty_like(seq_lens) if verify else None
+    _expand_uniform_rows[(triton.cdiv(rows, 128),)](
+        seq_lens, req_pool_indices, causal, repeated, ends, rows, width, 128
+    )
+    return causal, repeated, ends
+
+
 class ExpandPrefillCausallyResult(msgspec.Struct):
     seq_lens_casual: torch.Tensor
     req_pool_indices_repeated: torch.Tensor

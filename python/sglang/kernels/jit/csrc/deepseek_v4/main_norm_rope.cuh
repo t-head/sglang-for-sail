@@ -579,8 +579,10 @@ template <
     int64_t kRopeDim,
     uint32_t kPageSize,
     deepseek_v4::KVLayout kLayout,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kCP8LocalWarp = false>
 struct FusedKNormRopeFlashMLAKernel {
+  static_assert(!kCP8LocalWarp || (kPageSize == 256 && kLayout == deepseek_v4::KVLayout::V41_NEW));
   static constexpr int32_t kLogPageSize = std::countr_zero(kPageSize);
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
   static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584 * kPageSize, 576) * 576);
@@ -693,7 +695,7 @@ struct FusedKNormRopeFlashMLAKernel {
       params.num_q_heads = static_cast<uint32_t>(H.unwrap());
     }
     if constexpr (kLayout != deepseek_v4::KVLayout::V4 && !kRopeQ) {
-      if (batch_size >= kFusedKV41MinTokens) {
+      if (kCP8LocalWarp || batch_size >= kFusedKV41MinTokens) {
         const auto k = pos_dtype.is_type<int32_t>() ? kernel_v41<int32_t> : kernel_v41<int64_t>;
         LaunchKernel(
             div_ceil(batch_size, kFusedKV41WarpsPerCTA), kFusedKV41WarpsPerCTA * device::kWarpThreads, device_.unwrap())

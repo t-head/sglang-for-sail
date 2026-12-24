@@ -19,7 +19,8 @@ def interleave_query_rows(x: torch.Tensor, num_heads: int) -> torch.Tensor:
 
 def pack_query(q: torch.Tensor, padded_heads: int) -> torch.Tensor:
     tokens, heads, _ = q.shape
-    out = q.new_zeros(tokens, 32, padded_heads, 16)
+    allocate = q.new_empty if heads == padded_heads else q.new_zeros
+    out = allocate(tokens, 32, padded_heads, 16)
     out[:, :, :heads] = q.view(tokens, heads, 32, 16).transpose(1, 2)
     return out.view(tokens, padded_heads, HEAD_DIM)
 
@@ -77,10 +78,12 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         extra_k_cache: Optional[torch.Tensor],
         extra_indices: Optional[torch.Tensor],
         extra_topk_lengths: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        grouped_wo_a: bool = False,
+        _dense16_ticket=None,
+    ) -> Tuple[torch.Tensor, ...]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
-        data, scale, _ = flash_mla_interface.flash_mla_mega_decode(
+        result = flash_mla_interface.flash_mla_mega_decode(
             q,
             swa_k_cache,
             swa_page_indices,
@@ -93,8 +96,13 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             extra_indices=extra_indices,
             extra_topk_length=extra_topk_lengths,
             use_legacy=not self._swa_interleaved,
+            grouped_wo_a=grouped_wo_a,
+            _dense16_ticket=_dense16_ticket,
         )
-        return data, scale
+        if len(result) == 4:
+            data, scale, _, counts = result
+            return data, scale, counts
+        return result[0], result[1]
 
     def _forward_mega_prefill(
         self,

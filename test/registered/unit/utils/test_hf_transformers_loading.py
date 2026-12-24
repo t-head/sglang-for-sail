@@ -11,6 +11,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -178,6 +179,32 @@ class TestHFTransformersLoading(unittest.TestCase):
 
         self.assertEqual(theta, 1000000.0)
         self.assertEqual(rope["factor"], 8.0)
+
+    def test_step5_preserves_revision_and_loader_options(self):
+        module = "sglang.srt.utils.hf_transformers.tokenizer"
+        with (
+            patch(f"{module}.is_bare_tekken_checkpoint", return_value=False),
+            patch(f"{module}._is_step5_checkpoint", return_value=True) as detect,
+            patch.object(PreTrainedTokenizerFast, "from_pretrained") as load,
+            patch(f"{module}._apply_post_load_fixes") as post_load,
+        ):
+            get_tokenizer(
+                self.model_path,
+                revision="pinned",
+                local_files_only=True,
+                token="test-token",
+                padding_side="left",
+            )
+        detect.assert_called_once_with(self.model_path, "pinned")
+        load.assert_called_once_with(
+            self.model_path,
+            revision="pinned",
+            local_files_only=True,
+            token="test-token",
+            padding_side="left",
+            clean_up_tokenization_spaces=False,
+        )
+        post_load.assert_called_once_with(load.return_value, self.model_path, "pinned")
 
     def test_tokenizer_loading_preserves_batch_special_tokens_and_chat(self):
         self.write_config(self.text_config())

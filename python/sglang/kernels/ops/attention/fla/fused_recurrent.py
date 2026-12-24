@@ -10,7 +10,6 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import input_guard
-from sglang.srt.environ import envs
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -384,14 +383,13 @@ def fused_recurrent_gated_delta_rule_packed_decode(
 
     NV = triton.cdiv(V, BV)
     grid = (NV, B * HV)
-    from sglang.srt.utils import logger
+    from sglang.srt.utils import get_pla_op, logger
 
-    if envs.SGLANG_SAIL_PLA_CUDA.get():
-        from pla.decode import (
-            fused_sigmoid_gating_delta_rule_forward_k_last_packed,
-        )
-
-        out = fused_sigmoid_gating_delta_rule_forward_k_last_packed(
+    pla_packed = get_pla_op(
+        "pla.decode", "fused_sigmoid_gating_delta_rule_forward_k_last_packed"
+    )
+    if pla_packed is not None:
+        out = pla_packed(
             mixed_qkv,
             a,
             b,

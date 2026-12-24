@@ -9,6 +9,7 @@ Run on PPU SM89+ with a DeepGEMM build that exports ``tf32_hc_prenorm_gemm``.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.test.test_utils import CustomTestCase
 
@@ -99,6 +100,9 @@ class TestMhcPrenormPPU(CustomTestCase):
                     )
 
     def test_build_tf32_parts(self):
+        from sglang.kernels.ops.layernorm.mhc import (
+            ppu_single_call_hc_prenorm_supported,
+        )
         from sglang.srt.hardware_backend.ppu.attention import (
             ppu_mhc_prenorm_hooks as hooks,
         )
@@ -107,8 +111,35 @@ class TestMhcPrenormPPU(CustomTestCase):
         fn = torch.randn((24, HC * HIDDEN), device="cuda")
         layer = SimpleNamespace(hc_attn_fn=fn, hc_ffn_fn=fn)
         hooks._build_tf32_parts(layer)
-        high, low = layer._hc_attn_tf32_parts
-        self.assertTrue(torch.equal(high + low, fn))
+        if ppu_single_call_hc_prenorm_supported():
+            self.assertEqual(layer._hc_attn_tf32_parts.data_ptr(), fn.data_ptr())
+            self.assertEqual(layer._hc_ffn_tf32_parts.data_ptr(), fn.data_ptr())
+        else:
+            high, low = layer._hc_attn_tf32_parts
+            self.assertTrue(torch.equal(high + low, fn))
+
+    def test_single_call_matches_triton_coefficients(self):
+        from sglang.kernels.ops.layernorm.mhc import (
+            hc_mix_stats_sinkhorn_deepgemm,
+            ppu_single_call_hc_prenorm_supported,
+        )
+        from sglang.srt.layers.deep_gemm_wrapper import entrypoint
+
+        if not ppu_single_call_hc_prenorm_supported():
+            self.skipTest("PPU SM89 or SM90 is required")
+        for rows in (1024, 4096, 16384):
+            with self.subTest(rows=rows):
+                x, fn, scale, base = self.make_inputs(rows)
+                with patch.object(
+                    entrypoint,
+                    "tf32_hc_prenorm_gemm",
+                    wraps=entrypoint.tf32_hc_prenorm_gemm,
+                ) as gemm:
+                    actual = hc_mix_stats_sinkhorn_deepgemm(
+                        x, fn, scale, base, ITERS, RMS_EPS, EPS
+                    )
+                gemm.assert_called_once()
+                self.assert_triplet_close(actual, self.reference(x, fn, scale, base))
 
     def test_dispatch_uses_deepgemm_on_ppu(self):
         from sglang.kernels.ops.layernorm import mhc as kernels

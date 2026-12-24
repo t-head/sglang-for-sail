@@ -115,6 +115,37 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
     return PDLTriggerSecondary<kUsePDL>();
   }
 
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  // A padded 2M-token table may serve a 128K request. Up to 256K live
+  // tokens, each thread owns one word and can emit it without a work queue.
+  if (nblocks <= 32 * C::kBlockSize) {
+    smem.bitmap[tx] = 0;
+    __syncthreads();
+    for (uint32_t t = tx; t < params.topk; t += C::kBlockSize) {
+      const auto id = indices[t];
+      if (id >= 0 && static_cast<uint32_t>(id) < nblocks) {
+        atomicOr(&smem.bitmap[id >> 5], 1u << (id & 31));
+      }
+    }
+    __syncthreads();
+    uint32_t bits = smem.bitmap[tx];
+    const uint32_t count = __popc(bits);
+    const auto inc = warp::inclusive_sum(count, lane_id);
+    if (lane_id == kWarpThreads - 1) smem.warp_sum[warp_id] = inc;
+    __syncthreads();
+    const auto peer = smem.warp_sum[lane_id];
+    uint32_t rank = warp::reduce_sum(lane_id < warp_id ? peer : 0u) + inc - count;
+    const auto total = warp::reduce_sum(peer);
+    PDLTriggerSecondary<kUsePDL>();
+    while (bits) {
+      emit(rank++, tx * 32 + __ffs(bits) - 1);
+      bits &= bits - 1;
+    }
+    for (uint32_t t = total + tx; t < params.topk; t += C::kBlockSize) pad(t);
+    return;
+  }
+#endif
+
   // 1. the selected blocks as a bitmap
   auto* __restrict__ bitmap = smem.bitmap + tx * C::kWordsPerThread;
 #pragma unroll

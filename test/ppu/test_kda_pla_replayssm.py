@@ -9,6 +9,7 @@ attention TP16/4/2/1; T=2..8 cover the dense verify dispatch range.
 """
 
 import copy
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -283,8 +284,10 @@ def test_verify_commit_and_graph(heads, steps, dflash):
             )
 
 
-@pytest.mark.parametrize("fused_onorm", [True, False])
-def test_dflash_pla_verify_output_norm_handoff(fused_onorm):
+@pytest.mark.parametrize(
+    "fused_onorm,legacy", [(True, False), (False, False), (True, True)]
+)
+def test_dflash_pla_verify_output_norm_handoff(fused_onorm, legacy):
     """PLA's fused norm and the model's fallback must each apply norm once."""
     from pla.decode import kda_mtp_sglang as pla
 
@@ -299,6 +302,7 @@ def test_dflash_pla_verify_output_norm_handoff(fused_onorm):
     num_tokens, dim = inputs[0].shape[0], heads * 128
     positions = torch.arange(num_tokens, device="cuda", dtype=torch.int64)
     forward.forward_mode = ForwardMode.TARGET_VERIFY
+    forward.logical_forward_mode = ForwardMode.TARGET_VERIFY
     forward.spec_info = DFlashVerifyInput(
         draft_token=torch.zeros_like(positions),
         positions=positions,
@@ -345,6 +349,10 @@ def test_dflash_pla_verify_output_norm_handoff(fused_onorm):
     bind_state(backend, copy.deepcopy(initial))
     with (
         envs.SGLANG_SAIL_PLA_CUDA.override(True),
+        # A legacy wheel exports Verify but cannot consume the norm inputs.
+        patch.object(pla, "_verify_dspark_onorm", None, create=True)
+        if legacy
+        else nullcontext(),
         patch.object(
             kimi_k3, "cp_interleave_to_sequence_order", side_effect=lambda x, _: x
         ),
@@ -360,7 +368,7 @@ def test_dflash_pla_verify_output_norm_handoff(fused_onorm):
         )
     hit.assert_called_once()
     kwargs = hit.call_args.kwargs
-    if fused_onorm:
+    if fused_onorm and not legacy:
         assert kwargs["onorm_gate"].shape == (1, num_tokens, heads, 128)
         assert kwargs["onorm_gate"].data_ptr() == gate.data_ptr()
         assert kwargs["onorm_weight"] is norm_weight

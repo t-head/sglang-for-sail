@@ -33,6 +33,7 @@ def _jit_module(
     fuse_silu_and_mul: bool,
     masked_layout: bool,
     use_pdl: bool,
+    use_rn_division: bool = False,
     sorted_layout: bool = False,
     silu_and_mul_mode: str = "legacy",
 ) -> Module:
@@ -54,6 +55,17 @@ def _jit_module(
             "dense mode requires flat BF16/FP16 SiLU+mul, FP8 output and group_size=128"
         )
     # Only the flat dense variant adds a flag; legacy launcher arguments stay intact.
+    if use_rn_division and (
+        out_dtype != torch.float8_e4m3fn or scale_ue8m0 or fuse_silu_and_mul
+    ):
+        raise ValueError(
+            "RN division requires E4M3, FP32 scales and no fused activation"
+        )
+    assert not (masked_layout and sorted_layout)
+    layout = "masked" if masked_layout else ("sorted" if sorted_layout else "flat")
+    # The dense SiLU+mul flag only exists on the flat kernel; the RN-division
+    # flag is the trailing argument of all three kernels.
+    tail_args = [dense, use_rn_division] if layout == "flat" else [use_rn_division]
     trait_args = make_cpp_args(
         in_dtype,
         out_dtype,
@@ -63,10 +75,8 @@ def _jit_module(
         aligned,
         fuse_silu_and_mul,
         use_pdl,
-        *([True] if dense else []),
+        *tail_args,
     )
-    assert not (masked_layout and sorted_layout)
-    layout = "masked" if masked_layout else ("sorted" if sorted_layout else "flat")
     launcher = f"PerTokenGroupQuant{layout.capitalize()}Kernel"
     return load_jit(
         "per_token_group_quant",
@@ -74,9 +84,11 @@ def _jit_module(
         layout,
         cuda_files=["gemm/per_token_group_quant.cuh"],
         cuda_wrappers=[("per_token_group_quant", f"{launcher}<{trait_args}>::run")],
-        extra_cuda_cflags=get_activation_cuda_cflags()
-        if dense
-        else ["--use_fast_math"],
+        extra_cuda_cflags=(
+            get_activation_cuda_cflags()
+            if dense
+            else ([] if use_rn_division else ["--use_fast_math"])
+        ),
     )
 
 
@@ -114,6 +126,7 @@ def _per_token_group_quant_custom_op(
     fuse_silu_and_mul: bool = False,
     masked_m: Optional[torch.Tensor] = None,
     expected_m: Optional[int] = None,
+    use_rn_division: bool = False,
     sorted_token_ids: Optional[torch.Tensor] = None,
     num_tokens_post_padded: Optional[torch.Tensor] = None,
     num_valid_tokens: int = 0,
@@ -131,6 +144,7 @@ def _per_token_group_quant_custom_op(
         bool(fuse_silu_and_mul),
         masked_m is not None,
         is_arch_support_pdl(),
+        bool(use_rn_division),
         sorted_token_ids is not None,
         silu_and_mul_mode,
     )
@@ -205,6 +219,7 @@ def per_token_group_quant(
     *,
     out_dtype: Optional[torch.dtype] = None,
     column_major_scales: bool = False,
+    use_rn_division: bool = False,
     sorted_token_ids: Optional[torch.Tensor] = None,
     num_tokens_post_padded: Optional[torch.Tensor] = None,
     num_valid_tokens: int = 0,
@@ -216,6 +231,11 @@ def per_token_group_quant(
     caller-owned buffers, or omit both to have them allocated per ``out_dtype``
     (default fp8_e4m3), ``scale_ue8m0`` and ``column_major_scales``. Either way
     the two tensors are returned.
+
+    ``use_rn_division`` selects FP32 round-to-nearest division for both
+    ``scale = max(amax, 1e-10) / 448`` and ``x / scale`` before E4M3 conversion.
+    It requires E4M3 output, FP32 scales, and no fused activation. The default
+    retains reciprocal multiplication. Finite inputs define the RN contract.
 
     Input / output shapes:
       vanilla:            input [T, hidden],      output_q [T, hidden]
@@ -267,6 +287,7 @@ def per_token_group_quant(
         fuse_silu_and_mul=fuse_silu_and_mul,
         masked_m=masked_m,
         expected_m=expected_m,
+        use_rn_division=use_rn_division,
         sorted_token_ids=sorted_token_ids,
         num_tokens_post_padded=num_tokens_post_padded,
         num_valid_tokens=num_valid_tokens,

@@ -15,15 +15,73 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.common import is_host_cpu_arm64, is_sail
+from sglang.srt.utils.common import is_acext_supported, is_host_cpu_arm64, is_sail
 
 logger = logging.getLogger(__name__)
 
 
+def handle_ppu_kda_spec(server_args: Any):
+    """Choose the PLA verify ring only after draft width and top-k are final."""
+    cfg = resolving_view(server_args)
+    if (cfg.speculative_algorithm or "").upper() not in (
+        "DFLASH",
+        "DSPARK",
+        "EAGLE",
+        "EAGLE3",
+        "NEXTN",
+    ):
+        return
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.model_config import uses_kda_attention
+    from sglang.srt.environ import envs
+    from sglang.srt.utils.common import get_pla_op, is_sail_v900p
+
+    width = cfg.speculative_num_draft_tokens
+    if (
+        not is_sail_v900p()
+        or cfg.enable_linear_replayssm_spec
+        or cfg.enable_linear_replayssm
+        or cfg.speculative_adaptive
+        or cfg.disaggregation_mode == "prefill"
+        or cfg.speculative_eagle_topk not in (None, 1)
+        or width is None
+        or not 2 <= width <= 16
+        or not width <= cfg.linear_replayssm_cache_len <= 32
+        or cfg.linear_replayssm_cache_len & (cfg.linear_replayssm_cache_len - 1)
+        or cfg.mamba_ssm_dtype not in (None, "float32")
+        or (cfg.linear_attn_decode_backend or cfg.linear_attn_backend) != "triton"
+        # Kimi defaults to nv_cutedsl before the SAIL dispatcher substitutes
+        # its Triton wrapper, which also owns PLA verify.
+        or cfg.linear_attn_verify_backend not in (None, "triton", "nv_cutedsl")
+        or envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static"
+    ):
+        return
+    model = model_config_of(server_args)
+    if not uses_kda_attention(model.hf_config):
+        return
+    text = getattr(model, "hf_text_config", None) or model.hf_config
+    linear = getattr(text, "linear_attn_config", None)
+    if isinstance(linear, dict) and (
+        linear.get("gate_lower_bound") is None
+        or linear.get("head_dim", 128) != 128
+        or linear.get("short_conv_kernel_size", 4) != 4
+    ):
+        return
+    module = "pla.decode.kda_mtp_sglang"
+    if (
+        get_pla_op(module, "fused_kda_decode_mtp_dspark") is not None
+        and get_pla_op(module, "commit_kda_replayssm_after_verify") is not None
+    ):
+        declare_resolution(
+            server_args,
+            "handle_ppu_kda_spec",
+            enable_linear_replayssm_spec=True,
+            mamba_ssm_dtype="float32",
+        )
+        logger.info("V900P KDA: enabling ReplaySSM for PLA verify and commit.")
+
+
 def handle_ppu_backends(server_args: Any):
-    # PPU INT8 MoE / linear layers run on the acext backend. Initialize the
-    # acext CUDA path (defaulting it on) and validate the acext version, then
-    # size its token limit from the resolved chunked-prefill size.
     if not is_sail():
         return
     from sglang.srt.environ import envs
@@ -33,10 +91,14 @@ def handle_ppu_backends(server_args: Any):
     )
 
     cfg = resolving_view(server_args)
-    if not envs.SGLANG_SAIL_USE_ACEXT_CUDA.is_set():
-        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(True)
-    if envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
-        check_acext_version_compatibility()
+    acext_supported = is_acext_supported()
+    if acext_supported:
+        if not envs.SGLANG_SAIL_USE_ACEXT_CUDA.is_set():
+            envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(True)
+        if envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
+            check_acext_version_compatibility()
+    else:
+        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(False)
     # deep gemm init
     if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
@@ -70,9 +132,11 @@ def handle_ppu_backends(server_args: Any):
     envs.SGLANG_SAIL_PLA_CUDA.get()
     if not envs.SGLANG_SAIL_PLA_CUDA.is_set():
         envs.SGLANG_SAIL_PLA_CUDA.set(True)
-    # Disable DeepSeek-V4 topk_v2 on PPU by default.
+    # Disable DeepSeek-V4 topk_v2 on PPU by default. DeepSeek-V4.1's sparse
+    # candidate indexer has no other block-selection kernel, so it keeps it.
     if not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-        envs.SGLANG_OPT_USE_TOPK_V2.set(False)
+        if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
+            envs.SGLANG_OPT_USE_TOPK_V2.set(False)
     # K3's Blackwell-specific fused paths cannot run on PPU. Keep the
     # flags false so an explicit environment setting cannot re-enable them.
     # SGLANG_K3_FUSED_FRONT stays at its default (True): the PPU W4A16
@@ -109,7 +173,7 @@ def handle_ppu_backends(server_args: Any):
         logger.info(
             "Disable custom allreduce and use pccl allreduce on ppu for better perf."
         )
-    if cfg.chunked_prefill_size is not None:
+    if acext_supported and cfg.chunked_prefill_size is not None:
         set_acext_token_limit(
             acext_num_tokens=int(cfg.chunked_prefill_size * 0.5),
         )

@@ -289,6 +289,7 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
             (2.0, 1.0, 10),
         )
         self.assertIsNone(kw["y_fp8"])
+        self.assertIsNone(kw["y_gemm_sf"])
         old = self.ns["mhc_mega_boundary"](*args, 1e-6, 1e-6, 1e-6, 10)
         self.assertEqual(len(old), 3)
         self.assertEqual(old[1].shape, normalized.shape)
@@ -417,6 +418,7 @@ def mhc_namespace(namespace):
         get_forward=lambda: flags,
         get_parallel=lambda: SimpleNamespace(attn_dp_size=1),
         get_platform=lambda: SimpleNamespace(is_blackwell=False, is_sm90=False),
+        _ep16_use_mhc_sfa=lambda *args: False,
         _is_hip=False,
         _is_npu=False,
         _is_xpu=False,
@@ -432,6 +434,7 @@ def mhc_namespace(namespace):
             "HcConfig",
             "HcSubLayer",
             "HcNormed",
+            "V41FInput",
             "HcQuantized",
             "AttnOutput",
             "HcPending",
@@ -445,7 +448,9 @@ def mhc_namespace(namespace):
             "fork_stats_stream",
             "use_stats_stream",
             "_compute_triplet",
+            "_can_use_cp_prefill_mega_mhc",
             "_can_use_mega_mhc",
+            "_ppu_packed_sfa_supported",
             "_post_fusion",
             "run_attn_post",
             "run_moe_post",
@@ -495,6 +500,60 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.next if next_boundary else None,
             self.batch,
         )
+
+    def test_ppu_quantized_boundary_keeps_bf16_and_packs_only_aligned_scales(self):
+        self.next = self.next._replace(accepts_mxfp8_deepgemm=True)
+        fp8, sf, packed = object(), object(), object()
+        self.ns["fused_mxfp8_rows"] = lambda rows: True
+        self.ns["empty_deepgemm_mxfp8_pair"] = Mock(return_value=(fp8, sf))
+        module = ModuleType("sglang.srt.layers.attention.dsv4.ppu_mega_prefill")
+        module.pack_ppu_gemm_scales = Mock(return_value=packed)
+        with (
+            self.env.override(True),
+            patch.dict(sys.modules, {module.__name__: module}),
+        ):
+            self.assertIsInstance(self.boundary(inputs(65)).input, self.ns["HcNormed"])
+            state = self.boundary(inputs(128))
+            pairs = []
+            rows = self.ns["combine"](self.hc, state, pairs)
+        self.assertIs(rows, self.backend.mega_mhc.call_args.kwargs["y_bf16"])
+        self.assertEqual(pairs, [(fp8, packed)])
+        module.pack_ppu_gemm_scales.assert_called_once_with(sf)
+
+    def test_v41f_boundary_keeps_column_major_pair_even_for_small_batches(self):
+        self.next = self.next._replace(
+            accepts_mxfp8_deepgemm=True, v41f_column_major=True
+        )
+        fp8, sf = object(), object()
+        self.ns["fused_mxfp8_rows"] = lambda rows: True
+        self.ns["empty_deepgemm_mxfp8_pair"] = Mock(return_value=(fp8, sf))
+        self.ns["_ppu_packed_sfa_supported"] = Mock(return_value=True)
+        with self.env.override(True):
+            for rows in (1, 16, 32, 64, 65, 128, 129):
+                state = self.boundary(inputs(rows))
+                pairs = []
+                normalized = self.ns["combine"](self.hc, state, pairs)
+                self.assertIs(
+                    normalized, self.backend.mega_mhc.call_args.kwargs["y_bf16"]
+                )
+                self.assertIsInstance(pairs[0], self.ns["V41FInput"])
+                self.assertEqual(pairs[0], (fp8, sf))
+        self.ns["_ppu_packed_sfa_supported"].assert_not_called()
+
+    def test_packed_sfa_requires_native_support_and_decode_shape(self):
+        supported = self.ns["_ppu_packed_sfa_supported"]
+        self.ns["get_platform"] = lambda: SimpleNamespace(is_sm90=True)
+        cfg = self.cfg._replace(sinkhorn_iters=20)
+        self.assertFalse(supported(6, cfg))
+        self.backend._C = SimpleNamespace(supports_ppu_mhc_packed_sfa=True)
+        self.backend.get_num_sms = lambda: 142
+        for rows in (1, 6, 32, 96, 128, 192):
+            self.assertTrue(supported(rows, cfg))
+        self.assertFalse(supported(193, cfg))
+        self.assertFalse(supported(6, self.cfg))
+        self.assertFalse(supported(6, cfg._replace(hidden=4096)))
+        self.backend.get_num_sms = lambda: 79
+        self.assertFalse(supported(6, cfg))
 
     def test_two_boundaries_use_hcstate_stats_once(self):
         namespace = self.ns
@@ -565,13 +624,14 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
 
     def test_state_gate_closes_cp_sp_unshifted_and_norm_seams(self):
         with self.env.override(True):
-            for field, value in (
-                ("cp_prefill", True),
-                ("pre_from_prev", False),
-                ("mult", 3),
-            ):
-                cfg = self.cfg._replace(**{field: value})
-                self.assertFalse(self.ns["_can_use_mega_mhc"](cfg, self.batch))
+            cp_cfg = self.cfg._replace(cp_prefill=True)
+            with self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL.override(False):
+                can_use = self.ns["_can_use_mega_mhc"]
+                self.assertFalse(can_use(cp_cfg, self.cfg, self.batch))
+                self.assertFalse(can_use(self.cfg, cp_cfg, self.batch))
+                for field, value in (("pre_from_prev", False), ("mult", 3)):
+                    cfg = self.cfg._replace(**{field: value})
+                    self.assertFalse(can_use(cfg, self.cfg, self.batch))
             with self.ns["get_forward"]().scoped(sp_active=True):
                 state = self.boundary()
                 self.assertIsNone(state.input)
@@ -731,9 +791,9 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                     config=SimpleNamespace(
                         model_type="deepseek_v41", vision_n_layers=0
                     ),
-                    _check_late_layer_tail_readers=lambda *args: None,
                     decoder_replay_tail=None,
                     tail_writes_source_kv=False,
+                    _check_late_layer_tail_readers=lambda batch, tail: None,
                 )
 
                 class HashIDs:

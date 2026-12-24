@@ -271,7 +271,7 @@ __global__ void per_token_group_quant_8bit_kernel(
   using scale_element_t = std::conditional_t<SCALE_UE8M0, uint8_t, float>;
   static_assert(sizeof(scale_packed_t) % sizeof(scale_element_t) == 0);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(SGL_KERNEL_SAIL)
   cudaGridDependencySynchronize();
 #endif
 
@@ -403,7 +403,7 @@ __global__ void per_token_group_quant_8bit_kernel(
             output_buf);
       });
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(SGL_KERNEL_SAIL)
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
@@ -461,8 +461,8 @@ void sgl_per_token_group_quant_8bit_v2(
     cudaLaunchAttribute attrs[1];                                                                                    \
     attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;                                                \
     attrs[0].val.programmaticStreamSerializationAllowed = getEnvEnablePDL();                                         \
-    config.numAttrs = 1;                                                                                             \
-    config.attrs = attrs;                                                                                            \
+    config.numAttrs = attrs[0].val.programmaticStreamSerializationAllowed ? 1 : 0;                                   \
+    config.attrs = config.numAttrs ? attrs : nullptr;                                                                \
     cudaLaunchKernelEx(                                                                                              \
         &config,                                                                                                     \
         per_token_group_quant_8bit_kernel<SCHEDULER, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, __VA_ARGS__>,    \

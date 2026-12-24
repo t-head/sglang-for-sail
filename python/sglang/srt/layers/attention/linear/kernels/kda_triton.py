@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -5,7 +6,7 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.utils import is_cpu, is_hip, is_npu, is_xpu
+from sglang.srt.utils import get_pla_op, is_cpu, is_hip, is_npu, is_xpu
 
 _is_hip = is_hip()
 if _is_hip:
@@ -22,6 +23,12 @@ if not is_cpu():
     from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
     )
+
+
+@lru_cache(maxsize=1)
+def _pla_verify_has_out(op):
+    # pybind11 publishes its accepted keywords in the generated signature.
+    return ", out:" in (op.__doc__ or "")
 
 
 class TritonKDAKernel(LinearAttnKernelBase):
@@ -160,6 +167,11 @@ class TritonKDAKernel(LinearAttnKernelBase):
             lower_bound=lower_bound,
         )
 
+    @property
+    def supports_target_verify_out(self):
+        op = get_pla_op("pla.decode", "fused_sigmoid_gating_delta_rule_forward_k_last")
+        return op is not None and _pla_verify_has_out(op)
+
     def target_verify(
         self,
         A_log: torch.Tensor,
@@ -184,6 +196,7 @@ class TritonKDAKernel(LinearAttnKernelBase):
         replayssm_rawk: Optional[torch.Tensor] = None,
         replayssm_g: Optional[torch.Tensor] = None,
         replayssm_beta: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         # KDA MTP / speculative-decode verify via the fused KDA kernel (IS_KDA=True),
@@ -218,6 +231,7 @@ class TritonKDAKernel(LinearAttnKernelBase):
             replayssm_rawk=replayssm_rawk,
             replayssm_g=replayssm_g,
             replayssm_beta=replayssm_beta,
+            **({"out": out} if out is not None else {}),
         )
 
     def extend(

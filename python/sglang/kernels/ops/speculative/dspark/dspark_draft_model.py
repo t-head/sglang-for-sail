@@ -382,6 +382,24 @@ def _build_stacked_wkv_weight(
                 [linear.weight_scale_mx_e8m0 for linear in wkv_linears], dim=0
             )
             return _StackedWkvWeight(weight=weight, fp8_scale=None, mxfp8_scale=scale)
+        # Complete PPU Block32 output tiles concatenate in packed order.
+        # Reuse the load-time scales instead of repacking the stacked WKV
+        # projection on every commit.
+        packed = [
+            getattr(layer, "weight_scale_inv_ppu_packed", None)
+            for layer in wkv_linears
+        ]
+        if all(
+            sf is not None
+            and sf.dtype == torch.int32
+            and sf.is_contiguous()
+            and layer.weight.shape[0] % 128 == 0
+            and layer.weight.shape[1] % 128 == 0
+            and sf.shape == (layer.weight.shape[0], layer.weight.shape[1] // 128)
+            for sf, layer in zip(packed, wkv_linears)
+        ):
+            scale = torch.cat(packed, dim=0)
+            return _StackedWkvWeight(weight=weight, fp8_scale=scale)
         if wkv_linears[0].weight_scale_inv.dtype == torch.int32:
             from sglang.srt.layers.quantization.fp8_utils import (
                 inverse_transform_scale_ue8m0,

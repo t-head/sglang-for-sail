@@ -11,6 +11,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
     qsa_fast_topk,
+    qsa_relative_prefill_topk,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     build_group_ring_slots,
@@ -534,17 +535,14 @@ class QSAIndexer(MultiPlatformOp):
                     logits = qsa_mqa_prefill(
                         q[chunk_slice], compressed_keys, chunk_starts, chunk_ends
                     )
-                topk_starts = (
-                    torch.zeros_like(chunk_starts)
-                    if use_native or relative
-                    else chunk_starts
-                )
-                topk_ends = (
-                    chunk_ends - chunk_starts if use_native or relative else chunk_ends
-                )
-                block_indices = qsa_fast_topk(
-                    logits, topk_starts, topk_ends, topk=self.block_topk
-                )
+                if use_native or relative:
+                    block_indices = qsa_relative_prefill_topk(
+                        logits, chunk_ends - chunk_starts, self.block_topk
+                    )
+                else:
+                    block_indices = qsa_fast_topk(
+                        logits, chunk_starts, chunk_ends, topk=self.block_topk
+                    )
             selected = expand_qsa_block_indices(
                 block_indices,
                 query_positions[chunk_slice],

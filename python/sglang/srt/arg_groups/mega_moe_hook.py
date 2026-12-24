@@ -18,17 +18,8 @@ from sglang.srt.utils.common import ceil_align, ceil_div, parse_connector_type
 
 logger = logging.getLogger(__name__)
 
-# The PPU path drives DeepGEMM's MXFP4 MegaMoE kernels directly instead of the
-# MoE runner, so the build has to expose all four entry points.
-_PPU_MEGA_MOE_DEEP_GEMM_APIS = (
-    "get_symm_buffer_for_mega_moe",
-    "mega_moe_pre_dispatch",
-    "fp4_fp4_mega_moe",
-    "transform_weights_for_mega_moe",
-)
 
-
-def _require_ppu_mega_moe_deep_gemm_apis() -> None:
+def _require_ppu_mega_moe_deep_gemm_apis(device_sm: int) -> None:
     try:
         import deep_gemm
     except ImportError as exc:
@@ -36,8 +27,27 @@ def _require_ppu_mega_moe_deep_gemm_apis() -> None:
             "--moe-a2a-backend megamoe on PPU requires the PPU DeepGEMM build"
         ) from exc
 
+    # The allocator dispatches internally. The other ABIs coexist in one wheel.
+    prefix = "ppu0017_" if device_sm == 90 else ""
+    if envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get():
+        kernel = "fp8_fp4_mega_moe"
+    elif (
+        envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
+        or envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
+    ):
+        if device_sm == 90:
+            raise ValueError("SAIL SM90 MegaMoE supports W4A4 and W4A8, not W4A16.")
+        kernel = "bf16_fp4_mega_moe"
+    else:
+        kernel = "fp4_fp4_mega_moe"
+    required = (
+        "get_symm_buffer_for_mega_moe",
+        prefix + "mega_moe_pre_dispatch",
+        prefix + kernel,
+        prefix + "transform_weights_for_mega_moe",
+    )
     missing = [
-        name for name in _PPU_MEGA_MOE_DEEP_GEMM_APIS if not hasattr(deep_gemm, name)
+        name for name in required if not callable(getattr(deep_gemm, name, None))
     ]
     if missing:
         raise ValueError(
@@ -66,7 +76,7 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
     if platform.is_ppu:
         if platform.device_sm < 89:
             raise ValueError("--moe-a2a-backend megamoe on PPU requires SM89 or newer.")
-        _require_ppu_mega_moe_deep_gemm_apis()
+        _require_ppu_mega_moe_deep_gemm_apis(platform.device_sm)
     elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip

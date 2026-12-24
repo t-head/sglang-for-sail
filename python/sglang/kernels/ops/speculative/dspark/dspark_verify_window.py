@@ -798,6 +798,12 @@ def _build_out_tokens_kernel(
     T,
     n_out,
     BLOCK: tl.constexpr,
+    prefix=None,
+    trim=None,
+    commit_out=None,
+    new_seq_out=None,
+    trim_out=None,
+    draft_stride=None,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -807,9 +813,33 @@ def _build_out_tokens_kernel(
     cl = tl.load(correct_len_ptr + b, mask=mask, other=0).to(tl.int32)
     bonus = tl.load(bonus_ptr + b, mask=mask, other=0)
     draft_mask = mask & (k < gamma)
-    draft = tl.load(draft_tokens_ptr + b * gamma + k, mask=draft_mask, other=0)
+    stride = gamma if draft_stride is None else draft_stride
+    draft = tl.load(draft_tokens_ptr + b * stride + k, mask=draft_mask, other=0)
+    if prefix is not None:
+        # One writer per request, including a request split across two CTAs.
+        first = mask & (k == 0)
+        length = tl.load(prefix + b, first, other=0)
+        trimmed = tl.load(trim + b, first, other=0)
+        tl.store(commit_out + b, cl + 1, first)
+        tl.store(new_seq_out + b, length + (cl + 1), first)
+        tl.store(trim_out + b, trimmed, first)
     val = tl.where(k == cl, bonus, tl.where(k < gamma, draft, 0))
     tl.store(out_ptr + offs, val.to(tl.int64), mask=mask)
+
+
+def finalize_and_build_tokens(draft_tokens, correct_len, bonus, prefix_lens, trim):
+    """Finalize synchronized DSPARK accept lengths and token rows in one launch."""
+    bs, gamma = draft_tokens.shape
+    width = gamma + 1
+    out = draft_tokens.new_empty((bs, width), dtype=torch.int64)
+    commit = correct_len.new_empty(bs, dtype=torch.int32)
+    new_seq = torch.empty_like(prefix_lens)
+    trim_out = torch.empty_like(commit)
+    _build_out_tokens_kernel[(triton.cdiv(bs * width, 256),)](
+        draft_tokens, correct_len, bonus, out, gamma, width, bs * width, 256,
+        prefix_lens, trim, commit, new_seq, trim_out, draft_tokens.stride(0),
+    )
+    return commit, new_seq, trim_out, out
 
 
 def build_out_tokens_triton(

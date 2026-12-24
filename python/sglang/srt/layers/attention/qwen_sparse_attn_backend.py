@@ -39,6 +39,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
+    resolve_qsa_prefill_slots,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
@@ -58,6 +59,7 @@ from sglang.srt.runtime_context import get_spec, get_stream
 from sglang.srt.utils import (
     is_hip,
     is_sail,
+    is_sail_v900p,
     is_sm100_supported,
     is_sm120,
     print_warning_once,
@@ -67,6 +69,11 @@ logger = logging.getLogger(__name__)
 
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
+
+
+def _prefer_ppu_fa3_qsa() -> bool:
+    flag = envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN
+    return flag.get() if flag.is_set() else is_sail_v900p()
 
 
 @lru_cache(maxsize=1)
@@ -91,7 +98,7 @@ def _resolve_ppu_fa3_qsa_with_kvcache():
     for module_name in ("flash_attn_interface", "hopper.flash_attn_interface"):
         try:
             module = importlib.import_module(module_name)
-        except ImportError:
+        except (ImportError, OSError):
             continue
         fn = getattr(module, "flash_attn_with_kvcache", None)
         if fn is None:
@@ -108,18 +115,18 @@ def _resolve_ppu_fa3_qsa_with_kvcache():
             import torch
 
             schemas = torch.ops.flash_attn_3.fwd._schemas
-            if schemas and not any(
+            if not any(
                 "qsa_allow_aiu" in str(schema) for schema in schemas.values()
             ):
                 print_warning_once(
                     "flash_attn_interface advertises QSA but the compiled "
                     "flash_attn_3::fwd op lacks qsa_allow_aiu; rebuild "
                     "flash-attn-3 with FLASH_ATTENTION_ENABLE_QSA. Falling "
-                    "back to the packed FA2 path."
+                    "back to the default sparse attention path."
                 )
                 continue
         except (AttributeError, RuntimeError):
-            pass
+            continue
         return fn
     return None
 
@@ -170,8 +177,11 @@ def _resolve_flash_attn_varlen_func():
         from flash_attn import flash_attn_varlen_func
 
         return flash_attn_varlen_func
-    except ImportError:
-        pass
+    except (ImportError, OSError) as exc:
+        if is_sail_v900p():
+            return None  # Use the packed Triton kernel without FA2.
+        if isinstance(exc, OSError):
+            raise
     try:
         from flash_attn.cute.interface import flash_attn_varlen_func as cute_varlen_func
 
@@ -1528,9 +1538,16 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _fa3_qsa_supported(self, q, layer, k_buffer, v_buffer) -> bool:
         """Shape/capability gate for the SAIL FA3 QSA sparse-attention path."""
-        if not envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get():
+        if not _prefer_ppu_fa3_qsa():
             return False
         if not is_sail():
+            return False
+        if (
+            k_buffer.ndim != 3
+            or v_buffer.shape != k_buffer.shape
+            or k_buffer.stride(-1) != 1
+            or v_buffer.stride(-1) != 1
+        ):
             return False
         if (
             q.dtype not in (torch.bfloat16, torch.float16)
@@ -1581,6 +1598,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: torch.Tensor,
         cu_seqlens_q: torch.Tensor,
         max_seqlen_q: int,
+        *,
+        cp_kv_lens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
 
@@ -1599,13 +1618,30 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Logical token indices -> physical pool slots, one row per query row.
         # Eager metadata owns the slot table; graph replay owns a persistent
         # request-pool mapping instead. Reuse both paths' row-length mask.
-        slots = self._logical_to_physical(topk_indices, metadata).contiguous()
+        lengths = metadata.sequence_lengths
+        table = metadata.token_slot_table
+        if cp_kv_lens is not None:
+            # Zigzag CP has two entries per request with different causal ends.
+            lengths = cp_kv_lens.to(torch.int32).contiguous()
+            table = table[: lengths.numel() // 2].contiguous()
+        if q.is_cuda and not metadata.is_cuda_graph and table.stride(-1) == 1:
+            # Avoid materializing multiple [tokens, topk] int64 temporaries
+            # during long prefills. Graph replay uses the live request map.
+            slots = resolve_qsa_prefill_slots(
+                topk_indices.contiguous(),
+                table,
+                cu_seqlens_q,
+                lengths.contiguous(),
+                max_seqlen_q,
+            )
+        else:
+            slots = self._logical_to_physical(topk_indices, metadata).contiguous()
         total_slots, num_kv_heads, head_dim = k_buffer.shape
         output = flash_attn_with_kvcache(
             q=q.contiguous(),
             k_cache=k_buffer.view(total_slots, 1, num_kv_heads, head_dim),
             v_cache=v_buffer.view(total_slots, 1, num_kv_heads, head_dim),
-            cache_seqlens=metadata.sequence_lengths,
+            cache_seqlens=lengths,
             page_table=slots.unsqueeze(1),
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=max_seqlen_q,
@@ -1686,7 +1722,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             ),
             (1, 0),
         ).contiguous()
-        if envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get():
+        if _prefer_ppu_fa3_qsa():
             pool = self.token_to_kv_pool
             k_buffer = pool.get_key_buffer(layer.layer_id)
             v_buffer = pool.get_value_buffer(layer.layer_id)
@@ -1805,6 +1841,23 @@ class QwenSparseAttnBackend(AttentionBackend):
         num_local_rows = int(meta.total_q_prev_tokens + meta.total_q_next_tokens)
         q = q[:num_local_rows].contiguous()
         indices = topk_indices[:num_local_rows].to(torch.int32).contiguous()
+        if save_kv_cache and q.is_cuda and _prefer_ppu_fa3_qsa():
+            pool = self.token_to_kv_pool
+            k_buffer = pool.get_key_buffer(layer.layer_id)
+            v_buffer = pool.get_value_buffer(layer.layer_id)
+            if self._fa3_qsa_supported(q, layer, k_buffer, v_buffer):
+                output = self._forward_fa3_qsa_sparse(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    layer,
+                    metadata,
+                    indices,
+                    meta.cu_seqlens_q_combined_tensor,
+                    meta.max_seqlen_q_combined,
+                    cp_kv_lens=meta.kv_len_combined_tensor,
+                )
+                return self._pad_extend_output(output, num_output_rows)
         seq_lens = [int(x) for x in forward_batch.seq_lens_cpu[: meta.bs]]
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu[: meta.bs]]
         prefix_lens = [seq - extend for seq, extend in zip(seq_lens, extend_lens)]
@@ -2191,7 +2244,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
-        if is_hip():
+        flash_attn_varlen_func = None if is_hip() else _resolve_flash_attn_varlen_func()
+        if flash_attn_varlen_func is None:
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
@@ -2210,7 +2264,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return output.reshape(q.shape[0], -1)
 
-        flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
         output = flash_attn_varlen_func(
             q=q,
             k=packed_k,

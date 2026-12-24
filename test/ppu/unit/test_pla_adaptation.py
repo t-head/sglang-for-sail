@@ -3,7 +3,7 @@
 This test checks:
 1. pla package is importable (user installed it, uninstalled fla).
 2. The two required kernel functions exist in pla with the expected signatures.
-3. The compatibility import layer (try pla -> fallback fla) resolves correctly.
+3. Partial PLA installations only enable the available kernels.
 4. The SGLANG_SAIL_PLA_CUDA environment variable is properly set on PPU.
 """
 
@@ -105,7 +105,7 @@ class TestPLAAvailability(CustomTestCase):
 
 
 class TestPLACompatImportLayer(CustomTestCase):
-    """Verify the try-pla-fallback-fla import layer in sglang source."""
+    """Verify optional PLA operator resolution."""
 
     def test_fused_sigmoid_gating_recurrent_imports(self):
         """The fused_sigmoid_gating_recurrent module must be importable."""
@@ -125,40 +125,80 @@ class TestPLACompatImportLayer(CustomTestCase):
         except ImportError as e:
             self.fail(f"fused_recurrent failed to import: {e}")
 
-    def test_compat_layer_uses_pla(self):
-        """当 SGLANG_SAIL_PLA_CUDA 为 True 时，代码应直接使用 pla.decode。"""
-        # 验证源码中包含 from pla.decode import
-        import sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent as mod
+    def test_partial_pla_install(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
 
-        source = inspect.getsource(mod)
-        self.assertIn(
-            "from pla.decode import",
-            source,
-            "fused_sigmoid_gating_recurrent.py 应包含 'from pla.decode import'",
-        )
-        # 确保不再有 fla fallback
-        self.assertNotIn(
-            "from fla import",
-            source,
-            "fused_sigmoid_gating_recurrent.py 不应再包含 'from fla import'",
-        )
+        from sglang.srt.utils import common
 
-    def test_compat_layer_uses_pla_fused_recurrent(self):
-        """对 fused_recurrent.py 做同样的检查。"""
-        import sglang.kernels.ops.attention.fla.fused_recurrent as mod
+        decode = SimpleNamespace(fused_sigmoid_gating_delta_rule_forward_k_last=abs)
+        name = "fused_sigmoid_gating_delta_rule_forward_k_last"
+        common._load_pla_module.cache_clear()
+        self.addCleanup(common._load_pla_module.cache_clear)
+        with (
+            patch.object(common, "is_sail", return_value=True),
+            patch.dict(
+                sys.modules, {"pla.decode": decode, "pla.prefill.flashkdapro": None}
+            ),
+            common.envs.SGLANG_SAIL_PLA_CUDA.override(True),
+        ):
+            self.assertIs(common.get_pla_op("pla.decode", name), abs)
+            self.assertIsNone(common.get_pla_op("pla.decode", name + "_packed"))
+            self.assertIsNone(
+                common.get_pla_op("pla.prefill.flashkdapro", "flashkda_fwd")
+            )
+            with common.envs.SGLANG_SAIL_PLA_CUDA.override(False):
+                self.assertIsNone(common.get_pla_op("pla.decode", name))
 
-        source = inspect.getsource(mod)
-        self.assertIn(
-            "from pla.decode import",
-            source,
-            "fused_recurrent.py 应包含 'from pla.decode import'",
+    def test_kda_mtp_and_gdn_mega_probe_and_defaults(self):
+        """Only enable PLA paths with the required native bindings."""
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from sglang.srt.layers.attention.linear import gdn_backend, kda_backend
+        from sglang.srt.utils import common
+
+        kda = SimpleNamespace(
+            fuse_kda_mtp_verify_onorm_out=Mock(),
+            fuse_kda_mtp_varlen_verify_out=Mock(),
         )
-        # 确保不再有 fla fallback
-        self.assertNotIn(
-            "from fla import",
-            source,
-            "fused_recurrent.py 不应再包含 'from fla import'",
+        native = SimpleNamespace(kda_onorm_verify_forward=Mock())
+        gdn = SimpleNamespace(
+            GDN_MEGA_FUSION_API_VERSION=1,
+            gdn_mega_fusion_forward_out=Mock(),
+            gdn_mega_fusion_is_available=Mock(return_value=True),
         )
+        modules = {
+            "pla.decode": SimpleNamespace(gdn=gdn),
+            "pla.decode.gdn": gdn,
+            "pla.decode.kda": kda,
+            "pla.decode._C": native,
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(common, "is_sail", return_value=True),
+            patch.object(common, "_load_pla_module", side_effect=modules.get),
+            common.envs.SGLANG_SAIL_PLA_CUDA.override(True),
+        ):
+            onorm = kda.fuse_kda_mtp_verify_onorm_out
+            self.assertEqual(kda_backend._probe_pla_kda_mtp(), (onorm, None))
+            native.kda_varlen_verify_tc03 = Mock()
+            self.assertEqual(
+                kda_backend._probe_pla_kda_mtp(),
+                (onorm, kda.fuse_kda_mtp_varlen_verify_out),
+            )
+            self.assertIs(gdn_backend._get_gdn_mega_fusion_api(), gdn)
+            with patch.object(gdn, "GDN_MEGA_FUSION_API_VERSION", 2):
+                self.assertIsNone(gdn_backend._get_gdn_mega_fusion_api())
+            with patch.object(gdn, "gdn_mega_fusion_forward_out", None):
+                self.assertIsNone(gdn_backend._get_gdn_mega_fusion_api())
+            gdn.gdn_mega_fusion_is_available.side_effect = OSError("missing")
+            self.assertIsNone(gdn_backend._get_gdn_mega_fusion_api())
+
+        self.assertIsNone(kda_backend.KDAAttnBackend._pla_kda_onorm_verify)
+        self.assertIsNone(kda_backend.KDAAttnBackend._pla_kda_varlen_verify)
+        self.assertIsNone(gdn_backend.GDNAttnBackend._gdn_mega_output)
+        self.assertIsNone(gdn_backend.GDNAttnBackend._gdn_mega_readers)
 
 
 class TestSGLANGSAILPLACUDAEnvVar(CustomTestCase):

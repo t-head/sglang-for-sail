@@ -23,20 +23,22 @@ Registered hooks:
 5. ``DeepseekSparseAttnBackend._copy_replay_metadata_from_sibling`` (AROUND) —
    Skips opaque FlashMLA metadata only for PPU flashmla_kv decode sibling replay.
 
-6. ``validate_deepseek_v4_cp`` (AROUND) — Restores
-   ``SGLANG_OPT_FLASHMLA_SPARSE_PREFILL`` after the community CP validation
-   disables it for non-V4.1 models. PPU builds the CP-aware per-rank query
-   layout in ``_build_sparse_prefill_chunk_cache`` through
+6. ``validate_deepseek_v4_cp`` (AROUND) — Restores an explicit
+   ``SGLANG_OPT_FLASHMLA_SPARSE_PREFILL`` opt-in after the community CP
+   validation disables it for non-V4.1 models. PPU builds the CP-aware per-rank
+   query layout in ``_build_sparse_prefill_chunk_cache`` through
    ``interleave_rows_per_request``, so the sparse prefill kernels stay usable.
+   Without the opt-in the CP rule's disable stands.
 
 7. ``DeepseekV4AttnBackend._use_sparse_prefill`` (AROUND) — the community gate
    excludes any batch with active CP, so CP prefill attention runs the paged
    (decode-style) FlashMLA kernel instead of the sparse prefill one: 2.58ms vs
    1.77ms per call at seqlen_q=2496, +4.8pp of an iteration. The sparse chunk
    cache already builds its per-rank query layout through
-   ``interleave_rows_per_request`` when CP is active. Only the CP clause is
-   relaxed: the trtllm, request-window and late-layer-tail exclusions stay, so
-   a tailed batch keeps the paged fallback the community gate picks.
+   ``interleave_rows_per_request`` when CP is active. This hook re-admits CP
+   batches only under an explicit opt-in: the trtllm, request-window,
+   late-layer-tail and Q8KV8 exclusions stay, so a tailed batch keeps the paged
+   fallback the community gate picks.
 """
 
 import logging
@@ -150,11 +152,14 @@ def _ppu_keep_sparse_prefill_under_cp(original_fn, server_args):
     # snapshot the pre-validation value first: the operator's setting, or the
     # EnvBool default (True) when unset. Without it the two disable reasons —
     # operator opt-out vs. the CP rule — are indistinguishable afterwards.
-    want_sparse = envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+    sparse_prefill = envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL
+    want_sparse = sparse_prefill.get()
+    want_explicit = sparse_prefill.is_set()
     original_fn(server_args)
 
-    if not want_sparse:
-        # Operator disabled sparse prefill explicitly; keep it disabled.
+    if not want_explicit or not want_sparse:
+        # CP sparse prefill is opt-in: paged FlashMLA is the CP default, and an
+        # explicit opt-out stays off.
         return
     if envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get():
         # The CP rule did not disable it; nothing to revisit.
@@ -197,13 +202,13 @@ def _ppu_keep_sparse_prefill_under_cp(original_fn, server_args):
     type=HookType.AROUND,
 )
 def _ppu_sparse_prefill_with_cp(original_fn, self, forward_batch, *, num_qo_tokens):
-    """Allow FlashMLA sparse prefill under CP prefill."""
+    """Allow FlashMLA sparse prefill under CP prefill when opted in."""
     if original_fn(self, forward_batch, num_qo_tokens=num_qo_tokens):
         return True
 
     from sglang.srt.environ import envs
-    from sglang.srt.layers.attention.deepseek_v4_backend import (
-        _LARGE_INDEXER_QUERY_THRESHOLD,
+    from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+        use_dsv4_q8kv8_sparse_prefill,
     )
     from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.runtime_context import get_platform
@@ -220,7 +225,8 @@ def _ppu_sparse_prefill_with_cp(original_fn, self, forward_batch, *, num_qo_toke
         return False
     if self.forward_metadata.late_layer_tail is not None:
         return False
-    return (
-        num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
-        or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
-    )
+    if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
+        return False
+    # Opt-in only: the EnvBool default (True) must not enable CP sparse prefill.
+    sparse_prefill = envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL
+    return sparse_prefill.is_set() and sparse_prefill.get()

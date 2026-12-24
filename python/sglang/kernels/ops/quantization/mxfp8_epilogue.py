@@ -35,7 +35,16 @@ def ue8m0_scale(amax):
 
 @triton.jit
 def mxfp8_epilogue(
-    y, row, Q, S, K: tl.constexpr, BLOCK: tl.constexpr, GROUPS: tl.constexpr, g_lo, g_hi
+    y,
+    row,
+    Q,
+    S,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GROUPS: tl.constexpr,
+    g_lo,
+    g_hi,
+    ABSMAX_FLOOR: tl.constexpr = 0.0,
 ):
     # Stores only groups in [g_lo, g_hi) so a row can be split across CTAs.
     GP: tl.constexpr = BLOCK // 32
@@ -45,6 +54,8 @@ def mxfp8_epilogue(
     idx = g[:, None] * 32 + e[None, :]
     v = tl.reshape(y.to(tl.float32), (GP, 32))
     amax = tl.max(tl.abs(v), 1)
+    if ABSMAX_FLOOR > 0:
+        amax = tl.maximum(amax, ABSMAX_FLOOR)
     sf, scale = ue8m0_scale(amax)
     q = tl.minimum(tl.maximum(v * scale[:, None], -448.0), 448.0).to(tl.float8e4nv)
     tl.store(Q + row * K + idx, q, gmask[:, None])

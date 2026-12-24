@@ -32,6 +32,7 @@ from sglang.srt.utils import is_gfx1250_supported
 
 # Detect whether the current forward pass is in capture mode.
 is_capture_mode = False
+_decode_max_tokens: Optional[int] = None
 
 # When capturing dual MoE backends, tracks which variant is being captured.
 # None = not dual, "lora" = capturing lora variant, "nolora" = capturing nolora variant.
@@ -104,9 +105,17 @@ def _set_capture_attention_variant(variant: Optional[str]) -> None:
     _capture_attention_variant = variant
 
 
+def get_decode_capture_max_tokens() -> Optional[int]:
+    """Upper bound shared by all ranks during decode graph capture."""
+    return _decode_max_tokens
+
+
 @contextmanager
-def model_capture_mode():
-    global is_capture_mode
+def model_capture_mode(*, decode_max_tokens: Optional[int] = None):
+    global is_capture_mode, _decode_max_tokens
+
+    previous_max_tokens = _decode_max_tokens
+    _decode_max_tokens = decode_max_tokens
 
     # Disable dispose_tensor() during capture: freeing mid-capture records data_ptr()==0 into the graph.
     is_capture_mode = True
@@ -114,5 +123,6 @@ def model_capture_mode():
     try:
         yield
     finally:
+        _decode_max_tokens = previous_max_tokens
         is_capture_mode = False
         get_flags().capture.disable_dispose_tensor = False

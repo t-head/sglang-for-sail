@@ -251,6 +251,46 @@ def is_sail() -> bool:
     return torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name()
 
 
+@lru_cache(maxsize=1)
+def is_sail_v900p() -> bool:
+    return is_sail() and torch.cuda.get_device_name() == "ZW-V900P"
+
+
+@lru_cache(maxsize=None)
+def _load_pla_module(module: str):
+    # Wheels can ship only a subset of the extensions. Cache failed imports
+    # too, so a missing binary isn't probed once per layer per token.
+    try:
+        if module == "pla.decode.kda_mtp_sglang":
+            from pla.decode import kda_mtp_sglang
+
+            return kda_mtp_sglang
+        return importlib.import_module(module)
+    except (ImportError, OSError, AttributeError) as exc:
+        logger.warning("Cannot load %s, using fallback kernels: %s", module, exc)
+        return None
+
+
+def get_pla_op(module: str, name: str):
+    """Resolve an optional PPU kernel before any in-place state update."""
+    if not envs.SGLANG_SAIL_PLA_CUDA.get() or not is_sail():
+        return None
+    op = getattr(_load_pla_module(module), name, None)
+    return op if callable(op) else None
+
+
+@lru_cache(maxsize=1)
+def ppu_mega_packed_scales() -> bool:
+    """PPU SM90 MegaAttention emits packed per-32 UE8M0 scales.
+
+    Single source of truth shared by the MegaAttention producer
+    (``flash_mla_interface._channelwise_mega``) and consumer
+    (``MQA *._mega_core`` -> ``project_wo_a``) so the two never disagree.
+    Match the SM90 DeepGEMM ABI, independent of the CUDA version string.
+    """
+    return is_sail() and torch.cuda.get_device_capability() == (9, 0)
+
+
 def is_float4_e2m1fn_x2(dtype) -> bool:
     """Check if dtype is float4_e2m1fn_x2 and CUDA is available."""
     target_dtype = getattr(torch, "float4_e2m1fn_x2", None)
@@ -590,11 +630,19 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
-def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    """A host list on ``device``; staged in pinned memory so the copy is enqueued
-    on the current stream instead of synchronizing like a pageable copy."""
+def async_h2d(
+    args: List | np.ndarray, *, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Stage host values in pinned memory and enqueue a copy on the current stream."""
     pin = is_pin_memory_available(device)
-    return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
+    if isinstance(args, np.ndarray):
+        # torch.tensor(ndarray, pin_memory=True) is unsupported. Allocate the
+        # staging tensor first; copy_ also handles the requested dtype conversion.
+        host = torch.empty(args.shape, dtype=dtype, pin_memory=pin)
+        host.copy_(torch.from_numpy(args))
+    else:
+        host = torch.tensor(args, dtype=dtype, pin_memory=pin)
+    return host.to(device, non_blocking=pin)
 
 
 def async_h2d_stack(
@@ -5170,6 +5218,10 @@ def init_cublas():
     return c
 
 
+def is_acext_supported() -> bool:
+    return is_sail() and get_device_sm() == 80
+
+
 def set_acext_token_limit(acext_num_tokens: int = 6144):
     if "ACEXT_NUM_TOKENS_LIMIT" not in os.environ:
         os.environ["ACEXT_NUM_TOKENS_LIMIT"] = str(acext_num_tokens)
@@ -5177,8 +5229,8 @@ def set_acext_token_limit(acext_num_tokens: int = 6144):
 
 
 def check_acext_version_compatibility(acext_version: int = 1050100):
-    if get_device_sm() >= 89:
-        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(0)
+    if not is_acext_supported():
+        envs.SGLANG_SAIL_USE_ACEXT_CUDA.set(False)
         return
     from acext import get_version as acext_get_version
 
