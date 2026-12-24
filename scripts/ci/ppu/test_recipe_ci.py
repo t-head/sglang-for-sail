@@ -392,6 +392,64 @@ class TestLightPerf(unittest.TestCase):
             with self.assertRaisesRegex(ValidationError, "requires speculative"):
                 resolve_test(path, tier="light_perf", case_id=case["id"])
 
+    def test_prefill_checks_the_median_of_each_complete_shape(self):
+        case = {
+            "id": "prefill",
+            "input": {"batch_size": 1, "input_len": [16, 32], "output_len": 1},
+            "warmup_per_shape": True,
+            "samples_per_shape": 3,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "out.jsonl"
+            for engine, metric in (
+                ("one_batch", "prefill_throughput"),
+                ("one_batch_server", "input_throughput"),
+            ):
+                case["threshold"] = {"metric": metric, "baseline_established": False}
+                argv = light_perf_argv([], case, engine=engine, output=path)
+                self.assertEqual(
+                    argv[:10],
+                    [
+                        "--batch-size",
+                        "1",
+                        "--input-len",
+                        *(["16"] * 3),
+                        *(["32"] * 3),
+                        "--output-len",
+                    ],
+                )
+
+                def check(*values):
+                    rows = [
+                        {
+                            **case["input"],
+                            "run_name": case["id"],
+                            "input_len": length,
+                            "total_output_tokens": 1,
+                            metric: value,
+                        }
+                        for length, value in zip([16] * 3 + [32] * 4, values)
+                    ]
+                    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                    return check_one_batch_results(path, case, engine=engine)
+
+                samples = (120, 10, 90, 180, 240, 70)
+                passed, rows = check(*samples)
+                self.assertTrue(passed)
+                self.assertEqual([row["tokens_per_s"] for row in rows], [90, 180])
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    check(*samples[:-1])
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    check(*samples, 150)
+                case["threshold"] = {
+                    "metric": metric,
+                    "min_tokens_per_s": {16: 100, 32: 200},
+                    "allowed_drop_ratio": 0.10,
+                }
+                self.assertTrue(check(*samples)[0])
+                self.assertFalse(check(120, 10, 89, *samples[3:])[0])
+                self.assertFalse(check(120, 0, 90, *samples[3:])[0])
+
     def test_steady_state_requires_complete_samples_and_reports_median(self):
         metric = "steady_state_output_throughput"
         case = {
@@ -840,6 +898,27 @@ class TestLightPerf(unittest.TestCase):
             validate(evidence)
             self.assertNotIn("throughput", evidence)
             self.assertEqual(json.loads(console.getvalue()), evidence)
+            output = io.StringIO()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "recipe_publish",
+                        str(public),
+                        str(root / "out.json"),
+                        str(root / "summary.md"),
+                    ],
+                ),
+                contextlib.redirect_stdout(output),
+            ):
+                self.assertEqual(publish_recipe(), 0)
+            canonical, baseline = output.getvalue().splitlines()
+            self.assertEqual(json.loads(canonical), evidence)
+            self.assertEqual(
+                json.loads(baseline.removeprefix("Light Perf Prefill ")),
+                {"case": case_id, "metric": "prefill_throughput", **row},
+            )
             self.assertIn(
                 f"| `{case_id}` | 1 | 4096 | 1 | `prefill_throughput` | 10229.67 |",
                 summary.read_text(),

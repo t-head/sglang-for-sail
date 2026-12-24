@@ -83,4 +83,4 @@ tiers:
       - id: qwen3_8_27b_bf16_tp2_decode
         cache: disabled
         input: {batch_size: 16, input_len: [4096], output_len: 1536}
-        threshold: {metric: steady_state_output_throughput, baseline_established: false}
+        threshold: {metric: steady_state_output_throughput, min_tokens_per_s: 1466.24, allowed_drop_ratio: 0.10}

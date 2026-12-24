@@ -1228,15 +1228,27 @@ def main():
             # Keep the canonical artifact unchanged. Only these validated numeric
             # measurements and public case IDs belong in the Actions log.
             if record.get("tier") == "light_perf":
-                for name, row in _mtp_rows(record.get("throughput") or {}):
-                    print(
-                        "Light Perf MTP",
-                        json.dumps(
-                            {"case": name, "metric": STEADY_STATE_METRIC, **row},
-                            sort_keys=True,
-                            allow_nan=False,
-                        ),
-                    )
+                for name, result in sorted((record.get("throughput") or {}).items()):
+                    metric = result["metric"]
+                    if metric == STEADY_STATE_METRIC:
+                        label = "Light Perf MTP"
+                    elif (
+                        metric in ("input_throughput", "prefill_throughput")
+                        and result.get("baseline_established") is False
+                        and record["case_status"][name]
+                    ):
+                        label = "Light Perf Prefill"
+                    else:
+                        continue
+                    for row in result["rows"]:
+                        print(
+                            label,
+                            json.dumps(
+                                {"case": name, "metric": metric, **row},
+                                sort_keys=True,
+                                allow_nan=False,
+                            ),
+                        )
     except (ValueError, OSError, KeyError, TypeError, OverflowError, RecursionError):
         print("PPU result rejected by the public evidence gate", file=sys.stderr)
         return 1

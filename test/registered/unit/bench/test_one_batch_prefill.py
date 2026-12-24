@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.benchmark import one_batch
+from sglang.benchmark import one_batch, one_batch_server
 from sglang.srt.environ import envs
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -52,6 +52,51 @@ class TestOneBatchPrefill(CustomTestCase):
             one_batch._prepare_prefill_batch(batch, None)
 
         self.assertIs(batch.input_ids, ids)
+
+
+class TestServerWarmup(CustomTestCase):
+    def test_warmup_excludes_skipped_shapes_and_keeps_repeated_samples(self):
+        """Per-shape warmup must never count as a timed batch."""
+        server = SimpleNamespace(admin_api_key=None)
+        info = {
+            "tokenizer_path": "dummy",
+            "internal_states": [
+                {
+                    "effective_max_running_requests_per_dp": 1,
+                    "memory_usage": {"token_capacity": 10},
+                }
+            ],
+        }
+        for enabled, skip, expected in [
+            (True, False, [4, 4, 4, 4, 8, 8, 8, 8]),
+            (False, False, [1024, 4, 4, 4, 8, 8, 8]),
+            (True, True, [4, 4, 4, 8, 8, 8]),
+        ]:
+            args = one_batch_server.BenchArgs(
+                input_len=(4, 4, 4, 16, 8, 8, 8), output_len=(1,), skip_warmup=skip
+            )
+            requests = []
+            saved = []
+
+            def request(url, batch_size, input_len, output_len, result_filename, **kw):
+                requests.append(input_len)
+                if result_filename:
+                    saved.append(input_len)
+                return input_len
+
+            with (
+                self.subTest(enabled=enabled, skip=skip),
+                envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.override(enabled),
+                patch.object(one_batch_server, "acquire_endpoint"),
+                patch.object(one_batch_server.requests, "get") as get,
+                patch.object(one_batch_server, "get_tokenizer"),
+                patch.object(one_batch_server, "run_one_case", request),
+            ):
+                get.return_value.json.return_value = info
+                results, _ = one_batch_server.run_benchmark_internal(server, args)
+                self.assertEqual(requests, expected)
+                self.assertEqual(saved, [4, 4, 4, 8, 8, 8])
+                self.assertEqual(results, saved)
 
 
 class TestOneBatchBenchmark(CustomTestCase):

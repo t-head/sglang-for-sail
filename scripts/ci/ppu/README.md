@@ -136,7 +136,17 @@ batches per shape. The summary reports the median steady-state throughput
 and that batch's output throughput, mean acceptance length, draft acceptance
 rate and window duration. Missing windows or incomplete samples fail the
 case. Check the individual JSONL rows before promoting a candidate baseline.
-A calibrated case runs once per shape and applies its configured floor.
+A calibrated speculative decode case runs once per shape and applies its
+configured floor.
+
+Prefill cases can set `warmup_per_shape: true` and `samples_per_shape: 3`
+to warm each input length once and measure it three times in the same
+process. Warmup requests are excluded from the JSONL results. All three
+samples must be finite and positive. The median throughput for each length
+is the reported value and, after calibration, the value checked against its
+floor. During calibration, the job logs these medians as `Light Perf Prefill`
+records. Use `prefill_throughput` for `one_batch` and `input_throughput` for
+`one_batch_server`.
 
 By default, use the lowest measured throughput for each shape from three reference CI
 runs as the baseline. The original reference runs are linked below

@@ -20,7 +20,7 @@ import os
 import random
 import re
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import SimpleNamespace
 from typing import Callable, List, Optional, Tuple
 
@@ -42,6 +42,7 @@ from sglang.profiler import run_profile
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.http_server import launch_server
+from sglang.srt.environ import envs
 from sglang.srt.plugins import load_plugins
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_blackwell
@@ -1448,8 +1449,8 @@ def run_benchmark_internal(
         gsp_output_len=bench_args.gsp_output_len,
     )
 
-    # Warmup
-    if not bench_args.skip_warmup:
+    warmup_per_shape = envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.get()
+    if not bench_args.skip_warmup and not warmup_per_shape:
         batch_size_unique = list(set(bench_args.batch_size))
         print("=" * 8 + " Warmup Begin " + "=" * 8)
         print(f"Warmup with batch_size={batch_size_unique}")
@@ -1484,6 +1485,33 @@ def run_benchmark_internal(
             )
         print("=" * 8 + " Warmup End   " + "=" * 8 + "\n")
 
+    run_case = partial(
+        run_one_case,
+        base_url,
+        temperature=bench_args.temperature,
+        ignore_eos=not bench_args.disable_ignore_eos,
+        return_logprob=bench_args.return_logprob,
+        stream_interval=bench_args.client_stream_interval,
+        input_len_step_percentage=bench_args.input_len_step_percentage,
+        tokenizer=tokenizer,
+        admin_api_key=server_args.admin_api_key,
+        dataset_name=bench_args.dataset_name,
+        dataset_path=bench_args.dataset_path,
+        parallel_batch=bench_args.parallel_batch,
+        cache_hit_rate=bench_args.cache_hit_rate,
+        backend=bench_args.backend,
+        model_name=model_name,
+        fake_prefill=bench_args.fake_prefill,
+        flush_hicache_storage=bench_args.flush_hicache_storage,
+        lora_name=bench_args.lora_name,
+        lora_request_distribution=bench_args.lora_request_distribution,
+        lora_zipf_alpha=bench_args.lora_zipf_alpha,
+        fixed_prompt_file=bench_args.fixed_prompt_file,
+        apply_chat_template=bench_args.apply_chat_template,
+        input_len_list=bench_args.input_len_list,
+        **gsp_kwargs,
+    )
+    warmed = set()
     results = []
     profile_results = []
     try:
@@ -1505,36 +1533,17 @@ def run_benchmark_internal(
                 num_dp_ranks,
             ):
                 continue
+            shape = (bs, il, ol)
+            if warmup_per_shape and not bench_args.skip_warmup and shape not in warmed:
+                # Each call flushes the request cache but retains compiled kernels.
+                print(f"Warmup {shape} ...")
+                run_case(*shape, run_name="", result_filename="")
+                warmed.add(shape)
             results.append(
-                run_one_case(
-                    base_url,
-                    bs,
-                    il,
-                    ol,
-                    temperature=bench_args.temperature,
-                    ignore_eos=not bench_args.disable_ignore_eos,
-                    return_logprob=bench_args.return_logprob,
-                    stream_interval=bench_args.client_stream_interval,
-                    input_len_step_percentage=bench_args.input_len_step_percentage,
+                run_case(
+                    *shape,
                     run_name=bench_args.run_name,
                     result_filename=bench_args.result_filename,
-                    tokenizer=tokenizer,
-                    admin_api_key=server_args.admin_api_key,
-                    dataset_name=bench_args.dataset_name,
-                    dataset_path=bench_args.dataset_path,
-                    parallel_batch=bench_args.parallel_batch,
-                    cache_hit_rate=bench_args.cache_hit_rate,
-                    backend=bench_args.backend,
-                    model_name=model_name,
-                    fake_prefill=bench_args.fake_prefill,
-                    flush_hicache_storage=bench_args.flush_hicache_storage,
-                    lora_name=bench_args.lora_name,
-                    lora_request_distribution=bench_args.lora_request_distribution,
-                    lora_zipf_alpha=bench_args.lora_zipf_alpha,
-                    fixed_prompt_file=bench_args.fixed_prompt_file,
-                    apply_chat_template=bench_args.apply_chat_template,
-                    input_len_list=bench_args.input_len_list,
-                    **gsp_kwargs,
                 )
             )
 
