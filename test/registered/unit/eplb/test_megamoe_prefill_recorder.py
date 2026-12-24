@@ -8,6 +8,7 @@ from sglang.srt.eplb.expert_distribution import (
     _ExpertDistributionRecorderReal,
     _InfiniteBuffer,
     _SelectExpertsSinglePassGatherer,
+    _StatAccumulator,
 )
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.utils import Withable
@@ -68,6 +69,7 @@ class TestMegaMoEPrefillRecorder(unittest.TestCase):
             _SelectExpertsSinglePassGatherer
         )
         gatherer._data = torch.zeros((3, 8), dtype=torch.int32)
+        recorder._accumulator = Mock(spec=_StatAccumulator)
         recorder._single_pass_gatherers = {"primary": gatherer}
         recorder._current_layer_idx = SimpleNamespace(value=1)
         local = dict(num_experts=8, ep_rank=2, ep_size=4)

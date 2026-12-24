@@ -162,6 +162,16 @@ class SchedulerWeightUpdaterManager:
                     time.perf_counter() - t0, source
                 )
 
+    def _target_eplb(self, selector: str = "all"):
+        if selector == "draft":
+            return None
+        return getattr(self.tp_worker.model_runner, "eplb_manager", None)
+
+    def _drain_eplb(self):
+        manager = self._target_eplb()
+        if manager is not None:
+            manager.drain_for_weight_update()
+
     def flush_cache_after_weight_update(
         self, recv_req, success: bool, message: str
     ) -> Tuple[bool, str]:
@@ -188,6 +198,7 @@ class SchedulerWeightUpdaterManager:
             )
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
+            self._drain_eplb()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -247,17 +258,26 @@ class SchedulerWeightUpdaterManager:
                 return error
         return None
 
+    def _session_error(self, operation: str, selector: str) -> Optional[str]:
+        if self._session is None:
+            return f"{operation} must run between begin_weight_update() and end_weight_update()"
+        # Only target sessions suspend migration before the first write.
+        if (
+            self._session.selector == "draft"
+            and self._target_eplb(selector) is not None
+        ):
+            return "A draft-only session cannot update target weights with EPLB enabled"
+        return None
+
     def update_weights_from_distributed(
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
         """Update the online model parameter, fanning out to the selected runners."""
-        if self._session is None:
-            return UpdateWeightsFromDistributedReqOutput(
-                success=False,
-                message="update_weights_from_distributed must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
+        if error := self._session_error(
+            "update_weights_from_distributed", recv_req.selector
+        ):
+            return UpdateWeightsFromDistributedReqOutput(success=False, message=error)
         if error := self._weight_update_error(
             "update_weights_from_distributed", recv_req.selector
         ):
@@ -308,12 +328,10 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
-        if self._session is None:
-            return UpdateWeightsFromTensorReqOutput(
-                success=False,
-                message="update_weights_from_tensor must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
+        if error := self._session_error(
+            "update_weights_from_tensor", recv_req.selector
+        ):
+            return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         if error := self._weight_update_error(
             "update_weights_from_tensor", recv_req.selector
         ):
@@ -358,6 +376,7 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
+            self._drain_eplb()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -394,10 +413,37 @@ class SchedulerWeightUpdaterManager:
         if error := self._weight_update_error("begin_weight_update", recv_req.selector):
             return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
-        for _, runner in self._select_runners(recv_req.selector):
-            runner.weight_updater.begin_weight_update()
+        eplb = self._target_eplb(recv_req.selector)
+        suspended = eplb is not None and eplb.suspend_for_weight_update()
+        error = None
+        try:
+            for _, runner in self._select_runners(recv_req.selector):
+                runner.weight_updater.begin_weight_update()
+        except BaseException as exc:
+            if not suspended:
+                raise
+            error = exc
+
+        if suspended:
+            # Vote instead of a barrier. A failed rank must not strand its
+            # peers in an open session that cannot be ended.
+            try:
+                ready = torch.tensor(
+                    [int(error is None)], dtype=torch.int32, device="cpu"
+                )
+                torch.distributed.all_reduce(
+                    ready, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group
+                )
+                if error is not None:
+                    raise error
+                if not ready.item():
+                    raise RuntimeError("A peer failed to begin the weight update")
+            except BaseException:
+                eplb.resume_after_weight_update()
+                raise
+        else:
+            control_request_barrier()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
-        control_request_barrier()
         return BeginWeightUpdateReqOutput(success=True, message="Success")
 
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
@@ -414,6 +460,7 @@ class SchedulerWeightUpdaterManager:
             error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
             if error is not None:
                 errors.append(f"{role}: {error}")
+        eplb = self._target_eplb(self._session.selector)
         self._session = None
         error = " | ".join(errors) or None
         if error is not None:
@@ -422,6 +469,8 @@ class SchedulerWeightUpdaterManager:
         group_errors = [
             e for e in control_request_all_gather_object(error) if e is not None
         ]
+        if eplb is not None:
+            eplb.resume_after_weight_update()
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
@@ -429,12 +478,8 @@ class SchedulerWeightUpdaterManager:
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
-        if self._session is None:
-            return PluginWeightUpdateReqOutput(
-                success=False,
-                message="plugin_weight_update must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
+        if error := self._session_error("plugin_weight_update", recv_req.selector):
+            return PluginWeightUpdateReqOutput(success=False, message=error)
         handler = current_platform.get_weight_update_handlers().get(recv_req.handler)
         if handler is None:
             return PluginWeightUpdateReqOutput(
@@ -549,6 +594,7 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             assert_weight_cache_inactive("release_memory_occupation")
+            self._drain_eplb()
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )

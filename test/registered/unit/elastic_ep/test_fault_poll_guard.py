@@ -54,6 +54,8 @@ class TestRebalanceStandsDownMidResize(_StateFixture):
 class _ExplodingSelf:
     """A rebalance that gets past the guard trips the first attribute it touches."""
 
+    _weight_update_active = False
+    _async_migrator = None
     _rebalance_disabled_reason = None
     _rebalance_disabled_logged = False
 

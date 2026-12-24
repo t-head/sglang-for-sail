@@ -56,6 +56,16 @@ for _mod, _fns in (
 del _mod, _fns, _fn
 
 
+register_kernel(
+    KernelSpec(
+        op="communication.enqueue_expert_copies",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.expert_copy:enqueue_expert_copies",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn in [
     ("gemm_ag", "gemm_ag_up_proj"),
