@@ -630,20 +630,20 @@ PY
     [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
-    RECIPE_NNODES=${RECIPE_NNODES:-1}
-    [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
+    if [[ "$mode" == e2e_perf ]]; then
+        # Bound the node count before Bash arithmetic or rank directory creation.
+        if [[ ! "${RECIPE_NNODES:-}" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]]; then
+            echo "PD node count must be provided in 1..64" >&2
+            exit 2
+        fi
+    else
+        RECIPE_NNODES=${RECIPE_NNODES:-1}
+        [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
+    fi
     INPUT_HOST_VOLUMES=""
     case "$mode" in
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
-            pd_check=()
-            if [[ "$mode" == e2e_perf ]]; then
-                [[ "$RECIPE_NNODES" -gt 1 && "$PPU_CI_BOARD" == ZW-M890P &&
-                   "${RECIPE_PPU_COUNT:?}" == 8 &&
-                   "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" == true ]] || exit 2
-                # Check the exact approved deployment before requesting host networking.
-                pd_check=(--check-pd-allocation "$RECIPE_NNODES" "$RECIPE_PPU_COUNT")
-            fi
             if [[ "$mode" == unit_test ]]; then
                 case "$PPU_CI_BOARD:$MODEL_KEY" in
                     ZW-M890P:ppu-unit-[0-3]|OAM-810E:ppu-unit-810e-[0-3]) ;;
@@ -658,21 +658,42 @@ PY
                     OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8|16)$ ]] ;;
                     *) exit 2 ;;
                 esac
+            fi
+            needs_host_access=false
+            if (( RECIPE_NNODES > 1 )) || [[ "$mode" == e2e_perf ]]; then
+                needs_host_access=true
+                if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
+                    echo "host access is not authorized for this run" >&2
+                    exit 2
+                fi
+                # The host-network pool requires whole-host reservations; PD roles
+                # may use fewer cards. E2E PD has no authorized 810E pool.
+                case "$PPU_CI_BOARD:${RECIPE_PPU_COUNT:?}:$mode:$RECIPE_NNODES" in
+                    ZW-M890P:8:*:*|OAM-810E:16:model_sanity:2) ;;
+                    *)
+                        if [[ "$mode" == e2e_perf ]]; then
+                            echo "PD host access requires a whole ZW-M890P host (8 cards per node)" >&2
+                        fi
+                        exit 2
+                        ;;
+                esac
+            fi
+            if [[ "$mode" != unit_test ]]; then
+                board_check=(--check-board "$MODEL_KEY" "$PPU_CI_BOARD")
+                if [[ "$mode" == e2e_perf ]]; then
+                    # Verify the selected Golden's exact allocation before enabling host access.
+                    board_check+=(--check-pd-allocation "$RECIPE_NNODES" "$RECIPE_PPU_COUNT")
+                fi
                 PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
-                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD" "${pd_check[@]}"
+                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" "${board_check[@]}"
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
-            if (( RECIPE_NNODES > 1 )); then
-                if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
-                    echo "multi-node host access is not authorized for this run" >&2
-                    exit 2
+            if [[ "$needs_host_access" == true ]]; then
+                # Single-host PD uses the normal action, not a one-Pod gang.
+                if (( RECIPE_NNODES > 1 )); then
+                    INPUT_NNODES=$RECIPE_NNODES
                 fi
-                case "$PPU_CI_BOARD:${RECIPE_PPU_COUNT:?}:$mode:$RECIPE_NNODES" in
-                    ZW-M890P:8:*:*|OAM-810E:16:model_sanity:2) ;;
-                    *) exit 2 ;;
-                esac
-                INPUT_NNODES=$RECIPE_NNODES
                 mkdir -p "$raw/ranks/barrier"
                 for (( _rank = 1; _rank < RECIPE_NNODES; _rank++ )); do
                     mkdir -p "$raw/ranks/rank-$_rank/results"

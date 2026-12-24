@@ -24,22 +24,24 @@ portable BF16 variant, an explicit hardware target can select the other board.
 Set `tiers.model_sanity.preset` once for the shared server. Put the probe, evaluation
 and benchmark settings in `stages`. For a disaggregated deployment, define the node
 ranks, paired `pd_prefill` and `pd_decode` roles, router, network and timeouts under
-`deployments` in the recipe. The [1017 policy](policy/models/deepseek-v4.1-flash-1017.yaml)
-selects `tiers.e2e_perf.pd: "2p1d"` from its [recipe](recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml).
-The same recipe includes a three-host `1p1d` deployment for manual use.
-Only deployments selected by a policy enter the E2E matrix.
+`deployments` in the recipe. The selected performance Golden names the deployment
+and binds it to the recipe's deployment block using `deployment_sha256`.
+Only deployments selected through a policy enter the E2E matrix. The three-host
+`1p1d` deployment in the [1017 recipe](recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml)
+is available for manual use without a formal E2E policy.
 
-Set `cache` on the deployment. Each role must own
-distinct nodes that match its preset, with contiguous global ranks starting at zero.
-Declare the router on rank zero. The router policy can be `random` (MiniLB),
-`round_robin`, `default`, or `cache_aware` (prefill policy).
-A catalog deployment may use different widths per role. E2E cluster runs require
-uniform full nodes supported by the targeted hardware pool.
+Use contiguous node ranks starting at zero and declare the router on rank zero.
+Role placements must match their preset width and cannot overlap on a node.
+Roles can share a node without occupying all its reserved devices. A catalog
+deployment may use different node widths, but E2E cluster runs reserve uniform
+nodes supported by the targeted hardware pool. The router policy can be `random`
+(MiniLB), `round_robin`, `default`, or `cache_aware` (prefill policy).
 
 The benchmark's cache setting must agree with the deployment. Use zero prefix
-length for uncached random inputs, or a positive length for shared-prefix reuse.
-A separate `golden_profile` selects `performance_<model>_<chip>_<profile>.json`.
-Omitting the profile keeps the original `performance_<model>_<chip>.json` lookup.
+length for uncached random Generate, or a positive length for shared-prefix reuse.
+`sglang_chat_bench` uses shared-prefix requests on the Chat endpoint.
+A policy can use `golden_profile` to select `performance_<model>_<chip>_<profile>.json`.
+Omitting the profile uses `performance_<model>_<chip>.json`.
 
 Light Perf uses the same serving variants and presets as deployment. Set the
 default variant in `tiers.light_perf.variant`. A case may select a different

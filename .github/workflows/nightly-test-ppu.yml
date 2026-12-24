@@ -22,7 +22,7 @@ on:
           - cpu_unit_test
           - ppu_unit_test
       target_ref:
-        description: Supported target branch or its current 40-char head SHA (blank uses selected branch)
+        description: Full SHA from protected release/v1.0.0 history for E2E performance on that branch; otherwise a supported branch or head SHA (blank uses selected branch)
         type: string
         default: ''
       model_filter:
@@ -207,6 +207,7 @@ jobs:
       input-run-id: ${{ steps.plan.outputs.run_id }}
       skip-wheel-install: ${{ steps.plan.outputs.skip_wheel_install }}
       deduped-noop: ${{ steps.plan.outputs.deduped_noop }}
+      no-perf-cases: ${{ steps.plan.outputs.no_perf_cases }}
       unit-test-deps: ${{ steps.unit-test-deps.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
@@ -218,13 +219,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install policy parser
+        run: python3 -m pip install --quiet PyYAML
       - name: Validate policies and public failure fixtures
-        run: |
-          python3 -m pip install --quiet PyYAML
-          python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+        if: github.event_name != 'workflow_dispatch' || inputs.collection != 'e2e_perf'
+        run: python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
       - name: Select models and candidate wheel inputs
         id: plan
         env:
+          MANUAL_E2E_PERF: ${{ github.event_name == 'workflow_dispatch' && inputs.collection == 'e2e_perf' }}
           APPROVED_SHA: ${{ needs.pr-gate.outputs.sha }}
           MULTINODE_APPROVED: ${{ needs.pr-gate-multinode.outputs.approved }}
           MULTINODE_APPROVED_SHA: ${{ needs.pr-gate-multinode.outputs.sha }}
@@ -247,15 +250,20 @@ jobs:
         run: |
           set -euo pipefail
           source=$(git rev-parse HEAD)
-          [[ -z "${APPROVED_SHA:-}" || "$source" == "$APPROVED_SHA" ]] || exit 1
           case "$TIER" in fast_sanity|model_sanity|e2e_perf|light_perf|unit_test) ;; *) exit 2 ;; esac
+          [[ "${APPROVED_SHA:-}" == "$source" || ( "$TIER" != e2e_perf && -z "${APPROVED_SHA:-}" ) ]] || exit 1
           printf 'tier=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
           if [[ -n "$INPUT_REF" && -n "$INPUT_TARGET_REF" && "$INPUT_REF" != "$INPUT_TARGET_REF" ]]; then
             echo "::error::Conflicting ref and target_ref inputs" >&2
             exit 1
           fi
-          python3 -B scripts/ci/ppu/recipe_image.py validate-inputs \
-            --image-tag "$IMAGE_TAG" --image-digest "$IMAGE_DIGEST"
+          validate_image_inputs() {
+            python3 -B scripts/ci/ppu/recipe_image.py validate-inputs \
+              --image-tag "$IMAGE_TAG" --image-digest "$IMAGE_DIGEST"
+          }
+          if [[ "${MANUAL_E2E_PERF:-}" != true ]]; then
+            validate_image_inputs
+          fi
           is_nightly_dispatch=false
           if [[ "$TIER" == model_sanity && ( "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ) && ( "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@* || "${WORKFLOW_REF:-}" == t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@* ) ]]; then
             is_nightly_dispatch=true
@@ -278,6 +286,65 @@ jobs:
                 exit 1
                 ;;
             esac
+          fi
+          if [[ "${MANUAL_E2E_PERF:-}" == true ]]; then
+            # Check declarations before invoking tools that older revisions may lack.
+            has_perf_cases=$(python3 -P -B - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          import yaml
+
+          class PolicyLoader(yaml.SafeLoader):
+              def construct_mapping(self, node, deep=False):
+                  mapping = super().construct_mapping(node, deep=deep)
+                  if len(mapping) != len(node.value):
+                      raise ValueError("Duplicate keys in model policy")
+                  return mapping
+
+          slug = re.compile(r"[a-z0-9][a-z0-9.-]*")
+          model_filter = os.environ["MODEL_FILTER"]
+          requested = [key.strip() for key in model_filter.split(",")] if model_filter else []
+          if len(requested) != len(set(requested)) or any(not slug.fullmatch(key) for key in requested):
+              raise SystemExit("Invalid E2E performance model_filter")
+
+          supported_tiers = {"fast_sanity", "model_sanity", "nightly", "release", "e2e_perf", "light_perf"}
+          policy_root = Path("test/ppu/policy/models")
+          if any(path.is_symlink() for path in (policy_root, *policy_root.parents)):
+              raise SystemExit("Invalid model policy directory")
+          try:
+              policies = sorted(policy_root.iterdir())
+          except FileNotFoundError:
+              policies = []
+          has_cases = False
+          for path in policies:
+              if path.suffix != ".yaml" or (requested and path.stem not in requested):
+                  continue
+              if not slug.fullmatch(path.stem) or path.is_symlink():
+                  raise SystemExit(f"Invalid model policy path: {path}")
+              policy = yaml.load(path.read_text(encoding="utf-8"), Loader=PolicyLoader)
+              tiers = policy.get("tiers") if isinstance(policy, dict) else None
+              if not isinstance(tiers, dict) or any(not isinstance(cfg, dict) for cfg in tiers.values()):
+                  raise SystemExit(f"Invalid tier declarations in {path}")
+              if tiers.keys() - supported_tiers:
+                  raise SystemExit(f"Unsupported tier declarations in {path}")
+              has_cases |= "e2e_perf" in tiers
+          print("true" if has_cases else "false")
+          PY
+            )
+            if [[ "$has_perf_cases" == false ]]; then
+              message="Skipping E2E performance: no matching e2e_perf policy at $source."
+              printf '::notice::%s\n' "$message"
+              if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+                printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              empty='{"include":[]}'
+              printf 'source=%s\nall_models=%s\nmodels=%s\nmodels_810e=%s\nmultinode_models=%s\nhas_single_node=false\nhas_810e=false\nhas_multi_node=false\nskip_wheel_install=true\nno_perf_cases=true\n' \
+                "$source" "$empty" "$empty" "$empty" "$empty" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            validate_image_inputs
           fi
           select_args=("$TIER" --model-filter "$MODEL_FILTER")
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
@@ -312,7 +379,12 @@ jobs:
               zhenwu_810e) all_models=$(jq -c '.include |= map(select(.board == "OAM-810E"))' <<< "$all_models") ;;
             esac
           else
-            all_models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
+            # Only request extra metadata for image-only E2E; older selectors omit it.
+            mark_generate_only=false
+            if [[ "$TIER" == e2e_perf && "$SKIP_BUILD" == true && -z "$WHEEL_ID$WHEEL_RUN" ]]; then
+              mark_generate_only=true
+            fi
+            all_models=$(PPU_CI_SELECT_GENERATE_ONLY="$mark_generate_only" python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           fi
           rm -f "${changed_files_tmp:-}"
           models=$(jq -c '{include: [.include[] | select((.nnodes // 1) == 1)]}' <<< "$all_models")
@@ -428,6 +500,11 @@ jobs:
                   '[.[].artifacts[] | select(.expired | not) | select(.name | startswith($prefix))] |
                     max_by(.id).id')
             else
+              if [[ "$TIER" == e2e_perf ]] &&
+                 ! jq -e 'all(.include[]; .generate_only == true and .validation_error != true)' <<< "$all_models" >/dev/null; then
+                echo "::error::Image-only e2e_perf requires confirmed Generate-only stages. Build the target wheel or supply its wheel artifact for Chat or older selectors." >&2
+                exit 1
+              fi
               if [[ -n "$INPUT_TARGET_REF" && ( "$TIER" == light_perf || "$TIER" == unit_test ) ]]; then
                 echo "::error::Testing target_ref requires building its wheel or supplying its wheel artifact" >&2
                 exit 1
@@ -457,6 +534,9 @@ jobs:
           fi
           printf 'source=%s\nall_models=%s\nmodels=%s\nhas_single_node=%s\nmodels_810e=%s\nhas_810e=%s\nhardware=%s\nmultinode_models=%s\nhas_multi_node=%s\nartifact=%s\nrun_id=%s\nskip_wheel_install=%s\ndeduped_noop=%s\n' \
             "$source" "$all_models" "$models" "$has_single_node" "$models_810e" "$has_810e" "$EFFECTIVE_HARDWARE" "$multinode_models" "$has_multi_node" "$WHEEL_ID" "$WHEEL_RUN" "$SKIP_WHEEL_INSTALL" "$deduped_noop" >> "$GITHUB_OUTPUT"
+      - name: Validate policies and public failure fixtures for manual E2E
+        if: github.event_name == 'workflow_dispatch' && inputs.collection == 'e2e_perf' && steps.plan.outputs.no_perf_cases != 'true'
+        run: python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
       - name: Prepare offline test dependencies for PPU workers
         if: env.TIER == 'unit_test'
         run: |
@@ -569,7 +649,7 @@ jobs:
   recipe-sanity:
     outputs:
       result: ${{ steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && steps.evidence.outputs.passed == 'true' && 'success' || 'failure' }}
-    name: ${{ inputs.tier == 'ppu_unit_test' && 'PPU Unit Tests' || inputs.tier == 'light_perf' && 'Light Performance' || inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }})
+    name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || inputs.tier == 'ppu_unit_test' && 'PPU Unit Tests' || inputs.tier == 'light_perf' && 'Light Performance' || inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity' }} (${{ matrix.model }})
     needs: [plan, ppu-build, evalscope-wheels]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
@@ -583,7 +663,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
+    timeout-minutes: ${{ needs.plan.outputs.tier == 'e2e_perf' && 360 || (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}
@@ -594,7 +674,7 @@ jobs:
       PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
-      RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      RECIPE_PPU_COUNT: ${{ matrix.ppu_count || (needs.plan.outputs.tier != 'e2e_perf' && '8' || '') }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
@@ -693,6 +773,8 @@ jobs:
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
+          # Only trusted preparation for collocated PD can opt into host access here.
+          PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'true' || 'false' }}
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
@@ -1322,7 +1404,9 @@ jobs:
     outputs:
       result: ${{ steps.summary.outputs.result }}
     needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
-    if: always() && inputs.tier != 'cluster_preflight' && needs.plan.result == 'success' && needs.plan.outputs.deduped-noop != 'true'
+    if: >-
+      always() && inputs.tier != 'cluster_preflight' && needs.plan.result == 'success' &&
+      needs.plan.outputs.deduped-noop != 'true' && needs.plan.outputs.no-perf-cases != 'true'
     runs-on: ubuntu-latest
     permissions: {}
     steps:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,6 +19,7 @@ from ppu_recipe import (
     resolve_launched_gpu_ids,
     validate_paths,
 )
+from recipe_performance import MAX_PD_NODES
 from recipe_policy import load_policy, policy_hardware, resolve_test
 
 _BASE_DEFAULT_POLICY_ROOT = DEFAULT_POLICY_ROOT
@@ -127,6 +129,21 @@ def cluster_topology(
     kind = topology["kind"]
     nodes = topology["nodes"]
     devices_per_node = topology["devices_per_node"]
+    if tier == "e2e_perf":
+        # The current host-network pool reserves whole M890P hosts for isolation.
+        if (
+            kind == "pd_disagg"
+            and "pd_config" in resolved
+            and hw == "zhenwu_m890"
+            and type(nodes) is int
+            and 1 <= nodes <= MAX_PD_NODES
+            and type(devices_per_node) is int
+            and devices_per_node == 8
+            and total_width == nodes * devices_per_node
+            and (max_devices is None or devices_per_node <= max_devices)
+        ):
+            return (nodes, devices_per_node)
+        raise ValueError(f"unsupported e2e_perf topology for policy {policy_path.stem}")
     allowed_widths = _allowed_cluster_widths(max_devices, hardware=hw)
     if (
         kind == "single_node"
@@ -141,10 +158,7 @@ def cluster_topology(
             )
         return (1, devices_per_node)
     if (
-        (
-            kind in {"multi_node", "multi_node_ep"}
-            or (tier == "e2e_perf" and kind == "pd_disagg" and "pd_config" in resolved)
-        )
+        kind in {"multi_node", "multi_node_ep"}
         and type(nodes) is int
         and supports_multinode_allocation(tier, hw, nodes, devices_per_node)
         and nodes * devices_per_node == total_width
@@ -180,6 +194,7 @@ def select(
     changed_files: Sequence[str] | None = None,
     include_all_810e: bool = False,
     topology: str = "all",
+    mark_generate_only: bool = False,
 ) -> dict[str, list[dict[str, int | str]]]:
     if topology not in {"all", "single_node", "multi_node"}:
         raise ValueError(f"unsupported topology filter: {topology!r}")
@@ -271,7 +286,14 @@ def select(
                     continue
                 if topology == "multi_node" and nodes < 2:
                     continue
-                include.append(_matrix_entry(key, nodes, width, resolved["hardware"]))
+                entry = _matrix_entry(key, nodes, width, resolved["hardware"])
+                if (
+                    mark_generate_only
+                    and (stages := resolved["stages"])
+                    and all(stage["engine"] == "sglang_bench" for stage in stages)
+                ):
+                    entry["generate_only"] = True
+                include.append(entry)
             except (ValueError, TypeError, KeyError, OSError, OverflowError):
                 include.append({"model": key, "validation_error": True})
         if not include and topology == "all":
@@ -466,6 +488,7 @@ def main() -> None:
         if args.changed_files_file is not None
         else None
     )
+    mark_generate_only = os.environ.get("PPU_CI_SELECT_GENERATE_ONLY") == "true"
     print(
         json.dumps(
             select(
@@ -475,6 +498,7 @@ def main() -> None:
                 changed_files=changed_files,
                 include_all_810e=args.include_all_810e,
                 topology=args.topology,
+                mark_generate_only=mark_generate_only,
             ),
             separators=(",", ":"),
         )

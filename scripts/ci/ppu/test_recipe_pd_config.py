@@ -12,6 +12,7 @@ from unittest.mock import patch
 import ppu_recipe as recipes
 import recipe_select as selector
 import yaml
+from recipe_performance import performance_deployment_sha256, performance_yaml_block
 from recipe_test_fixtures import ROOT, use_catalog
 
 RECIPE = ROOT / "test/ppu/recipes/fixture/PD.yaml"
@@ -30,9 +31,33 @@ class RecipePDConfigTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(use_catalog())
 
-    def resolve(self, policy=None, recipe=None, golden=None, tier="e2e_perf", **kwargs):
+    def resolve(
+        self,
+        policy=None,
+        recipe=None,
+        golden=None,
+        tier="e2e_perf",
+        *,
+        bind=True,
+        **kwargs,
+    ):
         load = recipes._load_yaml
         read = Path.read_text
+        recipe_text = (
+            yaml.safe_dump(recipe, sort_keys=False) if recipe is not None else None
+        )
+        if recipe_text is not None and tier == "e2e_perf" and bind:
+            golden = (
+                copy.deepcopy(golden)
+                if golden is not None
+                else json.loads(GOLDEN.read_text())
+            )
+            golden["deployment_sha256"] = performance_deployment_sha256(
+                performance_yaml_block(
+                    performance_yaml_block(recipe_text, "deployments"),
+                    golden["deployment"],
+                )
+            )
 
         def patched(path):
             if path == POLICY and policy is not None:
@@ -44,6 +69,8 @@ class RecipePDConfigTest(unittest.TestCase):
         def patched_read(path, *args, **options):
             if path == GOLDEN and golden is not None:
                 return json.dumps(golden)
+            if path == RECIPE and recipe_text is not None:
+                return recipe_text
             return read(path, *args, **options)
 
         with (
@@ -122,6 +149,95 @@ class RecipePDConfigTest(unittest.TestCase):
             (GOLDEN.relative_to(recipes.REPO_ROOT).as_posix(), "890p"),
         )
 
+    def test_collocated_chat_deployment(self):
+        recipe = recipes._load_yaml(RECIPE)
+        policy = recipes._load_yaml(POLICY)
+        golden = json.loads(GOLDEN.read_text())
+        deployment = copy.deepcopy(recipe["deployments"]["2p1d"])
+        recipe["deployments"]["1p1d"] = deployment
+        deployment["nodes"] = {"prefill-0": {"rank": 0, "devices": 8}}
+        roles = deployment["roles"]
+        del roles["prefill-1"]
+        for kind, role in roles.items():
+            prefill = kind == "prefill-0"
+            preset = copy.deepcopy(recipe["presets"][role["preset"]])
+            role["preset"] += "_compact-4"
+            recipe["presets"][role["preset"]] = preset
+            preset["topology"].update(nodes=1, devices_per_node=4)
+            del preset["topology"]["role"]
+            args = preset["args"] if prefill else preset["args"][2:-6]
+            preset["args"] = ["--tp-size", "4", "--page-size", "16", *args]
+            if not prefill:
+                del role["dist_port"]
+                role.update(
+                    cache="disabled", port=2256, nccl_port=2276, bootstrap_port=2286
+                )
+            role["placements"] = [
+                {
+                    "node": "prefill-0",
+                    "devices": list(range(0, 4) if prefill else range(4, 8)),
+                }
+            ]
+        perf = policy["tiers"]["e2e_perf"]
+        golden["deployment"] = "1p1d"
+        stage = perf["stages"][0]
+        stage["engine"] = "sglang_chat_bench"
+        baseline = golden["performance"][stage["id"]]
+        baseline["workload"]["engine"] = stage["engine"]
+        del baseline["metrics"]["ttft_mean_ms"]["tolerance_pct"]
+
+        config = self.resolve(policy=policy, recipe=recipe, golden=golden)
+        self.assertEqual((config["nodes"], config["ppu_count"]), (1, 8))
+        self.assertEqual(
+            selector.cluster_topology(POLICY, "e2e_perf", resolved=config), (1, 8)
+        )
+        self.assertIn(
+            "--disable-radix-cache",
+            config["pd_config"]["roles"]["decode"]["resolved"]["flags"],
+        )
+        entries = recipes.iter_recipe_catalog_entries(RECIPE, recipe)
+        self.assertEqual(
+            {entry["preset"] for entry in entries}, {None, *recipe["presets"]}
+        )
+        with patch.object(recipes, "_load_yaml", return_value=recipe):
+            for kind in ("prefill", "decode"):
+                for suffix, width in (("", 8), ("_compact-4", 4)):
+                    server = recipes.resolve_server(RECIPE, preset=f"pd_{kind}{suffix}")
+                    self.assertEqual(server["topology"]["role"], kind)
+                    self.assertEqual(server["devices_per_node"], width)
+            args = recipe["presets"]["pd_decode_compact-4"]["args"]
+            page_size = args.index("--page-size") + 1
+            args[page_size] = "32"
+            for resolve in (recipes.resolve_server, recipes.resolve_recipe):
+                resolve(RECIPE, preset="pd_prefill")
+                with self.assertRaisesRegex(ValueError, "page-size mismatch"):
+                    resolve(RECIPE, preset="pd_prefill_compact-4")
+            with self.assertRaisesRegex(ValueError, "page-size mismatch"):
+                recipes.iter_recipe_catalog_entries(RECIPE, recipe)
+            args[page_size] = "16"
+        roles["decode"]["preset"] = "pd_decode"
+        with self.assertRaisesRegex(ValueError, "matching pair"):
+            self.resolve(policy=policy, recipe=recipe, golden=golden)
+        roles["decode"]["preset"] = "pd_decode_compact-4"
+        deployment["nodes"]["decode-1"] = {"rank": 1, "devices": 8}
+        roles["decode-1"] = copy.deepcopy(roles["decode"])
+        roles["decode-1"]["placements"] = [
+            {"node": "decode-1", "devices": [0, 1, 2, 3]}
+        ]
+        recipe["deployments"]["1p2d"] = recipe["deployments"].pop("1p1d")
+        golden["deployment"] = "1p2d"
+        config = self.resolve(policy=policy, recipe=recipe, golden=golden)
+        self.assertEqual(config["ppu_count"], 16)
+        self.assertEqual(
+            selector.cluster_topology(POLICY, "e2e_perf", resolved=config), (2, 8)
+        )
+        self.assertEqual(
+            list(config["pd_config"]["roles"]), ["prefill-0", "decode", "decode-1"]
+        )
+        roles["decode"]["placements"][0]["devices"][0] = 3
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.resolve(policy=policy, recipe=recipe, golden=golden)
+
     def test_baseline_sanity_unchanged(self):
         # PD adds deployment roles. Neither should affect a standalone sanity run.
         original = recipes._load_yaml(RECIPE)
@@ -148,12 +264,38 @@ class RecipePDConfigTest(unittest.TestCase):
                     {"include": [{"model": MODEL, "ppu_count": 8}]},
                 )
 
-    def test_missing_pd_deployment(self):
-        policy = recipes._load_yaml(POLICY)
-        self.assertEqual(policy["tiers"]["e2e_perf"]["pd"], "2p1d")
-        policy["tiers"]["e2e_perf"]["pd"] = "missing"
-        with self.assertRaisesRegex(ValueError, "(?i)pd|deployment"):
-            self.resolve(policy=policy)
+    def test_golden_cannot_select_unknown_or_changed_deployment(self):
+        golden = json.loads(GOLDEN.read_text())
+        with self.assertRaisesRegex(ValueError, "Golden deployment"):
+            self.resolve(golden={**golden, "deployment": "missing"})
+        recipe = recipes._load_yaml(RECIPE)
+        recipe["deployments"]["2p1d"]["roles"]["decode"]["placements"][1][
+            "devices"
+        ].reverse()
+        with self.assertRaisesRegex(ValueError, "deployment does not match recipe"):
+            self.resolve(recipe=recipe, bind=False)
+
+    def test_router_metrics_port_is_configurable_and_checked_for_collisions(self):
+        recipe = recipes._load_yaml(RECIPE)
+        deployment = recipe["deployments"]["2p1d"]
+        router = deployment["router"]
+        router.update(
+            metrics_port=18010, policy="cache_aware", worker_startup_timeout_s=30
+        )
+        pd = self.resolve(recipe=recipe)["pd_config"]
+        self.assertEqual(pd["router"]["metrics_port"], 18010)
+        self.assertEqual(pd["router"]["worker_startup_timeout_s"], 30)
+        router["policy"] = "round_robin"
+        with self.assertRaisesRegex(ValueError, "invalid router settings"):
+            self.resolve(recipe=recipe)
+        del router["worker_startup_timeout_s"]
+        router["metrics_port"] = router["port"]
+        with self.assertRaisesRegex(ValueError, "port collision"):
+            self.resolve(recipe=recipe)
+        router.pop("metrics_port")
+        router["port"] = 8010
+        with self.assertRaisesRegex(ValueError, "port collision"):
+            self.resolve(recipe=recipe)
 
     def test_recipe_checks_deployments_without_policy(self):
         recipe = recipes._load_yaml(RECIPE)
@@ -161,6 +303,26 @@ class RecipePDConfigTest(unittest.TestCase):
         role = recipe["deployments"]["2p1d"]["roles"]["decode"]
         role["preset"] = "missing"
         with self.assertRaisesRegex(ValueError, "(?i)pd|deployment"):
+            recipes.validate_serving_recipe_structure(recipe, context="standalone")
+
+    def test_paired_preset_names_and_roles_are_validated(self):
+        for name, error in (
+            ("pd_prefill_", "unknown preset slot"),
+            ("pd_prefill_Big", "unknown preset slot"),
+            ("pd_prefill_other", "must be declared as a pair"),
+        ):
+            recipe = recipes._load_yaml(RECIPE)
+            recipe["presets"][name] = copy.deepcopy(recipe["presets"]["pd_prefill"])
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                recipes.validate_serving_recipe_structure(recipe, context="standalone")
+        recipe = recipes._load_yaml(RECIPE)
+        for role in ("prefill", "decode"):
+            preset = f"pd_{role}"
+            recipe["presets"][f"{preset}_other"] = copy.deepcopy(
+                recipe["presets"][preset]
+            )
+        recipe["presets"]["pd_decode_other"]["topology"]["role"] = "prefill"
+        with self.assertRaisesRegex(ValueError, "role must be 'decode'"):
             recipes.validate_serving_recipe_structure(recipe, context="standalone")
 
     def test_performance_errors_do_not_block_sanity_selection(self):
@@ -202,22 +364,36 @@ class RecipePDConfigTest(unittest.TestCase):
         deployment["cache"] = "disabled"
         recipe["deployments"]["one-pair"] = deployment
         cfg = policy["tiers"]["e2e_perf"]
-        cfg.update(pd="one-pair", golden_profile="one-pair")
+        cfg["golden_profile"] = "one-pair"
         stage = cfg["stages"][0]
         stage["cache"] = "disabled"
         stage["input"]["prefix_length"] = 0
         golden = json.loads(GOLDEN.read_text())
+        golden["deployment"] = "one-pair"
         workload = golden["performance"][stage["id"]]["workload"]
         workload.update(cache="disabled", input=copy.deepcopy(stage["input"]))
         separate = GOLDEN.with_name(GOLDEN.stem + "_one-pair.json")
         read = Path.read_text
+        stat = Path.stat
+
+        def profile_stat(path, *args, **options):
+            return stat(GOLDEN if path == separate else path, *args, **options)
 
         def profile(path, *args, **options):
             if path == separate:
+                golden["deployment_sha256"] = performance_deployment_sha256(
+                    performance_yaml_block(
+                        performance_yaml_block(RECIPE.read_text(), "deployments"),
+                        golden["deployment"],
+                    )
+                )
                 return json.dumps(golden)
             return read(path, *args, **options)
 
-        with patch.object(Path, "read_text", profile):
+        with (
+            patch.object(Path, "read_text", profile),
+            patch.object(Path, "stat", profile_stat),
+        ):
             config = self.resolve(recipe=recipe, policy=policy)
             self.assertEqual((config["nodes"], config["ppu_count"]), (3, 24))
             self.assertEqual(
@@ -225,7 +401,12 @@ class RecipePDConfigTest(unittest.TestCase):
                 separate.relative_to(ROOT).as_posix(),
             )
             for role in config["pd_config"]["roles"].values():
+                self.assertNotIn("cache", role)
                 self.assertIn("--disable-radix-cache", role["resolved"]["argv"])
+            deployment["roles"]["decode"]["cache"] = "enabled"
+            with self.assertRaisesRegex(ValueError, "cannot enable cache"):
+                self.resolve(recipe=recipe, policy=policy)
+            del deployment["roles"]["decode"]["cache"]
             deployment["cache"] = "enabled"
             with self.assertRaisesRegex(ValueError, "cache conflicts"):
                 self.resolve(recipe=recipe, policy=policy)
@@ -242,6 +423,10 @@ class RecipePDConfigTest(unittest.TestCase):
             (pd + ("nodes", "decode-1", "rank"), 2),
             (pd + ("nodes", "decode-1", "rank"), True),
             (pd + ("nodes", "decode-1", "devices"), 4),
+            (pd + ("nodes", "decode-1", "devices"), 9),
+            (pd + ("nodes", "unused"), {"rank": 4, "devices": 8}),
+            (pd + ("roles", "prefill-0", "cache"), "disabled"),
+            (role + ("cache",), None),
             (role + ("env",), {"TOKEN": "secret"}),
             (role + ("preset",), "prefill"),
             (role + ("preset",), "pd_prefill"),

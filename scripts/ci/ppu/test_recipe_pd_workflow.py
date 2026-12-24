@@ -11,15 +11,95 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from textwrap import indent
 from unittest import mock
 
 import recipe_select
 import yaml
+from recipe_performance import performance_deployment_sha256, performance_yaml_block
 from recipe_test_fixtures import use_catalog
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL = "pd-fixture"
+SMALL_MODEL = "pd-small"
+SINGLE_MODEL = "pd-collocated"
 SHA = "a" * 40
+
+
+def install_pd_allocations(source, root):
+    """Keep three Golden-selected allocations in the same synthetic catalog."""
+    shutil.copytree(source / "test", root / "test")
+    ppu = root / "test/ppu"
+    recipe = ppu / "recipes/fixture/PD.yaml"
+    text = recipe.read_text(encoding="utf-8")
+    base, deployments = text.split("deployments:\n", 1)
+    small = re.sub(
+        r"^      prefill-1:.*?(?=^      decode)", "", deployments, flags=re.M | re.S
+    )
+    small = small.replace('"2p1d"', '"1p1d"')
+    small = small.replace("rank: 2", "rank: 1").replace("rank: 3", "rank: 2")
+
+    doc = yaml.safe_load(text)
+    presets = {}
+    for kind in ("prefill", "decode"):
+        preset = doc["presets"][f"pd_{kind}"]
+        args = preset["args"] if kind == "prefill" else preset["args"][2:-6]
+        presets[f"pd_{kind}_collocated"] = {
+            **preset,
+            "topology": {**preset["topology"], "nodes": 1, "devices_per_node": 4},
+            "args": ["--tp-size", "4", *args],
+        }
+    collocated = doc["deployments"]["2p1d"]
+    roles = collocated["roles"]
+    del roles["prefill-1"]
+    for name, kind, start in (("prefill-0", "prefill", 0), ("decode", "decode", 4)):
+        roles[name].update(
+            preset=f"pd_{kind}_collocated",
+            placements=[
+                {"node": "prefill-0", "devices": list(range(start, start + 4))}
+            ],
+            port=2000 + start,
+            nccl_port=2020 + start,
+            bootstrap_port=2030 + start,
+        )
+    del roles["decode"]["dist_port"]
+    del collocated["nodes"]
+    text = (
+        base
+        + indent(yaml.safe_dump(presets, sort_keys=False), "  ")
+        + "deployments:\n"
+        + deployments
+        + small
+        + "  collocated:\n    nodes:\n      prefill-0: {rank: 0, devices: 8}\n"
+        + indent(yaml.safe_dump(collocated, sort_keys=False), "    ")
+    )
+    recipe.write_text(text, encoding="utf-8")
+
+    policies = ppu / "policy/models"
+    policy = (policies / f"{MODEL}.yaml").read_text(encoding="utf-8")
+    goldens = ppu / "golden"
+    golden = json.loads((goldens / "performance_pd_fixture_890p.json").read_text())
+    for model, profile in ((SMALL_MODEL, "1p1d"), (SINGLE_MODEL, "collocated")):
+        (policies / f"{model}.yaml").write_text(
+            policy.replace(
+                "  e2e_perf:\n", f"  e2e_perf:\n    golden_profile: {profile}\n"
+            ),
+            encoding="utf-8",
+        )
+        block = performance_yaml_block(
+            performance_yaml_block(text, "deployments"), profile
+        )
+        (goldens / f"performance_pd_fixture_890p_{profile}.json").write_text(
+            json.dumps(
+                {
+                    **golden,
+                    "deployment": profile,
+                    "deployment_sha256": performance_deployment_sha256(block),
+                }
+            ),
+            encoding="utf-8",
+        )
+    return policies
 
 
 def workflow(name):
@@ -671,12 +751,14 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         job_enabled(self.pr["jobs"][execution], context, needs)
                     )
 
-    def test_selector_normal_4x8_and_safe_invalid_entry(self):
-        self.enterContext(use_catalog())
-        self.assertIn(
-            {"model": MODEL, "ppu_count": 8, "nnodes": 4},
-            recipe_select.select("e2e_perf")["include"],
-        )
+    def test_selector_preserves_fixture_allocation_and_safe_invalid_entry(self):
+        root = self.enterContext(use_catalog())
+        policy = root / f"test/ppu/policy/models/{MODEL}.yaml"
+        nodes = recipe_select.resolve_test(policy, tier="e2e_perf")["topology"]["nodes"]
+        expected = {"model": MODEL, "ppu_count": 8}
+        if nodes > 1:
+            expected["nnodes"] = nodes
+        self.assertIn(expected, recipe_select.select("e2e_perf")["include"])
         with mock.patch.object(
             recipe_select,
             "resolve_test",
@@ -688,31 +770,16 @@ class PerformanceWorkflowTest(unittest.TestCase):
         )
         self.assertNotIn("private", json.dumps(selected))
 
-    def test_multinode_preflight_matches_selected_pd_deployment(self):
-        # Keep both allocations in one synthetic catalog. The privileged
-        # launcher must reject a matrix entry copied from the other deployment.
+    def test_preflight_matches_selected_pd_deployment(self):
         with tempfile.TemporaryDirectory() as temp, use_catalog() as source:
             root = Path(temp).resolve()
-            shutil.copytree(source / "test", root / "test")
-            policies = root / "test/ppu/policy/models"
-            recipe = root / "test/ppu/recipes/fixture/PD.yaml"
-            text = recipe.read_text(encoding="utf-8")
-            deployment = text.split("deployments:\n", 1)[1]
-            small = re.sub(
-                r"^      prefill-1:.*?(?=^      decode)",
-                "",
-                deployment,
-                flags=re.M | re.S,
-            )
-            small = small.replace("2p1d", "1p1d")
-            small = small.replace("rank: 2", "rank: 1").replace("rank: 3", "rank: 2")
-            recipe.write_text(text + small, encoding="utf-8")
-            policy = (policies / f"{MODEL}.yaml").read_text(encoding="utf-8")
-            (policies / "pd-small.yaml").write_text(
-                policy.replace("2p1d", "1p1d"), encoding="utf-8"
-            )
+            policies = install_pd_allocations(source, root)
             with use_catalog(root):
-                for key, nodes, other in ((MODEL, 4, 3), ("pd-small", 3, 4)):
+                for key, nodes, other in (
+                    (MODEL, 4, 3),
+                    (SMALL_MODEL, 3, 4),
+                    (SINGLE_MODEL, 1, 3),
+                ):
                     with self.subTest(key=key):
                         self.assertEqual(
                             recipe_select.cluster_allocation(
@@ -720,21 +787,17 @@ class PerformanceWorkflowTest(unittest.TestCase):
                             ),
                             (8, nodes),
                         )
+                        entry = {"model": key, "ppu_count": 8}
+                        if nodes > 1:
+                            entry["nnodes"] = nodes
                         self.assertEqual(
                             recipe_select.select(
                                 "e2e_perf", key, hardware="zhenwu_m890"
                             ),
-                            {
-                                "include": [
-                                    {"model": key, "ppu_count": 8, "nnodes": nodes}
-                                ]
-                            },
+                            {"include": [entry]},
                         )
-                        for count, width in (
-                            (nodes, 8),
-                            (other, 8),
-                            (nodes * 2, 4),
-                        ):
+                    for count, width in ((nodes, 8), (other, 8), (nodes * 2, 4)):
+                        with self.subTest(key=key, count=count, width=width):
                             result = subprocess.run(
                                 [
                                     sys.executable,
@@ -758,15 +821,81 @@ class PerformanceWorkflowTest(unittest.TestCase):
                                 result.stderr,
                             )
 
+    def test_selector_requires_exact_explicit_pd_allocation(self):
+        root = self.enterContext(use_catalog())
+        policy = root / f"test/ppu/policy/models/{MODEL}.yaml"
+        resolved = recipe_select.resolve_test(policy, tier="e2e_perf")
+        collocated = {
+            **resolved,
+            "ppu_count": 8,
+            "topology": {**resolved["topology"], "nodes": 1},
+        }
+        entry = {"model": MODEL, "ppu_count": 8}
+        with mock.patch.object(recipe_select, "resolve_test", return_value=collocated):
+            self.assertEqual(
+                recipe_select.select("e2e_perf", MODEL), {"include": [entry]}
+            )
+            self.assertEqual(
+                recipe_select.select("e2e_perf", MODEL, topology="multi_node"),
+                {"include": []},
+            )
+            self.assertEqual(
+                recipe_select.select("e2e_perf", MODEL, mark_generate_only=True),
+                {"include": [dict(entry, generate_only=True)]},
+            )
+            collocated["stages"] = [
+                *collocated["stages"],
+                {"engine": "sglang_chat_bench"},
+            ]
+            self.assertEqual(
+                recipe_select.select("e2e_perf", MODEL, mark_generate_only=True),
+                {"include": [entry]},
+            )
+        for nodes in (2, 4, 64):
+            plan = {
+                **resolved,
+                "ppu_count": nodes * 8,
+                "topology": {**resolved["topology"], "nodes": nodes},
+            }
+            with (
+                self.subTest(nodes=nodes),
+                mock.patch.object(recipe_select, "resolve_test", return_value=plan),
+            ):
+                self.assertEqual(
+                    recipe_select.select("e2e_perf", MODEL, topology="multi_node"),
+                    {"include": [dict(entry, nnodes=nodes)]},
+                )
+        for plan in (
+            {
+                **resolved,
+                "ppu_count": 65 * 8,
+                "topology": {**resolved["topology"], "nodes": 65},
+            },
+            {
+                **collocated,
+                "ppu_count": 4,
+                "topology": {**collocated["topology"], "devices_per_node": 4},
+            },
+            {**collocated, "hardware": "zhenwu_810e"},
+            {**collocated, "ppu_count": 32},
+            {
+                **collocated,
+                "topology": {**collocated["topology"], "kind": "single_node"},
+            },
+            {key: value for key, value in collocated.items() if key != "pd_config"},
+        ):
+            with self.assertRaises(ValueError):
+                recipe_select.cluster_topology(policy, "e2e_perf", resolved=plan)
+        with self.assertRaises(ValueError):
+            recipe_select.cluster_topology(policy, "fast_sanity", resolved=collocated)
+
     def test_plan_routes_perf_without_multinode_approval_and_binds_sha(self):
         run = step(self.nightly["jobs"]["plan"], "plan")["run"]
-        matrix = {
-            "include": [
-                {"model": MODEL, "ppu_count": 8, "nnodes": 4},
-                {"model": "pd-small", "ppu_count": 8, "nnodes": 3},
-                {"model": "invalid-selected", "validation_error": True},
-            ]
-        }
+        single = {"model": SINGLE_MODEL, "ppu_count": 8}
+        multi = {"model": MODEL, "ppu_count": 8, "nnodes": 4}
+        small = {"model": SMALL_MODEL, "ppu_count": 8, "nnodes": 3}
+        invalid = {"model": "invalid-selected", "validation_error": True}
+        matrix = {"include": [single, multi, small, invalid]}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scripts = root / "scripts/ci/ppu"
@@ -778,7 +907,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "import json, os, sys\n"
                 "assert sys.argv[1] == os.environ['TIER']\n"
                 "assert '--topology' not in sys.argv\n"
-                f"print({json.dumps(matrix)!r})\n",
+                "assert os.environ['PPU_CI_SELECT_GENERATE_ONLY'] == os.environ['EXPECT_MARKER']\n"
+                "print(os.environ['MATRIX'])\n",
                 encoding="utf-8",
             )
             (root / "git").write_text(
@@ -809,41 +939,166 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "WHEEL_RUN": "",
                 "GITHUB_RUN_ID": "456",
                 "GITHUB_OUTPUT": str(out),
+                "MATRIX": json.dumps(matrix),
+                "EXPECT_MARKER": "false",
+                "MANUAL_E2E_PERF": "false",
             }
-            result = subprocess.run(
-                ["bash", "-c", run],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
-            self.assertEqual(outputs["tier"], "e2e_perf")
-            self.assertEqual(outputs["source"], SHA)
-            self.assertEqual(
-                json.loads(outputs["multinode_models"])["include"],
-                matrix["include"][:2],
-            )
-            self.assertEqual(
-                json.loads(outputs["models"])["include"], matrix["include"][2:]
-            )
+
+            def run_plan(**updates):
+                out.unlink(missing_ok=True)
+                return subprocess.run(
+                    ["bash", "-c", run],
+                    cwd=root,
+                    env={**env, **updates},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+
+            for update, artifact, run_id in (
+                ({}, "123", "456"),
+                ({"SKIP_BUILD": "false", "WHEEL_ID": ""}, "", ""),
+            ):
+                with self.subTest(update=update):
+                    result = run_plan(**update)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    outputs = dict(
+                        line.split("=", 1) for line in out.read_text().splitlines()
+                    )
+                    self.assertEqual(outputs["tier"], "e2e_perf")
+                    self.assertEqual(outputs["source"], SHA)
+                    self.assertEqual(outputs["artifact"], artifact)
+                    self.assertEqual(outputs["run_id"], run_id)
+                    self.assertEqual(outputs["skip_wheel_install"], "false")
+                    self.assertEqual(
+                        json.loads(outputs["multinode_models"])["include"],
+                        [multi, small],
+                    )
+                    self.assertEqual(
+                        json.loads(outputs["models"])["include"], [single, invalid]
+                    )
             for update in (
                 {"APPROVED_SHA": "b" * 40},
+                {"APPROVED_SHA": "", "MATRIX": json.dumps({"include": [single]})},
                 {"TIER": "model_sanity", "MODEL_FILTER": MODEL},
                 {"TIER": "e2e-perf"},
             ):
-                result = subprocess.run(
-                    ["bash", "-c", run],
-                    cwd=root,
-                    env={**env, **update},
-                    capture_output=True,
-                    timeout=10,
+                result = run_plan(**update)
+                self.assertNotEqual(result.returncode, 0, (update, result.stdout))
+
+            generate = dict(multi, generate_only=True)
+            image_only = {
+                "PR_HEAD": "",
+                "EVENT_NAME": "workflow_dispatch",
+                "WHEEL_ID": "",
+                "IMAGE_TAG": "test",
+                "EXPECT_MARKER": "true",
+            }
+            for entries in ([single], [multi], [generate, single], [generate, invalid]):
+                with self.subTest(entries=entries):
+                    result = run_plan(
+                        **image_only, MATRIX=json.dumps({"include": entries})
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        "requires confirmed Generate-only stages", result.stderr
+                    )
+            for entry in (generate, dict(single, generate_only=True)):
+                result = run_plan(**image_only, MATRIX=json.dumps({"include": [entry]}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("skip_wheel_install=true", out.read_text())
+
+            manual = {
+                "EVENT_NAME": "workflow_dispatch",
+                "MANUAL_E2E_PERF": "true",
+                "PR_HEAD": "",
+                "INPUT_TARGET_REF": SHA,
+                "SKIP_BUILD": "false",
+                "WHEEL_ID": "",
+                "GITHUB_STEP_SUMMARY": str(root / "summary"),
+            }
+            policies = root / "test/ppu/policy/models"
+
+            def assert_no_cases(**updates):
+                result = run_plan(**(manual | updates))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("no matching e2e_perf policy", result.stdout)
+                self.assertIn(
+                    "Skipping E2E performance", (root / "summary").read_text()
                 )
-                self.assertNotEqual(
-                    result.returncode, 0, (update, result.stdout, result.stderr)
+                outputs = dict(
+                    line.split("=", 1) for line in out.read_text().splitlines()
                 )
+                self.assertEqual(outputs["source"], SHA)
+                self.assertEqual(outputs["no_perf_cases"], "true")
+                self.assertEqual(outputs["skip_wheel_install"], "true")
+                for key in ("all_models", "models", "models_810e", "multinode_models"):
+                    self.assertEqual(json.loads(outputs[key]), {"include": []})
+                for flag in ("has_single_node", "has_810e", "has_multi_node"):
+                    self.assertEqual(outputs[flag], "false")
+                needs = {
+                    "plan": {
+                        "result": "success",
+                        "outputs": {
+                            key.replace("_", "-"): val for key, val in outputs.items()
+                        },
+                    }
+                }
+                for name in (
+                    "ppu-build",
+                    "evalscope-wheels",
+                    "recipe-sanity",
+                    "recipe-sanity-810e",
+                    "recipe-sanity-multinode",
+                    "recipe-sanity-finish",
+                ):
+                    self.assertFalse(
+                        job_enabled(self.nightly["jobs"][name], {}, needs), name
+                    )
+
+            (scripts / "recipe_image.py").unlink()
+            assert_no_cases()
+            (scripts / "recipe_image.py").write_text("# Input validation is mocked.\n")
+            policies.mkdir(parents=True)
+            (policies / "sanity-only.yaml").write_text("tiers: {fast_sanity: {}}\n")
+            assert_no_cases()
+            perf_policy = policies / f"{MODEL}.yaml"
+            with use_catalog() as catalog:
+                shutil.copyfile(catalog / perf_policy.relative_to(root), perf_policy)
+            assert_no_cases(MODEL_FILTER="sanity-only")
+            assert_no_cases(MODEL_FILTER="absent-model")
+            result = run_plan(**manual, MODEL_FILTER=MODEL)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("no_perf_cases", out.read_text())
+            self.assertIn("skip_wheel_install=false", out.read_text())
+
+            empty_matrix = json.dumps({"include": []})
+            for updates in (
+                {**manual, "MATRIX": empty_matrix},
+                {**manual, "MODEL_FILTER": f"{MODEL},{MODEL}"},
+                {**manual, "APPROVED_SHA": "b" * 40, "MODEL_FILTER": "absent-model"},
+                {**manual, "APPROVED_SHA": "", "MODEL_FILTER": "absent-model"},
+                {**manual, "INPUT_REF": "b" * 40, "MODEL_FILTER": "absent-model"},
+                {"EVENT_NAME": "schedule", "MATRIX": empty_matrix},
+                {"EVENT_NAME": "pull_request_target", "MATRIX": empty_matrix},
+            ):
+                with self.subTest(updates=updates):
+                    result = run_plan(**updates)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertNotIn("no matching e2e_perf policy", result.stdout)
+
+            for malformed in (
+                "tiers: [",
+                "tiers: []",
+                "tiers: {e2e_perf: null}",
+                "tiers: {e2e_perf: {}}\ntiers: {}",
+                "tiers: {unsupported: {}}",
+            ):
+                with self.subTest(malformed=malformed):
+                    perf_policy.write_text(malformed)
+                    result = run_plan(**manual, MODEL_FILTER=MODEL)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("no matching e2e_perf policy", result.stdout)
 
     def test_plan_selects_upstream_workloads_without_evaluator(self):
         run = step(self.nightly["jobs"]["plan"], "plan")["run"]
@@ -925,6 +1180,257 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         )
                     out.unlink()
 
+    def test_single_node_perf_name_timeout_and_scoped_host_access(self):
+        jobs = self.nightly["jobs"]
+        single = jobs["recipe-sanity"]
+        allow = "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"
+        self.assertEqual(single["env"][allow], "false")
+        e810 = jobs["recipe-sanity-810e"]
+        self.assertEqual(e810["env"][allow], "false")
+        self.assertNotIn(allow, step(e810, "prepare")["env"])
+        for tier, expected, title, timeout in (
+            ("e2e_perf", "true", "E2E Performance", 360),
+            ("light_perf", "false", "Light Performance", 180),
+        ):
+            context = {
+                "inputs": {"tier": "light_perf"},
+                "needs": {"plan": {"outputs": {"tier": tier}}},
+                "matrix": {"model": MODEL},
+            }
+            self.assertEqual(
+                rendered(step(single, "prepare")["env"][allow], context), expected
+            )
+            self.assertEqual(rendered(single["name"], context), f"{title} ({MODEL})")
+            self.assertEqual(rendered(single["timeout-minutes"], context), str(timeout))
+
+    def test_trusted_prepare_reserves_entire_pd_host_and_creates_barrier(self):
+        scripts = ROOT / "scripts/ci/ppu"
+        with tempfile.TemporaryDirectory() as directory, use_catalog() as source:
+            root = Path(directory).resolve()
+            workspace, trusted, scratch = (
+                root / name for name in ("src", "trusted", "raw")
+            )
+            backend = workspace / ".ppu-infra/cluster-run"
+            policies = install_pd_allocations(source, workspace)
+            for path in (backend, trusted, scratch, workspace / "wheels"):
+                path.mkdir(parents=True)
+            (policies / "fixture-810e.yaml").write_text("hardware: zhenwu_810e\n")
+            for name in (
+                "run_recipe_cluster.sh",
+                "recipe_cluster_config.py",
+                "recipe_publish.py",
+                "recipe_image.py",
+            ):
+                (trusted / name).symlink_to(scripts / name)
+            (trusted / "recipe_bundle.py").write_text(
+                "# Bundle verification tested separately.\n"
+            )
+            git = root / "git"
+            git.write_text(
+                '#!/bin/sh\nif [ "$1" = -C ]; then\n'
+                '  printf "%s\\n" b8bccd58db59ba91b42fef8dd89749585afae94d\n'
+                f'else\n  printf "%s\\n" {SHA}\nfi\n'
+            )
+            git.chmod(0o700)
+            env = {
+                "PATH": f"{root}:{os.environ['PATH']}",
+                "GITHUB_WORKSPACE": str(workspace),
+                "GITHUB_RUN_ID": "123",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "RUNNER_TEMP": str(root / "runner"),
+                "PPU_CI_SOURCE_SHA": SHA,
+                "PPU_CI_PRIVATE_RESULTS_ROOT": str(scratch),
+                "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(scratch),
+                "PPU_CI_K8S_RUNTIME_DIGEST": f"registry.example/ppu@sha256:{'b' * 64}",
+                "PPU_CI_JIT_ROOT": str(root / "jit"),
+                "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                "PPU_CI_FORWARD_EXECUTION_TIMEOUT": "true",
+            }
+            for tier, model, board, nodes, width, allow, status in (
+                ("e2e_perf", SINGLE_MODEL, "ZW-M890P", 1, 8, False, 2),
+                ("e2e_perf", MODEL, "ZW-M890P", 4, 8, False, 2),
+                ("e2e_perf", MODEL, "ZW-M890P", "", 8, True, 2),
+                ("e2e_perf", MODEL, "ZW-M890P", 0, 8, True, 2),
+                ("e2e_perf", MODEL, "ZW-M890P", 65, 8, True, 2),
+                ("e2e_perf", MODEL, "ZW-M890P", 2**64 + 2, 8, True, 2),
+                ("e2e_perf", SINGLE_MODEL, "ZW-M890P", 1, 4, True, 2),
+                ("e2e_perf", "fixture-810e", "OAM-810E", 2, 16, True, 2),
+                ("fast_sanity", MODEL, "ZW-M890P", 1, 8, True, 2),
+                ("fast_sanity", "fixture-810e", "OAM-810E", 1, 16, True, 2),
+                ("fast_sanity", "fixture-810e", "OAM-810E", 1, 16, False, 0),
+                ("e2e_perf", SINGLE_MODEL, "ZW-M890P", 1, 8, True, 0),
+                ("e2e_perf", SMALL_MODEL, "ZW-M890P", 3, 8, True, 0),
+                ("e2e_perf", MODEL, "ZW-M890P", 4, 8, True, 0),
+                ("e2e_perf", MODEL, "ZW-M890P", 1, 8, True, 1),
+                ("e2e_perf", SINGLE_MODEL, "ZW-M890P", 2, 8, True, 1),
+                ("e2e_perf", SMALL_MODEL, "ZW-M890P", 4, 8, True, 1),
+                ("e2e_perf", MODEL, "ZW-M890P", 3, 8, True, 1),
+                ("e2e_perf", MODEL, "ZW-M890P", 64, 8, True, 1),
+            ):
+                with self.subTest(
+                    tier=tier,
+                    model=model,
+                    board=board,
+                    nodes=nodes,
+                    width=width,
+                    allow=allow,
+                ):
+                    backend.mkdir(parents=True, exist_ok=True)
+                    (backend / "action.yml").write_text(
+                        f'STAGE_TARBALL="{root}/stage/${{GITHUB_RUN_ID}}-x"\n'
+                        "  execution_timeout_minutes:\n"
+                    )
+                    out = root / "output"
+                    out.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", str(trusted / "run_recipe_cluster.sh"), "--prepare"],
+                        cwd=workspace,
+                        env={
+                            **env,
+                            "GITHUB_OUTPUT": str(out),
+                            "TIER": tier,
+                            "MODEL_KEY": model,
+                            "RECIPE_NNODES": str(nodes),
+                            "RECIPE_PPU_COUNT": str(width),
+                            "PPU_CI_BOARD": board,
+                            "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": str(allow).lower(),
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    context = json.loads(
+                        (root / "runner/ppu-cluster-context.json").read_text()
+                    )
+                    raw = Path(context["raw"])
+                    log = (raw / "launcher.log").read_text()
+                    self.assertEqual(result.returncode, status, log)
+                    self.assertEqual(
+                        (raw / "ranks/barrier").is_dir(),
+                        status == 0 and tier == "e2e_perf",
+                    )
+                    if status:
+                        self.assertFalse(out.exists())
+                        if tier == "e2e_perf":
+                            if status == 1:
+                                self.assertIn("PPU board check rejected", log)
+                            elif not nodes or not 1 <= nodes <= 64:
+                                self.assertIn(
+                                    "PD node count must be provided in 1..64", log
+                                )
+                            elif not allow:
+                                self.assertIn("host access is not authorized", log)
+                            else:
+                                self.assertIn("requires a whole ZW-M890P host", log)
+                        continue
+                    output = out.read_text()
+                    self.assertIn("launch_mode=each-node\n", output)
+                    self.assertIn(f"nnodes={nodes if nodes > 1 else 0}\n", output)
+                    self.assertIn(f"nproc_per_node={width}\n", output)
+                    self.assertIn("ready=true\n", output)
+                    self.assertEqual(context["worker_pod_count"], nodes)
+                    for flag in ("host_network", "host_ipc", "privileged"):
+                        self.assertEqual(
+                            f"{flag}: true\n" in output, tier == "e2e_perf"
+                        )
+                    self.assertNotIn("host_pid", output)
+                    if tier == "e2e_perf":
+                        self.assertIn("execution_timeout_minutes=330\n", output)
+                        self.assertEqual(
+                            {p.parent.name for p in raw.glob("ranks/rank-*/results")},
+                            {f"rank-{rank}" for rank in range(1, nodes)},
+                        )
+                    else:
+                        self.assertIn('memory: "1600Gi"\n', output)
+
+    def test_pd_worker_accepts_bounded_whole_host_allocations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            scripts = root / "scripts/ci/ppu"
+            scripts.mkdir(parents=True)
+            (root / "cache/hub").mkdir(parents=True)
+            (root / "jit").mkdir()
+            pod = scripts / "run_recipe_pod.sh"
+            pod.write_text(
+                (ROOT / "scripts/ci/ppu" / pod.name)
+                .read_text()
+                .replace("/workspace/source", str(root))
+                .replace("/recipe-jit", str(root / "jit"))
+            )
+            for name, text in {
+                "recipe_bundle.py": "print('test-cache-key')\n",
+                "recipe_multinode_rendezvous.sh": "printf '192.0.2.1:29500\\n'\n",
+                "recipe_multinode_gid_index.sh": "printf '3\\n'\n",
+                "recipe_multinode_gloo_iface.sh": "printf 'eth0\\n'\n",
+                "recipe_container.sh": (
+                    'printf "%s/%s\\n" "$PPU_CI_NODE_RANK" "$PPU_CI_NNODES"'
+                    ' > "$PPU_CI_ARTIFACT_DIR/invocation"\n'
+                ),
+            }.items():
+                (scripts / name).write_text(text)
+            git = root / "git"
+            git.write_text(f"#!/bin/sh\nprintf '%s\\n' '{SHA}'\n")
+            git.chmod(0o700)
+            # The worker uses GNU stat; these tests also run on non-GNU hosts.
+            stat = root / "stat"
+            stat.write_text(
+                f"#!{sys.executable}\n"
+                "import os, stat, sys\n"
+                "st = os.lstat(sys.argv[-1])\n"
+                "print(format(stat.S_IMODE(st.st_mode), 'o')"
+                " if sys.argv[2] == '%a' else st.st_uid)\n"
+            )
+            stat.chmod(0o700)
+            for nodes, rank, board, width, accepted in (
+                (1, 0, "ZW-M890P", 8, True),
+                (2, 1, "ZW-M890P", 8, True),
+                (4, 3, "ZW-M890P", 8, True),
+                (64, 63, "ZW-M890P", 8, True),
+                ("", 0, "ZW-M890P", 8, False),
+                (0, 0, "ZW-M890P", 8, False),
+                (65, 0, "ZW-M890P", 8, False),
+                (2**64 + 2, 0, "ZW-M890P", 8, False),
+                (2, 2, "ZW-M890P", 8, False),
+                (2, 2**64, "ZW-M890P", 8, False),
+                (1, 0, "ZW-M890P", 4, False),
+                (2, 1, "OAM-810E", 16, False),
+            ):
+                with (
+                    self.subTest(nodes=nodes, rank=rank, board=board, width=width),
+                    tempfile.TemporaryDirectory(dir=root) as artifacts,
+                ):
+                    raw = Path(artifacts)
+                    result = subprocess.run(
+                        ["bash", str(pod)],
+                        env={
+                            "PATH": f"{root}:{os.environ['PATH']}",
+                            "TIER": "e2e_perf",
+                            "MODEL_KEY": MODEL,
+                            "PPU_CI_BOARD": board,
+                            "RECIPE_PPU_COUNT": str(width),
+                            "RECIPE_NNODES": str(nodes),
+                            "NODE_RANK": str(rank),
+                            "PPU_CI_WORKER_ARTIFACT_DIR": str(raw),
+                            "PPU_CI_SOURCE_SHA": SHA,
+                            "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                            "PPU_CI_RECIPE_IMAGE_KEY": "a" * 64,
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if not accepted:
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertFalse((raw / "ranks").exists())
+                        continue
+                    worker = raw if rank == 0 else raw / f"ranks/rank-{rank}"
+                    self.assertEqual(
+                        result.returncode, 0, (worker / "runtime.log").read_text()
+                    )
+                    self.assertEqual(
+                        (worker / "invocation").read_text(), f"{rank}/{nodes}\n"
+                    )
+
     def test_existing_multinode_slot_eval_skip_and_checked_public_only(self):
         jobs = self.nightly["jobs"]
         multi = jobs["recipe-sanity-multinode"]
@@ -933,6 +1439,16 @@ class PerformanceWorkflowTest(unittest.TestCase):
         self.assertEqual(multi["strategy"]["max-parallel"], "1")
         self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes }}")
         self.assertEqual(multi["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count }}")
+        single = jobs["recipe-sanity"]["env"]
+        self.assertEqual(single["RECIPE_NNODES"], "1")
+        for tier, row, width in (
+            ("e2e_perf", {}, ""),
+            ("e2e_perf", {"ppu_count": 8}, "8"),
+            ("model_sanity", {}, "8"),
+            ("model_sanity", {"ppu_count": 4}, "4"),
+        ):
+            context = {"needs": {"plan": {"outputs": {"tier": tier}}}, "matrix": row}
+            self.assertEqual(rendered(single["RECIPE_PPU_COUNT"], context), width)
         self.assertEqual(multi["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "true")
         self.assertEqual(multi["runs-on"], jobs["recipe-sanity"]["runs-on"])
         self.assertIn("needs.plan.outputs.tier == 'e2e_perf'", multi["if"])

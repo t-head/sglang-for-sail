@@ -14,7 +14,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from recipe_runner import _barrier_names, _barrier_write, _pd_read, _peer_failures
 
 
-def probe(engine, *, rank, hosts, prefill, devices, barrier, config_digest, family):
+def probe(
+    engine,
+    *,
+    rank,
+    hosts,
+    prefill,
+    devices,
+    barrier,
+    config_digest,
+    family,
+    node_rank=None,
+):
+    # Probe records address virtual engines; runtime failure records address hosts.
+    own_node = rank if node_rank is None else node_rank
     root = Path(barrier)
     deadline = time.monotonic() + 60
     if family not in ("ipv4", "ipv6") or os.environ.get("MC_FORCE_TCP") == "1":
@@ -24,7 +37,7 @@ def probe(engine, *, rank, hosts, prefill, devices, barrier, config_digest, fami
 
     def wait_for(predicate):
         while time.monotonic() < deadline:
-            if _peer_failures(root, own_rank=rank):
+            if _peer_failures(root, own_rank=own_node):
                 raise RuntimeError("PD probe peer failed")
             record = predicate()
             if record:

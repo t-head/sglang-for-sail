@@ -59,6 +59,7 @@ from recipe_cluster_diagnostics import (
     recent_failures,
 )
 from recipe_commands import light_perf_argv
+from recipe_performance import performance_deployment_sha256, performance_yaml_block
 from recipe_policy import load_policy, resolve_test, validate_policy_structure
 from recipe_publish import main as publish_recipe
 from recipe_publish import (
@@ -1563,26 +1564,68 @@ class RecipeContractTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             validate_policy_structure(policy, context=str(path))
 
-    def test_e2e_selector_preserves_four_node_allocation_and_failure_entries(self):
+    def test_e2e_selector_preserves_pd_allocation_and_failure_entries(self):
         model = "pd-fixture"
+        policy_rel = f"test/ppu/policy/models/{model}.yaml"
+        resolved = resolve_test(FIXTURE_ROOT / policy_rel, tier="e2e_perf")
         self.assertEqual(
             select("e2e_perf", model, hardware="zhenwu_m890"),
             {"include": [{"model": model, "ppu_count": 8, "nnodes": 4}]},
         )
-        policy_path = DEFAULT_POLICY_ROOT / f"models/{model}.yaml"
-        policy = _load_yaml(policy_path)
-        policy["tiers"]["e2e_perf"] = {"invalid": True}
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch("recipe_select.DEFAULT_POLICY_ROOT", Path(directory)),
-        ):
-            models = Path(directory) / "models"
-            models.mkdir()
-            (models / policy_path.name).write_text(yaml.safe_dump(policy))
-            self.assertEqual(
-                select("e2e_perf", model),
-                {"include": [{"model": model, "validation_error": True}]},
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
+            policy_path = root / policy_rel
+            policy = _load_yaml(policy_path)
+            recipe_path = root / policy["recipe"]
+            recipe = _load_yaml(recipe_path)
+            golden_path = root / golden_path_for(resolved)[0]
+            golden = json.loads(golden_path.read_text())
+
+            # Reserve two whole hosts while using just four cards per role.
+            deployment = recipe["deployments"][golden["deployment"]]
+            recipe["deployments"] = {"two-host": deployment}
+            deployment["nodes"] = {
+                "prefill-0": {"rank": 0, "devices": 8},
+                "decode-0": {"rank": 1, "devices": 8},
+            }
+            roles = deployment["roles"]
+            del roles["prefill-1"]
+            del roles["decode"]["dist_port"]
+            for name, role in roles.items():
+                preset = recipe["presets"][role["preset"]]
+                preset["topology"].update(nodes=1, devices_per_node=4)
+                args = preset["args"] if name == "prefill-0" else preset["args"][2:-6]
+                preset["args"] = ["--tp-size", "4", *args]
+                role["placements"] = [
+                    dict(role["placements"][0], devices=list(range(4)))
+                ]
+            recipe_text = yaml.safe_dump(recipe, sort_keys=False)
+            recipe_path.write_text(recipe_text)
+            golden.update(
+                deployment="two-host",
+                deployment_sha256=performance_deployment_sha256(
+                    performance_yaml_block(
+                        performance_yaml_block(recipe_text, "deployments"), "two-host"
+                    )
+                ),
             )
+            golden_path.write_text(json.dumps(golden))
+            invalid = {"include": [{"model": model, "validation_error": True}]}
+            with use_catalog(root):
+                self.assertEqual(
+                    select("e2e_perf", model),
+                    {"include": [{"model": model, "ppu_count": 8, "nnodes": 2}]},
+                )
+                missing_deployment = dict(golden)
+                del missing_deployment["deployment"]
+                golden_path.write_text(json.dumps(missing_deployment))
+                self.assertEqual(select("e2e_perf", model), invalid)
+
+                golden_path.write_text(json.dumps(golden))
+                policy["tiers"]["e2e_perf"] = {"invalid": True}
+                policy_path.write_text(yaml.safe_dump(policy))
+                self.assertEqual(select("e2e_perf", model), invalid)
 
     def test_fast_probe_accepts_reasoning_only_completion_with_complete_sse(self):
         sampling = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
@@ -2377,6 +2420,7 @@ class RunEvidenceTest(unittest.TestCase):
             collection="e2e_perf",
             ppu_count=32,
             bench_s=15,
+            deployment_sha256=golden["deployment_sha256"],
             performance=[
                 {
                     "id": stage_id,
@@ -2737,23 +2781,78 @@ class RunEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "golden gate failed"):
             validate(changed)
 
+        golden = json.loads(self.pd_golden.read_text())
+        reference = golden["performance"][result["performance"][0]["id"]]
+        del reference["metrics"]["ttft_mean_ms"]["tolerance_pct"]
+        with self.assertRaisesRegex(ValueError, "invalid performance Golden metric"):
+            self.validate_performance_policy(result, golden=golden)
+
+    def test_chat_performance_publication_for_golden_selected_two_hosts(self):
+        result = self.performance_result()
+        sample = result["performance"][0]
+        golden = json.loads(self.pd_golden.read_text())
+        reference = golden["performance"][sample["id"]]
+        policy = self.pd_policy.read_text().replace(
+            "engine: sglang_bench", "engine: sglang_chat_bench"
+        )
+        recipe = self.pd_recipe.read_text().replace("    hardware: zhenwu_m890\n", "")
+        recipe += '  "1p2d":\n    nodes:\n      host: {rank: 0, devices: 8}\n      peer: {rank: 1, devices: 8}\n'
+        golden["deployment"] = "1p2d"
+        golden["deployment_sha256"] = result["deployment_sha256"] = (
+            performance_deployment_sha256(
+                performance_yaml_block(
+                    performance_yaml_block(recipe, "deployments"), "1p2d"
+                )
+            )
+        )
+        result["ppu_count"] = 16
+        sample["workload"]["engine"] = reference["workload"]["engine"] = (
+            "sglang_chat_bench"
+        )
+        metrics = sample["metrics"]
+        metrics["output_throughput_per_ppu"] = metrics["output_throughput"] / 16
+        reference["metrics"]["output_throughput_per_ppu"]["value"] = metrics[
+            "output_throughput_per_ppu"
+        ]
+        for latency in ("ttft_mean_ms", "tpot_mean_ms"):
+            del reference["metrics"][latency]["tolerance_pct"]
+            metrics[latency] *= 10
+        self.validate_performance_policy(result, policy, golden, recipe_text=recipe)
+
+        for updates, error in (
+            ({"ttft_mean_ms": float("inf")}, "invalid performance metrics"),
+            ({"tpot_mean_ms": 0}, "invalid performance metrics"),
+            ({"output_throughput_per_ppu": 400.0}, "incorrect total PPU normalization"),
+            (
+                {"output_throughput": 10240.0, "output_throughput_per_ppu": 640.0},
+                "performance golden gate failed",
+            ),
+        ):
+            with (
+                self.subTest(updates=updates),
+                patch.dict(metrics, updates),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                self.validate_performance_policy(
+                    result, policy, golden, recipe_text=recipe
+                )
+
     def test_performance_policy_rejects_ambiguous_allocation_and_stages(self):
         result = self.performance_result()
         recipe = self.pd_recipe.read_text()
         policy = self.pd_policy.read_text()
 
-        # Named deployments read nodes from the recipe. Also exercise the
-        # publisher's compatibility path for older policies with inline nodes.
-        def inline_policy(doc):
-            nodes = doc.split("    nodes:\n", 1)[1].split("    roles:\n", 1)[0]
-            return policy.replace(
-                '    pd: "2p1d"',
-                "    pd:\n      nodes:\n"
-                + "".join("  " + line for line in nodes.splitlines(keepends=True)),
-            )
-
         validate(result)
-        self.validate_performance_policy(result, inline_policy(recipe))
+        with self.assertRaisesRegex(ValueError, "deployment does not match Golden"):
+            validate({**result, "deployment_sha256": "0" * 64})
+        with self.assertRaisesRegex(ValueError, "deployment does not match recipe"):
+            self.validate_performance_policy(
+                result,
+                recipe_text=recipe.replace(
+                    "ready_timeout_s: 3600", "ready_timeout_s: 3601"
+                ),
+            )
+        golden = json.loads(self.pd_golden.read_text())
         for before, after in (
             ("prefill-0: {rank: 0, devices: 8}", 'prefill-0: {rank: 0, devices: "8"}'),
             ("prefill-0: {rank: 0, devices: 8}", "prefill-0: {rank: 0, devices: 8.5}"),
@@ -2762,13 +2861,18 @@ class RunEvidenceTest(unittest.TestCase):
             ("decode-1: {rank: 3, devices: 8}", "decode-1: {rank: 4, devices: 8}"),
         ):
             changed = recipe.replace(before, after)
-            with self.subTest(layout="named", after=after):
+            with self.subTest(after=after):
                 self.assertNotEqual(changed, recipe)
+                golden["deployment_sha256"] = performance_deployment_sha256(
+                    performance_yaml_block(
+                        performance_yaml_block(changed, "deployments"),
+                        golden["deployment"],
+                    )
+                )
                 with self.assertRaisesRegex(ValueError, "allocation"):
-                    self.validate_performance_policy(result, recipe_text=changed)
-            with self.subTest(layout="inline", after=after):
-                with self.assertRaisesRegex(ValueError, "allocation"):
-                    self.validate_performance_policy(result, inline_policy(changed))
+                    self.validate_performance_policy(
+                        result, golden=golden, recipe_text=changed
+                    )
 
         for before, after in (
             (
@@ -9509,6 +9613,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     for mod in (
                         "recipe_publish.py",
                         "recipe_diagnostics.py",
+                        "recipe_performance.py",
                         "unit_test_summary.py",
                     ):
                         (scripts_dir / mod).write_text(
@@ -10872,6 +10977,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 "recipe_bundle.py",
                 "recipe_report.py",
                 "recipe_publish.py",
+                "recipe_performance.py",
                 "recipe_retention.py",
                 "recipe_diagnostics.py",
                 "unit_test_summary.py",
@@ -11668,9 +11774,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
             (poison_cwd / "sitecustomize.py").write_text(
                 "raise RuntimeError('poisoned sitecustomize')\n", encoding="utf-8"
             )
-            (poison_cwd / "recipe_diagnostics.py").write_text(
-                "raise RuntimeError('poisoned sibling')\n", encoding="utf-8"
-            )
+            for module in ("recipe_diagnostics.py", "recipe_performance.py"):
+                (poison_cwd / module).write_text(
+                    "raise RuntimeError('poisoned sibling')\n", encoding="utf-8"
+                )
             for helper in ("recipe_publish.py", "recipe_image.py", "recipe_bundle.py"):
                 proc = subprocess.run(
                     [

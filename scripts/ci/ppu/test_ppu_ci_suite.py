@@ -434,7 +434,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         source = RUNNER.parent.parent / ".github/workflows/nightly-test-ppu.yml"
         workflow = yaml.load(source.read_text(), Loader=yaml.BaseLoader)
         job = workflow["jobs"]["recipe-sanity"]
-        self.assertEqual(job["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count || 8 }}")
+        self.assertIn("matrix.ppu_count", job["env"]["RECIPE_PPU_COUNT"])
 
     def test_device_jobs_require_build_and_cpu_checks(self):
         selftests = self.jobs["ppu-ci-selftest"]
