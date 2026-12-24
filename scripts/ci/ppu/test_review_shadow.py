@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from ppu_recipe import REPO_ROOT, _load_yaml
-from review_shadow import PLAN, PROBE, describe, preview_matrix, report
+from review_shadow import PLAN, describe, matrix_summary, preview_matrix, report
 from review_shadow_rules import (
     ENVIRON,
     _base_recipe,
@@ -39,19 +39,17 @@ class ReviewShadowTest(unittest.TestCase):
     def summary(self, reviews, comments=()):
         return "\n".join(report("head", reviews, comments, self.catalog))
 
-    def test_separate_bot_results_and_probe(self):
+    def test_separate_bot_results(self):
         gemini = {
             **self.review,
             "user": {"id": 176961590, "type": "Bot"},
             "id": 2,
-            "body": PLAN + '{"skip":"CI only"}\n' + PROBE + '{"model-b":"TP8"}',
+            "body": PLAN + '{"skip":"CI only"}',
         }
         copilot, other = self.summary([self.review, gemini]).split("### Gemini")
         self.assertIn("model-a — Uses the changed kernel", copilot)
         self.assertNotIn("model-b", copilot)
         self.assertIn("skip — CI only", other)
-        self.assertIn("Calibration only", other)
-        self.assertIn("model-b — TP8", other)
 
     def test_ignore_untrusted_stale_or_dismissed_reviews(self):
         for change in (
@@ -90,24 +88,22 @@ class ReviewShadowTest(unittest.TestCase):
         self.assertNotIn("model-a", inline)
         self.assertIn("model-a", body)
 
-    def test_repeated_review_does_not_reuse_a_previous_inline_probe(self):
+    def test_repeated_review_does_not_reuse_a_previous_inline_plan(self):
         previous = {**self.review, "body": ""}
-        probe = {**self.comment, "body": PROBE + '{"model-a":"Uses this preset"}'}
         latest = {**previous, "id": 2, "submitted_at": "2026-01-01T01:00:00Z"}
-        self.assertIn("Calibration only", self.summary([previous], [probe]))
-        snapshot = self.summary([latest, previous], [probe])
+        self.assertIn("model-a", self.summary([previous], [self.comment]))
+        snapshot = self.summary([latest, previous], [self.comment])
         self.assertIn("Review #2", snapshot)
         self.assertIn("No new line comments", snapshot)
         self.assertNotIn("model-a", snapshot)
 
-    def test_inline_probe_is_independent_of_the_review_body(self):
-        probe = PROBE + '{"model-b":"Uses the changed preset"}'
-        review = {**self.review, "body": probe}
-        comment = {**self.comment, "body": probe}
+    def test_inline_plan_is_independent_of_the_review_body(self):
+        plan = PLAN + '{"model-b":"Uses the changed preset"}'
+        review = {**self.review, "body": plan}
+        comment = {**self.comment, "body": plan}
         inline, body = self.summary([review], [comment]).split("#### Review body")
         self.assertIn("#discussion_r23", inline)
         for section in (inline, body):
-            self.assertIn("Calibration only", section)
             self.assertIn("model-b — Uses the changed preset", section)
         self.assertIn(
             "Invalid marker count", self.summary([review], [comment, comment])
@@ -123,13 +119,8 @@ class ReviewShadowTest(unittest.TestCase):
             '{"skip":"docs","model-b":"contradiction"}',
             '{"other":"unknown"}',
         ):
-            self.assertFalse(
-                describe([PLAN + value], PLAN, self.catalog).startswith("    ")
-            )
-        self.assertIn("Invalid", describe([self.marker] * 2, PLAN, self.catalog))
-        self.assertIn(
-            "Expected", describe([PROBE + '{"skip":"x"}'], PROBE, self.catalog)
-        )
+            self.assertFalse(describe([PLAN + value], self.catalog).startswith("    "))
+        self.assertIn("Invalid", describe([self.marker] * 2, self.catalog))
 
     def test_code_examples_do_not_count_as_recommendations(self):
         for example in (
@@ -142,12 +133,12 @@ class ReviewShadowTest(unittest.TestCase):
             f"1. Example\n\n   ~~~\n   {self.marker}\n   ~~~",
             f"- {self.marker}",
         ):
-            self.assertEqual(describe([example], PLAN, self.catalog), "Missing marker")
+            self.assertEqual(describe([example], self.catalog), "Missing marker")
             real = example + "\n\n" + self.marker
-            self.assertIn("model-a", describe([real], PLAN, self.catalog))
+            self.assertIn("model-a", describe([real], self.catalog))
 
     def test_reason_stays_in_one_indented_code_line(self):
-        result = describe([PLAN + '{"model-a":"a\\n# heading"}'], PLAN, self.catalog)
+        result = describe([PLAN + '{"model-a":"a\\n# heading"}'], self.catalog)
         self.assertEqual(result, "    model-a — a # heading")
 
     def test_real_selector_expands_both_boards_and_multinode(self):
@@ -175,7 +166,7 @@ class ReviewShadowTest(unittest.TestCase):
             [],
             [{**self.comment, "body": PLAN + '{"skip":"docs"}'}],
             [{**self.comment, "body": PLAN + '{"unknown":"bad"}'}],
-            [{**self.comment, "body": PROBE + '{"minimax-m3":"probe"}'}],
+            [{**self.comment, "body": 'PPU_SANITY_PROBE_V1={"minimax-m3":"probe"}'}],
             [
                 {
                     **self.comment,
@@ -225,7 +216,7 @@ class ReviewShadowTest(unittest.TestCase):
 
     def test_reason_length_is_checked_per_policy(self):
         marker = PLAN + json.dumps({"model-a": "x" * 2049})
-        self.assertEqual(describe([marker], PLAN, self.catalog), "Reason too long")
+        self.assertEqual(describe([marker], self.catalog), "Reason too long")
 
     def test_copilot_cannot_restore_unaffected_presets_on_recipe_only_pr(self):
         tp8, other = "deepseek-v4-flash-tp8", "deepseek-v4-flash-810e-w8a8"
@@ -251,7 +242,7 @@ class ReviewShadowTest(unittest.TestCase):
             PLAN + '{"model-a":""}',
             PLAN + "not json",
             self.marker + "\n" + self.marker,
-            PLAN + '{"skip":"Docs"}\n' + PROBE + '{"model-b":"Example"}',
+            PLAN + '{"skip":"Docs"}\n' + 'PPU_SANITY_PROBE_V1={"model-b":"Example"}',
         ):
             comment = {**self.comment, "body": body}
             matrix = preview_matrix("head", [self.review], [comment], self.catalog)
@@ -268,21 +259,30 @@ class ReviewShadowTest(unittest.TestCase):
             self.assertEqual(matrix["include"], [])
         select.assert_not_called()
 
-    @patch("recipe_select.select")
-    def test_probe_rows_are_labeled_and_never_mixed_with_real_cases(self, select):
-        select.return_value = {"include": [{"model": "model-b", "ppu_count": 4}]}
-        probe = PROBE + '{"model-b":"Example\\nreason"}'
+    def test_previous_calibration_markers_never_create_cases(self):
+        probe = 'PPU_SANITY_PROBE_V1={"model-b":"Old example"}'
         comment = {**self.comment, "body": probe}
         matrix = preview_matrix("head", [self.review], [comment], self.catalog)
-        select.assert_called_once_with("model_sanity", model_filter="model-b")
-        self.assertEqual(matrix["include"][0]["source"], "shadow probe")
-        self.assertEqual(matrix["include"][0]["reason"], "Example reason")
-        comment["body"] = self.marker + "\n" + probe
-        select.return_value = {"include": [{"model": "model-a", "ppu_count": 8}]}
-        matrix = preview_matrix("head", [self.review], [comment], self.catalog)
-        select.assert_called_with("model_sanity", model_filter="model-a")
-        self.assertEqual(matrix["include"][0]["source"], "shadow")
-        self.assertEqual(len(matrix["include"]), 1)
+        self.assertEqual(matrix["include"], [])
+        self.assertIn("Missing marker", self.summary([self.review], [comment]))
+
+    def test_resource_summary_groups_each_board_and_topology_after_deduplication(self):
+        keys = [
+            "deepseek-v4-flash-tp8",
+            "qwen3.8-flash-next",
+            "deepseek-v4-flash-810e-w8a8",
+            "qwen3.8-2.4t-mxfp4",
+        ]
+        plan = dict.fromkeys(keys, "Changed configuration")
+        comment = {**self.comment, "body": PLAN + json.dumps(plan)}
+        matrix = preview_matrix("head", [self.review], [comment], set(keys), plan)
+        summary = "\n".join(matrix_summary(matrix))
+        self.assertIn("| ZW-M890P | 1 | 8 | 2 | 16 |", summary)
+        self.assertIn("| ZW-M890P | 2 | 8 | 1 | 16 |", summary)
+        self.assertIn("| OAM-810E | 1 | 8 | 1 | 8 |", summary)
+        self.assertNotIn(
+            "Planned PPU demand", "\n".join(matrix_summary({"include": []}))
+        )
 
 
 class ChangedFileRulesTest(unittest.TestCase):

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -11,7 +12,6 @@ from markdown_it import MarkdownIt
 COPILOT = 175728472
 REVIEWERS = {COPILOT: "Copilot", 176961590: "Gemini"}
 PLAN = "PPU_SANITY_V1="
-PROBE = "PPU_SANITY_PROBE_V1="
 
 
 def unique_object(pairs):
@@ -30,13 +30,13 @@ def review_lines(body):
                 yield line.strip()
 
 
-def parse_plan(bodies, prefix, catalog):
+def parse_plan(bodies, catalog):
     """Return the validated policy-to-reason mapping or a diagnostic string."""
     lines = [
-        line[len(prefix) :]
+        line[len(PLAN) :]
         for body in bodies
         for line in review_lines(body)
-        if line.startswith(prefix)
+        if line.startswith(PLAN)
     ]
     if not lines:
         return "Missing marker"
@@ -52,15 +52,13 @@ def parse_plan(bodies, prefix, catalog):
         return "Missing reason"
     if any(len(r) > 2048 for r in plan.values()):
         return "Reason too long"
-    if prefix == PROBE and "skip" in plan:
-        return "Expected calibration cases"
     if set(plan) != {"skip"} and not set(plan) <= catalog:
         return "Unknown policy or mixed skip and selection"
     return {key: " ".join(reason.split()) for key, reason in plan.items()}
 
 
-def describe(bodies, prefix, catalog):
-    plan = parse_plan(bodies, prefix, catalog)
+def describe(bodies, catalog):
+    plan = parse_plan(bodies, catalog)
     if isinstance(plan, str):
         return plan
     return "\n\n".join(f"    {key} — {reason}" for key, reason in plan.items())
@@ -100,11 +98,7 @@ def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=F
     _, inline = current_review(COPILOT, sha, reviews, comments)
     bodies = [c.get("body") for c in inline]
     rules = rules or {}
-    advice = parse_plan(bodies, PLAN, catalog)
-    # A calibration example can only produce explicitly labeled probe checks.
-    probe = not recipe_only and not rules and advice == "Missing marker"
-    if probe:
-        advice = parse_plan(bodies, PROBE, catalog)
+    advice = parse_plan(bodies, catalog)
     if not isinstance(advice, dict) or "skip" in advice:
         advice = {}
     if recipe_only:
@@ -120,7 +114,7 @@ def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=F
                 sources[key] = "shadow both"
         else:
             plan[key] = advice[key]
-            sources[key] = "shadow probe" if probe else "shadow"
+            sources[key] = "shadow"
     # Never pass an empty filter to the selector. It would expand to every model.
     if not plan:
         return {"include": []}
@@ -147,6 +141,21 @@ def matrix_summary(matrix):
     if not matrix["include"]:
         yield "No matrix rows. See the Copilot inline result below."
         return
+    shapes = Counter(
+        (row["board"], row["nnodes"], row["ppu_count"]) for row in matrix["include"]
+    )
+    demand = [
+        "| Board | Nodes per case | PPUs per node | Cases | PPUs if run together |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for (board, nodes, width), count in sorted(shapes.items()):
+        demand.append(
+            f"| {board} | {nodes} | {width} | {count} | {nodes * width * count} |"
+        )
+    yield "#### Planned PPU demand by topology"
+    yield "\n".join(demand)
+    yield "Each row assumes all cases of that shape start together. Actual concurrency and queue times depend on the scheduler."
+    yield "#### Selected policies"
     table = [
         "| Policy | Board | Nodes | PPUs per node | Source |",
         "|---|---|---:|---:|---|",
@@ -183,24 +192,11 @@ def report(
         yield f"#### Inline comments ({len(inline)})"
         if inline:
             yield " · ".join(f"[Comment #{c['id']}]({c['html_url']})" for c in inline)
-            yield from recommendations([c.get("body") for c in inline], catalog)
+            yield describe([c.get("body") for c in inline], catalog)
         else:
             yield "No new line comments"
         yield "#### Review body"
-        yield from recommendations([review.get("body")], catalog)
-
-
-def recommendations(bodies, catalog):
-    plan = describe(bodies, PLAN, catalog)
-    probe = describe(bodies, PROBE, catalog)
-    if plan == probe == "Missing marker":
-        yield "Missing marker"
-    if plan != "Missing marker":
-        yield "PR recommendation"
-        yield plan
-    if probe != "Missing marker":
-        yield "Calibration only · hypothetical change"
-        yield probe
+        yield describe([review.get("body")], catalog)
 
 
 def main():

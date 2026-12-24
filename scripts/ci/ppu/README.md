@@ -33,10 +33,11 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
 
-## Review shadow experiment
+## Model Sanity selection in shadow mode
 
 On `release/v1.0.0` PRs, open **PPU Review Shadow** in Actions to compare
-Copilot and Gemini recommendations for the recorded head SHA. The workflow
+Copilot and Gemini recommendations for the recorded head SHA. Only Copilot
+line comments can add cases. Gemini is observed separately. The workflow
 reports review bodies and new top-level line comments separately. A summary,
 file comment, thread reply or comment on an earlier revision cannot count as
 an inline selection. It distinguishes missing reviews, malformed responses and
@@ -59,7 +60,10 @@ In PR **Checks**, open **Select Model Sanity cases (shadow)** for the matrix
 and source comments. Each selected policy gets a GitHub-hosted preview check
 showing the board, nodes, PPUs per node and reason. The preview never calls
 a PPU workflow, builds a wheel or runs a model. Green preview checks only
-confirm report generation.
+confirm report generation. The demand table groups distinct cases by board,
+nodes and PPUs per node. For example, two 1 × 8 cases and a 2 × 8 case
+on the same board would use 32 PPUs if they all ran at once. This figure
+does not predict queue time or measure utilization.
 
 The matrix includes **all distinct eligible selections**. Rules inspect the
 merge commit against its first parent and rank runnable policies in this order.
@@ -82,8 +86,8 @@ merge commit against its first parent and rank runnable policies in this order.
 Within each group, ties use sorted keys. A single valid Copilot inline
 `PPU_SANITY_V1=` object adds distinct eligible suggestions in their original
 order. Each reason can be up to 2,048 characters. A broad change can select
-the whole runnable catalog. The source is **shadow rules** for rules alone, **shadow** for
-Copilot alone and **shadow both** for agreement. A skip, malformed response,
+the whole runnable catalog. The source is **shadow rules** for rules alone,
+**shadow** for Copilot alone and **shadow both** for agreement. A skip, malformed response,
 unavailable review or missing comment leaves the rules intact.
 
 When a PR only changes recipes and optionally model policies or Markdown /
@@ -91,12 +95,27 @@ reStructuredText files, Copilot can corroborate affected cases but cannot
 add an unchanged preset back. If runtime code also changes, Copilot can
 still suggest complementary coverage.
 
-On the setup PR the following hypothetical test plan is deliberately incomplete.
-Only when there are no rule matches and the real recommendation marker is absent, a separate
-`PPU_SANITY_PROBE_V1=` example can produce checks labeled **shadow probe**.
-These hypothetical rows have no effect on the merge gate.
+A new recipe with no runnable Model Sanity policy adds no cases. Adding an
+environment variable alone does not trigger every model. The alias rule checks
+whether a resolved policy still uses a deprecated name.
 
-**Shadow coverage probe** — In `test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml`, change the KV page size for `tp8` and the attention DP size for `dp_ep_low_latency`. Proposed coverage for both changes is Fast Sanity only.
+### Planned transition to required checks
+
+The current workflow only previews selections. From the first real run, every
+selected policy must pass the existing `pr-test-ppu-finish` gate. Track the
+implementation and acceptance criteria in [#277](https://github.com/t-head/sglang-for-sail/issues/277).
+
+- Recompute the plan in trusted CI for the approved head. Freeze it before
+  dispatch, reuse that head's wheel and pass only validated policy keys.
+  A new push invalidates the old plan, approvals and results.
+- Skip Model Sanity only for a valid empty plan. An empty selector filter
+  expands to the full catalog, so never dispatch it. Missing multi-node
+  approval must keep the gate blocked until approval and execution.
+- Require a successful result for every selected policy on the approved
+  revision. A planning error, missing result, failure, timeout or cancellation
+  must block the gate. Preserve the existing PR suites and full Nightly runs.
+- Limit concurrency by board and topology while keeping every selected case.
+  Track queue time, PPU-hours and time to a green PR check separately.
 
 ## Registered Unit Tests
 
