@@ -18,7 +18,7 @@ variants:
       - --tp-size
       - "8"
       - --context-length
-      - "16384"
+      - "40960"
       - --mem-fraction-static
       - "0.9"
       - --prefill-attention-backend

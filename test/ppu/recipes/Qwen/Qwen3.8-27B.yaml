@@ -18,7 +18,7 @@ variants:
       - --dtype
       - bfloat16
       - --context-length
-      - "16384"
+      - "40960"
       - --disable-custom-all-reduce
       - --trust-remote-code
   bf16_810e:
