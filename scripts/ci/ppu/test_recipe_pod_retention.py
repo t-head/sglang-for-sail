@@ -227,6 +227,7 @@ class PodSignalAndRetentionTest(unittest.TestCase):
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER": "fast_sanity",
             "MODEL_KEY": "glm-5.3",
+            "PPU_CI_BOARD": "ZW-M890P",
             "RECIPE_PPU_COUNT": "8",
             "RECIPE_NNODES": str(nnodes),
             "NODE_RANK": "0",
