@@ -45,6 +45,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
 )
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -1358,7 +1359,7 @@ class MiniMaxM3Attention(nn.Module):
         directly, so K/V/index-K tensor outputs are intentionally left raw and
         must not be stored a second time by the backend.
         """
-        if not self._can_use_aiter_fused_qknorm_static:
+        if not self._can_use_aiter_fused_qknorm_static or is_cp_active(forward_batch):
             return None
 
         kv_pool = self._get_sparse_kv_pool()
@@ -1481,6 +1482,8 @@ class MiniMaxM3Attention(nn.Module):
         idx_v: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if is_cp_active(forward_batch):
+            return self._sparse_qk_index_norm_rope(positions, q, k, idx_q, idx_k)
         if _is_gfx95_supported:
             return _hip.sparse_qk_index_norm_rope_cache(
                 self, positions, q, k, v, idx_q, idx_k, idx_v, forward_batch

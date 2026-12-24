@@ -20,9 +20,12 @@ from typing import Callable
 
 import torch
 
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather_into_tensor,
-    get_local_dp_buffer,
+    is_dp_max_padding,
 )
 from sglang.srt.layers.layer_boundary.layout import (
     batches_are_unpadded,
@@ -142,19 +145,15 @@ def get_attn_tp_context():
 
 
 def attn_tp_gather(tensor: torch.Tensor, *, owned: bool = False) -> torch.Tensor:
-    """Gather this rank's attention-TP slice of the rows into all of them: in
-    the local DP buffer, or in a buffer of its own for an output that
-    outlives the next use of that buffer (``owned``)."""
+    """汇聚当前 CP shard 内的 Attention TP 行片段。"""
     parallel = get_parallel()
-    if owned or batches_are_unpadded():
-        # MLP sync, which sizes the local DP buffer for a batch, does not run
-        # for an unpadded one.
+    # DP buffer 的行数可能包含所有 CP shard；此处只汇聚一个 shard。
+    with use_symmetric_memory(
+        parallel.attn_tp_group,
+        disabled=owned or batches_are_unpadded() or not is_dp_max_padding(),
+    ):
         gathered = tensor.new_empty(
             (tensor.shape[0] * parallel.attn_tp_size, tensor.shape[-1])
-        )
-    else:
-        gathered = get_local_dp_buffer(
-            parallel.attn_tp_group, hidden_size=tensor.shape[-1]
         )
     attn_tp_all_gather_into_tensor(gathered, tensor)
     return gathered

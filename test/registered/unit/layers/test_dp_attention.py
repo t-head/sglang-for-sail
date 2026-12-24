@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -15,6 +16,7 @@ from sglang.srt.layers.dp_attention import (
     set_dp_buffer_len,
     set_dp_buffer_len_from_batch,
 )
+from sglang.srt.layers.layer_boundary.adapters import attention as attn_adapter
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -73,6 +75,27 @@ class TestSetDpBufferLenFromBatch(unittest.TestCase):
         with get_parallel().override(attn_dp_rank=1):
             set_dp_buffer_len_from_batch(batch)
         self.assertEqual(get_local_dp_buffer_len(), 3)
+
+    def test_attention_tp_gather_sizes_only_the_current_cp_shard(self):
+        set_dp_buffer_len(136, 136, False)
+        shard = torch.arange(68).reshape(68, 1).float()
+        with (
+            get_parallel().override(
+                attn_dp_enabled=False,
+                disable_attn_tp_gather=False,
+                attn_cp_size=2,
+                attn_tp_size=4,
+                attn_tp_group=object(),
+            ),
+            get_flags().dp.override(buffer_dtype=shard.dtype, buffer_device=shard.device),
+            patch.object(
+                attn_adapter,
+                "attn_tp_all_gather_into_tensor",
+                side_effect=lambda out, _: out.copy_(shard),
+            ),
+        ):
+            torch.testing.assert_close(attn_adapter.attn_tp_gather(shard[:17]), shard)
+        self.assertEqual(get_local_dp_buffer_len(), 136)
 
     def test_elastic_joiner_uses_its_expanded_world_slot(self):
         batch = _batch(

@@ -182,6 +182,14 @@ class TestWrapperBackendsForwardTranslator(CustomTestCase):
             with self.subTest(wrapper=name):
                 self.assertIs(wrapper.runner_ids, runner_ids)
 
+    def test_minimax_hybrid_exposes_pools_to_forward_context(self):
+        dense, sparse = _Inner(), _Inner()
+        sparse.token_to_kv_pool = object()
+        sparse.req_to_token_pool = object()
+        wrapper = MiniMaxHybridAttnBackend(dense, sparse, [0])
+        self.assertIs(wrapper.token_to_kv_pool, sparse.token_to_kv_pool)
+        self.assertIs(wrapper.req_to_token_pool, sparse.req_to_token_pool)
+
 
 class _VariantsInner(_Inner):
     def __init__(self, variants):

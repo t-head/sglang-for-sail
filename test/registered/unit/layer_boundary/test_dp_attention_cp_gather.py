@@ -413,6 +413,12 @@ class TestDpCpGather(CustomTestCase):
         ]
         self.run_ranks(groups, [12, 0], attn_tp_size=2)
 
+    def test_tp_moe_prefill_beside_decode_or_idle(self):
+        for mode, rows in [(ForwardMode.DECODE, 2), (ForwardMode.IDLE, 0)]:
+            with self.subTest(mode=mode):
+                groups = [cp_active([9], seed=0), cp_replicated(mode, rows, seed=1)]
+                self.run_ranks(groups, [10, rows], attn_tp_size=2, sparse=True)
+
     def test_decode_rows_are_the_same_on_every_cp_rank(self):
         for padding, global_num_tokens in [
             (DpPaddingMode.SUM_LEN, [4, 2]),
