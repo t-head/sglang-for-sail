@@ -19,7 +19,6 @@ from sglang.srt.layers.moe.mega_moe_sm80 import (
     build_sm80_mega_moe_experts_weights,
 )
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.parameter import ChannelQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -161,6 +160,19 @@ class W8A8Int8LinearMethod(LinearMethodBase):
     def __init__(self, quantization_config: W8A8Int8Config):
         self.quantization_config = quantization_config
 
+    @staticmethod
+    def _ensure_sail_deepgemm_dense_available() -> None:
+        if not (
+            envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        ):
+            raise RuntimeError(
+                "W8A8Int8LinearMethod on SAIL requires DeepGEMM dense GEMM "
+                "(sgl_kernel.int8_scaled_mm is not built on SAIL). Ensure "
+                "deep_gemm is installed and both SGLANG_SAIL_DEEPGEMM_DENSE "
+                "and SGLANG_ENABLE_JIT_DEEPGEMM are enabled."
+            )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu:
             if _is_cpu_amx_available:
@@ -170,6 +182,8 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             else:
                 assert False, "W8A8Int8LinearMethod on CPU only works on AMX or Arm64"
         else:
+            if _is_sail:
+                self._ensure_sail_deepgemm_dense_available()
             layer.weight = Parameter(layer.weight.t(), requires_grad=False)
         layer.weight_scale = Parameter(layer.weight_scale.data, requires_grad=False)
 
@@ -227,23 +241,12 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             x_q, x_scale = per_token_quant_int8(x)
             out_dtype = x.dtype
 
-        if _is_sail and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get():
-            from acext import int8_gemm as acext_int8_gemm
-
-            return acext_int8_gemm(
-                x_q, layer.weight.t(), layer.weight_scale, x_scale, bias, out_dtype
-            )
-
         x_q_2d = x_q.view(-1, x_q.shape[-1])
         x_scale_2d = x_scale.view(-1, x_scale.shape[-1])
         output_shape = [*x_q.shape[:-1], layer.weight.shape[1]]
 
-        if (
-            _is_sail
-            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-            and bias is None
-        ):
+        if _is_sail:
+            self._ensure_sail_deepgemm_dense_available()
             from sglang.srt.hardware_backend.sail.deep_gemm.sail_fused_deepgemm_ops import (
                 gemm_nt_i8i8bf16,
             )
@@ -256,7 +259,10 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             gemm_nt_i8i8bf16(
                 x_q_2d, x_scale_2d, layer.weight.t(), layer.weight_scale, out
             )
-            return out.to(out_dtype).view(output_shape)
+            out = out.view(output_shape)
+            if bias is not None:
+                out = out + bias
+            return out.to(out_dtype)
 
         output = int8_scaled_mm(
             x_q_2d,
@@ -414,14 +420,6 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
             )
 
             moe_runner_backend = select_int8_moe_runner_backend()
-            requested = get_moe_runner_backend()
-            if moe_runner_backend.is_triton() and (
-                requested.is_acext()
-                or (requested.is_auto() and envs.SGLANG_SAIL_USE_ACEXT_CUDA.get())
-            ):
-                import sglang.srt.layers.moe.moe_runner.acext  # noqa: F401
-
-                moe_runner_backend = MoeRunnerBackend.ACEXT
         self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
