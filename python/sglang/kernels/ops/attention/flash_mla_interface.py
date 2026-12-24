@@ -10,6 +10,8 @@ token-interleaved V4.1 caches (``KVLayout.V41_NEW`` / ``V41_FP4_NEW``) take
 ``use_legacy=False``. CUDA only: HIP and XPU keep their own sgl-kernel ops.
 """
 
+from functools import cache
+from inspect import Parameter, signature
 from typing import Optional, Tuple, Union
 
 import flash_mla
@@ -66,6 +68,24 @@ def supports_native_heads() -> bool:
     """Whether the installed wheel's legacy sparse decode takes any head count
     in [1, 128] on SM100, plus token packing (``heads_per_group``)."""
     return hasattr(flash_mla, "sparse_decode_num_sm_parts")
+
+
+@cache
+def _flashmla_parameters(fn):
+    try:
+        parameters = signature(fn).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(arg.kind == Parameter.VAR_KEYWORD for arg in parameters.values()):
+        return None
+    return frozenset(parameters)
+
+
+def _filter_kwargs(fn, optional):
+    parameters = _flashmla_parameters(fn)
+    if parameters is None:
+        return optional
+    return {name: value for name, value in optional.items() if name in parameters}
 
 
 def sparse_decode_num_sm_parts(b: int, s_q: int, h_q: int) -> int:
@@ -163,6 +183,16 @@ def flash_mla_with_kvcache(
             and k_cache.shape[-1] == _V32_NO_ROPE_BYTES_PER_TOKEN
         ):
             kv_format = "V32_NO_ROPE"
+    optional = dict(
+        use_legacy=use_legacy,
+        kv_format=kv_format,
+        descale_q=descale_q,
+        descale_k=descale_k,
+    )
+    compatible = _filter_kwargs(flash_mla.flash_mla_with_kvcache, optional)
+    for name in ("kv_format", "descale_q", "descale_k"):
+        if optional[name] is not None and name not in compatible:
+            raise TypeError(f"The installed FlashMLA does not support {name}")
     if SGLANG_PROFILE_NVTX and not in_sparse_range():
         mode = "D" if torch.cuda.is_current_stream_capturing() else "P"
         message = (
@@ -193,10 +223,7 @@ def flash_mla_with_kvcache(
             extra_indices_in_kvcache=extra_indices_in_kvcache,
             topk_length=topk_length,
             extra_topk_length=extra_topk_length,
-            use_legacy=use_legacy,
-            kv_format=kv_format,
-            descale_q=descale_q,
-            descale_k=descale_k,
+            **compatible,
             **extra,
         )
     finally:
@@ -231,6 +258,22 @@ def flash_mla_sparse_fwd(
     )
 
 
+def supports_native_fp8_prefill() -> bool:
+    return getattr(_mega, "NATIVE_FP8_PREFILL", False)
+
+
+def supports_native_fp8_rotated_prefill(index_width: int = 0) -> bool:
+    # The short window needs the async Q loader to avoid serializing KV loads.
+    return (
+        supports_native_fp8_prefill()
+        and getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL", False)
+        and (
+            index_width != 128
+            or getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL_128_ASYNC", False)
+        )
+    )
+
+
 def flash_mla_mega_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -244,10 +287,22 @@ def flash_mla_mega_prefill(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
-    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    """Return FP8 output, scales, max logits and LSE for BF16 or native FP8 prefill."""
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    if fp8_compute:
+        if not supports_native_fp8_prefill():
+            raise RuntimeError(
+                "Native FP8 prefill requires a compatible FlashMLA wheel"
+            )
+        if kv.dtype != torch.float8_e4m3fn:
+            kv = kv.to(torch.float8_e4m3fn)
+        # Native FP8 uses raw KV rows and has no legacy cache layout switch.
+        params = {"use_fp8_compute": True}
+    else:
+        params = {"use_legacy": use_legacy}
     return _mega.prefill(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -260,9 +315,22 @@ def flash_mla_mega_prefill(
         topk_length=topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
-        use_legacy=use_legacy,
+        **params,
         **_MEGA_FIXED_PARAMS,
     )
+
+
+def supports_native_fp8_rotated_query() -> bool:
+    return getattr(_mega, "NATIVE_FP8_ROTATED_QUERY", False)
+
+
+def native_fp8_row_capture(q: torch.Tensor):
+    """Identify graphs whose installed FlashMLA supports sparse row snapshots."""
+    if getattr(_mega, "NATIVE_FP8_CHANNELWISE_OUTPUT", False) and getattr(
+        _mega, "NATIVE_FP8_PREPARED_ROWS", False
+    ):
+        return _mega.native_fp8_capture_id(q), _mega.NativeFP8SparseRows
+    return 0, None
 
 
 def flash_mla_mega_decode(
@@ -281,10 +349,14 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    use_fp8_compute: bool = False,
+    sparse_rows=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    if use_fp8_compute or sparse_rows is not None:
+        raise NotImplementedError("Native FP8 MegaAttention requires the SAIL hook")
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,

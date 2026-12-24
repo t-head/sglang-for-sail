@@ -37,6 +37,7 @@ from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4,
     fp8_dtype,
     gather_dequant_requant_fp8_paged_dsv4,
+    supports_direct_e4m3_gather,
 )
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_paged_varlen,
@@ -3281,17 +3282,25 @@ class DeepseekV4AttnBackend(
             and forward_batch.attn_cp_metadata.local_index is None
             and not use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend)
         )
+        uniform_mega_kv = self.mega_attn and self.token_to_kv_pool.uniform_fp8
 
         return (
             not self.trtllm_attn
             and forward_batch.forward_mode.is_extend_without_speculative()
             and (not cp_active or cp_sparse_prefill)
             and not get_platform().is_sm120
-            and self.forward_metadata.late_layer_tail is None
+            and (
+                self.forward_metadata.late_layer_tail is None
+                # Native MegaAttention cannot fall back to paged BF16 on 512B
+                # rows. A non-CP tail can gather its explicit, floored SWA slots.
+                or (uniform_mega_kv and not cp_active)
+            )
             and (
                 (cp_sparse_prefill and not is_sail())
                 or num_qo_tokens > _LARGE_INDEXER_QUERY_THRESHOLD
                 or envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.get()
+                # Paged BF16 MegaAttention cannot read 512-byte KV rows.
+                or uniform_mega_kv
             )
         )
 
@@ -3362,7 +3371,16 @@ class DeepseekV4AttnBackend(
         )
         # Reject undersized query buffers before accessing attention metadata.
         request_layout = core_attn_metadata.request_window_layout
-        assert tail is None or request_layout is not None
+        paged_swa = None
+        if tail is not None and request_layout is None:
+            # The positional gather reads history that bounded replay did not
+            # write. Keep the tail metadata's physical slots and per-row floor.
+            slots = core_attn_metadata.swa_page_indices[:num_queries, :SWA_WINDOW]
+            lengths = core_attn_metadata.swa_topk_lengths[:num_queries]
+            if num_queries < num_qo_tokens:
+                slots = _pad_tensor_to_size(slots, num_qo_tokens, value=-1)
+                lengths = _pad_tensor_to_size(lengths, num_qo_tokens)
+            paged_swa = slots, lengths
         if request_layout is not None:
             request_layout = request_layout.leading_rows(num_qo_tokens)
         seq_lens_cpu_list = seq_lens_cpu.tolist()
@@ -3400,6 +3418,7 @@ class DeepseekV4AttnBackend(
             seq_lens_cpu=seq_lens_cpu_list,
             total_swa=total_swa,
             request_window_layout=request_layout,
+            paged_swa=paged_swa,
             query_lens_cpu=query_lens_cpu,
         )
 
@@ -4856,6 +4875,9 @@ class DeepseekV4AttnBackend(
 
             if cos_sin_cache is not None:
                 return self._forward_mega_decode(
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    compress_ratio=compress_ratio,
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),
@@ -4935,12 +4957,16 @@ class DeepseekV4AttnBackend(
                 else:
                     flash_mla_with_kvcache = self._flash_mla_with_kvcache
 
-                if self.is_dsv41 and (
-                    not self._swa_interleaved
-                    or _flashmla_v41_splits_kv(
-                        swa_page_indices,
-                        extra_indices,
-                        self._flashmla_split_kv_min_topk,
+                if (
+                    self.is_dsv41
+                    and not token_to_kv_pool.uniform_fp8
+                    and (
+                        not self._swa_interleaved
+                        or _flashmla_v41_splits_kv(
+                            swa_page_indices,
+                            extra_indices,
+                            self._flashmla_split_kv_min_topk,
+                        )
                     )
                 ):
                     _maybe_precompute_flashmla_sched_meta(
@@ -4985,8 +5011,7 @@ class DeepseekV4AttnBackend(
         cos_sin_cache: Optional[torch.Tensor] = None,
         use_cutedsl_h16: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """Gathers each request's SWA window and c4/c128 cache into a flat bf16
-        workspace that flash_mla_sparse_fwd reads through per-query rebased indices."""
+        """Gather SWA and compressed KV into a flat workspace for sparse prefill."""
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
@@ -4997,17 +5022,12 @@ class DeepseekV4AttnBackend(
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
-        # Resolve the workspace + indices for this ratio, then dequant
-        # SWA + compressed regions directly into the workspace (no torch.cat).
-        compressed_slice = None
         extra_k_cache = None
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
-            swa_slice = workspace
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
@@ -5018,6 +5038,36 @@ class DeepseekV4AttnBackend(
                 combined_indices, combined_lens = cache.get_c128_combined(
                     self._cutedsl_h16_c128_combined_topk
                 )
+
+        # Select the kernel from the final sparse shape before choosing a
+        # workspace dtype: a BF16 kernel must not consume direct FP8 gathers.
+        native_fp8 = cos_sin_cache is not None and self._can_use_native_fp8_prefill(
+            q_flat.shape[1], combined_indices.shape[-1]
+        )
+        workspace_dtype = torch.bfloat16
+        if native_fp8:
+            parallel = get_parallel()
+            if (
+                parallel.attn_dp_size == parallel.moe_ep_size == 8
+                and parallel.attn_tp_size == parallel.attn_cp_size == 1
+                and supports_direct_e4m3_gather(token_to_kv_pool.get_swa_key_layout())
+                and (
+                    compress_ratio == 0
+                    or supports_direct_e4m3_gather(
+                        token_to_kv_pool.get_extra_key_layout(layer_id)
+                    )
+                )
+            ):
+                workspace_dtype = torch.float8_e4m3fn
+
+        # Gather SWA and compressed regions directly into the workspace.
+        compressed_slice = None
+        if compress_ratio == 0:
+            workspace = self.sparse_prefill_kv_buffer.get(
+                cache.swa_token_ids.shape[0], dtype=workspace_dtype
+            )
+            swa_slice = workspace
+        else:
             n_compressed = flat_token_ids.shape[0]
             reuse_compressed = compress_ratio in (1, 2) and is_cp_active(forward_batch)
             if reuse_compressed:
@@ -5034,6 +5084,7 @@ class DeepseekV4AttnBackend(
                             flat_token_ids.data_ptr(),
                             n_compressed,
                         ),
+                        dtype=workspace_dtype,
                     )
                 )
                 if not compressed_filled:
@@ -5080,6 +5131,7 @@ class DeepseekV4AttnBackend(
                 cos_sin_cache=cos_sin_cache,
                 attn_sink=attn_sink,
                 topk_length=combined_lens,
+                native_fp8=native_fp8,
             )
 
         if use_cutedsl_h16:
