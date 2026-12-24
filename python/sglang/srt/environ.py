@@ -3117,8 +3117,6 @@ class Envs:
     # SAIL
     SGLANG_SAIL_FUSEDMOE_OPT = EnvBool(False)
     SGLANG_SAIL_FUSEDMOE_MAX_TOKENS = EnvInt(32768)
-    SGLANG_SAIL_USE_ACEXT_CUDA = EnvBool(False)
-    SGLANG_SAIL_ACEXT_MOE_DEBUG = EnvBool(False)
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
     # QSA (Qwen sparse attention) sparse-attention compute: route through the
     # SAIL FA3 flash_attn_with_kvcache, passing the per-row top-k token-slot
@@ -3265,6 +3263,12 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
         note="A unified-memory page move waits for its transfers' own timeouts; "
         "it has no deadline of its own."
+    ),
+    "SGLANG_SAIL_USE_ACEXT_CUDA": _DeprecatedEnv(
+        note="The ACEXT backend has been removed; PPU INT8/INT4 paths use DeepGEMM or Triton.",
+    ),
+    "SGLANG_SAIL_ACEXT_MOE_DEBUG": _DeprecatedEnv(
+        note="The ACEXT backend has been removed; this debug flag has no effect.",
     ),
 }
 

@@ -33,26 +33,3 @@ variants:
     extra_env:
       DG_USE_MOE_DYNAMIC_TILE: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-  w4a8_810e:
-    precision: w4a8_int8
-    hardware: zhenwu_810e
-    topology: {kind: single_node, nodes: 1, devices_per_node: 8}
-    assets: {model: kimi-k2.6-810e-w4a8, tokenizer: kimi-k2.6-810e-w4a8}
-    hf_model_id: T-HEAD/Kimi-K2.6-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken
-    golden_model_key: kimi_k2_6_w4a8
-    served_name: kimi-k2.6-810e-w4a8
-    extra_args:
-      - --tp-size
-      - "8"
-      - --trust-remote-code
-      - --prefill-attention-backend
-      - "fa3"
-      - --decode-attention-backend
-      - "flashmla"
-      - --dist-timeout
-      - "3600"
-      - --watchdog-timeout
-      - "3600"
-      - --mem-fraction-static
-      - "0.9"
-      - --disable-prefill-cuda-graph

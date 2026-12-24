@@ -24,13 +24,11 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.quantization import (
-    MixedPrecisionW4Config,
-)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+from sglang.srt.layers.quantization.w4a8_int8 import W4A8Int8Config
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
@@ -699,10 +697,10 @@ class KimiK25ForConditionalGeneration(nn.Module):
         if not config.encoder_only:
             # ModelSlim / Quark quant configs match layers by the checkpoint's
             # full names, so the language model must carry the same prefix.
-            # SAIL's MXFP4 and W8A8-INT8 configs follow the same convention.
-            prefix_config = (MixedPrecisionW4Config, ModelSlimConfig, QuarkConfig)
+            # SAIL's MXFP4, W4A8-INT8 and W8A8-INT8 configs follow the same convention.
+            prefix_config = (ModelSlimConfig, QuarkConfig)
             if is_sail():
-                prefix_config += (Mxfp4Config, W8A8Int8Config)
+                prefix_config += (Mxfp4Config, W4A8Int8Config, W8A8Int8Config)
             self.language_model = DeepseekV3ForCausalLM(
                 config.text_config,
                 quant_config,
