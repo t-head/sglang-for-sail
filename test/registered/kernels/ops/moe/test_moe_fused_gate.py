@@ -563,5 +563,34 @@ def test_moe_fused_gate_accepts_non_fp32_bias(
     )
 
 
+@pytest.mark.parametrize("map_dtype", [torch.int32, torch.int64])
+def test_static_expert_map_replay(map_dtype):
+    # Keep the logical scores fixed while changing placement and live batch size.
+    scores, bias = _make_inputs(72, 384, seed=2026)
+    bound = torch.full((1,), 72, dtype=torch.int32, device=DEVICE)
+    placement = torch.randperm(768, device=DEVICE).to(map_dtype)[::2]
+    kwargs = dict(
+        topk=6,
+        scoring_func="sqrtsoftplus",
+        renormalize=True,
+        sqrtsoftplus_log1p=True,
+        num_token_non_padded=bound,
+    )
+    moe_fused_gate(scores, bias, static_expert_map=placement, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        weights, ids = moe_fused_gate(
+            scores, bias, static_expert_map=placement, **kwargs
+        )
+    for live in (60, 0, 72):
+        bound.fill_(live)
+        placement.copy_(torch.randperm(400, device=DEVICE)[:384])
+        graph.replay()
+        ref_weights, logical = moe_fused_gate(scores, bias, **kwargs)
+        expected = torch.where(logical >= 0, placement[logical.clamp_min(0).long()], -1)
+        assert torch.equal(ids, expected.int())
+        assert torch.equal(weights, ref_weights)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

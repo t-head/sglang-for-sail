@@ -19,7 +19,7 @@ import math
 import time
 from abc import ABC
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -201,6 +201,10 @@ class ExpertDistributionRecorder(ABC):
     def get_current_pass_count_buffer(self, layer_idx: int):
         return None
 
+    def with_local_expert_recv_counts(self, num_experts: int):
+        """Supply the destination's counter buffer when it can replace source counting."""
+        return nullcontext()
+
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -340,6 +344,30 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             return None
         return gatherer._data[layer_idx]
 
+    @contextmanager
+    def with_local_expert_recv_counts(self, num_experts: int):
+        layer = self._current_layer_idx.value
+        gatherer = self._active_gatherer()
+        if (
+            layer is None
+            or not isinstance(self._accumulator, _StatAccumulator)
+            or not isinstance(gatherer, _SelectExpertsSinglePassGatherer)
+            or gatherer._data.size(1) != num_experts
+        ):
+            yield None
+            return
+
+        group = get_moe_ep_group().device_group
+        local, remainder = divmod(num_experts, group.size())
+        if remainder:
+            yield None
+            return
+
+        # The existing EP reduction sums the disjoint destination slices.
+        # Count each route once, even when the router would also record its IDs.
+        with self.disable_this_region():
+            yield gatherer._data[layer].narrow(0, group.rank() * local, local)
+
     def on_deepep_dispatch_normal(
         self,
         local_physical_count_of_layer: List[int],
@@ -369,20 +397,25 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             use_current_stream=use_current_stream,
         )
 
-    def _on_hook(self, hook_name: str, *, use_current_stream: bool = False, **kwargs):
+    def _active_gatherer(self):
         if self._disable_all:
-            return
+            return None
         if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
-            return
+            return None
         if not (
             self._recording or torch.get_device_module().is_current_stream_capturing()
         ):
-            return
-        gatherer = self._single_pass_gatherers[
+            return None
+        return self._single_pass_gatherers[
             self._accumulator.get_single_pass_gatherer_key(
                 self._current_debug_name.value
             )
         ]
+
+    def _on_hook(self, hook_name: str, *, use_current_stream: bool = False, **kwargs):
+        gatherer = self._active_gatherer()
+        if gatherer is None:
+            return
         current_stream = torch.cuda.current_stream()
 
         if use_current_stream:
