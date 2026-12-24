@@ -128,6 +128,148 @@ def mega_moe_needs_token_budget(
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 
+_PPU_CHANNELWISE_FP8_ARCHS = frozenset(
+    {
+        "GlmMoeDsaForCausalLM",
+        "GlmMoeDsaForCausalLMNextN",
+        "Glm5NextForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
+    }
+)
+
+# Module prefixes used when the model constructs its routed FusedMoE layers.
+_PPU_CHANNELWISE_FP8_ROOTS = {
+    "GlmMoeDsaForCausalLM": "model",
+    "GlmMoeDsaForCausalLMNextN": "model",
+    "Glm5NextForConditionalGeneration": "model",
+    "MiniMaxM3SparseForCausalLM": "model",
+    "MiniMaxM3SparseForConditionalGeneration": "language_model.model",
+}
+
+
+def _hf_text_attr(hf_config, name: str, default=None):
+    text_config = getattr(hf_config, "text_config", None)
+    if text_config is not None and hasattr(text_config, name):
+        return getattr(text_config, name)
+    return getattr(hf_config, name, default)
+
+
+def _ppu_channelwise_fp8_routed_layers(model_arch: str, hf_config) -> list[int]:
+    num_layers = int(_hf_text_attr(hf_config, "num_hidden_layers", 1) or 1)
+    if model_arch.startswith("MiniMaxM3"):
+        freq = _hf_text_attr(hf_config, "moe_layer_freq", None)
+        if isinstance(freq, (list, tuple)):
+            return [
+                layer_id
+                for layer_id in range(min(num_layers, len(freq)))
+                if freq[layer_id] != 0
+            ]
+        return list(range(num_layers))
+
+    n_routed = _hf_text_attr(hf_config, "n_routed_experts", None)
+    if n_routed is not None and not n_routed:
+        return []
+    first_dense = int(_hf_text_attr(hf_config, "first_k_dense_replace", 0) or 0)
+    freq = _hf_text_attr(hf_config, "moe_layer_freq", 1) or 1
+    if isinstance(freq, (list, tuple)):
+        return [
+            layer_id
+            for layer_id in range(min(num_layers, len(freq)))
+            if layer_id >= first_dense and freq[layer_id] != 0
+        ]
+    return [
+        layer_id
+        for layer_id in range(num_layers)
+        if layer_id >= first_dense and layer_id % int(freq) == 0
+    ]
+
+
+def _ppu_channelwise_fp8_scheme(scheme: dict) -> bool:
+    weights = scheme.get("weights")
+    activations = scheme.get("input_activations")
+    return (
+        weights is not None
+        and weights.strategy == "channel"
+        and weights.type == "float"
+        and weights.num_bits == 8
+        and activations is not None
+        and activations.strategy == "token"
+        and activations.type == "float"
+        and activations.num_bits == 8
+        and activations.dynamic is True
+    )
+
+
+def _apply_arch_quant_name_mapping(quant_config, model_arch: str) -> None:
+    if model_arch in (
+        "Glm5NextForConditionalGeneration",
+        "Glm5NextForConditionalGenerationNextN",
+    ):
+
+        def map_name(name: str) -> str:
+            return name.replace("model.language_model.", "model.").replace(
+                "model.visual", "visual"
+            )
+
+    elif model_arch.startswith("MiniMaxM3"):
+
+        def map_name(name: str) -> str:
+            return name.replace(".block_sparse_moe.", ".mlp.")
+
+    else:
+        return
+    quant_config.ignore = [map_name(name) for name in quant_config.ignore]
+    quant_config.target_scheme_map = {
+        map_name(target): scheme
+        for target, scheme in quant_config.target_scheme_map.items()
+    }
+
+
+def _ppu_channelwise_fp8_routed_experts(model_config) -> bool:
+    hf_quant_config = model_config.hf_quant_config
+    if hf_quant_config.get("quant_method") != "compressed-tensors":
+        return False
+
+    hf_config = model_config.hf_config
+    model_arch = hf_config.architectures[0]
+    root = _PPU_CHANNELWISE_FP8_ROOTS.get(model_arch)
+    if root is None:
+        return False
+    routed_layers = _ppu_channelwise_fp8_routed_layers(model_arch, hf_config)
+    if not routed_layers:
+        return False
+
+    # Resolve the same expert projection targets and ignore rules used while
+    # constructing FusedMoE, across every routed layer of the model.
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+    from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
+    )
+
+    try:
+        quant_config = CompressedTensorsConfig.from_config(hf_quant_config)
+        _apply_arch_quant_name_mapping(quant_config, model_arch)
+        quant_config._add_fused_moe_to_target_scheme_map()
+    except (KeyError, TypeError, ValueError):
+        return False
+    projection = object.__new__(FusedMoE)
+    for layer_id in routed_layers:
+        layer_prefix = f"{root}.layers.{layer_id}.mlp.experts.0."
+        schemes = []
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            try:
+                scheme = quant_config.get_scheme_dict(projection, layer_prefix + name)
+            except ValueError:
+                return False
+            if scheme is None or not _ppu_channelwise_fp8_scheme(scheme):
+                return False
+            schemes.append(scheme)
+        if any(scheme != schemes[0] for scheme in schemes[1:]):
+            return False
+    return True
+
+
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
     cfg = resolving_view(server_args)
@@ -180,6 +322,11 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
 
         require_sm80_int8_mega_moe_apis()
 
+    channelwise_fp8 = (
+        platform.is_sail
+        and model_arch in _PPU_CHANNELWISE_FP8_ARCHS
+        and _ppu_channelwise_fp8_routed_experts(model_config)
+    )
     qwen_interleave = (
         model_arch == "Qwen4ExpForConditionalGeneration"
         and cfg.enable_prefill_cp
@@ -192,6 +339,7 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
             server_args,
             model_arch,
             require_eager_decode_bound=sm80_int8,
+            ppu_channelwise_fp8=channelwise_fp8,
             include_draft_backend=draft_megamoe,
         )
 
@@ -268,6 +416,7 @@ def validate_mega_moe_token_budget(
     model_label: str,
     *,
     require_eager_decode_bound: bool = False,
+    ppu_channelwise_fp8: bool = False,
     include_draft_backend: bool = False,
 ) -> None:
     cfg = resolving_view(server_args)
@@ -285,13 +434,16 @@ def validate_mega_moe_token_budget(
     minimax = model_label in _MINIMAX_M3_ARCHS
     if cfg.disaggregation_mode != "prefill":
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
-        if (minimax or require_eager_decode_bound) and cfg.max_running_requests is None:
+        if (
+            minimax or require_eager_decode_bound or ppu_channelwise_fp8
+        ) and cfg.max_running_requests is None:
             raise ValueError(
                 f"{model_label} MegaMoE needs --max-running-requests to bound eager decode / verify rows."
             )
         if (
             minimax
             or require_eager_decode_bound
+            or ppu_channelwise_fp8
             or model_label == "KimiK31ForConditionalGeneration"
         ) and cfg.max_running_requests is not None:
             eager_requests = ceil_align(
@@ -328,6 +480,10 @@ def validate_mega_moe_token_budget(
             raise ValueError(
                 "PPU SM80 INT8 MegaMoE does not support unbounded PP dynamic chunking."
             )
+        if ppu_channelwise_fp8:
+            raise ValueError(
+                "PPU FP8 MegaMoE does not support unbounded PP dynamic chunking."
+            )
         return
 
     if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
@@ -342,7 +498,7 @@ def validate_mega_moe_token_budget(
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi or minimax or require_eager_decode_bound:
+    if kimi or minimax or require_eager_decode_bound or ppu_channelwise_fp8:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
@@ -383,7 +539,9 @@ def validate_mega_moe_token_budget(
             1,
         )
         local_chunked_prefill_size = (
-            prefill_tokens if require_eager_decode_bound else cfg.chunked_prefill_size
+            prefill_tokens
+            if (require_eager_decode_bound or ppu_channelwise_fp8)
+            else cfg.chunked_prefill_size
         )
         # CP has its own padding and layout; keep its existing budget.
         if cfg.attn_cp_size == 1 and token_alignment > 1:

@@ -16,6 +16,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX  # noqa: E402
+from sglang.srt.distributed.utils import all_gather_single  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
@@ -895,7 +896,7 @@ def _exchange_worker(rank, world, port, out_q):
                 )
                 local = info._get_local_tensor(device="cpu")
                 reference = torch.zeros(sub * local.numel(), dtype=torch.int64)
-                dp_attn.all_gather_single(reference, local, group=group)
+                all_gather_single(reference, local, group=group)
                 # Skewed arrival: a random sleep plus preceding work of a
                 # random length (tens of microseconds to ~100 ms).
                 time.sleep(rng.uniform(0.0, 0.05))

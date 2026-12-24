@@ -8,7 +8,7 @@ import torch
 
 from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.distributed.utils import all_gather_single
+from sglang.srt.distributed.utils import exchange_sync_rows
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
@@ -64,30 +64,6 @@ MLP_SYNC_CARRIES_DRAIN_STATE = True
 # The drain-state value of a gathered row with no listener behind it: an
 # inactive slot, or a rank that hosts no listener.
 DRAIN_STATE_NO_LISTENER = 8
-
-
-def exchange_sync_rows(
-    global_flat: torch.Tensor,
-    local_row: torch.Tensor,
-    group: torch.distributed.ProcessGroup,
-) -> None:
-    """Fill ``global_flat`` with every rank's ``local_row`` in group-rank order,
-    like ``all_gather_single``. On gloo the all-gather is a ring of world_size - 1
-    serial hops; gather + broadcast is one hop plus a log-depth tree. At two
-    ranks the ring is the single hop, so it stays."""
-    world_size = torch.distributed.get_world_size(group)
-    if local_row.device.type != "cpu" or world_size <= 2:
-        all_gather_single(global_flat, local_row, group=group)
-        return
-    root = torch.distributed.get_global_rank(group, 0)
-    rows = global_flat.view(world_size, local_row.numel())
-    if torch.distributed.get_rank(group) == 0:
-        torch.distributed.gather(
-            local_row, gather_list=list(rows.unbind(0)), dst=root, group=group
-        )
-    else:
-        torch.distributed.gather(local_row, dst=root, group=group)
-    torch.distributed.broadcast(global_flat, src=root, group=group)
 
 
 def _spec_input_cuda_graph_compatible(

@@ -286,6 +286,8 @@ class TopKConfig:
     # Draft-side MoE blocks set this False so they never write the target's
     # process-global routed-experts capture buffer.
     allow_routed_experts_capture: bool = True
+    # Internal PPU MXFP4 W4A4 MegaMoE contract: mask IDs in route preparation.
+    defer_padded_mask_to_megamoe: bool = False
     # Lazy materialization still needs the producer's solver and capture slot.
     layer_id: Optional[int] = None
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
@@ -1675,6 +1677,7 @@ def biased_topk_jit_kernel_impl(
     sqrtsoftplus_log1p: bool = False,
     router_logits_partials: Optional[torch.Tensor] = None,
     num_shared_append: int = 0,
+    static_expert_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """num_shared_append is only workable when router_logits_partials is not None
     and it is only used by rocm_router_gate"""
@@ -1742,6 +1745,7 @@ def biased_topk_jit_kernel_impl(
             # Optional FlashInfer routed-MoE packed ids, written in the same launch.
             packed_out=packed_out,
             sqrtsoftplus_log1p=sqrtsoftplus_log1p,
+            static_expert_map=static_expert_map,
         )
         topk_weights, topk_ids = (
             topk_weights.to(torch.float32),
@@ -1905,6 +1909,27 @@ def _fused_gate_masks_padded_rows(scoring_func: str) -> bool:
     # Sigmoid is excluded: a padding count bypasses moe_fused_gate's radix fast
     # path, and HIP fills padded ids with 0, not -1.
     return _is_cuda and not _use_aiter and scoring_func == "sqrtsoftplus"
+
+
+def _static_map_for_fused_gate(
+    config: TopKConfig,
+    info: Optional[ExpertLocationDispatchInfo],
+    routing_overridden: bool,
+) -> Optional[torch.Tensor]:
+    """Fuse static placement when all downstream consumers accept physical IDs."""
+    if (
+        info is not None
+        and info.ep_dispatch_algorithm == "static"
+        and get_moe_a2a_backend().is_megamoe()
+        and config.num_shared_topk_slots == 0
+        and not routing_overridden
+        and not (
+            config.allow_routed_experts_capture
+            and get_global_experts_capturer() is not None
+        )
+    ):
+        return info.partial_logical_to_rank_dispatch_physical_map
+    return None
 
 
 def _fused_gate_emits_packed_ids(
@@ -2720,7 +2745,11 @@ def _post_process_topk_ids(
                     expert_location_dispatch_info,
                     (
                         None
-                        if padded_rows_masked and expert_location_dispatch_info is None
+                        if (
+                            padded_rows_masked
+                            or topk_config.defer_padded_mask_to_megamoe
+                        )
+                        and expert_location_dispatch_info is None
                         else num_token_non_padded
                     ),
                     cast_to_int64=cast_to_int64,
@@ -3116,6 +3145,14 @@ def select_experts(
                 ):
                     # the ROCm decode gate writes the aiter shared columns itself
                     _packed_kwargs["num_shared_append"] = num_shared_topk_slots
+            padded_rows_masked = _fused_gate_masks_padded_rows(scoring_func)
+            static_expert_map = None
+            if padded_rows_masked:
+                static_expert_map = _static_map_for_fused_gate(
+                    topk_config, expert_location_dispatch_info, routing_overridden
+                )
+                if static_expert_map is not None:
+                    _packed_kwargs["static_expert_map"] = static_expert_map
             topk_weights, topk_ids = _biased_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3130,7 +3167,9 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **_packed_kwargs,
             )
-            padded_rows_masked = _fused_gate_masks_padded_rows(scoring_func)
+            if static_expert_map is not None:
+                # The gate already applied placement and masked padded rows.
+                expert_location_dispatch_info = None
         elif (
             topk_config.runner_backend is not None
             and topk_config.runner_backend.is_flashinfer_trtllm_routed()

@@ -63,6 +63,14 @@ def _prefer_same_node_experts() -> bool:
     )
 
 
+def _cost_aware_static_dispatch() -> bool:
+    moe = get_exec().moe
+    return moe.ep_dispatch_algorithm == "static" and moe.eplb_algorithm in (
+        "cost-aware",
+        "cost_aware",
+    )
+
+
 def _compute_elastic_expert_layout(
     base_num_physical_experts: int,
     initial_ep_size: int,
@@ -166,12 +174,16 @@ class ExpertLocationMetadata:
         model_config: ModelConfig,
         physical_to_logical_map,
         moe_ep_rank: int = None,
+        *,
+        use_flat_topology: bool = False,
     ):
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
         physical_to_logical_map = physical_to_logical_map.to(get_device().device)
 
-        common = ExpertLocationMetadata._init_common(model_config)
+        common = ExpertLocationMetadata._init_common(
+            model_config, use_flat_topology=use_flat_topology
+        )
 
         if common is None:
             return None
@@ -186,14 +198,18 @@ class ExpertLocationMetadata:
                     model_config_for_expert_location.num_logical_experts,
                 )
             assert physical_to_logical_map.shape[-1] == common["num_physical_experts"]
+        # Cost-aware static routing already selects the nearest owner from
+        # the full map. Pruning it per sender here would change the random
+        # draws for later experts relative to the planner's traffic estimate.
         logical_to_all_physical_map = _compute_logical_to_all_physical_map(
             physical_to_logical_map=physical_to_logical_map,
             num_logical_experts=model_config_for_expert_location.num_logical_experts,
             ep_size=common["ep_size"],
-            moe_ep_rank=moe_ep_rank,
+            moe_ep_rank=None if _cost_aware_static_dispatch() else moe_ep_rank,
         )
 
         return ExpertLocationMetadata._init_raw(
+            use_flat_topology=use_flat_topology,
             ep_size=common["ep_size"],
             physical_to_logical_map=physical_to_logical_map,
             logical_to_all_physical_map=logical_to_all_physical_map,
@@ -215,7 +231,9 @@ class ExpertLocationMetadata:
             logical_count = logical_count.unsqueeze(0)
         logical_count = logical_count.to(get_device().device)
 
-        common = ExpertLocationMetadata._init_common(model_config)
+        common = ExpertLocationMetadata._init_common(
+            model_config, use_flat_topology=use_flat_topology
+        )
 
         if common is None:
             return None
@@ -262,6 +280,20 @@ class ExpertLocationMetadata:
                 )
             )
         else:
+            placement = {}
+            if algorithm == eplb_algorithms.EplbAlgorithm.cost_aware:
+                # Initial loading has no resident weights. A synchronous
+                # rebalance can use the same CPU map as the async planner.
+                current = get_global_expert_location_metadata()
+                placement = dict(
+                    old_map=current.physical_to_logical_map_cpu
+                    if current is not None
+                    else None,
+                    static_dispatch=get_exec().moe.ep_dispatch_algorithm == "static",
+                    prefer_same_node=not use_flat_topology
+                    and _prefer_same_node_experts(),
+                    rebalance_interval=get_exec().moe.eplb_rebalance_num_iterations,
+                )
             physical_to_logical_map, logical_to_all_physical_map, expert_count = (
                 eplb_algorithms.rebalance_experts(
                     tokens_per_expert=logical_count,
@@ -271,10 +303,12 @@ class ExpertLocationMetadata:
                     num_groups=num_groups,
                     num_nodes=num_nodes,
                     algorithm=algorithm,
+                    **placement,
                 )
             )
 
         return ExpertLocationMetadata._init_raw(
+            use_flat_topology=use_flat_topology,
             ep_size=common["ep_size"],
             physical_to_logical_map=physical_to_logical_map.to(get_device().device),
             logical_to_all_physical_map=logical_to_all_physical_map.to(
@@ -289,7 +323,7 @@ class ExpertLocationMetadata:
         )
 
     @staticmethod
-    def _init_common(model_config: ModelConfig):
+    def _init_common(model_config: ModelConfig, *, use_flat_topology: bool = False):
 
         model_config_for_expert_location = (
             ModelConfigForExpertLocation.from_model_config(model_config)
@@ -306,6 +340,16 @@ class ExpertLocationMetadata:
         ep_size = get_parallel().ep_size
         num_physical_experts = base_num_physical_experts
         initial_ep_size = get_parallel().elastic_ep_initial_size
+        if get_exec().moe.eplb_algorithm in ("cost-aware", "cost_aware"):
+            from sglang.srt.eplb.eplb_algorithms.cost_aware import validate_topology
+
+            # Elastic expansion preserves the initial per-rank slot count.
+            validate_topology(
+                model_config_for_expert_location.num_logical_experts,
+                base_num_physical_experts,
+                initial_ep_size if initial_ep_size is not None else ep_size,
+                1 if use_flat_topology else get_parallel().nnodes,
+            )
         if initial_ep_size is not None:
             if get_exec().moe.ep_join_mode == "scale":
                 ep_size = max(
@@ -339,6 +383,7 @@ class ExpertLocationMetadata:
         moe_ep_rank: Optional[int] = None,
         physical_to_logical_map_cpu: Optional[torch.Tensor] = None,
         logical_to_all_physical_map_cpu: Optional[torch.Tensor] = None,
+        use_flat_topology: bool = False,
     ):
 
         _, num_physical_experts = physical_to_logical_map.shape
@@ -384,6 +429,7 @@ class ExpertLocationMetadata:
                     logical_to_all_physical_map=logical_to_all_physical_map,
                     ep_size=ep_size,
                     num_physical_experts=num_physical_experts,
+                    use_flat_topology=use_flat_topology,
                     ep_rank=(
                         moe_ep_rank
                         if moe_ep_rank is not None
@@ -784,8 +830,24 @@ def compute_logical_to_rank_dispatch_physical_map(
     num_physical_experts: int,
     ep_rank: int,
     seed: int = 42,
+    *,
+    use_flat_topology: bool = False,
 ):
 
+    # Cost-aware plans combine layers from different candidate layouts. Use
+    # the same layer-local tie breaks here as in the CPU planner, including
+    # the synchronous fallback and initial placement.
+    if _cost_aware_static_dispatch():
+        return _compute_logical_to_rank_dispatch_physical_map_python(
+            logical_to_all_physical_map,
+            ep_size,
+            num_physical_experts,
+            ep_rank,
+            seed,
+            num_nodes=1 if use_flat_topology else None,
+            prefer_same_node=False if use_flat_topology else None,
+            first_layer=0,
+        )
     if not get_exec().moe.enable_eplb_async or not _prefer_same_node_experts():
         return _compute_logical_to_rank_dispatch_physical_map_python(
             logical_to_all_physical_map, ep_size, num_physical_experts, ep_rank, seed
@@ -828,21 +890,25 @@ def _compute_logical_to_rank_dispatch_physical_map_python(
     logical_to_all_physical_map: torch.Tensor,
     ep_size: int,
     num_physical_experts: int,
-    ep_rank: int,
+    ep_rank: Optional[int],
     seed: int = 42,
+    *,
+    num_nodes: Optional[int] = None,
+    prefer_same_node: Optional[bool] = None,
+    first_layer: Optional[int] = None,
 ):
-    from sglang.srt.runtime_context import get_parallel
-
+    """With first_layer set, each layer has an independent, reproducible RNG."""
     r = random.Random(seed)
 
     device = logical_to_all_physical_map.device
     logical_to_all_physical_map = logical_to_all_physical_map.cpu()
 
     num_local_gpu_physical_experts = num_physical_experts // ep_size
-    prefer_same_node = _prefer_same_node_experts()
-    num_gpus_per_node = (
-        get_parallel().ep_size // get_parallel().nnodes if prefer_same_node else None
-    )
+    if prefer_same_node is None:
+        prefer_same_node = _prefer_same_node_experts()
+    if num_nodes is None and prefer_same_node:
+        num_nodes = get_parallel().nnodes
+    num_gpus_per_node = ep_size // num_nodes if prefer_same_node else None
     num_local_node_physical_experts = (
         num_local_gpu_physical_experts * num_gpus_per_node
         if num_gpus_per_node is not None
@@ -868,7 +934,13 @@ def _compute_logical_to_rank_dispatch_physical_map_python(
         rows = result[layer_ids, expert_ids].tolist()
         cand_rows = candidates[layer_ids, expert_ids].tolist()
         counts = num_valid[layer_ids, expert_ids].tolist()
-        for row, cand_row, count in zip(rows, cand_rows, counts, strict=True):
+        previous_layer = None
+        for layer, row, cand_row, count in zip(
+            layer_ids.tolist(), rows, cand_rows, counts, strict=True
+        ):
+            if first_layer is not None and layer != previous_layer:
+                r.seed(seed + first_layer + layer)
+                previous_layer = layer
             remaining_ranks = [rank for rank, val in enumerate(row) if val == -1]
             choices = _fair_choices(cand_row[:count], k=len(remaining_ranks), r=r)
             for rank, choice in zip(remaining_ranks, choices, strict=True):
@@ -878,6 +950,9 @@ def _compute_logical_to_rank_dispatch_physical_map_python(
         )
 
     assert torch.all(result != -1)
+    # The CPU planner needs the source count for every physical replica.
+    if ep_rank is None:
+        return result
     return result[:, :, ep_rank].contiguous().to(dtype=dtype, device=device)
 
 
