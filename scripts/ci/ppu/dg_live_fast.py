@@ -88,6 +88,48 @@ def serve(revision, build):
     code = container.read_text()
     hook = "    deepgemm_worker_prepare\n"
     require(code.count(hook) == 1, "unexpected release entry point")
+    if ENV.get("DG_COLLECT_PARTIAL") == "true":
+        # Observe the private cache before the normal cleanup trap erases it.
+        check = '    deepgemm_worker_run "$@"'
+        require(code.count(check) == 1, "unrecognized launcher")
+        code = code.replace(
+            check,
+            """    result=0
+    deepgemm_worker_run "$@" || result=$?
+    if (( result != 0 )); then
+        python3 -IB - "$_deepgemm_component" "$DG_JIT_CACHE_DIR" "$seed_stage" "$artifact_dir" <<'PARTIAL'
+import json,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from recipe_deepgemm_cache import keys, snapshot, artifacts
+cache, seed, artifacts_root=map(Path,sys.argv[2:])
+added=keys(cache)-snapshot(seed)
+complete=0
+for k in added:
+    try:
+        artifacts(cache,k)
+        complete+=1
+    except (OSError,ValueError):
+        pass
+(artifacts_root/"partial.json").write_text(json.dumps([complete,len(added)-complete]))
+PARTIAL
+        exit "$result"
+    fi""",
+        )
+        recipe = ROOT / "scripts/ci/ppu/recipe_runner.py"
+        text = recipe.read_text()
+        ready = '                timings["cold_start_s"] = round(time.monotonic() - start, 3)'
+        require(text.count(ready) == 1, "unexpected readiness check")
+        text = text.replace(
+            ready,
+            ready
+            + '\n                Path("/dg-case-output/ready-seconds").write_text(str(timings["cold_start_s"]))',
+        )
+        if ENV["MODEL_KEY"] == "deepseek-v4-pro-810e-w4a8":
+            old = "full_ready_timeout = 1800 if expected_nnodes > 1 else 1000"
+            require(text.count(old) == 1, "unrecognized readiness limit")
+            text = text.replace(old, "full_ready_timeout = 3600")
+        recipe.write_text(text)
     container.write_text(
         code.replace(
             hook,
@@ -134,6 +176,32 @@ def serve(revision, build):
                 )
                 for kind in sorted(set(errors))[:6]:
                     print("DG_CASE_ERROR service", kind, flush=True)
+        if ENV.get("DG_COLLECT_PARTIAL") == "true":
+            partial = raw / "partial.json"
+            hits = raw / "dg-hits.json"
+            ready_file = output / "ready-seconds"
+            complete, incomplete = (
+                json.loads(partial.read_text()) if partial.exists() else (None, None)
+            )
+            detail = dict(
+                kind="partial",
+                model=ENV["MODEL_KEY"],
+                phase=json.loads(live.PLAN.read_text())["phase"],
+                step=phase if phase.isalpha() else "unknown",
+                board=ENV["PPU_CI_BOARD"],
+                hits=len(set(json.loads(hits.read_text()))) if hits.exists() else None,
+                compiled=complete,
+                incomplete=incomplete,
+                groups=groups,
+                warmup_s=duration,
+                cold_start_s=float(ready_file.read_text())
+                if ready_file.is_file()
+                else None,
+                worker_s=elapsed,
+                previous=revision,
+                build=build.splitlines(),
+            )
+            send("partial", detail)
         raise SystemExit("Fast Sanity failed")
     (output / "metrics.json").write_text(
         json.dumps(

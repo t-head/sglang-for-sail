@@ -150,6 +150,8 @@ def prepare():
             RECIPE_PPU_COUNT=ENV.get("RECIPE_PPU_COUNT", "8"),
             PPU_CI_SKIP_WHEEL_INSTALL="false",
         )
+        if ENV.get("DG_COLLECT_PARTIAL") == "true":
+            plan["env"]["DG_COLLECT_PARTIAL"] = "true"
         spec = config.PINNED_MODEL_REVISION_SPECS.get(ENV["MODEL_KEY"])
         if spec is not None:
             key, repo = spec
@@ -689,6 +691,13 @@ def main():
     elif operation == "diagnose":
         logs = Path(ENV["DG_LOGS"])
         for path in logs.glob("*/monitor.log"):
+            for payload in set(
+                re.findall(
+                    r"DG_MATRIX partial ([A-Za-z0-9+/=]{20,4096})",
+                    path.read_text(errors="replace"),
+                )
+            ):
+                emit(json.loads(base64.b64decode(payload, validate=True)))
             for role, line, kind in re.findall(
                 r"DG_FAILURE (worker|publish) ([0-9]{1,4}) ([A-Za-z]{1,40})",
                 path.read_text(errors="replace"),

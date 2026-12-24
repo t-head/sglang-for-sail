@@ -132,6 +132,7 @@ jobs:
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
       DG_MATRIX_ROLE: worker
+      DG_COLLECT_PARTIAL: ${{ contains(inputs.model_filter, 'deepseek-v4-pro-810e-w4a8') && 'true' || 'false' }}
       DG_PHASE: cold
       PPU_CI_SOURCE_SHA: ${{ inputs.source }}
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
@@ -196,7 +197,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py serve cold
           timeout_minutes: '165'
-          execution_timeout_minutes: ${{ matrix.model == 'glm-5.3-flash-810e-w8a8' && '75' || '45' }}
+          execution_timeout_minutes: ${{ (matrix.model == 'glm-5.3-flash-810e-w8a8' || env.DG_COLLECT_PARTIAL == 'true') && '75' || '45' }}
           host_volumes: ${{ steps.setup.outputs.compute_cold }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
@@ -233,7 +234,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        board: ${{ fromJSON(inputs.model_filter == '' && '["ZW-M890P","OAM-810E"]' || '["ZW-M890P"]') }}
+        board: ${{ fromJSON(inputs.model_filter == '' && '["ZW-M890P","OAM-810E"]' || inputs.model_filter == 'qwen3.8-flash-next' && '["ZW-M890P"]' || '["OAM-810E"]') }}
         lane: [0, 1]
     runs-on: k8s-runner-group-cpu-thead
     container:
@@ -346,6 +347,7 @@ jobs:
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
       DG_MATRIX_ROLE: worker
+      DG_COLLECT_PARTIAL: ${{ contains(inputs.model_filter, 'deepseek-v4-pro-810e-w4a8') && 'true' || 'false' }}
       DG_PHASE: hot
       PPU_CI_SOURCE_SHA: ${{ inputs.source }}
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
@@ -410,7 +412,7 @@ jobs:
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py serve hot
           timeout_minutes: '165'
-          execution_timeout_minutes: ${{ matrix.model == 'glm-5.3-flash-810e-w8a8' && '75' || '45' }}
+          execution_timeout_minutes: ${{ (matrix.model == 'glm-5.3-flash-810e-w8a8' || env.DG_COLLECT_PARTIAL == 'true') && '75' || '45' }}
           host_volumes: ${{ steps.setup.outputs.compute_hot }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
