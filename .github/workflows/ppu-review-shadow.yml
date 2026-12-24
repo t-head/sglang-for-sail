@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   observe:
-    name: Select Model Sanity cases (shadow replay A)
+    name: Select Model Sanity cases (shadow replay B)
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
       (github.run_attempt > 1 || github.event.action != 'labeled' ||
@@ -76,10 +76,10 @@ jobs:
             echo '[]' > "$RUNNER_TEMP/reviews.json"
             echo '[]' > "$RUNNER_TEMP/comments.json"
           fi
-      - name: Get historical data for sample A (no historical scripts)
+      - name: Get historical data for sample B (no historical scripts)
         uses: actions/checkout@v4
         with:
-          ref: 0672b22b85da2ba0dc668fadc71750906cb8ee82
+          ref: 50e0b2734ea0747b15c3c47a4f7071d635f5e350
           path: historical
           fetch-depth: 2
           persist-credentials: false
