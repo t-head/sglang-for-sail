@@ -180,6 +180,84 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
   return out;
 }
 
+#ifdef SGL_DSV4_INDEX_Q_PPU_E2M1
+// One CTA per token, four lanes per head. Each lane owns one 32-value
+// quantization block and writes its own scale byte and 16 payload bytes.
+template <typename PosT, bool kUsePDL>
+__global__ void index_q_token_kernel(IndexQParams p) {
+  using namespace device;
+  namespace fp4 = deepseek_v4::fp4;
+  const int tid = threadIdx.x;
+  const int block = tid % 4;
+  const size_t row = size_t(blockIdx.x) * 32 + tid / 4;
+  __shared__ float2 freq[32];
+  if (tid < 32) {
+    const auto pos = static_cast<const PosT*>(p.positions)[blockIdx.x];
+    freq[tid] = reinterpret_cast<const float2*>(p.freqs_cis + int64_t(pos) * 64)[tid];
+  }
+  PDLWaitPrimary<kUsePDL>();
+  __syncthreads();
+  uint4 x[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    x[j] = reinterpret_cast<const uint4*>(p.input + row * 128 + block * 32)[j];
+  }
+  fp32x2_t values[16];
+  float amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    auto z = cast<fp32x2_t>(reinterpret_cast<bf16x2_t*>(x)[i]);
+    if (block >= 2) {
+      const auto f = freq[(block - 2) * 16 + i];
+      z = cast<fp32x2_t>(cast<bf16x2_t>(fp32x2_t{
+          __fmaf_rn(z.x, f.x, -__fmul_rn(z.y, f.y)), __fadd_rn(__fmul_rn(z.x, f.y), __fmul_rn(z.y, f.x))}));
+    }
+    values[i] = z;
+    amax = fmaxf(amax, fmaxf(fabsf(z.x), fabsf(z.y)));
+  }
+  const auto [scale, inv] = fp4::block_scale(amax);
+  uint4 packed;
+  auto* bytes = reinterpret_cast<uint8_t*>(&packed);
+  uint32_t peak = 0;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const auto z = values[i];
+    const uint32_t code = clear_negative_zero(
+        index_q_pack_e2m1({__fmaf_rn(z.x, inv, 0.f), __fmaf_rn(z.y, inv, 0.f)})) & 255u;
+    bytes[i] = code;
+    peak = max(peak, max(code & 7u, (code >> 4) & 7u));
+  }
+  // The second stage uses the post-quantization maximum, not the input maximum.
+  const auto exp = index_pack_exponent(fp4::e2m1_value(peak) * scale);
+  const uint32_t first = __float_as_uint(scale) >> 23;
+  if (first == exp + 1u) {
+    // Doubling the E2M1 magnitude maps codes 0..7 to 0,2,4,5,6,7,7,7.
+    constexpr uint32_t lut = 0x77765420u;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const uint32_t code = bytes[i];
+      const uint32_t lo = (lut >> ((code & 7u) * 4)) & 7u;
+      const uint32_t hi = (lut >> (((code >> 4) & 7u) * 4)) & 7u;
+      bytes[i] = (code & 0x88u) | lo | (hi << 4);
+    }
+  } else if (first != exp) {
+    const auto r = deepseek_v4::fp8::inv_scale_ue8m0(static_cast<int32_t>(exp));
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const uint32_t code = bytes[i];
+      const auto a = fp4::e2m1_value(code) * scale;
+      const auto b = fp4::e2m1_value(code >> 4) * scale;
+      bytes[i] = clear_negative_zero(index_q_pack_e2m1({a * r, b * r}));
+    }
+  }
+  reinterpret_cast<uint4*>(p.payload)[row * 4 + block] = packed;
+  reinterpret_cast<uint8_t*>(p.scale)[row * 4 + block] = exp;
+  if (block == 0) {
+    p.weights_out[row] = cast<float>(cast<bf16_t>(cast<float>(p.head_weights[row]) * p.weight_scale));
+  }
+}
+#endif
+
 #undef SGL_DSV4_INDEX_Q_PPU_E2M1
 
 /// \brief The row's four block exponents, packed little-endian into one word.
@@ -664,6 +742,16 @@ struct IndexQKernel {
       constexpr uint32_t kRowsPerCTA = kIndexQBlockThreads / (kHeadDim / deepseek_v4::fp4::kBlockSize);
       LaunchKernel(div_ceil(num_rows, kRowsPerCTA), kIndexQBlockThreads, device_.unwrap())  //
           .enable_pdl(kUsePDL)(bk, params);
+      return;
+    }
+#endif
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
+    if (weights && params.heads == 32 && params.input_token_padding == 0 &&
+        (reinterpret_cast<uintptr_t>(params.input) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(params.payload) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(params.freqs_cis) & 7) == 0) {
+      const auto impl = i32 ? index_q_token_kernel<int32_t, kUsePDL> : index_q_token_kernel<int64_t, kUsePDL>;
+      LaunchKernel(num_rows / 32, 128, device_.unwrap()).enable_pdl(kUsePDL)(impl, params);
       return;
     }
 #endif
