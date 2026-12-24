@@ -1287,12 +1287,15 @@ class _EinsumWarmupExecutor_channel(_BaseWarmupExecutor):
             self.max_m = 0
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
+        # Keep partial allocations off the executor so OOM retries can free them.
+        lhs_q, lhs_s = _empty_token_fp8_channel((max_m, num_groups, k))
+        rhs_q, rhs_s = _empty_block_fp8_channel((num_groups, n, k))
+        out = torch.empty((max_m, num_groups, n), device="cuda", dtype=torch.bfloat16)
+
         self.k = k
-        self.lhs_q, self.lhs_s = _empty_token_fp8_channel((max_m, num_groups, k))
-        self.rhs_q, self.rhs_s = _empty_block_fp8_channel((num_groups, n, k))
-        self.out = torch.empty(
-            (max_m, num_groups, n), device="cuda", dtype=torch.bfloat16
-        )
+        self.lhs_q, self.lhs_s = lhs_q, lhs_s
+        self.rhs_q, self.rhs_s = rhs_q, rhs_s
+        self.out = out
 
     def execute(self, m):
         deep_gemm.fp8_einsum(

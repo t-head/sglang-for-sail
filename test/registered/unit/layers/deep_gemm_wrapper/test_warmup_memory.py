@@ -386,11 +386,15 @@ class TestEinsumChannelPrecompileContracts(CustomTestCase):
 
         self.assertEqual(calls, [3072])
 
-    def test_einsum_channel_executor_skips_cleanly_when_all_allocations_fail(self):
+    def test_einsum_channel_executor_skips_cleanly_when_output_allocation_fails(self):
+        """An OOM after both inputs are allocated must leave warmup disabled."""
         calls = []
+        allocate = _allocate_on_meta(torch.empty)
 
-        def always_fail(*args, **kwargs):
-            raise torch.OutOfMemoryError("simulated OOM")
+        def fail_output(*args, **kwargs):
+            if kwargs["dtype"] == torch.bfloat16:
+                raise torch.OutOfMemoryError("simulated OOM")
+            return allocate(*args, **kwargs)
 
         with ExitStack() as stack:
             stack.enter_context(
@@ -403,7 +407,7 @@ class TestEinsumChannelPrecompileContracts(CustomTestCase):
                     create=True,
                 )
             )
-            stack.enter_context(patch.object(torch, "empty", side_effect=always_fail))
+            stack.enter_context(patch.object(torch, "empty", side_effect=fail_output))
             executor = _BaseWarmupExecutor.create(
                 DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
                 max_m=1024,
