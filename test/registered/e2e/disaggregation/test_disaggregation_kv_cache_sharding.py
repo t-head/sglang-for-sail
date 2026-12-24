@@ -8,6 +8,7 @@ rank keeps a full copy. Mooncake storage persists the prompt across a prefill
 restart while the decode worker and router keep running.
 """
 
+import os
 import random
 import re
 import time
@@ -16,6 +17,7 @@ import unittest
 import requests
 
 from sglang.srt.hf_transformers import get_tokenizer
+from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.mooncake_utils import MooncakeTestServices
@@ -32,7 +34,10 @@ register_cuda_ci(est_time=392, stage="extra-b", runner_config="4-gpu-b200")
 
 PAGE_SIZE = 64
 # trtllm_mla is the Blackwell MLA backend that supports KV sharding.
-COMMON_ARGS = ["--attention-backend", "trtllm_mla", "--page-size", str(PAGE_SIZE)]
+ATTENTION_BACKEND = (
+    os.getenv("SGLANG_TEST_PPU_KV_SHARD_BACKEND", "fa3") if is_sail() else "trtllm_mla"
+)
+COMMON_ARGS = ["--attention-backend", ATTENTION_BACKEND, "--page-size", str(PAGE_SIZE)]
 # Physical KV rows per prefill rank. 512 logical pages, so GSM8K's prefill
 # radix footprint (~243 pages) never forces eviction.
 PREFILL_POOL_TOKENS = 16384

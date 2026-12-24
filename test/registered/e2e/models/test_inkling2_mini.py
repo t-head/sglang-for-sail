@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import os
+import shlex
 import unittest
 
 import requests
@@ -85,11 +86,12 @@ class TestInkling2MiniDSpark(GSM8KMixin, CustomTestCase):
     def setUpClass(cls):
         cls.model = try_cached_model(MODEL)
         cls.base_url = DEFAULT_URL_FOR_TEST
+        ppu_args = os.environ.get("INKLING2_MINI_PPU_ARGS")
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=SERVER_ARGS,
+            other_args=shlex.split(ppu_args) if ppu_args else SERVER_ARGS,
         )
 
     @classmethod
