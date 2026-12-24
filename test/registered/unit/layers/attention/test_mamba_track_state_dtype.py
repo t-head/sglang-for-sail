@@ -224,6 +224,9 @@ class TestTrackMambaStateDtype(CustomTestCase):
                         torch.tensor([0]) if with_intermediate else None
                     )
                     backend = object.__new__(GDNAttnBackend)
+                    backend.fuse_prefill_conv_gates = False
+                    backend.fuse_prefill_kkt_wu = False
+                    backend.fuse_prefill_chunk_output_norm = False
                     backend.forward_metadata = metadata
                     backend.mis_metadata = None
                     backend.requires_contiguous_prefill_state = contiguous

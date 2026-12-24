@@ -370,6 +370,9 @@ class TestPLAPrefillContract(CustomTestCase):
         )
         pool = torch.zeros(3, hv, 128, 128)
         backend = object.__new__(GDNAttnBackend)
+        backend.fuse_prefill_conv_gates = False
+        backend.fuse_prefill_kkt_wu = False
+        backend.fuse_prefill_chunk_output_norm = False
         backend.forward_metadata = ForwardMetadata(
             query_start_loc=torch.tensor([0, tokens]),
             mamba_cache_indices=torch.tensor([1]),
