@@ -22,7 +22,7 @@ tiers:
         cache: enabled
         probe:
           prompt: "Compute 6 * 7 and reply with the integer only."
-          expected_substring: "42"
+          expected_substring: "PPU_E2E_EXPECTED_MISMATCH_1042"
           max_tokens: 128
           temperature: 0.0
           seed: 42

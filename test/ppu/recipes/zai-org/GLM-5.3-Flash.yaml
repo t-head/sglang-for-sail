@@ -29,6 +29,8 @@ variants:
       - --disable-prefill-cuda-graph
       - --disable-custom-all-reduce
       - --trust-remote-code
+      - --log-level
+      - info
   fp8:
     precision: fp8
     hardware: zhenwu_m890
