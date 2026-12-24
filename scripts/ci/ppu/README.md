@@ -280,9 +280,13 @@ Nightly jobs. Leave it unset to keep the per-branch cache. Changing this
 variable requires no change to the private Cluster Run settings or their
 SHA256 digest. Actions variables can appear in logs.
 
-The runner and Pods must see the same absolute path. Grant workers read-only
-access throughout the store and give the trusted publisher write access.
-A default host mount alone does not guarantee those permissions.
+The CPU runner only prepares mount instructions and validates recipe
+evidence. It does not need the snapshot filesystem. Its existing configuration
+and evidence mounts remain in use. The Nightly workflow pins Cluster Run
+with read-only NAS roots. Each compute Pod receives a writable scratch
+subdirectory for its own job. A trusted publisher Pod can write only the
+versioned snapshot subtree. A separate cleanup Pod removes the current
+attempt's tier under `.ci-runs`, including failed and cancelled cases.
 
 Fast Sanity, Light Perf, Nightly Model Sanity and E2E Perf detect the exact
 SDK and DeepGEMM builds inside the Pod. A new image can restore an existing
@@ -296,7 +300,10 @@ Scheduled and manual jobs can also publish when the approval gate identifies
 the tested SHA as protected. A protected dispatcher alone is insufficient.
 PRs, unprotected targets and dispatches reusing an external wheel artifact
 cannot publish shared keys. Multi-node workers export to separate rank
-directories. The trusted runner merges them only after job validation.
+directories. After the matrix finishes, the maintenance job selects passing
+evidence from the current attempt and publishes only those deltas. Maintenance
+uses the default digest-pinned image and trusted code from the release workflow
+and default branch. Its outcome is separate from the recipe verdict.
 See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
 for storage permissions, runtime version detection, retention and rollback.
 

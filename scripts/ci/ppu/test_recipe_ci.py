@@ -54,7 +54,12 @@ from ppu_recipe import (
     verify_secret_flag_registry_parity,
 )
 from recipe_bundle import sha256, wheel_inventory
-from recipe_cluster_config import BACKEND_SHA, CONFIG_NAME, load_settings
+from recipe_cluster_config import (
+    BACKEND_SHA,
+    CONFIG_NAME,
+    NAS_BACKEND_SHA,
+    load_settings,
+)
 from recipe_cluster_diagnostics import (
     _archive_outcome,
     diagnostic_codes,
@@ -80,6 +85,7 @@ from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
+NIGHTLY_ACTION = f"t-head/ci-infra/cluster-run@{NAS_BACKEND_SHA}"
 
 
 def _parse_github_output(path: Path) -> dict[str, str]:
@@ -8613,7 +8619,11 @@ class PresetCatalogContractTest(unittest.TestCase):
                 if not cluster_steps:
                     continue
                 self.assertEqual(
-                    cluster_steps[0]["uses"], CI_INFRA_ACTION, f"{wf_name}:{job_id}"
+                    cluster_steps[0]["uses"],
+                    NIGHTLY_ACTION
+                    if wf_name == "nightly-test-ppu.yml"
+                    else CI_INFRA_ACTION,
+                    f"{wf_name}:{job_id}",
                 )
                 self.assertEqual(
                     cluster_steps[0]["with"]["log_dir"],
@@ -9964,7 +9974,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
             self.assertEqual(trusted_checkout["with"]["ref"], "${{ job.workflow_sha }}")
             cluster_step = next(s for s in job_obj["steps"] if s.get("id") == "cluster")
-            self.assertEqual(cluster_step["uses"], CI_INFRA_ACTION)
+            self.assertEqual(cluster_step["uses"], NIGHTLY_ACTION)
             self.assertEqual(
                 cluster_step["with"]["log_dir"], "${{ steps.prepare.outputs.log_dir }}"
             )
@@ -12765,6 +12775,52 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
+
+    def test_snapshot_backend_mounts_worker_scratch_without_a_runner_mount(self):
+        source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not source or not (Path(source) / "snapshot_pod.py").is_file():
+            self.skipTest("Snapshot Pod component checkout is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            staging = root / "staging"
+            staging.mkdir()
+            ws, _, fake_bin, output, env, run_id = self._setup_cluster_test_env(
+                root, staging
+            )
+            scripts = ws / "scripts/ci/ppu"
+            shutil.copytree(source, scripts / "deepgemm")
+            git = fake_bin / "git"
+            git.write_text(git.read_text().replace(CI_INFRA_PIN, NAS_BACKEND_SHA))
+            (scripts / "recipe_bundle.py").write_text('print("a"*64)\n')
+            store = root / "unmounted" / "deepgemm"
+            env.update(
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(store),
+                PPU_CI_DEEPGEMM_PODS="true",
+                PPU_CI_DEEPGEMM_PROTECTED_SHA=env["PPU_CI_SOURCE_SHA"],
+            )
+            result = subprocess.run(
+                ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            fields = _parse_github_output(output)
+            worker = _parse_extra_env(fields["extra_env"])
+            self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], "shared_update")
+            scratch, evidence = fields["host_volumes"].split(",")
+            self.assertEqual(
+                scratch,
+                f"{store}/.ci-runs/{run_id}-1/fast_sanity/ZW-M890P/glm-5.3:/recipe-jit:rw",
+            )
+            self.assertTrue(
+                evidence.endswith(":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw")
+            )
+            self.assertFalse(store.exists())
+            self.assertNotIn(str(store / "v1"), fields["host_volumes"])
 
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")

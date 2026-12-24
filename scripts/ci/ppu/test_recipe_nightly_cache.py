@@ -88,3 +88,59 @@ class NightlyCacheTest(unittest.TestCase):
                     'mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"',
                     prepare["run"],
                 )
+
+    def test_maintenance_is_separate_and_cleanup_does_not_depend_on_publication(self):
+        from recipe_cluster_config import NAS_BACKEND_SHA
+
+        nightly = workflow("nightly-test-ppu.yml")
+        jobs = nightly["jobs"]
+        maintenance = jobs["deepgemm-maintenance"]
+        self.assertEqual(
+            maintenance["permissions"], {"actions": "read", "contents": "read"}
+        )
+        self.assertIn("always()", maintenance["if"])
+        self.assertNotIn("PPU_CI_DEEPGEMM_PODS", nightly["env"])
+        self.assertEqual(maintenance["continue-on-error"], "true")
+        action = f"t-head/ci-infra/cluster-run@{NAS_BACKEND_SHA}"
+        for job_name in (
+            "recipe-sanity",
+            "recipe-sanity-810e",
+            "recipe-sanity-multinode",
+        ):
+            self.assertIn(job_name, maintenance["needs"])
+            job = jobs[job_name]
+            self.assertEqual(job["env"]["PPU_CI_DEEPGEMM_PODS"], "true")
+            backend = next(
+                s for s in job["steps"] if s.get("with", {}).get("path") == ".ppu-infra"
+            )
+            self.assertEqual(backend["with"]["ref"], NAS_BACKEND_SHA)
+            self.assertEqual(
+                next(s["uses"] for s in job["steps"] if s.get("id") == "cluster"),
+                action,
+            )
+        checkouts = [
+            s["with"]
+            for s in maintenance["steps"]
+            if s.get("uses", "").startswith("actions/checkout@")
+        ]
+        self.assertEqual(
+            [x["ref"] for x in checkouts],
+            ["${{ job.workflow_sha }}", "refs/heads/sail_ci_cd", NAS_BACKEND_SHA],
+        )
+        self.assertTrue(all(x["persist-credentials"] == "false" for x in checkouts))
+        steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
+        self.assertIn("steps.store.outputs.eligible == 'true'", steps["approve"]["if"])
+        self.assertIn("steps.approve.outputs.publish == 'true'", steps["publish"]["if"])
+        self.assertIn("!cancelled()", steps["publish"]["if"])
+        self.assertEqual(
+            steps["clean"]["if"], "always() && steps.store.outcome == 'success'"
+        )
+        for role, mount in (("publish", "publish_mount"), ("clean", "cleanup_mount")):
+            self.assertEqual(steps[role]["uses"], action)
+            spec = steps[role]["with"]
+            self.assertEqual(
+                spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"
+            )
+            self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
+            self.assertTrue(spec["command"].endswith("snapshot_pod.py " + role))
+            self.assertNotIn("model_filter", spec["command"])

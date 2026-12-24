@@ -627,7 +627,11 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    backend_sha=b8bccd58db59ba91b42fef8dd89749585afae94d
+    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+        backend_sha=0ef9756fe814ab970d4039847a903da2931b5f00
+    fi
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == "$backend_sha" ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
@@ -795,6 +799,13 @@ PY
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
+    fi
+
+    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+        # The new backend mounts the NAS roots read-only. Only the existing
+        # per-job evidence directory (not the retention root) needs writes.
+        [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
+        INPUT_HOST_VOLUMES+="${INPUT_HOST_VOLUMES:+,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
     fi
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
