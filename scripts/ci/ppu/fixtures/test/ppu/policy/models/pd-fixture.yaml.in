@@ -34,7 +34,6 @@ tiers:
         request_count_by_concurrency: {1: 8, 16: 32}
         warmup_count_by_concurrency: {1: 2, 16: 8}
   e2e_perf:
-    pd: "2p1d"
     stages:
       - id: bench-100k-1k-c128-prefix97
         kind: bench

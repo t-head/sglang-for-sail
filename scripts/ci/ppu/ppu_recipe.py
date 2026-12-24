@@ -19,7 +19,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -287,6 +287,7 @@ CANONICAL_PRESET_TOPOLOGY_KIND: dict[str, str] = {
     "pd_prefill": "pd_disagg",
     "pd_decode": "pd_disagg",
 }
+_PD_PRESET_RE = re.compile(r"pd_(?:prefill|decode)(_[a-z0-9]+(?:[_-][a-z0-9]+)*)?")
 TOPOLOGY_PLACEHOLDERS: dict[str, tuple[str, Any]] = {
     "master_addr": ("127.0.0.1", "127.0.0.1"),
     "master_port": ("29500", 29500),
@@ -729,6 +730,22 @@ def _validate_hardware_precision(
             )
 
 
+def pd_preset_pair(preset: Any) -> tuple[str, str] | None:
+    """Return the matching (prefill, decode) preset names for a PD preset."""
+    match = _PD_PRESET_RE.fullmatch(preset) if isinstance(preset, str) else None
+    if match is None:
+        return None
+    suffix = match[1] or ""
+    return f"pd_prefill{suffix}", f"pd_decode{suffix}"
+
+
+def _pd_preset_role(preset: str | None) -> str | None:
+    pair = pd_preset_pair(preset)
+    if pair is None:
+        return None
+    return "prefill" if preset == pair[0] else "decode"
+
+
 def _iter_variant_preset_targets(
     recipe: Mapping[str, Any], *, context: str
 ) -> list[tuple[str, str | None, str]]:
@@ -758,10 +775,10 @@ def _iter_variant_preset_targets(
                 for hw in baseline_hws:
                     targets.append((vname, pname, hw))
         if vcfg.get("pd_only"):
-            roles = {role for name, role, _ in targets if name == vname}
-            if roles != {"pd_prefill", "pd_decode"}:
+            slots = {pname for name, pname, _ in targets if name == vname}
+            if not slots or any(pd_preset_pair(slot) is None for slot in slots):
                 raise ValidationError(
-                    f"{vctx}: pd_only requires exactly pd_prefill and pd_decode"
+                    f"{vctx}: pd_only requires only paired PD presets"
                 )
     return targets
 
@@ -1848,19 +1865,20 @@ def _validate_resolved_topology_and_placeholders(
     topo_capacity = topo_nodes * topo_devices_per_node
     preset_name = resolved.get("preset")
 
+    expected_role = _pd_preset_role(preset_name)
     expected_topo_kind = (
-        CANONICAL_PRESET_TOPOLOGY_KIND.get(str(preset_name))
-        if preset_name is not None
-        else None
+        "pd_disagg"
+        if expected_role
+        else CANONICAL_PRESET_TOPOLOGY_KIND.get(preset_name)
     )
     if expected_topo_kind is not None and topo_kind != expected_topo_kind:
         raise ValidationError(
             f"{context}: preset {preset_name!r} requires topology.kind={expected_topo_kind!r}, "
             f"got {topo_kind!r}"
         )
-    if topo_kind == "pd_disagg" and preset_name not in {"pd_prefill", "pd_decode"}:
+    if topo_kind == "pd_disagg" and expected_role is None:
         raise ValidationError(
-            f"{context}: pd_disagg topology must use paired 'pd_prefill' and 'pd_decode' preset slots"
+            f"{context}: pd_disagg topology must use paired PD preset slots"
         )
 
     entries = _parse_flag_entries(flags)
@@ -2120,12 +2138,7 @@ def _validate_resolved_topology_and_placeholders(
                     f"{context}: SGLang pd_disagg does not read {dead_vllm_env}; "
                     f"wire {{kv_ip}} via SGLANG_HOST_IP and {{kv_port}} via --disaggregation-bootstrap-port"
                 )
-        role = topo.get("role")
-        if role is None:
-            if preset_name == "pd_prefill":
-                role = "prefill"
-            elif preset_name == "pd_decode":
-                role = "decode"
+        role = topo.get("role", expected_role)
         disagg_mode = _flag_value(entries, "--disaggregation-mode")
         if disagg_mode is None or disagg_mode == "null":
             raise ValidationError(
@@ -2586,11 +2599,9 @@ def _resolve_server_from_doc(
     eff_topology = copy.deepcopy(
         preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
     )
-    if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
-        if eff_preset == "pd_prefill":
-            eff_topology["role"] = "prefill"
-        elif eff_preset == "pd_decode":
-            eff_topology["role"] = "decode"
+    pd_role = _pd_preset_role(eff_preset)
+    if eff_topology["kind"] == "pd_disagg" and pd_role is not None:
+        eff_topology.setdefault("role", pd_role)
 
     if any(
         flag == "--json-model-override-args"
@@ -2611,8 +2622,10 @@ def _resolve_server_from_doc(
     )
     eff_identity = _effective_variant_identity(ppu_blk, model_blk, var_blk)
     eff_assets = eff_identity["assets"]
-    if var_blk.get("pd_only") and eff_preset not in {"pd_prefill", "pd_decode"}:
-        raise ValidationError(f"{recipe_label}: select pd_prefill or pd_decode")
+    if var_blk.get("pd_only") and pd_role is None:
+        raise ValidationError(
+            f"{recipe_label}: select pd_prefill or pd_decode (optionally suffixed)"
+        )
     if var_blk.get("requires_assets_map") and runtime:
         missing_assets = sorted(set(eff_assets.values()) - assets_map.keys())
         if missing_assets:
@@ -2962,6 +2975,24 @@ def _validate_pd_disagg_pair(
         )
 
 
+def _validate_expanded_pd_pairs(
+    expansions: Iterable[Mapping[str, Any]], *, context: str
+) -> None:
+    by_target = {
+        (res["variant"], res["hardware"], res["preset"]): res
+        for res in expansions
+        if pd_preset_pair(res["preset"]) is not None
+    }
+    for (variant, hardware, preset), prefill in sorted(by_target.items()):
+        pair = pd_preset_pair(preset)
+        if pair is not None and preset == pair[0]:
+            _validate_pd_disagg_pair(
+                prefill,
+                by_target[(variant, hardware, pair[1])],
+                context=f"{context}:{variant}:{hardware}:pd_pair:{preset}",
+            )
+
+
 def resolve_server(
     recipe_path: Path,
     *,
@@ -2980,12 +3011,12 @@ def resolve_server(
     )
     assets = _load_assets_map(assets_map_path)
 
-    def expand(target: str | None) -> dict[str, Any]:
+    def expand(target: str | None, target_hw: str | None) -> dict[str, Any]:
         return _resolve_server_from_doc(
             recipe,
             recipe_label=str(recipe_path),
             variant=variant,
-            hardware=hardware,
+            hardware=target_hw,
             preset=target,
             assets_map=assets,
             host=host,
@@ -2993,11 +3024,11 @@ def resolve_server(
             served_model_name=served_model_name,
         )
 
-    resolved = expand(preset)
-    if preset in {"pd_prefill", "pd_decode"}:
-        peer = expand("pd_decode" if preset == "pd_prefill" else "pd_prefill")
+    resolved = expand(preset, hardware)
+    if (pair := pd_preset_pair(preset)) is not None:
         prefill, decode = (
-            (resolved, peer) if preset == "pd_prefill" else (peer, resolved)
+            resolved if target == preset else expand(target, resolved["hardware"])
+            for target in pair
         )
         _validate_pd_disagg_pair(prefill, decode, context=f"{recipe_path}:pd_pair")
     return resolved
@@ -3551,16 +3582,22 @@ def validate_serving_recipe_structure(
     presets_blk = recipe.get("presets", {})
     if not isinstance(presets_blk, dict):
         raise ValidationError(f"{context}.presets must be mapping")
-    if ("pd_prefill" in presets_blk) != ("pd_decode" in presets_blk):
-        raise ValidationError(
-            f"{context}.presets: pd_prefill and pd_decode must be declared as a pair"
-        )
     effective_preset_slots = (
         ALLOWED_PRESET_SLOTS if allowed_preset_slots is None else allowed_preset_slots
     )
+    pd_pairs: set[tuple[str, str]] = set()
     for pname, pcfg in presets_blk.items():
-        if pname not in effective_preset_slots:
+        expected_role = _pd_preset_role(pname)
+        if pname not in effective_preset_slots and (
+            expected_role is None or f"pd_{expected_role}" not in effective_preset_slots
+        ):
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
+        if (pair := pd_preset_pair(pname)) is not None:
+            if not set(pair) <= presets_blk.keys():
+                raise ValidationError(
+                    f"{context}.presets: {pair[0]} and {pair[1]} must be declared as a pair"
+                )
+            pd_pairs.add(pair)
         _check_keys(
             pcfg,
             allowed={
@@ -3602,12 +3639,9 @@ def validate_serving_recipe_structure(
                         f"{context}.presets.{pname}: variant {vname!r} compatible hardware "
                         f"{sorted(variant_compat_hw_map[vname])} conflicts with preset hardware {pcfg['hardware']!r}"
                     )
-        expected_role = (
-            "prefill"
-            if pname == "pd_prefill"
-            else ("decode" if pname == "pd_decode" else None)
+        expected_topo_kind = (
+            "pd_disagg" if expected_role else CANONICAL_PRESET_TOPOLOGY_KIND.get(pname)
         )
-        expected_topo_kind = CANONICAL_PRESET_TOPOLOGY_KIND.get(pname)
         if "topology" in pcfg:
             ptopo = _validate_topology_block(
                 pcfg["topology"],
@@ -3620,13 +3654,9 @@ def validate_serving_recipe_structure(
                     f"{context}.presets.{pname}.topology.kind must be {expected_topo_kind!r}, "
                     f"got {ptopo['kind']!r}"
                 )
-            if ptopo["kind"] == "pd_disagg" and pname not in {
-                "pd_prefill",
-                "pd_decode",
-            }:
+            if ptopo["kind"] == "pd_disagg" and expected_role is None:
                 raise ValidationError(
-                    f"{context}.presets.{pname}: pd_disagg topology must use "
-                    f"paired 'pd_prefill' and 'pd_decode' preset slots"
+                    f"{context}.presets.{pname}: pd_disagg topology must use paired PD preset slots"
                 )
         elif expected_topo_kind is not None:
             candidate_topos = [
@@ -3706,67 +3736,68 @@ def validate_serving_recipe_structure(
         if findings:
             raise ValidationError("; ".join(findings))
 
-    if "pd_prefill" in presets_blk and "pd_decode" in presets_blk and variants_blk:
-        all_targets = _iter_variant_preset_targets(recipe, context=context)
-        prefill_targets = {
-            (vname, hw) for vname, pname, hw in all_targets if pname == "pd_prefill"
-        }
-        decode_targets = {
-            (vname, hw) for vname, pname, hw in all_targets if pname == "pd_decode"
-        }
-        if not prefill_targets or prefill_targets != decode_targets:
+    check_expansions = validate_expansions and ppu["framework"] == "sglang"
+    all_targets = (
+        _iter_variant_preset_targets(recipe, context=context)
+        if pd_pairs or check_expansions
+        else []
+    )
+    targets_by_preset: dict[str, set[tuple[str, str]]] = {}
+    for vname, pname, hw in all_targets:
+        if pname is not None:
+            targets_by_preset.setdefault(pname, set()).add((vname, hw))
+    for prefill, decode in sorted(pd_pairs):
+        prefill_targets = targets_by_preset.get(prefill, set())
+        decode_targets = targets_by_preset.get(decode, set())
+        if variants_blk and (not prefill_targets or prefill_targets != decode_targets):
             raise ValidationError(
-                f"{context}.presets: pd_prefill and pd_decode must resolve to identical "
-                f"(variant, hardware) targets, got pd_prefill={sorted(prefill_targets)} "
-                f"vs pd_decode={sorted(decode_targets)}"
+                f"{context}.presets: {prefill} and {decode} must resolve to identical "
+                f"(variant, hardware) targets, got {prefill}={sorted(prefill_targets)} "
+                f"vs {decode}={sorted(decode_targets)}"
             )
 
     deployments = recipe.get("deployments", {})
     if not isinstance(deployments, dict):
         raise ValidationError(f"{context}.deployments must be a mapping")
-    if deployments:
-        if not {"pd_prefill", "pd_decode"} <= presets_blk.keys():
-            raise ValidationError(f"{context}.deployments require paired PD presets")
-        for name, deployment in deployments.items():
-            if not isinstance(name, str) or not re.fullmatch(
-                r"[a-z0-9][a-z0-9_-]*", name
-            ):
-                raise ValidationError(
-                    f"{context}.deployments has an invalid deployment name"
-                )
-            for vname, hw in sorted(prefill_targets):
-                resolve_pd_deployment(
-                    deployment,
-                    recipe=recipe,
+    for name, deployment in deployments.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+            raise ValidationError(
+                f"{context}.deployments has an invalid deployment name"
+            )
+        dctx = f"{context}.deployments.{name}"
+        roles = deployment.get("roles") if isinstance(deployment, dict) else None
+        first_role = (
+            next(iter(roles.values()), None) if isinstance(roles, dict) else None
+        )
+        pair = (
+            pd_preset_pair(first_role.get("preset"))
+            if isinstance(first_role, dict)
+            else None
+        )
+        if pair is None or pair not in pd_pairs or not targets_by_preset.get(pair[0]):
+            raise ValidationError(
+                f"{dctx}: deployment requires compatible paired PD presets"
+            )
+        for vname, hw in sorted(targets_by_preset[pair[0]]):
+            resolve_pd_deployment(
+                deployment, recipe=recipe, variant=vname, hardware=hw, context=dctx
+            )
+
+    if check_expansions:
+        _validate_expanded_pd_pairs(
+            (
+                _resolve_server_from_doc(
+                    recipe,
+                    recipe_label=context,
                     variant=vname,
                     hardware=hw,
-                    context=f"{context}.deployments.{name}",
+                    preset=pname,
+                    runtime=False,
                 )
-
-    if validate_expansions and ppu["framework"] == "sglang":
-        pd_prefill_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        pd_decode_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        for vname, pname, target_hw in _iter_variant_preset_targets(
-            recipe, context=context
-        ):
-            resolved_exp = _resolve_server_from_doc(
-                recipe,
-                recipe_label=context,
-                variant=vname,
-                hardware=target_hw,
-                preset=pname,
-                runtime=False,
-            )
-            if pname == "pd_prefill":
-                pd_prefill_by_key[(vname, target_hw)] = resolved_exp
-            elif pname == "pd_decode":
-                pd_decode_by_key[(vname, target_hw)] = resolved_exp
-        for pair_key in sorted(set(pd_prefill_by_key) | set(pd_decode_by_key)):
-            _validate_pd_disagg_pair(
-                pd_prefill_by_key[pair_key],
-                pd_decode_by_key[pair_key],
-                context=f"{context}:{pair_key[0]}:{pair_key[1]}:pd_pair",
-            )
+                for vname, pname, hw in all_targets
+            ),
+            context=context,
+        )
 
 
 def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None:
@@ -3833,17 +3864,19 @@ def resolve_pd_deployment(
     if pd["cache"] not in ("enabled", "disabled"):
         raise ValidationError(f"{context}: invalid PD cache setting")
     nodes = pd["nodes"]
+    from recipe_performance import MAX_PD_NODES
+
     if (
         not isinstance(nodes, dict)
-        or not nodes
+        or not 1 <= len(nodes) <= MAX_PD_NODES
         or any(
             not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
             for name in nodes
         )
     ):
-        raise ValidationError(f"{context}: invalid PD node names")
+        raise ValidationError(f"{context}: invalid PD nodes")
     ranks = []
-    for node in pd["nodes"].values():
+    for node in nodes.values():
         _check_keys(
             node,
             allowed={"rank", "devices"},
@@ -3865,28 +3898,43 @@ def resolve_pd_deployment(
         )
     if not isinstance(pd["roles"], dict) or not pd["roles"]:
         raise ValidationError(f"{context}: PD roles must be a nonempty mapping")
-    covered: set[str] = set()
+    covered: dict[str, set[int]] = {node: set() for node in nodes}
     occupied: set[tuple[str, int]] = set()
+    deployment_pair = None
     for name, role in pd["roles"].items():
         if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
             raise ValidationError(f"{context}: invalid PD role name")
         required = {"preset", "placements", "port", "nccl_port", "bootstrap_port"}
         _check_keys(
             role,
-            allowed=required | {"dist_port"},
+            allowed=required | {"dist_port", "cache"},
             required=required,
             context=f"{context}.{name}",
         )
-        if not isinstance(role["preset"], str) or role["preset"] not in {
-            "pd_prefill",
-            "pd_decode",
-        }:
+        pair = pd_preset_pair(role["preset"])
+        if pair is None or (deployment_pair is not None and pair != deployment_pair):
             raise ValidationError(
-                f"{context}: roles require standard paired PD presets"
+                f"{context}: roles require a matching pair of PD presets"
             )
-        role["kind"] = "prefill" if role["preset"] == "pd_prefill" else "decode"
+        deployment_pair = pair
+        role["kind"] = "prefill" if role["preset"] == pair[0] else "decode"
+        cache = role.get("cache", pd["cache"])
+        if cache not in ("enabled", "disabled"):
+            raise ValidationError(f"{context}: invalid PD role cache setting")
+        if cache == "enabled" and pd["cache"] == "disabled":
+            raise ValidationError(
+                f"{context}: PD role cannot enable cache on a disabled deployment"
+            )
+        if (
+            cache == "disabled"
+            and pd["cache"] == "enabled"
+            and role["kind"] != "decode"
+        ):
+            raise ValidationError(f"{context}: only decode may disable cache")
         if not isinstance(role["placements"], list) or not role["placements"]:
             raise ValidationError(f"{context}: role placements must be a nonempty list")
+        placement_nodes = set()
+        role_width = None
         for placement in role["placements"]:
             _check_keys(
                 placement,
@@ -3895,19 +3943,31 @@ def resolve_pd_deployment(
                 context=context,
             )
             node, devices = placement["node"], placement["devices"]
-            if not isinstance(node, str) or node not in nodes or node in covered:
+            if (
+                not isinstance(node, str)
+                or node not in nodes
+                or node in placement_nodes
+            ):
                 raise ValidationError(
-                    f"{context}: placements must cover distinct declared nodes"
+                    f"{context}: role placements must use distinct declared nodes"
                 )
             if (
                 not isinstance(devices, list)
-                or any(type(d) is not int for d in devices)
-                or sorted(devices) != list(range(nodes[node]["devices"]))
+                or not devices
+                or (role_width is not None and len(devices) != role_width)
+                or any(
+                    type(d) is not int or not 0 <= d < nodes[node]["devices"]
+                    for d in devices
+                )
+                or len(set(devices)) != len(devices)
+                or covered[node].intersection(devices)
             ):
                 raise ValidationError(
-                    f"{context}: each placement must use all declared local devices exactly once"
+                    f"{context}: PD placement device count or overlap is invalid"
                 )
-            covered.add(node)
+            role_width = len(devices)
+            placement_nodes.add(node)
+            covered[node].update(devices)
             for key in ("port", "nccl_port", "bootstrap_port", "dist_port"):
                 if key not in role:
                     continue
@@ -3932,13 +3992,9 @@ def resolve_pd_deployment(
             topo["kind"] != "pd_disagg"
             or topo.get("role") != role["kind"]
             or topo["nodes"] != len(role["placements"])
-            or any(
-                nodes[p["node"]]["devices"] != topo["devices_per_node"]
-                for p in role["placements"]
-            )
-            or res["ppu_count"] != len(role["placements"]) * topo["devices_per_node"]
-            or resolve_launched_gpu_ids(res, context=context)
-            != list(range(topo["devices_per_node"]))
+            or topo["devices_per_node"] != role_width
+            or res["ppu_count"] != len(role["placements"]) * role_width
+            or resolve_launched_gpu_ids(res, context=context) != list(range(role_width))
         ):
             raise ValidationError(
                 f"{context}: role placement topology must match its standard preset"
@@ -3946,17 +4002,18 @@ def resolve_pd_deployment(
         if (len(role["placements"]) > 1) != ("dist_port" in role):
             raise ValidationError(f"{context}: only multi-node roles require dist_port")
         role["resolved"] = res
-    kinds = [role["kind"] for role in pd["roles"].values()]
-    if covered != set(nodes) or "prefill" not in kinds or "decode" not in kinds:
+    kinds = {role["kind"] for role in pd["roles"].values()}
+    if kinds != {"prefill", "decode"} or not all(covered.values()):
         raise ValidationError(
-            f"{context}: PD must cover all declared nodes with prefill and decode roles"
+            f"{context}: PD requires both roles and placements on all nodes"
         )
     router = _check_keys(
         pd["router"],
-        allowed={"node", "port", "policy", "worker_startup_timeout_s"},
+        allowed={"node", "port", "policy", "metrics_port", "worker_startup_timeout_s"},
         required={"node", "port", "policy"},
         context=f"{context}.router",
     )
+    router.setdefault("metrics_port", 8010)
     if (
         not isinstance(router["node"], str)
         or router["node"] not in nodes
@@ -3970,14 +4027,18 @@ def resolve_pd_deployment(
                 or router["worker_startup_timeout_s"] <= 0
             )
         )
-        or type(router["port"]) is not int
     ):
         raise ValidationError(
             f"{context}: invalid router settings or router not on global rank zero"
         )
-    _validate_port_value(str(router["port"]), context=context)
-    if (router["node"], router["port"]) in occupied:
-        raise ValidationError(f"{context}: router port collides with a role")
+    for key in ("port", "metrics_port"):
+        port = router[key]
+        if type(port) is not int:
+            raise ValidationError(f"{context}: router ports must be integers")
+        _validate_port_value(str(port), context=context)
+        if (router["node"], port) in occupied:
+            raise ValidationError(f"{context}: router or metrics port collision")
+        occupied.add((router["node"], port))
     network = _check_keys(
         pd["network"],
         allowed={"host_network", "rdma"},
@@ -4062,8 +4123,6 @@ def iter_recipe_catalog_entries(
         allowed_preset_slots=allowed_preset_slots,
     )
     entries: list[dict[str, Any]] = []
-    pd_prefill_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    pd_decode_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for vname, pname, target_hw in _iter_variant_preset_targets(
         rdoc, context=str(recipe_path)
     ):
@@ -4076,10 +4135,6 @@ def iter_recipe_catalog_entries(
             cache=None,
             include_runner_flags=False,
         )
-        if pname == "pd_prefill":
-            pd_prefill_by_key[(vname, target_hw)] = resolved
-        elif pname == "pd_decode":
-            pd_decode_by_key[(vname, target_hw)] = resolved
         entries.append(
             {
                 "recipe_path": recipe_path,
@@ -4089,12 +4144,9 @@ def iter_recipe_catalog_entries(
                 "resolved": resolved,
             }
         )
-    for pair_key in sorted(set(pd_prefill_by_key) | set(pd_decode_by_key)):
-        _validate_pd_disagg_pair(
-            pd_prefill_by_key[pair_key],
-            pd_decode_by_key[pair_key],
-            context=f"{recipe_path}:{pair_key[0]}:{pair_key[1]}:pd_pair",
-        )
+    _validate_expanded_pd_pairs(
+        (entry["resolved"] for entry in entries), context=str(recipe_path)
+    )
     return entries
 
 
@@ -4623,14 +4675,7 @@ def _format_topology_summary(resolved: Mapping[str, Any]) -> str:
             f"({topo['nodes']}x{topo['devices_per_node']})"
         )
     if kind == "pd_disagg":
-        role = topo.get("role")
-        if not role:
-            preset = resolved.get("preset")
-            role = (
-                "prefill"
-                if preset == "pd_prefill"
-                else ("decode" if preset == "pd_decode" else "disagg")
-            )
+        role = topo.get("role") or _pd_preset_role(resolved.get("preset")) or "disagg"
         return f"{hw} / {cards} / {_md_code(kind)} ({role})"
     return f"{hw} / {cards} / {_md_code(kind)}"
 

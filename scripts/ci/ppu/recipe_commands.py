@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 
@@ -147,6 +148,43 @@ def bench_argv(
             "--gsp-ordered",
         ]
     return args
+
+
+def chat_bench_argv(
+    stage: dict,
+    spec: dict,
+    *,
+    scripts_dir: Path,
+    base_url: str,
+    tokenizer_path: str,
+    shared_path: Path,
+    output: Path,
+    concurrency: int,
+    requests: int,
+    suffix_words: int,
+) -> list[str]:
+    # Make only the CI scripts importable. The benchmark must come from the
+    # same installed candidate wheel as the server, not the source checkout.
+    return [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+        "runpy.run_module('recipe_runner', run_name='__main__')",
+        str(scripts_dir),
+        "--chat-bench-worker",
+        base_url,
+        tokenizer_path,
+        str(shared_path),
+        str(output),
+        str(stage["seed"]),
+        str(requests),
+        str(concurrency),
+        str(spec["input_length"]),
+        str(spec["output_length"]),
+        str(suffix_words),
+    ]
 
 
 def light_perf_samples(case: dict) -> int:

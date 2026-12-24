@@ -32,6 +32,13 @@ from ppu_recipe import (
     _walk_strings,
     golden_path_for,
 )
+from recipe_performance import (
+    BENCH_WORKLOAD_FIELDS,
+    golden_deployment_block,
+    load_performance_golden,
+    validate_performance_golden_metrics,
+    validate_performance_workload,
+)
 
 ALLOWED_CACHE_MODES = frozenset({"sanity_throughput_guard", "prefix_reuse_bench"})
 STEADY_STATE_METRIC = "steady_state_output_throughput"
@@ -112,17 +119,6 @@ def _bind_policy(
                             f"{context}: all shared-server stages must agree on preset"
                         )
                     stage["preset"] = preset
-    perf = tiers.get("e2e_perf")
-    if (
-        tier in (None, "e2e_perf")
-        and isinstance(perf, dict)
-        and isinstance(perf.get("pd"), str)
-    ):
-        key = perf["pd"]
-        deployments = recipe.get("deployments", {})
-        if not isinstance(deployments, Mapping) or key not in deployments:
-            raise ValidationError(f"{context}: unknown pd deployment {key!r}")
-        perf["pd"] = copy.deepcopy(deployments[key])
     return policy
 
 
@@ -488,7 +484,7 @@ def resolve_config(
                 preset=role["preset"],
                 variant=policy.get("variant", "default"),
                 hardware=policy["hardware"],
-                cache=perf["pd_config"]["cache"],
+                cache=role.get("cache", perf["pd_config"]["cache"]),
                 assets_map_path=assets_map_path,
                 cache_revision=cache_revision,
                 host="0.0.0.0",
@@ -496,8 +492,8 @@ def resolve_config(
                 served_model_name=served_model_name,
             )
         roles = list(perf["pd_config"]["roles"].values())
-        for prefill in (r for r in roles if r["kind"] == "prefill"):
-            for decode in (r for r in roles if r["kind"] == "decode"):
+        for prefill in (role for role in roles if role["kind"] == "prefill"):
+            for decode in (role for role in roles if role["kind"] == "decode"):
                 serving._validate_pd_disagg_pair(
                     prefill["resolved"],
                     decode["resolved"],
@@ -505,13 +501,7 @@ def resolve_config(
                 )
         resolved = copy.deepcopy(roles[0]["resolved"])
         allocation = perf["pd_config"]["nodes"]
-        nodes = len(allocation)
-        widths = {node["devices"] for node in allocation.values()}
-        if len(widths) != 1:
-            raise ValidationError(
-                "PD cluster jobs require the same device count per node"
-            )
-        width = widths.pop()
+        nodes, width = len(allocation), next(iter(allocation.values()))["devices"]
         resolved.update(
             perf,
             tier=tier,
@@ -546,10 +536,11 @@ def resolve_config(
         port=port,
         served_model_name=served_model_name,
     )
-    if tier != "light_perf" and resolved["preset"] in {"pd_prefill", "pd_decode"}:
-        peer_preset = (
-            "pd_decode" if resolved["preset"] == "pd_prefill" else "pd_prefill"
-        )
+    if tier != "light_perf" and resolved["topology"]["kind"] == "pd_disagg":
+        role = resolved["topology"]["role"]
+        peer_role = "decode" if role == "prefill" else "prefill"
+        suffix = resolved["preset"].removeprefix(f"pd_{role}")
+        peer_preset = f"pd_{peer_role}{suffix}"
         peer_resolved = resolve_test_from_doc(
             recipe,
             recipe_label=str(recipe_path),
@@ -567,7 +558,7 @@ def resolve_config(
         )
         prefill_res, decode_res = (
             (resolved, peer_resolved)
-            if resolved["preset"] == "pd_prefill"
+            if role == "prefill"
             else (peer_resolved, resolved)
         )
         serving._validate_pd_disagg_pair(
@@ -616,71 +607,11 @@ def _validate_stage_cache_rules(
                 )
 
 
-PERFORMANCE_WORKLOAD_FIELDS = {
-    "engine",
-    "input",
-    "concurrencies",
-    "request_count",
-    "warmup_count",
-    "seed",
-    "ignore_eos",
-    "cache",
-}
-
-
 def _validate_performance_workload(workload: Any, *, context: str) -> None:
-    _check_keys(
-        workload,
-        allowed=PERFORMANCE_WORKLOAD_FIELDS,
-        required=PERFORMANCE_WORKLOAD_FIELDS,
-        context=context,
-    )
-    input_fields = {"input_length", "output_length", "range_ratio", "prefix_length"}
-    inp = _check_keys(
-        workload["input"], allowed=input_fields, required=input_fields, context=context
-    )
-    for key in input_fields - {"range_ratio"}:
-        minimum = 0 if key == "prefix_length" else 1
-        if type(inp[key]) is not int or not minimum <= inp[key] <= 1048576:
-            raise ValidationError(
-                f"{context}: {key} must be an integer in [{minimum}, 1048576]"
-            )
-    if inp["prefix_length"] > inp["input_length"]:
-        raise ValidationError(f"{context}: prefix_length must not exceed input_length")
-    if (
-        workload["engine"] != "sglang_bench"
-        or workload["cache"] != ("enabled" if inp["prefix_length"] else "disabled")
-        or workload["ignore_eos"] is not True
-        or type(inp["range_ratio"]) not in {int, float}
-        or inp["range_ratio"] != 1.0
-    ):
-        raise ValidationError(
-            f"{context}: runner requires sglang_bench, cache matching prefix reuse, ignore_eos=true "
-            "and fixed lengths (range_ratio=1.0)"
-        )
-    concurrencies = workload["concurrencies"]
-    if (
-        type(concurrencies) is not list
-        or not concurrencies
-        or any(type(c) is not int or not 1 <= c <= 4096 for c in concurrencies)
-        or len(set(concurrencies)) != len(concurrencies)
-    ):
-        raise ValidationError(
-            f"{context}: concurrencies must be unique integers in [1, 4096]"
-        )
-    for key, lower, upper in (
-        ("request_count", 1, 100000),
-        ("warmup_count", 1, 100000),
-        ("seed", 0, 4294967295),
-    ):
-        if type(workload[key]) is not int or not lower <= workload[key] <= upper:
-            raise ValidationError(
-                f"{context}: {key} must be an integer in [{lower}, {upper}]"
-            )
-    if workload["request_count"] < max(concurrencies):
-        raise ValidationError(
-            f"{context}: request_count must be at least every concurrency"
-        )
+    try:
+        validate_performance_workload(workload)
+    except ValueError as exc:
+        raise ValidationError(f"{context}: {exc}") from exc
 
 
 def _validate_e2e_perf(
@@ -691,25 +622,50 @@ def _validate_e2e_perf(
     hardware: str,
     context: str,
     base_dir: Path,
+    recipe_path: Path,
 ) -> dict[str, Any]:
-    """Validate the standard PD allocation, benchmark, and required Golden once."""
+    """Resolve the Golden's named deployment and validate its benchmark workload."""
     cfg = _check_keys(
-        cfg,
-        allowed={"pd", "stages", "golden_profile"},
-        required={"pd", "stages"},
-        context=context,
+        cfg, allowed={"stages", "golden_profile"}, required={"stages"}, context=context
     )
+    profile = cfg.get("golden_profile")
+    if "golden_profile" in cfg and profile is None:
+        raise ValidationError(f"{context}: invalid performance Golden profile")
+    identity = _effective_variant_identity(
+        recipe["ppu"], recipe["model"], recipe["variants"][variant]
+    )
+    golden_rel, chip = golden_path_for(
+        {
+            **identity,
+            "hardware": hardware,
+            "tier": "e2e_perf",
+            "golden_profile": profile,
+        }
+    )
+    golden_path = base_dir / golden_rel
+    if not golden_path.resolve().is_relative_to(
+        (base_dir / "test/ppu/golden").resolve()
+    ):
+        raise ValidationError(f"{context}: unsafe performance Golden path")
+    try:
+        golden = load_performance_golden(
+            golden_path, model=identity["golden_model_key"], chip=chip
+        )
+        golden_deployment_block(recipe_path.read_text(encoding="utf-8"), golden)
+        deployment = recipe["deployments"][golden["deployment"]]
+    except (OSError, ValueError, KeyError) as exc:
+        raise ValidationError(
+            f"{context}: invalid performance Golden deployment: {exc}"
+        ) from exc
     pd = serving.resolve_pd_deployment(
-        cfg["pd"],
-        recipe=recipe,
-        variant=variant,
-        hardware=hardware,
-        context=context,
+        deployment, recipe=recipe, variant=variant, hardware=hardware, context=context
     )
+    if len({node["devices"] for node in pd["nodes"].values()}) != 1:
+        raise ValidationError(f"{context}: PD runner requires uniform node allocations")
     stages = cfg["stages"]
     if type(stages) is not list or not stages:
         raise ValidationError(f"{context}: e2e_perf requires benchmark stages")
-    stage_keys = PERFORMANCE_WORKLOAD_FIELDS | {"id", "kind", "timeout_s", "repeats"}
+    stage_keys = BENCH_WORKLOAD_FIELDS | {"id", "kind", "timeout_s", "repeats"}
     workloads = {}
     sample_count = 0
     for stage in stages:
@@ -723,7 +679,7 @@ def _validate_e2e_perf(
             raise ValidationError(
                 f"{context}: benchmark stages require unique IDs and kind=bench"
             )
-        workload = {key: stage[key] for key in PERFORMANCE_WORKLOAD_FIELDS}
+        workload = {key: stage[key] for key in BENCH_WORKLOAD_FIELDS}
         _validate_performance_workload(workload, context=context)
         if workload["cache"] != pd["cache"]:
             raise ValidationError(
@@ -740,38 +696,7 @@ def _validate_e2e_perf(
             f"{context}: configured performance samples must not exceed 32"
         )
     ids = set(workloads)
-    identity = next(iter(pd["roles"].values()))["resolved"]
-    profile = cfg.get("golden_profile")
-    golden_rel, chip = golden_path_for(
-        {**identity, "tier": "e2e_perf", "golden_profile": profile}
-    )
-    golden_path = base_dir / golden_rel
-    if not golden_path.resolve().is_relative_to(
-        (base_dir / "test/ppu/golden").resolve()
-    ):
-        raise ValidationError(f"{context}: unsafe performance Golden path")
-    try:
-        golden = json.loads(golden_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise ValidationError(
-            f"{context}: configured performance Golden is missing or invalid"
-        ) from exc
-    gkeys = {"schema_version", "model", "chip", "performance"}
-    _check_keys(golden, allowed=gkeys, required=gkeys, context=context)
-    if (
-        type(golden["schema_version"]) is not int
-        or golden["schema_version"] != 2
-        or golden["model"] != identity["golden_model_key"]
-        or golden["chip"] != chip
-    ):
-        raise ValidationError(f"{context}: performance Golden identity mismatch")
     _check_keys(golden["performance"], allowed=ids, required=ids, context=context)
-    metrics = {
-        "output_throughput": ("higher", "tok/s"),
-        "output_throughput_per_ppu": ("higher", "tok/s/PPU"),
-        "ttft_mean_ms": ("lower", "ms"),
-        "tpot_mean_ms": ("lower", "ms"),
-    }
     for stage_id, baseline in golden["performance"].items():
         _check_keys(
             baseline,
@@ -784,34 +709,12 @@ def _validate_e2e_perf(
             raise ValidationError(
                 f"{context}: performance Golden workload mismatch for {stage_id}"
             )
-        _check_keys(
-            baseline["metrics"],
-            allowed=set(metrics),
-            required=set(metrics),
-            context=context,
-        )
-        for key, (direction, unit) in metrics.items():
-            metric = baseline["metrics"][key]
-            mkeys = {"value", "direction", "unit", "tolerance_pct"}
-            _check_keys(metric, allowed=mkeys, required=mkeys, context=context)
-            for field in ("value", "tolerance_pct"):
-                if (
-                    type(metric[field]) not in {int, float}
-                    or not math.isfinite(metric[field])
-                    or metric[field] < 0
-                ):
-                    raise ValidationError(
-                        f"{context}: Golden metrics must be finite nonnegative numbers"
-                    )
-            if (
-                metric["value"] <= 0
-                or metric["tolerance_pct"] >= 100
-                or metric["direction"] != direction
-                or metric["unit"] != unit
-            ):
-                raise ValidationError(
-                    f"{context}: invalid performance Golden metric contract"
-                )
+        try:
+            validate_performance_golden_metrics(
+                baseline["metrics"], workloads[stage_id]["engine"]
+            )
+        except ValueError as exc:
+            raise ValidationError(f"{context}: {exc}") from exc
     result = {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
     if profile is not None:
         result["golden_profile"] = profile
@@ -1105,6 +1008,7 @@ def _validate_bound_policy(
             hardware=policy["hardware"],
             context=f"{context}.tiers.e2e_perf",
             base_dir=base_dir,
+            recipe_path=_recipe_path(policy, context=context, base_dir=base_dir),
         )
     if "replaces_legacy_cases" in policy and tier is None:
         cases = policy["replaces_legacy_cases"]
