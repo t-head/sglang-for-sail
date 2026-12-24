@@ -41,6 +41,22 @@ from ppu_recipe import (
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
 RESULTS = Path(os.environ.get("PPU_CI_ARTIFACT_DIR", "/artifacts")) / "results"
+MODEL_SANITY_MIN_CORRECT = 6
+MODEL_SANITY_QUESTIONS = (
+    ("What is the capital of France? Reply with the city name only.", "Paris"),
+    ("Compute 6 * 7 and reply with the integer only.", "42"),
+    ("What is the capital of Japan? Reply with the city name only.", "Tokyo"),
+    ("Which planet is called the Red Planet? Reply with one word.", "Mars"),
+    ("Which day comes immediately after Monday? Reply with one word.", "Tuesday"),
+    ("What is the opposite of hot? Reply with one word.", "cold"),
+    ("Which planet do we live on? Reply with one word.", "Earth"),
+    (
+        "What is the first month of the Gregorian calendar? Reply with one word.",
+        "January",
+    ),
+    ("What is the first letter of the English alphabet? Reply with one letter.", "A"),
+    ("What color is a clear daytime sky? Reply with one word.", "blue"),
+)
 MODEL_SANITY_READY_TIMEOUTS = {
     # GLM's 141-shard cold load took 63 minutes on TP4 before CUDA graph capture and DeepGEMM warmup.
     "zai-org/GLM-5.3": 6600,
@@ -853,11 +869,56 @@ def server(
             raise wait_error
 
 
+def _chat_completion(payload):
+    with request(
+        "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
+    ) as response:
+        return json.load(response)["choices"][0]
+
+
+def _score_model_sanity(payload):
+    answers = []
+    for prompt, expected in MODEL_SANITY_QUESTIONS:
+        messages = [{"role": "user", "content": prompt}]
+        answer = _chat_completion({**payload, "messages": messages})
+        if not answer.get("finish_reason"):
+            raise ValueError("incomplete non-streaming response")
+        # Only the final answer counts. A reasoning-only completion scores zero.
+        content = answer["message"].get("content")
+        # Accept case, quoting and emphasis variations, but not partial answers.
+        matched = isinstance(content, str) and (
+            content.strip(" \t\r\n*_`'\".!").casefold() == expected.casefold()
+        )
+        answers.append(
+            {
+                "prompt": prompt,
+                "expected": expected,
+                "correct": matched,
+                "response": answer,
+            }
+        )
+
+    correct = sum(item["correct"] for item in answers)
+    report = {
+        "correct": correct,
+        "total": len(answers),
+        "required": MODEL_SANITY_MIN_CORRECT,
+        "answers": answers,
+    }
+    (RESULTS / "chat-probe-response.json").write_text(json.dumps(report) + "\n")
+    score = f"Model Sanity scored {correct}/{len(answers)} correct (need {MODEL_SANITY_MIN_CORRECT})"
+    print(score, flush=True)
+    if correct < MODEL_SANITY_MIN_CORRECT:
+        raise ValueError(score)
+
+
 def probes(cfg, *, fast):
     phase("chat_probe")
+    # Reuse the first scored question for one unscored streaming protocol check.
+    prompt = cfg["prompt"] if fast else MODEL_SANITY_QUESTIONS[0][0]
     payload = {
         "model": MODEL,
-        "messages": [{"role": "user", "content": cfg["prompt"]}],
+        "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
         "seed": cfg.get("seed", 42),
         "max_tokens": cfg["max_tokens"],
@@ -866,6 +927,15 @@ def probes(cfg, *, fast):
         payload.update(
             (key, cfg[key]) for key in ("temperature", "top_p", "top_k") if key in cfg
         )
+        answer = _chat_completion(payload)
+        (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
+        message = answer["message"]
+        text_fields = (message.get("content"), message.get("reasoning_content"))
+        if (
+            not any(isinstance(field, str) and field.strip() for field in text_fields)
+            or not answer["finish_reason"]
+        ):
+            raise ValueError("incomplete non-streaming response")
     else:
         if "thinking" in cfg:
             if cfg["thinking"] is not None:
@@ -874,25 +944,7 @@ def probes(cfg, *, fast):
             payload["thinking"] = {"type": "disabled"}
         if "chat_template_kwargs" in cfg:
             payload["chat_template_kwargs"] = cfg["chat_template_kwargs"]
-    with request(
-        "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
-    ) as response:
-        answer = json.load(response)["choices"][0]
-    (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
-    message = answer["message"]
-    content = message.get("content")
-    text_fields = (content, message.get("reasoning_content")) if fast else (content,)
-    if (
-        not any(isinstance(field, str) and field.strip() for field in text_fields)
-        or not answer["finish_reason"]
-    ):
-        raise ValueError("incomplete non-streaming response")
-    if not fast and not re.search(
-        rf"(?<!\w){re.escape(cfg['expected_substring'])}(?!\w)",
-        content,
-        flags=re.IGNORECASE,
-    ):
-        raise ValueError("deterministic sanity answer did not match")
+        _score_model_sanity(payload)
 
     payload["stream"] = True
     token_seen = False
