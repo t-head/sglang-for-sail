@@ -1694,7 +1694,10 @@ class RecipeContractTest(unittest.TestCase):
                 if topology["kind"] == "single_node":
                     if width not in SINGLE_NODE_WIDTHS_BY_HARDWARE[hardware]:
                         continue
-                elif tier == "model_sanity" and topology["kind"] == "multi_node":
+                elif tier == "model_sanity" and topology["kind"] in {
+                    "multi_node",
+                    "multi_node_ep",
+                }:
                     entry["nnodes"] = topology["nodes"]
                 else:
                     continue
@@ -9489,6 +9492,91 @@ class MultiNodeRecipeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "framework runner owns"):
             validate_serving_recipe_structure(bad_recipe, context="bad")
 
+    def test_model_sanity_selects_multinode_ep_and_binds_each_rank(self):
+        import recipe_runner
+
+        model = "fixture-multinode"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(FIXTURE_ROOT / "test/ppu", root / "test/ppu")
+            policy = root / f"test/ppu/policy/models/{model}.yaml"
+            recipe = root / _load_yaml(policy)["recipe"]
+            doc = _load_yaml(recipe)
+            doc["ppu"]["topology"]["kind"] = "multi_node_ep"
+            doc["variants"]["default"]["extra_args"] = [
+                "--ep-size",
+                "16",
+                "--nnodes",
+                "2",
+                "--node-rank",
+                "{node_rank}",
+                "--dist-init-addr",
+                "{master_addr}:{master_port}",
+            ]
+            recipe.write_text(yaml.safe_dump(doc, sort_keys=False))
+            with use_catalog(root):
+                entry = {"model": model, "ppu_count": 8, "nnodes": 2}
+                for hardware in (None, "zhenwu_m890"):
+                    for key in ("", model):
+                        with self.subTest(hardware=hardware, key=key):
+                            self.assertIn(
+                                entry,
+                                select("model_sanity", key, hardware=hardware)[
+                                    "include"
+                                ],
+                            )
+                self.assertEqual(
+                    select("model_sanity", model, topology="single_node")["include"],
+                    [],
+                )
+                with self.assertRaisesRegex(ValueError, "targets hardware"):
+                    select("model_sanity", model, hardware="zhenwu_810e")
+                self.assertNotIn(entry, select("fast_sanity")["include"])
+                with self.assertRaisesRegex(ValueError, "requires topology"):
+                    select("fast_sanity", model, hardware="zhenwu_m890")
+                config = resolve_test(policy, tier="model_sanity")
+            for rank in range(2):
+                argv, _ = recipe_runner._multinode_launch(
+                    config, nnodes=2, node_rank=rank, dist_init_addr="192.0.2.1:29500"
+                )
+                for flag, expected in (
+                    ("--nnodes", "2"),
+                    ("--node-rank", str(rank)),
+                    ("--dist-init-addr", "192.0.2.1:29500"),
+                ):
+                    self.assertEqual(argv.count(flag), 1)
+                    self.assertEqual(argv[argv.index(flag) + 1], expected)
+
+    def test_810e_multinode_is_limited_to_model_sanity(self):
+        from recipe_select import cluster_topology
+
+        policy = DEFAULT_POLICY_ROOT / "models/fixture-multinode.yaml"
+        config = resolve_test(policy, tier="model_sanity")
+        config.update(
+            hardware="zhenwu_810e",
+            topology={"kind": "multi_node", "nodes": 2, "devices_per_node": 16},
+            ppu_count=32,
+        )
+        self.assertEqual(
+            cluster_topology(policy, "model_sanity", resolved=config), (2, 16)
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported cluster topology"):
+            cluster_topology(policy, "fast_sanity", resolved=config)
+        with (
+            patch.dict(
+                os.environ,
+                PPU_CI_BOARD="OAM-810E",
+                RECIPE_PPU_COUNT="16",
+                PPU_CI_NNODES="2",
+                PPU_CI_RANKS_DIR="",
+            ),
+            patch("recipe_runner.resolve_test", return_value=config),
+        ):
+            with self.assertRaisesRegex(ValueError, "requires ranks dir"):
+                run(policy, "model_sanity", 0)
+            with self.assertRaisesRegex(ValueError, "incorrect multi-node"):
+                run(policy, "fast_sanity", 0)
+
     def test_multinode_rendezvous_publishes_joins_and_aborts_on_peer_failure(self):
         script = REPO_ROOT / "scripts/ci/ppu/recipe_multinode_rendezvous.sh"
         with tempfile.TemporaryDirectory() as raw_root:
@@ -12438,15 +12526,42 @@ const policy = req('./ppu_approval.cjs');
                 f"{script.name}: {res.stdout}{res.stderr}",
             )
 
-        pod_text = (REPO_ROOT / "scripts/ci/ppu/run_recipe_pod.sh").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn(
-            "if (( nnodes > 1 )); then\n"
-            '    [[ "${RECIPE_PPU_COUNT:?}" == 8 ]]\n'
-            "    printf '%s\\n' multinode_network > \"$PPU_CI_ARTIFACT_DIR/worker-phase.txt\"",
-            pod_text,
-        )
+    def test_multinode_allocation_checks_match_in_launcher_and_pod(self):
+        for script in ("run_recipe_cluster.sh", "run_recipe_pod.sh"):
+            source = (REPO_ROOT / "scripts/ci/ppu" / script).read_text(encoding="utf-8")
+            guard = re.search(
+                r'case "[^"\n]*PPU_CI_BOARD[^"\n]*RECIPE_PPU_COUNT[^"\n]*" in\n.*?esac',
+                source,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(guard, script)
+            for board, width, tier, nodes, ok in (
+                ("ZW-M890P", 8, "model_sanity", 2, True),
+                ("ZW-M890P", 8, "e2e_perf", 4, True),
+                ("OAM-810E", 16, "model_sanity", 2, True),
+                ("OAM-810E", 8, "model_sanity", 2, False),
+                ("OAM-810E", 16, "model_sanity", 4, False),
+                ("OAM-810E", 16, "fast_sanity", 2, False),
+                ("OAM-810E", 16, "e2e_perf", 4, False),
+                ("ZW-M890P", 16, "model_sanity", 2, False),
+            ):
+                with self.subTest(
+                    script=script, board=board, width=width, tier=tier, nodes=nodes
+                ):
+                    result = subprocess.run(
+                        ["bash", "-eu", "-c", guard.group()],
+                        env=dict(
+                            os.environ,
+                            PPU_CI_BOARD=board,
+                            RECIPE_PPU_COUNT=str(width),
+                            TIER=tier,
+                            mode=tier,
+                            RECIPE_NNODES=str(nodes),
+                            nnodes=str(nodes),
+                        ),
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0 if ok else 2)
 
     @unittest.skipUnless(shutil.which("jq"), "jq is required")
     def test_hardware_filter_selector_plan_and_finish_isolation(self):

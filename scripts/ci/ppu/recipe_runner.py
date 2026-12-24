@@ -49,6 +49,7 @@ from recipe_policy import (
     resolve_test,
     validate_policy_structure,
 )
+from recipe_select import supports_multinode_allocation
 
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
@@ -436,22 +437,36 @@ def warm_pp_stage_shards(
             signal.signal(signal.SIGINT, prev_int)
 
 
-def _multinode_argv(
-    base_argv: list[str], *, nnodes: int, node_rank: int, dist_init_addr: str
-) -> list[str]:
+def _multinode_launch(
+    config: dict, *, nnodes: int, node_rank: int, dist_init_addr: str
+) -> tuple[list[str], dict[str, str]]:
+    argv, env = config["argv"], config["server_env"]
     if nnodes <= 1:
-        return list(base_argv)
+        return list(argv), env
     if not dist_init_addr or ":" not in dist_init_addr:
         raise ValueError("multi-node execution requires PPU_CI_DIST_INIT_ADDR")
+    if config.get("topology", {}).get("kind") == "multi_node_ep":
+        # EP recipes already provide the rendezvous flags. Bind them once per rank.
+        host, port = dist_init_addr.rsplit(":", 1)
+        flags, env = substitute_validation_placeholders(
+            argv[5:],
+            env,
+            values={
+                "node_rank": node_rank,
+                "master_addr": host,
+                "master_port": int(port),
+            },
+        )
+        return [*argv[:5], *flags], env
     return [
-        *base_argv,
+        *argv,
         "--nnodes",
         str(nnodes),
         "--node-rank",
         str(node_rank),
         "--dist-init-addr",
         dist_init_addr,
-    ]
+    ], env
 
 
 def _wait_workers_exit(
@@ -498,8 +513,8 @@ def run_worker_node(
     barrier_dir: Path,
     poll_s: float = 2.0,
 ) -> dict:
-    argv = _multinode_argv(
-        config["argv"],
+    argv, server_env = _multinode_launch(
+        config,
         nnodes=nnodes,
         node_rank=node_rank,
         dist_init_addr=dist_init_addr,
@@ -517,7 +532,7 @@ def run_worker_node(
             phase("server_startup")
             process = subprocess.Popen(
                 argv,
-                env={**os.environ, **config["server_env"]},
+                env={**os.environ, **server_env},
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -712,8 +727,8 @@ def server(
     manage_signals=True,
     cleanup_authorized=None,
 ):
-    argv = _multinode_argv(
-        config["argv"],
+    argv, server_env = _multinode_launch(
+        config,
         nnodes=nnodes,
         node_rank=node_rank,
         dist_init_addr=dist_init_addr,
@@ -747,7 +762,7 @@ def server(
             start = time.monotonic()
             process = subprocess.Popen(
                 argv,
-                env={**os.environ, **config["server_env"]},
+                env={**os.environ, **server_env},
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -2228,13 +2243,14 @@ def run(policy_path, tier, queue_s):
     barrier_dir = None
     if expected_nnodes > 1:
         if (
-            eff_topo["kind"]
+            not supports_multinode_allocation(
+                tier, effective["hardware"], expected_nnodes, expected_width
+            )
+            or eff_topo["kind"]
             not in ({"pd_disagg"} if pd_perf else {"multi_node", "multi_node_ep"})
             or (pd_perf and expected_nnodes != 4)
             or eff_topo["nodes"] != expected_nnodes
             or eff_topo["devices_per_node"] != expected_width
-            or expected_width != 8
-            or expected_board != "ZW-M890P"
             or int(effective["ppu_count"]) != expected_nnodes * expected_width
         ):
             raise ValueError("incorrect multi-node recipe identity or device width")

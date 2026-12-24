@@ -103,6 +103,14 @@ def _matrix_entry(
     return entry
 
 
+def supports_multinode_allocation(
+    tier: str, hardware: str, nodes: int, devices_per_node: int
+) -> bool:
+    if hardware == "zhenwu_810e":
+        return tier == "model_sanity" and (nodes, devices_per_node) == (2, 16)
+    return hardware == "zhenwu_m890" and nodes >= 2 and devices_per_node == 8
+
+
 def cluster_topology(
     policy_path: Path,
     tier: str,
@@ -137,8 +145,7 @@ def cluster_topology(
             or (tier == "e2e_perf" and kind == "pd_disagg" and "pd_config" in resolved)
         )
         and type(nodes) is int
-        and nodes >= 2
-        and devices_per_node in {8, 16}
+        and supports_multinode_allocation(tier, hw, nodes, devices_per_node)
         and nodes * devices_per_node == total_width
     ):
         return (nodes, devices_per_node)
@@ -327,17 +334,9 @@ def select(
             topo = resolved["topology"]
             res_hw = resolved["hardware"]
             if topo["kind"] == "pd_disagg" or (
-                topo["kind"] == "multi_node_ep"
+                tier == "fast_sanity"
+                and topo["kind"] == "multi_node_ep"
                 and (hardware is not None or topology == "single_node")
-            ):
-                raise ValueError(
-                    f"recipe policy {key!r} requires topology {topo['kind']!r} "
-                    f"(nodes={topo['nodes']}), which is not runnable on single-node CI"
-                )
-            if (
-                hardware is not None
-                and topo["nodes"] > 1
-                and topo["kind"] != "multi_node"
             ):
                 raise ValueError(
                     f"recipe policy {key!r} requires topology {topo['kind']!r} "
@@ -387,7 +386,7 @@ def select(
         if topo["kind"] == "pd_disagg":
             continue
         if topo["nodes"] > 1:
-            if topo["kind"] != "multi_node":
+            if topo["kind"] not in {"multi_node", "multi_node_ep"}:
                 continue
             if tier == "fast_sanity" or topology == "single_node":
                 continue
