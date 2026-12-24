@@ -152,13 +152,13 @@ def fingerprint(keys):
     return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()
 
 
-def verify(state, phase, build, store, prior, before):
+def inspect(source, phase, build, prior, before, publishing):
     import deepgemm_snapshot as dg
     import publish_deepgemm_snapshot as writer
 
-    source = live.INPUTS
     require(
-        source.resolve() == source and os.statvfs(source).f_flag & os.ST_RDONLY,
+        source.resolve() == source
+        and (not publishing or os.statvfs(source).f_flag & os.ST_RDONLY),
         "mutable inputs",
     )
     raw = dg.directory(source / "artifacts")
@@ -196,8 +196,7 @@ def verify(state, phase, build, store, prior, before):
         warmup_s=stats["warmup_s"],
         groups=stats["groups"],
         compiler_commands=service.count(b"Running NVCC command:"),
-        cluster_seconds=state["completed_worker"]["DG_CLUSTER_SECONDS"],
-        queue_seconds=state["completed_worker"]["DG_QUEUE_SECONDS"],
+        warmup_logged=b"DeepGEMM warmup" in service,
     )
     for key in ("cold_start_s", "worker_s", "warmup_s", "groups"):
         v = record[key]
@@ -232,60 +231,271 @@ def verify(state, phase, build, store, prior, before):
     requested = hits | set(delta)
     sig = fingerprint(requested)
     record.update(compiled=len(delta), requested=len(requested), request_signature=sig)
-    if phase == "hot":
-        require(
-            state["config"] == config
-            and state["revision"] == prior
-            and state["build"] == build,
-            "run mismatch",
+    return record, delta, exported
+
+
+def approval(plan, model, width):
+    return dict(
+        run=plan["run"],
+        source=plan["env"]["PPU_CI_SOURCE_SHA"],
+        digest=plan["digest"],
+        board=plan["env"]["PPU_CI_BOARD"],
+        model=model,
+        width=str(width),
+    )
+
+
+def configure(plan, mounts, scratch):
+    role = ENV["DG_MATRIX_ROLE"]
+    if role == "cleanup":
+        return
+    phase = ENV["DG_PHASE"]
+    require(phase in ("cold", "hot"), "unexpected phase")
+    plan.update(phase=phase, role=role)
+    board = ENV["PPU_CI_BOARD"]
+    require(board in ("ZW-M890P", "OAM-810E"), "unknown board")
+    cases = scratch / phase / board
+    if role == "worker":
+        model = ENV["MODEL_KEY"]
+        require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", model), "bad model")
+        work = cases / model
+        mounts["compute_" + phase] = (
+            f"{work}/compute:/dg-case-output:rw,{work}/jit:/recipe-jit:rw"
         )
-        record.update(
-            same_request_set=sig == state["signature"],
-            first_compiled_hits=len(
-                {k.rsplit(".", 1)[1] for k in hits} & set(state["first_added"])
-            ),
-        )
-    start = time.monotonic()
-    if phase == "cold" and delta:
-        with tempfile.TemporaryDirectory(dir=live.PUBLISHER) as tmp:
-            staged = Path(tmp) / exported.name
-            shutil.copytree(exported, staged, symlinks=True)
-            require(writer.inspect_input(staged) == delta, "staged inputs changed")
-            live.run_hook(
-                'deepgemm_finalize 0 "$1" ""',
-                dict(ENV, deepgemm_seed_publish=state["target"]),
-                live.COMPONENT,
-                Path(tmp),
-            )
-    revision = dg.current(store)
-    current, after = dg.manifest(store, revision)
-    writer.verify(current, after)
-    expected = dict(before)
-    if phase == "cold":
-        expected.update(delta)
+        return
     require(
-        after == expected and (revision != prior) == (phase == "cold" and bool(delta)),
-        "unexpected snapshot",
+        phase == "cold" and role == "publisher" and ENV["DG_LANE"] in ("0", "1"),
+        "unexpected role",
     )
+    approved = {}
+    for entry in json.loads(ENV["DG_MODELS"])["include"]:
+        if entry.get("board", "ZW-M890P") != board:
+            continue
+        model = entry["model"]
+        require(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", model), "invalid matrix entry")
+        path = ROOT / "approvals" / (model + ".json")
+        if not path.exists():
+            continue
+        require(
+            json.loads(path.read_text()) == approval(plan, model, entry["ppu_count"]),
+            "approval mismatch",
+        )
+        approved[model] = str(entry["ppu_count"])
+    require(approved, "no successes to publish")
+    plan.update(completed_worker=approved, lane=int(ENV["DG_LANE"]))
+    root = Path(plan["root"])
+    mounts["publish_cold"] = (
+        f"{cases}:/dg-case-input:ro,{scratch}/publishers/{board}:/dg-publisher:rw,{root}/v1:{root}/v1:rw"
+    )
+
+
+def send(kind, record):
+    raw = json.dumps(record, separators=(",", ":")).encode()
+    print("DG_MATRIX", kind, base64.b64encode(raw).decode(), flush=True)
+
+
+def accept(publishing):
+    plan = json.loads(live.PLAN.read_text())
+    phase = plan["phase"]
+    if publishing:
+        require(ENV["DG_PUBLISH_RESULT"] == "succeeded", "publisher failed")
+        job = ENV["DG_PUBLISH_JOB"]
+        kind = "audit"
+    else:
+        job = ENV["DG_COMPUTE_JOB"]
+        kind = "case"
+    require(re.fullmatch(r"[a-z0-9-]{1,100}", job), "invalid job")
+    log = Path(json.loads(live.state_file().read_text())["logs"]) / job / "monitor.log"
+    messages = set(
+        re.findall(
+            r"DG_MATRIX " + kind + r" ([A-Za-z0-9+/=]{20,12288})",
+            log.read_text(errors="replace"),
+        )
+    )
+    require(len(messages) == 1, "missing report")
+    record = json.loads(base64.b64decode(messages.pop(), validate=True))
+    record.update(board=ENV["PPU_CI_BOARD"], phase=phase, kind=kind)
+    if publishing:
+        require(record["lane"] == plan["lane"], "unexpected publisher lane")
+        live.emit(record)
+        require(record["ok"], "failed snapshot verification")
+        return
     record.update(
-        revision=revision,
-        added=len(after) - len(before),
-        after=len(after),
-        finalization_s=round(time.monotonic() - start, 3),
+        model=ENV["MODEL_KEY"],
+        width=int(ENV["RECIPE_PPU_COUNT"]),
+        cluster_seconds=ENV["DG_CLUSTER_SECONDS"],
+        queue_seconds=ENV["DG_QUEUE_SECONDS"],
     )
-    continuation = dict(
-        revision=revision,
-        config=config,
-        build=build,
-        signature=sig,
-        first_added=sorted(k.rsplit(".", 1)[1] for k in delta),
+    live.emit(record)
+    if phase == "cold":
+        out = ROOT / "approvals"
+        out.mkdir(mode=0o700)
+        (out / (ENV["MODEL_KEY"] + ".json")).write_text(
+            json.dumps(approval(plan, ENV["MODEL_KEY"], ENV["RECIPE_PPU_COUNT"]))
+        )
+
+
+def sync(lane, tag, data, timeout=2400):
+    # Only the two trusted publisher Pods have this private writable mount.
+    root = live.PUBLISHER
+    tmp = root / f".{tag}-{lane}"
+    tmp.write_text(json.dumps(data))
+    tmp.replace(root / f"{tag}-{lane}")
+    peer = root / f"{tag}-{1 - lane}"
+    deadline = time.monotonic() + timeout
+    while not peer.exists():
+        require(time.monotonic() < deadline, "peer barrier timed out")
+        time.sleep(0.1)
+    return json.loads(peer.read_text())
+
+
+def pairs(deltas):
+    # Pair cases with the largest overlap first to exercise concurrent duplicates.
+    remaining = sorted(deltas)
+    while remaining:
+        if len(remaining) == 1:
+            yield [remaining.pop()]
+            return
+        a, b = max(
+            ((a, b) for a in remaining for b in remaining if a < b),
+            key=lambda pair: len(deltas[pair[0]].keys() & deltas[pair[1]].keys()),
+        )
+        remaining.remove(a)
+        remaining.remove(b)
+        yield [a, b]
+
+
+def snapshot(store):
+    import deepgemm_snapshot as dg
+
+    if not os.path.lexists(store / "current"):
+        return None, {}
+    current = dg.current(store)
+    return current, dg.manifest(store, current)[1]
+
+
+def publish_matrix(state, store, build, prior, before):
+    import deepgemm_snapshot as dg
+    import publish_deepgemm_snapshot as writer
+
+    lane = state["lane"]
+    deltas, exports = {}, {}
+    for model in sorted(state["completed_worker"]):
+        folder = dg.directory(live.INPUTS / model)
+        record, delta, source = inspect(
+            dg.directory(folder / "compute"), "cold", build, prior, before, True
+        )
+        if delta:
+            deltas[model] = delta
+            exports[model] = source
+    proposals = {}
+    for delta in deltas.values():
+        for key, files in delta.items():
+            proposals.setdefault(key, []).append(files)
+    source_conflicts = sum(
+        len({d["kernel.cu"] for d in records}) > 1 for records in proposals.values()
     )
-    payload = base64.b64encode(
-        json.dumps(
-            dict(report=record, continuation=continuation), separators=(",", ":")
-        ).encode()
-    ).decode()
-    print("DG_RECEIPT", phase, payload, flush=True)
+    plan = list(pairs(deltas))
+    digest = hashlib.sha256(
+        json.dumps([before, deltas, plan], sort_keys=True).encode()
+    ).hexdigest()
+    # Compare boot IDs privately to distinguish two Pods from two nodes.
+    node = Path("/proc/sys/kernel/random/boot_id")
+    boot = hashlib.sha256(node.read_bytes()).hexdigest() if node.is_file() else None
+    peer = sync(lane, "verified", [digest, boot])
+    require(peer[0] == digest, "inconsistent publisher inputs")
+    overlaps = 0
+    rows = []
+    with tempfile.TemporaryDirectory(dir=live.PUBLISHER) as directory:
+        for i, wave in enumerate(plan):
+            model = wave[lane] if lane < len(wave) else None
+            work = Path(directory) / str(i)
+            if model:
+                dest = work / "deepgemm-cache-export"
+                shutil.copytree(exports[model], dest, symlinks=True)
+                require(writer.inspect_input(dest) == deltas[model], "staging changed")
+            ready = time.time()
+            peer_ready = sync(lane, f"ready-{i}", ready)
+            time.sleep(max(0, max(ready, peer_ready) + 3 - time.time()))
+            item = None
+            if model:
+                env = dict(
+                    ENV,
+                    MODEL_KEY=model,
+                    RECIPE_PPU_COUNT=state["completed_worker"][model],
+                    deepgemm_seed_publish=state["target"],
+                )
+                start = time.time()
+                outcome = live.run_hook(
+                    'deepgemm_finalize 0 "$1" ""',
+                    env,
+                    live.COMPONENT,
+                    work,
+                    capture=True,
+                )
+                end = time.time()
+                match = re.findall(r"(?m)^v[0-9]{12}$", outcome.stdout)
+                item = dict(
+                    model=model,
+                    start=round(start, 3),
+                    end=round(end, 3),
+                    revision=match[0] if len(match) == 1 else None,
+                )
+                rows.append(item)
+            other = sync(lane, f"done-{i}", item)
+            if (
+                item
+                and other
+                and max(item["start"], other["start"]) < min(item["end"], other["end"])
+            ):
+                overlaps += 1
+    revision, after = snapshot(store)
+    if revision is not None:
+        writer.verify(*dg.manifest(store, revision))
+    lost = len((set(before) | set(proposals)) - set(after))
+    overwritten = sum(after.get(k) != v for k, v in before.items())
+    unknown = sum(after.get(k) not in v for k, v in proposals.items())
+    extra = len(set(after) - set(before) - set(proposals))
+    failures = sum(r["revision"] is None for r in rows)
+    versions = store / "snapshots"
+    retained = writer.revisions(versions) if versions.exists() else []
+    ok = not (
+        lost
+        or overwritten
+        or unknown
+        or extra
+        or failures
+        or source_conflicts
+        or (store / ".publishing").exists()
+        or (versions / ".building").exists()
+        or len(retained) > 3
+    )
+    send(
+        "audit",
+        dict(
+            lane=lane,
+            ok=ok,
+            successes=len(state["completed_worker"]),
+            previous=prior,
+            revision=revision,
+            before=len(before),
+            after=len(after),
+            new_keys=len(proposals),
+            duplicate_keys=sum(len(v) > 1 for v in proposals.values()),
+            redundant=sum(len(v) - 1 for v in proposals.values()),
+            source_conflicts=source_conflicts,
+            new_cases=len(deltas),
+            overlaps=overlaps,
+            different_nodes=bool(boot and peer[1] and peer[1] != boot),
+            lost=lost,
+            overwritten=overwritten,
+            unknown=unknown,
+            extra=extra,
+            failures=failures,
+            retained=retained,
+            writes=rows,
+        ),
+    )
 
 
 def run(phase, publishing):
@@ -296,10 +506,13 @@ def run(phase, publishing):
 
     build = cache.runtime_build()
     store = dg.namespace(Path(state["root"]), *build.splitlines(), ENV["PPU_CI_BOARD"])
-    prior = dg.current(store) if os.path.lexists(store / "current") else None
-    before = dg.manifest(store, prior)[1] if prior else {}
+    prior, before = snapshot(store)
     if publishing:
-        verify(state, phase, build, store, prior, before)
+        publish_matrix(state, store, build, prior, before)
     else:
         require(not os.access(store, os.W_OK), "writable shared snapshot")
         serve(prior, build)
+        record, _, _ = inspect(
+            Path("/dg-case-output"), phase, build, prior, before, False
+        )
+        send("case", record)

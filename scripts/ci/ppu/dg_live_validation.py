@@ -147,10 +147,16 @@ def prepare():
         plan["env"].update(
             PPU_CI_HF_CACHE_ROOT=cfg["PPU_CI_HF_CACHE_ROOT"],
             PPU_CI_RECIPE_IMAGE_KEY=resolved["image_key"],
-            RECIPE_PPU_COUNT="8",
+            RECIPE_PPU_COUNT=ENV.get("RECIPE_PPU_COUNT", "8"),
             PPU_CI_SKIP_WHEEL_INSTALL="false",
         )
-    PLAN.write_text(json.dumps(plan))
+        spec = config.PINNED_MODEL_REVISION_SPECS.get(ENV["MODEL_KEY"])
+        if spec is not None:
+            key, repo = spec
+            require(re.fullmatch(r"[0-9a-f]{40}", cfg[key]), "invalid model pin")
+            plan["env"].update(
+                PPU_CI_HF_MODEL_REVISION=cfg[key], PPU_CI_HF_MODEL_REVISION_REPO=repo
+            )
     mounts = {
         "image": resolved["pull_ref"],
         "logs": logs,
@@ -167,6 +173,11 @@ def prepare():
         if phase in ("cold", "delta", "parallel"):
             publisher += f",{root}/v1:{root}/v1:rw"
         mounts["publish_" + phase] = publisher
+    if fast and ENV.get("DG_MATRIX_ROLE"):
+        import dg_live_fast
+
+        dg_live_fast.configure(plan, mounts, scratch)
+    PLAN.write_text(json.dumps(plan))
     with open(ENV["GITHUB_OUTPUT"], "a") as outputs:
         for k, v in mounts.items():
             print("::add-mask::" + v, flush=True)
@@ -654,6 +665,12 @@ def main():
         import dg_live_fast
 
         dg_live_fast.run(sys.argv[2], operation == "verify-fast")
+    elif operation in ("matrix-seal", "matrix-accept"):
+        import dg_live_fast
+
+        if operation == "matrix-seal":
+            seal()
+        dg_live_fast.accept(operation == "matrix-accept")
     elif operation == "worker":
         worker(sys.argv[2])
     elif operation == "seal":

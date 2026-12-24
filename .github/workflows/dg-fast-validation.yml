@@ -3,6 +3,9 @@ name: Fast Sanity with shared DeepGEMM snapshots
 on:
   workflow_call:
     inputs:
+      model_filter:
+        type: string
+        required: false
       source:
         type: string
         required: true
@@ -84,25 +87,56 @@ jobs:
           path: ${{ env.PPU_CI_WHEEL_DIR }}
           if-no-files-found: error
 
-  validate:
-    needs: ppu-build
-    name: Fast Sanity (qwen3.8-flash-next)
+  select:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 't-head/sglang-for-sail' &&
       github.ref == 'refs/heads/Soda4542/dg-live-1223' &&
       inputs.source == inputs.protected && inputs.source != ''
+    runs-on: ubuntu-24.04
+    outputs:
+      models: ${{ steps.cases.outputs.models }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: cases
+        env:
+          MODEL_FILTER: ${{ inputs.model_filter }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet PyYAML
+          models=$(python3 -B scripts/ci/ppu/recipe_select.py fast_sanity --include-all-810e --model-filter "$MODEL_FILTER")
+          jq -e '(.include | length > 0) and all(.include[]; (.nnodes // 1) == 1 and (.validation_error | not))' <<<"$models"
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+
+  cold:
+    needs: [select, ppu-build]
+    name: cold Fast Sanity (${{ matrix.model }})
+    if: >-
+      !cancelled() && needs.ppu-build.result == 'success' && needs.select.result == 'success'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.select.outputs.models) }}
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 350
+    timeout-minutes: 200
     env:
       TIER: fast_sanity
-      PPU_CI_BOARD: ZW-M890P
+      PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
+      RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
+      DG_MATRIX_ROLE: worker
+      DG_PHASE: cold
       PPU_CI_SOURCE_SHA: ${{ inputs.source }}
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
       PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
-      MODEL_KEY: qwen3.8-flash-next
+      MODEL_KEY: ${{ matrix.model }}
       RECIPE_NNODES: '1'
       DG_COMPONENT_SHA: 'd7f68340435fbf6a5ecc6b635c7048f4caad5d7b'
     steps:
@@ -148,34 +182,119 @@ jobs:
           PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
         run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py prepare
-      - name: cold | Run Qwen Fast Sanity in a fresh eight-card Pod
+      - name: cold | Run the selected Fast Sanity recipe in a fresh Pod
         id: ppu_cold
         uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
           launch_mode: each-node
           nnodes: '0'
-          nproc_per_node: '8'
+          nproc_per_node: ${{ matrix.ppu_count }}
           namespace: ppu-sched
-          node_selector: board-type=ZW-M890P
-          job_suffix: dg-cold
+          node_selector: board-type=${{ env.PPU_CI_BOARD }}
+          job_suffix: dg-cold-${{ strategy.job-index }}
           image: ${{ steps.setup.outputs.image }}
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py serve cold
-          timeout_minutes: '120'
-          execution_timeout_minutes: '40'
+          timeout_minutes: '165'
+          execution_timeout_minutes: ${{ matrix.model == 'glm-5.3-flash-810e-w8a8' && '75' || '45' }}
           host_volumes: ${{ steps.setup.outputs.compute_cold }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
           container_options: |
             shm_size: "128Gi"
+            ${{ matrix.ppu_count == 16 && 'memory: "1600Gi"' || '' }}
       - name: cold | Require successful read-only compute before authorizing publication
         env:
           DG_PHASE: cold
+          DG_COMPUTE_JOB: ${{ steps.ppu_cold.outputs.job_name }}
           DG_CLUSTER_RESULT: ${{ steps.ppu_cold.outputs.job_status }}
           DG_CLUSTER_OUTCOME: ${{ steps.ppu_cold.outcome }}
           DG_CLUSTER_SECONDS: ${{ steps.ppu_cold.outputs.duration_seconds }}
           DG_QUEUE_SECONDS: ${{ steps.ppu_cold.outputs.queue_duration_seconds }}
-        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py matrix-seal
+      - name: Save the CPU controller's approval for this successful case
+        uses: actions/upload-artifact@v4
+        with:
+          name: dg-ok-${{ github.run_attempt }}-${{ matrix.model }}
+          path: approvals/*.json
+          if-no-files-found: error
+          retention-days: 2
+      - name: Report validation failures without exposing private logs
+        if: failure() && steps.setup.outcome == 'success'
+        env:
+          DG_LOGS: ${{ steps.setup.outputs.logs }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py diagnose
+
+  publish:
+    needs: [select, ppu-build, cold]
+    name: Concurrent publishers (${{ matrix.board }} lane ${{ matrix.lane }})
+    if: >-
+      !cancelled() && needs.ppu-build.result == 'success' && needs.select.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(inputs.model_filter == '' && '["ZW-M890P","OAM-810E"]' || '["ZW-M890P"]') }}
+        lane: [0, 1]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 105
+    env:
+      TIER: fast_sanity
+      PPU_CI_BOARD: ${{ matrix.board }}
+      DG_MATRIX_ROLE: publisher
+      DG_PHASE: cold
+      DG_LANE: ${{ matrix.lane }}
+      DG_MODELS: ${{ needs.select.outputs.models }}
+      PPU_CI_SOURCE_SHA: ${{ inputs.source }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
+      PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+      MODEL_KEY: matrix-publisher
+      RECIPE_NNODES: '1'
+      DG_COMPONENT_SHA: 'd7f68340435fbf6a5ecc6b635c7048f4caad5d7b'
+    steps:
+      - name: Check out the approved release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - name: Check out the temporary validation driver
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ job.workflow_sha }}
+          path: .live-tools
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - name: Pin the snapshot component from PR 1013
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DG_COMPONENT_SHA }}
+          path: .live-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          path: .ppu-infra
+          sparse-checkout: cluster-run
+          persist-credentials: false
+      - name: Collect successful cold worker approvals for this attempt
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dg-ok-${{ github.run_attempt }}-*
+          merge-multiple: true
+          path: approvals
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Verify the protected revision and pin worker and publisher inputs
+        id: setup
+        env:
+          PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ secrets.STORE }}
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py prepare
       - name: cold | Check outputs and finalize in a separate trusted Pod
         id: publisher_cold
         uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
@@ -184,12 +303,12 @@ jobs:
           nnodes: '0'
           nproc_per_node: '1'
           namespace: ppu-sched
-          node_selector: board-type=ZW-M890P
-          job_suffix: dg-pub-cold
+          node_selector: board-type=${{ matrix.board }}
+          job_suffix: dg-pub-${{ strategy.job-index }}
           image: ${{ steps.setup.outputs.image }}
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py verify-fast cold
-          timeout_minutes: '35'
+          timeout_minutes: '85'
           host_volumes: ${{ steps.setup.outputs.publish_cold }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
@@ -202,67 +321,170 @@ jobs:
           DG_PUBLISH_RESULT: ${{ steps.publisher_cold.outputs.job_status }}
           DG_PUBLISH_SECONDS: ${{ steps.publisher_cold.outputs.duration_seconds }}
           DG_PUBLISH_QUEUE: ${{ steps.publisher_cold.outputs.queue_duration_seconds }}
-        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept
-      - name: hot | Run Qwen Fast Sanity in a fresh eight-card Pod
-        id: ppu_hot
-        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
-        with:
-          launch_mode: each-node
-          nnodes: '0'
-          nproc_per_node: '8'
-          namespace: ppu-sched
-          node_selector: board-type=ZW-M890P
-          job_suffix: dg-hot
-          image: ${{ steps.setup.outputs.image }}
-          source_dir: /workspace/source
-          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py serve hot
-          timeout_minutes: '120'
-          execution_timeout_minutes: '40'
-          host_volumes: ${{ steps.setup.outputs.compute_hot }}
-          dmesg_policy: never
-          log_dir: ${{ steps.setup.outputs.logs }}
-          container_options: |
-            shm_size: "128Gi"
-      - name: hot | Require successful read-only compute before authorizing publication
-        env:
-          DG_PHASE: hot
-          DG_CLUSTER_RESULT: ${{ steps.ppu_hot.outputs.job_status }}
-          DG_CLUSTER_OUTCOME: ${{ steps.ppu_hot.outcome }}
-          DG_CLUSTER_SECONDS: ${{ steps.ppu_hot.outputs.duration_seconds }}
-          DG_QUEUE_SECONDS: ${{ steps.ppu_hot.outputs.queue_duration_seconds }}
-        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py seal
-      - name: hot | Verify actual kernel hits against the published snapshot
-        id: publisher_hot
-        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
-        with:
-          launch_mode: each-node
-          nnodes: '0'
-          nproc_per_node: '1'
-          namespace: ppu-sched
-          node_selector: board-type=ZW-M890P
-          job_suffix: dg-pub-hot
-          image: ${{ steps.setup.outputs.image }}
-          source_dir: /workspace/source
-          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py verify-fast hot
-          timeout_minutes: '35'
-          host_volumes: ${{ steps.setup.outputs.publish_hot }}
-          dmesg_policy: never
-          log_dir: ${{ steps.setup.outputs.logs }}
-          container_options: |
-            shm_size: "128Gi"
-      - name: hot | Check the publication receipt and record metrics
-        env:
-          DG_PHASE: hot
-          DG_PUBLISH_JOB: ${{ steps.publisher_hot.outputs.job_name }}
-          DG_PUBLISH_RESULT: ${{ steps.publisher_hot.outputs.job_status }}
-          DG_PUBLISH_SECONDS: ${{ steps.publisher_hot.outputs.duration_seconds }}
-          DG_PUBLISH_QUEUE: ${{ steps.publisher_hot.outputs.queue_duration_seconds }}
-        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py accept
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py matrix-accept
       - name: Report validation failures without exposing private logs
         if: failure() && steps.setup.outcome == 'success'
         env:
           DG_LOGS: ${{ steps.setup.outputs.logs }}
         run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py diagnose
+
+  hot:
+    needs: [select, ppu-build, publish]
+    name: hot Fast Sanity (${{ matrix.model }})
+    if: >-
+      !cancelled() && needs.ppu-build.result == 'success' && needs.select.result == 'success'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.select.outputs.models) }}
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 200
+    env:
+      TIER: fast_sanity
+      PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
+      RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
+      DG_MATRIX_ROLE: worker
+      DG_PHASE: hot
+      PPU_CI_SOURCE_SHA: ${{ inputs.source }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
+      PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+      MODEL_KEY: ${{ matrix.model }}
+      RECIPE_NNODES: '1'
+      DG_COMPONENT_SHA: 'd7f68340435fbf6a5ecc6b635c7048f4caad5d7b'
+    steps:
+      - name: Check out the approved release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - name: Download the verified release wheel bundle
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+          path: wheels
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Check out the temporary validation driver
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ job.workflow_sha }}
+          path: .live-tools
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - name: Pin the snapshot component from PR 1013
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DG_COMPONENT_SHA }}
+          path: .live-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          path: .ppu-infra
+          sparse-checkout: cluster-run
+          persist-credentials: false
+      - name: Verify the protected revision and pin worker and publisher inputs
+        id: setup
+        env:
+          PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ secrets.STORE }}
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py prepare
+      - name: hot | Run the selected Fast Sanity recipe in a fresh Pod
+        id: ppu_hot
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: ${{ matrix.ppu_count }}
+          namespace: ppu-sched
+          node_selector: board-type=${{ env.PPU_CI_BOARD }}
+          job_suffix: dg-hot-${{ strategy.job-index }}
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py serve hot
+          timeout_minutes: '165'
+          execution_timeout_minutes: ${{ matrix.model == 'glm-5.3-flash-810e-w8a8' && '75' || '45' }}
+          host_volumes: ${{ steps.setup.outputs.compute_hot }}
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+          container_options: |
+            shm_size: "128Gi"
+            ${{ matrix.ppu_count == 16 && 'memory: "1600Gi"' || '' }}
+      - name: hot | Require successful read-only compute before authorizing publication
+        env:
+          DG_PHASE: hot
+          DG_COMPUTE_JOB: ${{ steps.ppu_hot.outputs.job_name }}
+          DG_CLUSTER_RESULT: ${{ steps.ppu_hot.outputs.job_status }}
+          DG_CLUSTER_OUTCOME: ${{ steps.ppu_hot.outcome }}
+          DG_CLUSTER_SECONDS: ${{ steps.ppu_hot.outputs.duration_seconds }}
+          DG_QUEUE_SECONDS: ${{ steps.ppu_hot.outputs.queue_duration_seconds }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py matrix-seal
+      - name: Report validation failures without exposing private logs
+        if: failure() && steps.setup.outcome == 'success'
+        env:
+          DG_LOGS: ${{ steps.setup.outputs.logs }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py diagnose
+
+  cleanup:
+    needs: [select, ppu-build, cold, publish, hot]
+    if: always() && needs.ppu-build.result == 'success' && needs.select.result == 'success'
+    name: Clean this run's private NAS directories
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    env:
+      TIER: fast_sanity
+      PPU_CI_BOARD: ZW-M890P
+      PPU_CI_SOURCE_SHA: ${{ inputs.source }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
+      PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+      MODEL_KEY: matrix-cleanup
+      DG_MATRIX_ROLE: cleanup
+      RECIPE_NNODES: '1'
+      DG_COMPONENT_SHA: 'd7f68340435fbf6a5ecc6b635c7048f4caad5d7b'
+    steps:
+      - name: Check out the approved release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - name: Check out the temporary validation driver
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ job.workflow_sha }}
+          path: .live-tools
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - name: Pin the snapshot component from PR 1013
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DG_COMPONENT_SHA }}
+          path: .live-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          path: .ppu-infra
+          sparse-checkout: cluster-run
+          persist-credentials: false
+      - name: Verify the protected revision and pin worker and publisher inputs
+        id: setup
+        env:
+          PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ secrets.STORE }}
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py prepare
       - name: Clean only the private NAS subtree for this run
         if: always() && steps.setup.outcome == 'success'
         uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
@@ -276,7 +498,7 @@ jobs:
           image: ${{ steps.setup.outputs.image }}
           source_dir: /workspace/source
           command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py clean
-          timeout_minutes: '25'
+          timeout_minutes: '75'
           host_volumes: ${{ steps.setup.outputs.cleanup }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
