@@ -102,7 +102,7 @@ class W4A8Int8Config(QuantizationConfig):
                 return UnquantizedLinearMethod()
             # Dense layers of a non-ignored W4A8-Int8 checkpoint carry
             # per-channel INT8 weights; serve them with the W8A8-Int8
-            # linear method (same as mixed_precision_w4).
+            # linear method.
             return W8A8Int8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if should_ignore_layer(

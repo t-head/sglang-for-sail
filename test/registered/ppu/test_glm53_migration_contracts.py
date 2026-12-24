@@ -185,7 +185,7 @@ class TestW8A8Int8MoEDispatcherSelection(CustomTestCase):
 
     def test_ppu_returns_generic_scheme(self):
         """On PPU, get_moe_scheme returns CompressedTensorsW8A8Int8MoE."""
-        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8_generic_moe import (  # noqa: E501
+        from sglang.srt.hardware_backend.sail.quantization.compressed_tensors_w8a8_int8 import (  # noqa: E501
             CompressedTensorsW8A8Int8MoE,
         )
 
@@ -274,19 +274,6 @@ class TestW8A8Int8MoESchemeASTContract(CustomTestCase):
                             )
                             return
         self.fail("__all__ not found in module")
-
-    def test_acext_preserves_sail_runner_selection(self):
-        extension = _parse_module(
-            "sglang/srt/layers/quantization/compressed_tensors/schemes/"
-            "compressed_tensors_w8a8_int8_generic_moe.py"
-        )
-        scheme = next(n for n in extension.body if isinstance(n, ast.ClassDef))
-        self.assertEqual(scheme.bases[0].id, "_SailInt8MoE")
-        calls = [
-            ast.unparse(n.func) for n in ast.walk(scheme) if isinstance(n, ast.Call)
-        ]
-        self.assertIn("select_int8_moe_runner_backend", calls)
-        self.assertIn("super().create_moe_runner", calls)
 
 
 # ===================================================================

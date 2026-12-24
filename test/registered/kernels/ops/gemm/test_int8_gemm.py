@@ -1,21 +1,17 @@
-import os
 import sys
 
 import pytest
 import torch
+from sgl_kernel import int8_scaled_mm
 
-from sglang.srt.utils import get_device_sm, is_sail
+from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
 register_ppu_ci(
     est_time=60,
     suite="extra-test-1-gpu-ppu",
+    disabled="acext removed; sgl_kernel int8_scaled_mm is not built on SAIL",
 )
-
-if is_sail():
-    from acext import int8_gemm as acext_int8_gemm
-
-from sgl_kernel import int8_scaled_mm
 
 
 def to_int8(tensor: torch.Tensor) -> torch.Tensor:
@@ -40,20 +36,14 @@ def _test_accuracy_once(M, N, K, with_bias, out_dtype, device):
         bias = torch.randn((N,), device="cuda", dtype=out_dtype) * 10
     else:
         bias = None
-    ### NOTE: int8_gemm with bias requires acext version >= 1.5.3 or higher.
-    use_acext_gemm = int(os.environ.get("USE_ACEXT_CUDA", 1)) and is_sail()
-    if use_acext_gemm:
-        o = acext_int8_gemm(a, b.t(), scale_b, scale_a, bias, out_dtype)
-    else:
-        o = int8_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
+    o = int8_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
     o1 = torch_scaled_mm(a, b, scale_a, scale_b, out_dtype, bias)
     torch.testing.assert_close(o, o1)
 
 
-# ACEXT INT8 GEMM fails its occupancy query on 890P.
 @pytest.mark.skipif(
-    is_sail() and get_device_sm() != 80,
-    reason="ACEXT INT8 GEMM requires 810E on SAIL",
+    is_sail(),
+    reason="sgl_kernel int8_scaled_mm is not built on SAIL",
 )
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() >= (10, 0),
