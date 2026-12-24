@@ -1113,8 +1113,8 @@ jobs:
       MODEL_KEY: ${{ matrix.model }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
-      RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
-      RECIPE_NNODES: ${{ matrix.nnodes || 2 }}
+      RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
+      RECIPE_NNODES: ${{ matrix.nnodes }}
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}

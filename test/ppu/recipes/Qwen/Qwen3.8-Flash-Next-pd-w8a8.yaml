@@ -131,6 +131,31 @@ presets:
       SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
       MOONCAKE_PROTOCOL: rdma
       SGLANG_HOST_IP: "{kv_ip}"
+deployments:
+  "1p1d":
+    cache: disabled
+    nodes:
+      prefill-0: {rank: 0, devices: 8}
+      decode-0: {rank: 1, devices: 8}
+    roles:
+      prefill:
+        preset: pd_prefill
+        placements:
+          - {node: prefill-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+        port: 12345
+        nccl_port: 2020
+        bootstrap_port: 8998
+      decode:
+        preset: pd_decode
+        placements:
+          - {node: decode-0, devices: [0, 1, 2, 3, 4, 5, 6, 7]}
+        port: 12345
+        nccl_port: 2020
+        bootstrap_port: 8998
+    router: {node: prefill-0, port: 8999, policy: random}
+    network: {host_network: true, rdma: true}
+    ready_timeout_s: 3600
+    request_timeout_s: 3600
 notes:
   - Qwen3.8-Flash-Next best-practice doc 3.1.3 Zhenwu 810E W8A8-INT8 PD disaggregation (1 Prefill node TP8 + 1 Decode node TP8 + DP8 + EP).
   - The doc does not specify --disaggregation-ib-device or --disaggregation-transfer-backend/--disaggregation-bootstrap-port; per schema, mooncake transport, {ib_devices}, prefill {kv_port} placeholders, and SGLANG_HOST_IP/MOONCAKE_PROTOCOL are added.

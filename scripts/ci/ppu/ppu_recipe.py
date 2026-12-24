@@ -3816,9 +3816,16 @@ def resolve_pd_deployment(
     }
     pd = copy.deepcopy(
         _check_keys(
-            deployment, allowed=pd_keys, required=pd_keys, context=f"{context}.pd"
+            deployment,
+            allowed=pd_keys | {"cache"},
+            required=pd_keys,
+            context=f"{context}.pd",
         )
     )
+    # Older explicit deployments predate the cache field and used prefix reuse.
+    pd.setdefault("cache", "enabled")
+    if pd["cache"] not in ("enabled", "disabled"):
+        raise ValidationError(f"{context}: invalid PD cache setting")
     nodes = pd["nodes"]
     if (
         not isinstance(nodes, dict)
@@ -3840,10 +3847,10 @@ def resolve_pd_deployment(
         if (
             type(node["rank"]) is not int
             or type(node["devices"]) is not int
-            or node["devices"] != 8
+            or not 1 <= node["devices"] <= (16 if hardware == "zhenwu_810e" else 8)
         ):
             raise ValidationError(
-                f"{context}: PD nodes require integer ranks and eight devices"
+                f"{context}: PD nodes require integer ranks and valid device counts"
             )
         ranks.append(node["rank"])
     if sorted(ranks) != list(range(len(nodes))):
@@ -3889,10 +3896,10 @@ def resolve_pd_deployment(
             if (
                 not isinstance(devices, list)
                 or any(type(d) is not int for d in devices)
-                or sorted(devices) != list(range(8))
+                or sorted(devices) != list(range(nodes[node]["devices"]))
             ):
                 raise ValidationError(
-                    f"{context}: each placement must use all eight local devices exactly once"
+                    f"{context}: each placement must use all declared local devices exactly once"
                 )
             covered.add(node)
             for key in ("port", "nccl_port", "bootstrap_port", "dist_port"):
@@ -3919,9 +3926,13 @@ def resolve_pd_deployment(
             topo["kind"] != "pd_disagg"
             or topo.get("role") != role["kind"]
             or topo["nodes"] != len(role["placements"])
-            or topo["devices_per_node"] != 8
-            or res["ppu_count"] != len(role["placements"]) * 8
-            or resolve_launched_gpu_ids(res, context=context) != list(range(8))
+            or any(
+                nodes[p["node"]]["devices"] != topo["devices_per_node"]
+                for p in role["placements"]
+            )
+            or res["ppu_count"] != len(role["placements"]) * topo["devices_per_node"]
+            or resolve_launched_gpu_ids(res, context=context)
+            != list(range(topo["devices_per_node"]))
         ):
             raise ValidationError(
                 f"{context}: role placement topology must match its standard preset"
@@ -3930,18 +3941,13 @@ def resolve_pd_deployment(
             raise ValidationError(f"{context}: only multi-node roles require dist_port")
         role["resolved"] = res
     kinds = [role["kind"] for role in pd["roles"].values()]
-    if (
-        covered != set(nodes)
-        or len(nodes) != 4
-        or kinds.count("prefill") != 2
-        or kinds.count("decode") != 1
-    ):
+    if covered != set(nodes) or "prefill" not in kinds or "decode" not in kinds:
         raise ValidationError(
-            f"{context}: 2P1D must cover four nodes with two prefill roles and one decode role"
+            f"{context}: PD must cover all declared nodes with prefill and decode roles"
         )
     router = _check_keys(
         pd["router"],
-        allowed={"node", "port", "policy"},
+        allowed={"node", "port", "policy", "worker_startup_timeout_s"},
         required={"node", "port", "policy"},
         context=f"{context}.router",
     )
@@ -3949,11 +3955,19 @@ def resolve_pd_deployment(
         not isinstance(router["node"], str)
         or router["node"] not in nodes
         or pd["nodes"][router["node"]]["rank"] != 0
-        or router["policy"] != "round_robin"
+        or router["policy"] not in ("round_robin", "random", "default", "cache_aware")
+        or (
+            "worker_startup_timeout_s" in router
+            and (
+                router["policy"] != "cache_aware"
+                or type(router["worker_startup_timeout_s"]) is not int
+                or router["worker_startup_timeout_s"] <= 0
+            )
+        )
         or type(router["port"]) is not int
     ):
         raise ValidationError(
-            f"{context}: round_robin router must run on global rank zero"
+            f"{context}: invalid router settings or router not on global rank zero"
         )
     _validate_port_value(str(router["port"]), context=context)
     if (router["node"], router["port"]) in occupied:
@@ -4558,7 +4572,14 @@ def golden_path_for(resolved: Mapping[str, Any]) -> tuple[str, str]:
         r"[a-z0-9][a-z0-9_.-]*", golden_key
     ):
         raise ValidationError("unsafe performance golden_model_key")
-    return f"test/ppu/golden/{prefix}_{golden_key}_{chip}.json", chip
+    profile = resolved.get("golden_profile") if prefix == "performance" else None
+    if profile is not None and (
+        not isinstance(profile, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile)
+    ):
+        raise ValidationError("invalid performance Golden profile")
+    suffix = f"_{profile}" if profile else ""
+    return f"test/ppu/golden/{prefix}_{golden_key}_{chip}{suffix}.json", chip
 
 
 def _format_golden(

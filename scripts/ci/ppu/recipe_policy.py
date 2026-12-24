@@ -469,12 +469,12 @@ def resolve_config(
             )
         if (
             preset is not None
-            or cache not in (None, "enabled")
+            or cache not in (None, perf["pd_config"]["cache"])
             or dummy_weights
             or (layer_override is not _UNSET and layer_override is not None)
         ):
             raise ValidationError(
-                "e2e_perf requires full weights, enabled cache, and policy role presets"
+                "e2e_perf requires full weights and the selected deployment cache and role presets"
             )
         if hardware is not None and hardware != policy["hardware"]:
             raise ValidationError("e2e_perf hardware conflicts with policy")
@@ -488,7 +488,7 @@ def resolve_config(
                 preset=role["preset"],
                 variant=policy.get("variant", "default"),
                 hardware=policy["hardware"],
-                cache="enabled",
+                cache=perf["pd_config"]["cache"],
                 assets_map_path=assets_map_path,
                 cache_revision=cache_revision,
                 host="0.0.0.0",
@@ -496,22 +496,30 @@ def resolve_config(
                 served_model_name=served_model_name,
             )
         roles = list(perf["pd_config"]["roles"].values())
-        decode = next(role["resolved"] for role in roles if role["kind"] == "decode")
-        for role in roles:
-            if role["kind"] == "prefill":
+        for prefill in (r for r in roles if r["kind"] == "prefill"):
+            for decode in (r for r in roles if r["kind"] == "decode"):
                 serving._validate_pd_disagg_pair(
-                    role["resolved"], decode, context=f"{recipe_path}:pd_pair"
+                    prefill["resolved"],
+                    decode["resolved"],
+                    context=f"{recipe_path}:pd_pair",
                 )
         resolved = copy.deepcopy(roles[0]["resolved"])
-        nodes = len(perf["pd_config"]["nodes"])
+        allocation = perf["pd_config"]["nodes"]
+        nodes = len(allocation)
+        widths = {node["devices"] for node in allocation.values()}
+        if len(widths) != 1:
+            raise ValidationError(
+                "PD cluster jobs require the same device count per node"
+            )
+        width = widths.pop()
         resolved.update(
             perf,
             tier=tier,
             preset=None,
             nodes=nodes,
-            devices_per_node=8,
-            ppu_count=nodes * 8,
-            topology={"kind": "pd_disagg", "nodes": nodes, "devices_per_node": 8},
+            devices_per_node=width,
+            ppu_count=nodes * width,
+            topology={"kind": "pd_disagg", "nodes": nodes, "devices_per_node": width},
         )
         resolved.pop("config_digest")
         resolved["config_digest"] = hashlib.sha256(
@@ -632,21 +640,22 @@ def _validate_performance_workload(workload: Any, *, context: str) -> None:
         workload["input"], allowed=input_fields, required=input_fields, context=context
     )
     for key in input_fields - {"range_ratio"}:
-        if type(inp[key]) is not int or not 1 <= inp[key] <= 1048576:
+        minimum = 0 if key == "prefix_length" else 1
+        if type(inp[key]) is not int or not minimum <= inp[key] <= 1048576:
             raise ValidationError(
-                f"{context}: {key} must be an integer in [1, 1048576]"
+                f"{context}: {key} must be an integer in [{minimum}, 1048576]"
             )
     if inp["prefix_length"] > inp["input_length"]:
         raise ValidationError(f"{context}: prefix_length must not exceed input_length")
     if (
         workload["engine"] != "sglang_bench"
-        or workload["cache"] != "enabled"
+        or workload["cache"] != ("enabled" if inp["prefix_length"] else "disabled")
         or workload["ignore_eos"] is not True
         or type(inp["range_ratio"]) not in {int, float}
         or inp["range_ratio"] != 1.0
     ):
         raise ValidationError(
-            f"{context}: runner requires sglang_bench, enabled cache, ignore_eos=true "
+            f"{context}: runner requires sglang_bench, cache matching prefix reuse, ignore_eos=true "
             "and fixed lengths (range_ratio=1.0)"
         )
     concurrencies = workload["concurrencies"]
@@ -685,7 +694,10 @@ def _validate_e2e_perf(
 ) -> dict[str, Any]:
     """Validate the standard PD allocation, benchmark, and required Golden once."""
     cfg = _check_keys(
-        cfg, allowed={"pd", "stages"}, required={"pd", "stages"}, context=context
+        cfg,
+        allowed={"pd", "stages", "golden_profile"},
+        required={"pd", "stages"},
+        context=context,
     )
     pd = serving.resolve_pd_deployment(
         cfg["pd"],
@@ -713,6 +725,10 @@ def _validate_e2e_perf(
             )
         workload = {key: stage[key] for key in PERFORMANCE_WORKLOAD_FIELDS}
         _validate_performance_workload(workload, context=context)
+        if workload["cache"] != pd["cache"]:
+            raise ValidationError(
+                f"{context}: workload cache conflicts with PD deployment"
+            )
         if type(stage["timeout_s"]) is not int or stage["timeout_s"] <= 0:
             raise ValidationError(f"{context}: timeout_s must be a positive integer")
         if type(stage["repeats"]) is not int or not 1 <= stage["repeats"] <= 10:
@@ -725,7 +741,10 @@ def _validate_e2e_perf(
         )
     ids = set(workloads)
     identity = next(iter(pd["roles"].values()))["resolved"]
-    golden_rel, chip = golden_path_for({**identity, "tier": "e2e_perf"})
+    profile = cfg.get("golden_profile")
+    golden_rel, chip = golden_path_for(
+        {**identity, "tier": "e2e_perf", "golden_profile": profile}
+    )
     golden_path = base_dir / golden_rel
     if not golden_path.resolve().is_relative_to(
         (base_dir / "test/ppu/golden").resolve()
@@ -793,7 +812,10 @@ def _validate_e2e_perf(
                 raise ValidationError(
                     f"{context}: invalid performance Golden metric contract"
                 )
-    return {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
+    result = {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
+    if profile is not None:
+        result["golden_profile"] = profile
+    return result
 
 
 def _validate_light_perf(

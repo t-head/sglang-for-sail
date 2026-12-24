@@ -40,7 +40,8 @@ ALL_CLUSTER_WIDTHS = frozenset({1, 2, 4, 8, 16})
 
 def cluster_allocation(policy_path, tier, *, settings=None):
     if tier != "light_perf":
-        return cluster_width(policy_path, tier), 1
+        nodes, width = cluster_topology(policy_path, tier)
+        return width, nodes
     if settings is None:
         settings = load_policy(policy_path, tier=tier)["tiers"][tier]
     plans = [

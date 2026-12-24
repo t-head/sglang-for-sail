@@ -1543,13 +1543,15 @@ def _pd_role_config(config, role, index, addresses, gid):
             "master_port": role.get("dist_port", role["nccl_port"]),
         },
     )
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
-    if (
-        len(visible) != 8
-        or len(set(visible)) != 8
-        or any(not d.strip() for d in visible)
-    ):
-        raise ValueError("PD requires eight assigned devices")
+    width = pd["nodes"][placement["node"]]["devices"]
+    visible = [
+        d.strip()
+        for d in os.environ.get(
+            "CUDA_VISIBLE_DEVICES", ",".join(map(str, range(width)))
+        ).split(",")
+    ]
+    if len(visible) != width or len(set(visible)) != width or not all(visible):
+        raise ValueError(f"PD requires {width} assigned devices")
     role_env.update(
         CUDA_VISIBLE_DEVICES=",".join(visible[i] for i in placement["devices"]),
         NNODES=str(len(placements)),
@@ -1571,6 +1573,84 @@ def _pd_role_config(config, role, index, addresses, gid):
         ],
         "server_env": role_env,
     }
+
+
+def _pd_router_args(pd, endpoints, *, mini_lb=True):
+    router = pd["router"]
+    args = [
+        "--pd-disaggregation",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        str(router["port"]),
+    ]
+    policy = router["policy"]
+    if policy == "random" and mini_lb:
+        args += ["--mini-lb", "--policy", "random"]
+    else:
+        args += [
+            "--prometheus-host",
+            "127.0.0.1",
+            "--prometheus-port",
+            "8010",
+            "--shutdown-grace-period-secs",
+            "0",
+            "--request-timeout-secs",
+            str(pd["request_timeout_s"]),
+        ]
+        if policy == "cache_aware":
+            args += ["--prefill-policy", policy]
+        elif policy != "default":
+            args += ["--policy", policy]
+        if "worker_startup_timeout_s" in router:
+            args += [
+                "--worker-startup-timeout-secs",
+                str(router["worker_startup_timeout_s"]),
+            ]
+    for name, role in pd["roles"].items():
+        args += (
+            ["--prefill", endpoints[name], str(role["bootstrap_port"])]
+            if role["kind"] == "prefill"
+            else ["--decode", endpoints[name]]
+        )
+    return args
+
+
+def _pd_validate_router(pd, endpoints):
+    """Use MiniLB for random routing if the installed launcher supports it."""
+    preflight = (
+        "import sys; from sglang_router.launch_router import parse_router_args; "
+        "parse_router_args(sys.argv[1:])"
+    )
+    args = _pd_router_args(pd, endpoints)
+    with (RESULTS / "router-validation.log").open("w+b") as log:
+
+        def validate():
+            subprocess.run(
+                [sys.executable, "-I", "-B", "-c", preflight, *args],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=15,
+                check=True,
+            )
+
+        try:
+            validate()
+        except subprocess.CalledProcessError as exc:
+            log.seek(0)
+            if (
+                "--mini-lb" not in args
+                or exc.returncode != 2
+                or not re.search(rb"unrecognized arguments: --mini-lb\s*$", log.read())
+            ):
+                raise
+            print(
+                "PD router does not support --mini-lb, using Rust Router with --policy random",
+                flush=True,
+            )
+            args = _pd_router_args(pd, endpoints, mini_lb=False)
+            validate()
+    return args
 
 
 def _pd_health(url, workers=None):
@@ -1597,7 +1677,8 @@ def _pd_bench_metrics(row, spec, concurrency, count, ppu_count):
 
     if (
         row.get("backend") != "sglang"
-        or row.get("dataset_name") != "generated-shared-prefix"
+        or row.get("dataset_name")
+        != ("generated-shared-prefix" if spec["prefix_length"] else "random")
         or type(row.get("completed")) is not int
         or row["completed"] != count
         or type(row.get("max_concurrency")) is not int
@@ -1670,6 +1751,7 @@ def _pd_bench_metrics(row, spec, concurrency, count, ppu_count):
         report.get("total_prompt_tokens") != input_total
         or report.get("total_cached_tokens") != sum(cached)
         or report.get("cache_hit_rate_pct") != round(sum(cached) / input_total * 100, 2)
+        or (not spec["prefix_length"] and any(cached))
         or (spec["output_length"] > 1 and sum(cached) < count * spec["prefix_length"])
     ):
         raise ValueError("inconsistent PD cache report")
@@ -1726,13 +1808,15 @@ def _pd_performance(config, urls, base_url, check):
             **stage,
             "input": {
                 **spec,
-                "input_length": spec["prefix_length"],
+                # Warm the shared prefix for GSP and the full input shape for
+                # uncached random benchmarks. Never submit an empty prompt.
+                "input_length": spec["prefix_length"] or spec["input_length"],
                 "output_length": 1,
             },
         }
         for concurrency in stage["concurrencies"]:
             for repeat in range(1, stage["repeats"] + 1):
-                for url in urls:
+                for url in urls if stage["cache"] == "enabled" else ():
                     check()
                     with urlopen(
                         Request(url + "/flush_cache", method="POST"), timeout=30
@@ -1783,6 +1867,9 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
     ):
         raise ValueError("PD requires a private 0700 barrier and config digest")
     nodes, roles = pd["nodes"], pd["roles"]
+    nnodes = len(nodes)
+    ranks = range(nnodes)
+    probing = True
     processes, interrupted, handlers = [], [], {}
     authorized = cleanup_ready = False
     start = time.monotonic()
@@ -1830,8 +1917,11 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 phase("server_exit")
                 raise StartupError("server_exit")
         if _peer_failures(barrier, own_rank=rank):
-            phase("worker_exit")
-            raise StartupError("worker_exit")
+            # A peer can reject a mixed RoCE family before rank zero reads
+            # its offers. Preserve the network phase in the public result.
+            failed_phase = "multinode_network" if probing else "worker_exit"
+            phase(failed_phase)
+            raise StartupError(failed_phase)
         if time.monotonic() >= deadline:
             raise TimeoutError("PD execution timeout")
 
@@ -1843,7 +1933,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
             if value:
                 return value
             time.sleep(poll_s)
-        phase("readiness_timeout")
+        phase("multinode_network" if probing else "readiness_timeout")
         raise TimeoutError("PD barrier or readiness timeout")
 
     def records(prefix, peers):
@@ -1888,10 +1978,10 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
         write(
             f"pd-node-{rank}.json", host=_pd_host_address(rendezvous), gids=local_gids
         )
-        docs = wait(lambda: records("pd-node", range(4)), ready_deadline)
+        docs = wait(lambda: records("pd-node", ranks), ready_deadline)
         addresses = {r: _pd_ipv4(doc["host"]) for r, doc in enumerate(docs)}
-        if len(set(addresses.values())) != 4:
-            raise ValueError("PD requires four distinct node addresses")
+        if len(set(addresses.values())) != nnodes:
+            raise ValueError("PD requires a distinct address for each node")
         prefill = [
             nodes[p["node"]]["rank"]
             for role in roles.values()
@@ -1900,7 +1990,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
         ]
         offers = [doc["gids"] for doc in docs]
         # All ranks compute the same plan. Do not launch any servers until all
-        # four workers have verified the actual prefill-to-decode transfers.
+        # workers have verified the actual prefill-to-decode transfers.
         for plan in gid_plans(offers):
             gid = plan[rank]
             if gid not in local_gids:
@@ -1911,7 +2001,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
             prefix = f"pd-probed-{family}"
             write(f"{prefix}-{rank}.json", ok=ok)
             reports = wait(
-                lambda: records(prefix, range(4)),
+                lambda: records(prefix, ranks),
                 min(ready_deadline, time.monotonic() + 120),
             )
             if all(report.get("ok") is True for report in reports):
@@ -1921,34 +2011,12 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
             raise RuntimeError(
                 "PD RDMA preflight failed on every common address family"
             )
+        probing = False
         with _pd_no_proxy(addresses.values()), contextlib.ExitStack() as stack:
             endpoints = {
                 name: f"http://{addresses[nodes[role['placements'][0]['node']]['rank']]}:{role['port']}"
                 for name, role in roles.items()
             }
-            router_args = [
-                "--pd-disaggregation",
-                "--policy",
-                pd["router"]["policy"],
-                "--host",
-                "0.0.0.0",
-                "--port",
-                str(pd["router"]["port"]),
-                "--prometheus-host",
-                "127.0.0.1",
-                "--prometheus-port",
-                "8010",
-                "--shutdown-grace-period-secs",
-                "0",
-                "--request-timeout-secs",
-                str(pd["request_timeout_s"]),
-            ]
-            for name, role in roles.items():
-                router_args += (
-                    ["--prefill", endpoints[name], str(role["bootstrap_port"])]
-                    if role["kind"] == "prefill"
-                    else ["--decode", endpoints[name]]
-                )
             phase("recipe_validation")
             parser = _build_sglang_serve_parser()
             cfg = _pd_role_config(config, local_role, local_index, addresses, gid)
@@ -1957,23 +2025,10 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
             )
             launch(stack, local_name, cfg)
             if rank == 0:
-                preflight = (
-                    "import sys; from sglang_router.router import Router; "
-                    "from sglang_router.launch_router import parse_router_args; parse_router_args(sys.argv[1:])"
-                )
-                with (RESULTS / "router-validation.log").open("wb") as log:
-                    subprocess.run(
-                        [sys.executable, "-I", "-B", "-c", preflight, *router_args],
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        timeout=15,
-                        check=True,
-                    )
+                router_args = _pd_validate_router(pd, endpoints)
             write(f"pd-launched-{rank}.json", parser_checked=True)
             if rank == 0:
-                launched = wait(
-                    lambda: records("pd-launched", range(4)), ready_deadline
-                )
+                launched = wait(lambda: records("pd-launched", ranks), ready_deadline)
                 if any(doc.get("parser_checked") is not True for doc in launched):
                     raise ValueError("PD native parser validation missing")
                 for url in endpoints.values():
@@ -1994,7 +2049,10 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                     },
                 )
                 base_url = f"http://{addresses[0]}:{pd['router']['port']}"
-                wait(lambda: _pd_health(base_url, 3), ready_deadline)
+                # MiniLB serves /health and /health_generate only. The Rust
+                # router also reports registration of each role via /readiness.
+                workers = None if "--mini-lb" in router_args else len(endpoints)
+                wait(lambda: _pd_health(base_url, workers), ready_deadline)
                 for url in endpoints.values():
                     wait(lambda url=url: _pd_health(url), ready_deadline)
                 result["cold_start_s"] = round(time.monotonic() - start, 3)
@@ -2006,7 +2064,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 check()
                 write("pd-measured.json", status="ok")
                 ready = wait(
-                    lambda: records("pd-cleanup-ready", range(1, 4)),
+                    lambda: records("pd-cleanup-ready", ranks[1:]),
                     time.monotonic() + 60,
                 )
                 if any(doc.get("live") is not True for doc in ready):
@@ -2016,7 +2074,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 write("pd-cleanup.json", status="ok")
                 _wait_workers_exit(
                     barrier,
-                    4,
+                    nnodes,
                     check=check,
                     read_record=lambda name: read(name, int(name[10:-5])),
                 )
@@ -2386,7 +2444,6 @@ def run(policy_path, tier, queue_s):
             )
             or eff_topo["kind"]
             not in ({"pd_disagg"} if pd_perf else {"multi_node", "multi_node_ep"})
-            or (pd_perf and expected_nnodes != 4)
             or eff_topo["nodes"] != expected_nnodes
             or eff_topo["devices_per_node"] != expected_width
             or int(effective["ppu_count"]) != expected_nnodes * expected_width
@@ -2405,7 +2462,7 @@ def run(policy_path, tier, queue_s):
             raise ValueError("PD requires a private 0700 barrier")
     else:
         if pd_perf:
-            raise ValueError("PD performance requires four nodes")
+            raise ValueError("PD performance requires a multi-node allocation")
         if eff_topo["kind"] != "single_node" or eff_topo["nodes"] != 1:
             raise ValueError(
                 f"unsupported single-node worker topology for policy {policy_path.stem}"

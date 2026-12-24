@@ -13,8 +13,8 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from recipe_diagnostics import PHASES
-from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES, TEST_CASE
+from recipe_diagnostics import PHASES  # noqa: E402
+from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES, TEST_CASE  # noqa: E402
 
 MODEL_POLICY_ROOT = Path(__file__).resolve().parents[3] / "test/ppu/policy/models"
 
@@ -483,7 +483,8 @@ def _validate_performance_workload(workload):
         raise ValueError("invalid performance input fields")
     if (
         any(
-            type(inp[key]) is not int or not 1 <= inp[key] <= 1048576
+            type(inp[key]) is not int
+            or not (0 if key == "prefix_length" else 1) <= inp[key] <= 1048576
             for key in ("input_length", "output_length", "prefix_length")
         )
         or inp["prefix_length"] > inp["input_length"]
@@ -491,7 +492,7 @@ def _validate_performance_workload(workload):
         raise ValueError("invalid performance lengths or prefix")
     if (
         workload["engine"] != "sglang_bench"
-        or workload["cache"] != "enabled"
+        or workload["cache"] != ("enabled" if inp["prefix_length"] else "disabled")
         or workload["ignore_eos"] is not True
         or type(inp["range_ratio"]) not in (int, float)
         or inp["range_ratio"] != 1.0
@@ -523,7 +524,15 @@ def _performance_contract(policy_path):
         raise ValueError("invalid performance golden key")
     policy_text = policy_path.read_text(encoding="utf-8")
     tier = _yaml_block(_yaml_block(policy_text, "tiers"), "e2e_perf")
-    deployment = _performance_yaml_scalars(tier, blocks={"pd", "stages"}).get("pd")
+    settings = _performance_yaml_scalars(tier, blocks={"pd", "stages"})
+    deployment = settings.get("pd")
+    profile = settings.get("golden_profile")
+    if profile is not None and (
+        not isinstance(profile, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile)
+    ):
+        raise ValueError("invalid performance Golden profile")
+    suffix = f"_{profile}" if profile else ""
     if deployment == "":
         # Older policies embed the allocation directly under e2e_perf.pd.
         pd = _yaml_block(tier, "pd")
@@ -534,6 +543,7 @@ def _performance_contract(policy_path):
         pd = _yaml_block(_yaml_block(recipe, "deployments"), deployment)
     else:
         raise ValueError("invalid performance deployment")
+    cache = _extract_top_scalars(pd).get("cache", "enabled")
     nodes = _yaml_block(pd, "nodes")
     names, ranks, widths = set(), set(), []
     for line in nodes.splitlines():
@@ -547,11 +557,11 @@ def _performance_contract(policy_path):
         ranks.add(int(node[2]))
         widths.append(int(node[3]))
     if (
-        len(widths) != 4
-        or ranks != set(range(4))
-        or any(width != 8 for width in widths)
+        len(widths) < 2
+        or ranks != set(range(len(widths)))
+        or any(width != (16 if contract["chip"] == "810e" else 8) for width in widths)
     ):
-        raise ValueError("invalid performance 2P1D allocation")
+        raise ValueError("invalid performance PD allocation")
     stages = _yaml_block(tier, "stages")
     records = re.split(r"(?m)^- ", stages)
     if records[0]:
@@ -583,6 +593,8 @@ def _performance_contract(policy_path):
             fields["concurrencies"] = [int(entry[2:]) for entry in entries]
         workload = {key: fields[key] for key in PERFORMANCE_WORKLOAD_FIELDS}
         _validate_performance_workload(workload)
+        if workload["cache"] != cache:
+            raise ValueError("performance workload cache conflicts with deployment")
         requests, repeats = fields["request_count"], fields["repeats"]
         if (
             type(fields["timeout_s"]) is not int
@@ -600,7 +612,7 @@ def _performance_contract(policy_path):
     path = (
         policy_path.resolve().parents[4]
         / "test/ppu/golden"
-        / f"performance_{key}_{contract['chip']}.json"
+        / f"performance_{key}_{contract['chip']}{suffix}.json"
     )
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
         raise ValueError("missing checked-in performance golden")
@@ -1154,8 +1166,16 @@ def main():
     parser.add_argument("summary", nargs="?", type=Path)
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--check-board", nargs=2, metavar=("MODEL_KEY", "BOARD"))
+    parser.add_argument(
+        "--check-pd-allocation",
+        type=int,
+        nargs=2,
+        metavar=("NODES", "DEVICES_PER_NODE"),
+    )
     parser.add_argument("--cluster-outcome", default=None)
     args = parser.parse_args()
+    if args.check_pd_allocation is not None and args.check_board is None:
+        parser.error("--check-pd-allocation requires --check-board")
     if args.check_board is not None:
         model_key, board = args.check_board
         try:
@@ -1164,9 +1184,19 @@ def main():
                 "OAM-810E",
             }:
                 raise ValueError("invalid board check arguments")
-            contract = _policy_header(_model_policy_root() / f"{model_key}.yaml")
+            policy_path = _model_policy_root() / f"{model_key}.yaml"
+            contract = _policy_header(policy_path)
             if contract["expected_board"] != board:
                 raise ValueError("policy hardware mismatches requested board")
+            if args.check_pd_allocation is not None:
+                nodes, width = args.check_pd_allocation
+                if (
+                    board != "ZW-M890P"
+                    or nodes < 2
+                    or width != 8
+                    or nodes * width != _performance_contract(policy_path)[0]
+                ):
+                    raise ValueError("PD allocation mismatches selected deployment")
         except (ValueError, OSError, RecursionError):
             print("PPU board check rejected", file=sys.stderr)
             return 1

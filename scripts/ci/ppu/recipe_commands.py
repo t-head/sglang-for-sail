@@ -76,6 +76,7 @@ def bench_argv(
 ) -> list[str]:
     """Target the local server or a disaggregated deployment's router."""
     spec = stage["input"]
+    shared_prefix = gsp and spec["prefix_length"] > 0
     endpoint = (
         ["--base-url", base_url]
         if base_url is not None
@@ -97,7 +98,9 @@ def bench_argv(
         "--tokenizer",
         tokenizer_path,
         "--dataset-name",
-        "generated-shared-prefix" if gsp else "random-ids",
+        "generated-shared-prefix"
+        if shared_prefix
+        else ("random" if gsp else "random-ids"),
         "--random-input-len",
         str(spec["input_length"]),
         "--random-output-len",
@@ -122,6 +125,11 @@ def bench_argv(
             "--tokenize-prompt",
             "--output-details",
             "--cache-report",
+        ]
+    # With no shared prefix, use the documented ShareGPT random benchmark.
+    # The worker sets HF_HUB_CACHE to its shared offline dataset cache.
+    if shared_prefix:
+        args += [
             "--gsp-num-groups",
             "1",
             "--gsp-prompts-per-group",

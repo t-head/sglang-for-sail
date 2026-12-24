@@ -10440,10 +10440,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
         self.assertIn("needs.pr-gate-multinode.outputs.approved == 'true'", multi["if"])
         self.assertIn("needs.recipe-sanity.result != 'cancelled'", multi["if"])
         self.assertNotIn("needs.recipe-sanity.result == 'success'", multi["if"])
-        self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes || 2 }}")
-        self.assertEqual(
-            multi["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count || 8 }}"
-        )
+        self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes }}")
+        self.assertEqual(multi["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count }}")
         self.assertEqual(multi["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "true")
         multi_steps = {s["id"]: s for s in multi["steps"] if "id" in s}
         for secret_key in (
@@ -12651,6 +12649,7 @@ const policy = req('./ppu_approval.cjs');
             self.assertIsNotNone(guard, script)
             for board, width, tier, nodes, ok in (
                 ("ZW-M890P", 8, "model_sanity", 2, True),
+                ("ZW-M890P", 8, "e2e_perf", 3, True),
                 ("ZW-M890P", 8, "e2e_perf", 4, True),
                 ("OAM-810E", 16, "model_sanity", 2, True),
                 ("OAM-810E", 8, "model_sanity", 2, False),
