@@ -70,6 +70,72 @@ class TestQuantizationAcExtImport(CustomTestCase):
             """
         )
 
+    def test_kimi_k25_passes_language_model_prefix_for_w4a8_int8(self):
+        self.run_isolated(
+            """
+            import sys
+            from types import SimpleNamespace
+            from unittest.mock import patch
+
+            import torch
+
+            sys.modules["acext"] = None
+            from sglang.srt.layers.linear import LinearBase
+            from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+            from sglang.srt.layers.quantization.w4a8_int8 import W4A8Int8Config
+            from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8LinearMethod
+            from sglang.srt.models import kimi_k25
+
+            ignored_layers = [
+                "language_model.model.layers.0.self_attn.kv_b_proj",
+                "language_model.model.layers.0.self_attn.o_proj",
+                "language_model.model.layers.0.mlp.down_proj",
+            ]
+            quant_config = W4A8Int8Config({"ignore": ignored_layers})
+
+            captured = {}
+
+            def fake_deepseek_lm(text_config, qcfg, prefix=""):
+                captured["prefix"] = prefix
+                return torch.nn.Module()
+
+            dummy_cfg = SimpleNamespace(
+                vision_config=SimpleNamespace(),
+                text_config=SimpleNamespace(),
+                encoder_only=False,
+            )
+            with (
+                patch.object(
+                    kimi_k25,
+                    "get_mm",
+                    return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+                ),
+                patch.object(
+                    kimi_k25, "MoonViT3dPretrainedModel", return_value=torch.nn.Module()
+                ),
+                patch.object(
+                    kimi_k25, "K2VLMultiModalProjector", return_value=torch.nn.Module()
+                ),
+                patch.object(kimi_k25, "DeepseekV3ForCausalLM", side_effect=fake_deepseek_lm),
+            ):
+                kimi_k25.KimiK25ForConditionalGeneration(
+                    dummy_cfg, quant_config=quant_config, prefix=""
+                )
+
+            assert captured["prefix"] == "language_model", captured
+
+            dummy_linear = LinearBase.__new__(LinearBase)
+            for layer_name in ignored_layers:
+                method = quant_config.get_quant_method(dummy_linear, layer_name)
+                assert isinstance(method, UnquantizedLinearMethod), (layer_name, method)
+
+            non_ignored = "language_model.model.layers.0.self_attn.q_a_proj"
+            method = quant_config.get_quant_method(dummy_linear, non_ignored)
+            assert isinstance(method, W8A8Int8LinearMethod), method
+            assert sys.modules["acext"] is None
+            """
+        )
+
     def test_removed_mixed_precision_w4_reports_migration_error(self):
         self.run_isolated(
             """

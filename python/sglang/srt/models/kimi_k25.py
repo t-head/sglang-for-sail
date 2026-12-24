@@ -31,6 +31,7 @@ from sglang.srt.layers.quantization import (
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+from sglang.srt.layers.quantization.w4a8_int8 import W4A8Int8Config
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
@@ -699,6 +700,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
             prefix_config = (
                 ModelSlimConfig,
                 Mxfp4Config,
+                W4A8Int8Config,
                 W8A8Int8Config,
                 QuarkConfig,
             )

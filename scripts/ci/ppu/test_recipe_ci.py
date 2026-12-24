@@ -11412,10 +11412,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     for k in ("models", "models_810e", "multinode_models")
                 ]
 
-            # 1) Nightly label schedules 12 M890P + 8 OAM-810E single-node + 0 multi-node.
+            # 1) Nightly label schedules 12 M890P + 7 OAM-810E single-node + 0 multi-node.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 8, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 7, 0])
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -11432,7 +11432,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 7, 1])
 
             # 3) Prior run with active/completed single-node jobs suppresses duplicate single-node jobs.
             jobs_json.write_text(
@@ -11502,7 +11502,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 7, 1])
 
             # 6) Delegated sail_ci_cd runs prefix child job names with `release-v100 / `.
             runs_json.write_text(
@@ -11573,14 +11573,14 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 exp_nightly,
                 exp_noop,
             ) in (
-                ("in_progress", None, "queued", None, [0, 0, 0], [12, 8, 0], "true"),
+                ("in_progress", None, "queued", None, [0, 0, 0], [12, 7, 0], "true"),
                 (
                     "completed",
                     "failure",
                     "completed",
                     "success",
                     [0, 0, 0],
-                    [12, 8, 0],
+                    [12, 7, 0],
                     "true",
                 ),
                 (
@@ -11589,7 +11589,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "completed",
                     "failure",
                     [0, 0, 1],
-                    [12, 8, 1],
+                    [12, 7, 1],
                     "false",
                 ),
                 (
@@ -11598,7 +11598,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "completed",
                     "timed_out",
                     [0, 0, 1],
-                    [12, 8, 1],
+                    [12, 7, 1],
                     "false",
                 ),
             ):
@@ -11776,7 +11776,7 @@ const policy = req('./ppu_approval.cjs');
                                 second_lbl, g2["run-ci-ppu-multinode"]["approved"]
                             )
                             self.assertEqual(
-                                [c1[i] + c2[i] for i in range(3)], [12, 8, 1]
+                                [c1[i] + c2[i] for i in range(3)], [12, 7, 1]
                             )
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
