@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Preview Model Sanity coverage from Copilot line comments on one PR head."""
+"""Preview Model Sanity coverage from changed files and Copilot line comments."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ COPILOT = 175728472
 REVIEWERS = {COPILOT: "Copilot", 176961590: "Gemini"}
 PLAN = "PPU_SANITY_V1="
 PROBE = "PPU_SANITY_PROBE_V1="
+MAX_CASES = 3
 
 
 def unique_object(pairs):
@@ -46,7 +47,7 @@ def parse_plan(bodies, prefix, catalog):
         plan = json.loads(lines[0], object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         return "Invalid JSON or duplicate key"
-    if not isinstance(plan, dict) or not 1 <= len(plan) <= 3:
+    if not isinstance(plan, dict) or not 1 <= len(plan) <= MAX_CASES:
         return "Expected one to three policies or an explicit skip"
     if not all(isinstance(r, str) and r.strip() for r in plan.values()):
         return "Missing reason"
@@ -92,22 +93,37 @@ def current_review(uid, sha, reviews, comments):
     return review, inline
 
 
-def preview_matrix(sha, reviews, comments, catalog):
+def preview_matrix(sha, reviews, comments, catalog, rules=None):
     from recipe_select import BOARD_BY_HARDWARE, select
 
     _, inline = current_review(COPILOT, sha, reviews, comments)
     bodies = [c.get("body") for c in inline]
-    plan = parse_plan(bodies, PLAN, catalog)
+    rules = rules or {}
+    advice = parse_plan(bodies, PLAN, catalog)
     # A calibration example can only produce explicitly labeled probe checks.
-    probe = plan == "Missing marker"
+    probe = not rules and advice == "Missing marker"
     if probe:
-        plan = parse_plan(bodies, PROBE, catalog)
+        advice = parse_plan(bodies, PROBE, catalog)
+    if not isinstance(advice, dict) or "skip" in advice:
+        advice = {}
+    plan = {}
+    sources = {}
+    for key in list(dict.fromkeys([*rules, *advice]))[:MAX_CASES]:
+        if key in rules:
+            plan[key] = rules[key]
+            sources[key] = "shadow rules"
+            if key in advice:
+                plan[key] += " | Copilot: " + advice[key]
+                sources[key] = "shadow both"
+        else:
+            plan[key] = advice[key]
+            sources[key] = "shadow probe" if probe else "shadow"
     # Never pass an empty filter to the selector. It would expand to every model.
-    if not isinstance(plan, dict) or not plan or "skip" in plan:
+    if not plan:
         return {"include": []}
     rows = select("model_sanity", model_filter=",".join(plan))["include"]
     if [row["model"] for row in rows] != list(plan):
-        raise ValueError("The Model Sanity matrix differs from the reviewed policies")
+        raise ValueError("The Model Sanity matrix differs from the selected policies")
     return {
         "include": [
             {
@@ -116,7 +132,7 @@ def preview_matrix(sha, reviews, comments, catalog):
                 "nnodes": row.get("nnodes", 1),
                 "ppu_count": row["ppu_count"],
                 "reason": plan[row["model"]],
-                "source": "shadow probe" if probe else "shadow",
+                "source": sources[row["model"]],
             }
             for row in rows
         ]
@@ -140,11 +156,18 @@ def matrix_summary(matrix):
     yield "\n".join(table)
 
 
-def report(sha, reviews, comments, catalog, matrix=None):
+def report(sha, reviews, comments, catalog, matrix=None, rules=None):
     yield f"## PPU review shadow at `{sha}`"
     yield "Observation only. No cases are scheduled."
     if matrix is not None:
         yield from matrix_summary(matrix)
+    if rules is not None:
+        yield f"### Changed-file rules ({len(rules)})"
+        yield f"Rules first, then distinct Copilot suggestions. Limit: {MAX_CASES} policies."
+        for key, reason in rules.items():
+            yield f"    {key} — {reason}"
+        if len(rules) > MAX_CASES:
+            yield f"**Over budget.** {len(rules) - MAX_CASES} rule candidates omitted. Review coverage manually."
     for uid, name in REVIEWERS.items():
         yield f"### {name}"
         review, inline = current_review(uid, sha, reviews, comments)
@@ -182,13 +205,24 @@ def main():
     parser.add_argument("sha")
     parser.add_argument("reviews", type=Path)
     parser.add_argument("comments", type=Path)
+    parser.add_argument(
+        "--changed-files", type=Path, help="NUL-separated paths from git diff -z"
+    )
     parser.add_argument("--output", type=Path, help="GitHub Actions preview outputs")
     args = parser.parse_args()
     catalog = {row["model"] for row in select("model_sanity")["include"]}
     reviews = json.loads(args.reviews.read_text())
     comments = json.loads(args.comments.read_text())
-    matrix = preview_matrix(args.sha, reviews, comments, catalog)
-    print("\n\n".join(report(args.sha, reviews, comments, catalog, matrix)))
+    rules = {}
+    if args.changed_files:
+        from review_shadow_rules import rule_cases
+
+        paths = (
+            args.changed_files.read_bytes().decode(errors="surrogateescape").split("\0")
+        )
+        rules = rule_cases(paths, catalog)
+    matrix = preview_matrix(args.sha, reviews, comments, catalog, rules)
+    print("\n\n".join(report(args.sha, reviews, comments, catalog, matrix, rules)))
     if args.output:
         with args.output.open("a") as output:
             print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=output)

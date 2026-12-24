@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from review_shadow import PLAN, PROBE, describe, preview_matrix, report
+from review_shadow_rules import ENVIRON, deprecated_names, rule_cases
 
 
 class ReviewShadowTest(unittest.TestCase):
@@ -159,6 +160,52 @@ class ReviewShadowTest(unittest.TestCase):
         )
         self.assertTrue(all(row["source"] == "shadow" for row in rows))
 
+    def test_rules_survive_missing_stale_invalid_skip_and_probe_comments(self):
+        key = "deepseek-v4-flash-tp8"
+        rules = {key: "Changed recipe"}
+        catalog = {key, "minimax-m3"}
+        for comments in (
+            [],
+            [{**self.comment, "body": PLAN + '{"skip":"docs"}'}],
+            [{**self.comment, "body": PLAN + '{"unknown":"bad"}'}],
+            [{**self.comment, "body": PROBE + '{"minimax-m3":"probe"}'}],
+            [
+                {
+                    **self.comment,
+                    "body": PLAN + '{"minimax-m3":"old"}',
+                    "original_commit_id": "old",
+                }
+            ],
+        ):
+            rows = preview_matrix("head", [self.review], comments, catalog, rules)[
+                "include"
+            ]
+            self.assertEqual([r["model"] for r in rows], [key])
+            self.assertEqual(rows[0]["source"], "shadow rules")
+        self.assertEqual(
+            preview_matrix("head", [], [], catalog, rules)["include"], rows
+        )
+
+    def test_rules_first_then_disjoint_suggestions_with_shared_budget(self):
+        keys = ["minimax-m3", "deepseek-v4-flash-tp8", "glm-5.3", "kimi-k2.6"]
+        rules = {keys[0]: "Policy", keys[1]: "Recipe"}
+        advice = {keys[1]: "TP8", keys[2]: "Attention", keys[3]: "Cache"}
+        comments = [{**self.comment, "body": PLAN + json.dumps(advice)}]
+        rows = preview_matrix("head", [self.review], comments, set(keys), rules)[
+            "include"
+        ]
+        self.assertEqual([r["model"] for r in rows], keys[:3])
+        self.assertEqual(
+            [r["source"] for r in rows], ["shadow rules", "shadow both", "shadow"]
+        )
+        self.assertEqual(rows[1]["reason"], "Recipe | Copilot: TP8")
+        all_rules = dict.fromkeys(keys, "Policy")
+        matrix = preview_matrix("head", [], [], set(keys), all_rules)
+        self.assertEqual([r["model"] for r in matrix["include"]], keys[:3])
+        summary = "\n".join(report("head", [], [], set(keys), matrix, all_rules))
+        self.assertIn("Over budget", summary)
+        self.assertIn(keys[-1], summary)
+
     @patch("recipe_select.select")
     def test_preview_rejects_missing_invalid_or_non_inline_input(self, select):
         for body in (
@@ -200,3 +247,74 @@ class ReviewShadowTest(unittest.TestCase):
         select.assert_called_with("model_sanity", model_filter="model-a")
         self.assertEqual(matrix["include"][0]["source"], "shadow")
         self.assertEqual(len(matrix["include"]), 1)
+
+
+class ChangedFileRulesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from recipe_select import select
+
+        cls.catalog = {r["model"] for r in select("model_sanity")["include"]}
+
+    def test_communication_selects_a_real_tp_pp_topology(self):
+        for change in (
+            "srt/distributed/parallel_state.py",
+            "srt/managers/scheduler_pp_mixin.py",
+            "kernels/ops/communication/new_op.py",
+        ):
+            with self.subTest(change=change):
+                rules = rule_cases(["python/sglang/" + change], self.catalog)
+                self.assertIn("qwen3.8-2.4t-mxfp4", rules)
+                self.assertNotIn("qwen3.8-flash-next", rules)
+
+    def test_model_module_prefers_decode_and_respects_runnable_catalog(self):
+        changed = ["python/sglang/srt/models/qwen4_exp_mtp.py"]
+        self.assertEqual(
+            list(rule_cases(changed, self.catalog)), ["qwen3.8-flash-next"]
+        )
+        self.assertEqual(rule_cases(changed, {"minimax-m3"}), {})
+
+    def test_policy_precedes_recipe_and_ignores_unrelated_paths(self):
+        changed = [
+            "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml",
+            "test/ppu/policy/models/minimax-m3.yaml",
+        ]
+        keys = list(rule_cases(changed, self.catalog))
+        self.assertEqual(keys[0], "minimax-m3")
+        self.assertIn("deepseek-v4-flash-tp8", keys)
+        self.assertNotIn("deepseek-v4-pro", keys)
+        self.assertEqual(keys, list(rule_cases(reversed(changed), self.catalog)))
+        self.assertFalse(
+            rule_cases(
+                [
+                    "docs/communication.md",
+                    "test/ppu/README.md",
+                    "scripts/ci/ppu/review_shadow.py",
+                ],
+                self.catalog,
+            )
+        )
+
+    def test_alias_extraction_only_reads_literal_arguments(self):
+        source = '''
+"""Example(deprecated_name="IGNORE_ME")"""
+flag = EnvBoolWithAlias(False, deprecated_name="OLD_FLAG")
+other = EnvIntWithAlias(0, deprecated_name=get_name())
+raise RuntimeError("must not execute")
+'''
+        self.assertEqual(deprecated_names(source), {"OLD_FLAG"})
+
+    @patch(
+        "review_shadow_rules.deprecated_names",
+        return_value={"SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8"},
+    )
+    def test_only_effective_model_sanity_env_gets_priority(self, _):
+        policy = "test/ppu/policy/models/deepseek-v4-flash.yaml"
+        changed = [policy, ENVIRON]
+        key = "glm-5.3-flash-810e-w8a8"
+        catalog = {key, "glm-5.3-flash", "deepseek-v4-flash"}
+        rules = rule_cases(changed, catalog)
+        self.assertEqual(next(iter(rules)), key)
+        self.assertIn("deprecated", rules[key])
+        self.assertNotIn("glm-5.3-flash", rules)
+        self.assertNotIn(key, rule_cases([policy], catalog))

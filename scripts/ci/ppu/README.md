@@ -52,14 +52,30 @@ collected by rerunning **PPU Review Shadow** on the same head.
 
 In PR **Checks**, open **Select Model Sanity cases (shadow)** for the matrix
 and source comments. Each selected policy gets a GitHub-hosted preview check
-showing the board, nodes, PPUs per node and reason. Only Copilot line comments
-can populate the matrix. A single `PPU_SANITY_V1=` object can select one to
-three policies. An explicit skip, invalid recommendation or missing result
-produces no case checks. The preview never calls a PPU workflow, builds a
-wheel or runs a model. Green preview checks only confirm report generation.
+showing the board, nodes, PPUs per node and reason. The preview never calls
+a PPU workflow, builds a wheel or runs a model. Green preview checks only
+confirm report generation.
+
+The matrix has **three slots total**. Rules inspect the merge commit against
+its first parent and rank runnable policies in the following order.
+
+1. When a policy, recipe or environment registry changes, flag deprecated
+   environment names present in the resolved Model Sanity configuration.
+   This is a static risk signal. It does not start a server.
+2. For changes to distributed communication, IPC or pipeline scheduling,
+   include a multi-node case using both TP and PP.
+3. Include directly changed policies, then policies using changed recipes.
+4. For mapped model implementations, prefer one single-node decode case per
+   family. See `review_shadow_rules.py` for the module mapping and tie breaks.
+
+Within each group, ties use sorted keys. The report lists overflow for manual
+review. A single valid Copilot inline `PPU_SANITY_V1=` object fills any remaining
+slots in order. The source is **shadow rules** for rules alone, **shadow** for
+Copilot alone and **shadow both** for agreement. A skip, malformed response,
+unavailable review or missing comment leaves the rules intact.
 
 On the setup PR the following hypothetical test plan is deliberately incomplete.
-Only when the real recommendation marker is absent, a separate
+Only when there are no rule matches and the real recommendation marker is absent, a separate
 `PPU_SANITY_PROBE_V1=` example can produce checks labeled **shadow probe**.
 These hypothetical rows have no effect on the merge gate.
 
