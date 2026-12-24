@@ -193,7 +193,7 @@ class ReviewShadowTest(unittest.TestCase):
             preview_matrix("head", [], [], catalog, rules)["include"], rows
         )
 
-    def test_rules_first_then_disjoint_suggestions_with_shared_budget(self):
+    def test_rules_first_then_all_distinct_suggestions(self):
         keys = ["minimax-m3", "deepseek-v4-flash-tp8", "glm-5.3", "kimi-k2.6"]
         rules = {keys[0]: "Policy", keys[1]: "Recipe"}
         advice = {keys[1]: "TP8", keys[2]: "Attention", keys[3]: "Cache"}
@@ -201,17 +201,31 @@ class ReviewShadowTest(unittest.TestCase):
         rows = preview_matrix("head", [self.review], comments, set(keys), rules)[
             "include"
         ]
-        self.assertEqual([r["model"] for r in rows], keys[:3])
+        self.assertEqual([r["model"] for r in rows], keys)
         self.assertEqual(
-            [r["source"] for r in rows], ["shadow rules", "shadow both", "shadow"]
+            [r["source"] for r in rows],
+            ["shadow rules", "shadow both", "shadow", "shadow"],
         )
         self.assertEqual(rows[1]["reason"], "Recipe | Copilot: TP8")
-        all_rules = dict.fromkeys(keys, "Policy")
-        matrix = preview_matrix("head", [], [], set(keys), all_rules)
-        self.assertEqual([r["model"] for r in matrix["include"]], keys[:3])
-        summary = "\n".join(report("head", [], [], set(keys), matrix, all_rules))
-        self.assertIn("Over budget", summary)
-        self.assertIn(keys[-1], summary)
+
+    def test_full_catalog_from_rules_or_one_long_copilot_marker(self):
+        from recipe_select import select
+
+        keys = [row["model"] for row in select("model_sanity")["include"]]
+        catalog = set(keys)
+        plan = {
+            key: f"Cover {key} " + "in the changed execution path. " * 4 for key in keys
+        }
+        marker = PLAN + json.dumps(plan)
+        self.assertGreater(len(marker), 2048)
+        comment = {**self.comment, "body": marker}
+        for rules, comments in ((plan, []), ({}, [comment]), (plan, [comment])):
+            matrix = preview_matrix("head", [self.review], comments, catalog, rules)
+            self.assertEqual([row["model"] for row in matrix["include"]], keys)
+
+    def test_reason_length_is_checked_per_policy(self):
+        marker = PLAN + json.dumps({"model-a": "x" * 2049})
+        self.assertEqual(describe([marker], PLAN, self.catalog), "Reason too long")
 
     def test_copilot_cannot_restore_unaffected_presets_on_recipe_only_pr(self):
         tp8, other = "deepseek-v4-flash-tp8", "deepseek-v4-flash-810e-w8a8"

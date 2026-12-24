@@ -90,7 +90,7 @@ def _recipe_change(base, policy, plan):
 
 
 def rule_cases(changed, catalog, *, base_ref=None):
-    """Return ordered policy keys and reasons, including candidates over budget."""
+    """Return all matching policies in priority order with their reasons."""
     paths = set(changed)
     communication = any(path.startswith(COMMUNICATION) for path in paths)
     modules = {

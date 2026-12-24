@@ -27,8 +27,9 @@ Only the probe is requested on this setup PR. Do not recommend running it.
 
 ### Other pull requests
 
-Include the following standalone line in the inline comment with one to
-three policy keys and a specific reason for each:
+Include all relevant policy keys in one standalone line in the inline
+comment, in priority order, with a concise, specific reason for each.
+There is no case count limit.
 
 `PPU_SANITY_V1={"policy-key":"What changed and which execution path this case exercises"}`
 

@@ -61,8 +61,8 @@ showing the board, nodes, PPUs per node and reason. The preview never calls
 a PPU workflow, builds a wheel or runs a model. Green preview checks only
 confirm report generation.
 
-The matrix has **three slots total**. Rules inspect the merge commit against
-its first parent and rank runnable policies in the following order.
+The matrix includes **all distinct eligible selections**. Rules inspect the
+merge commit against its first parent and rank runnable policies in this order.
 
 1. When a policy, recipe or environment registry changes, flag deprecated
    environment names present in the resolved Model Sanity configuration.
@@ -79,16 +79,17 @@ its first parent and rank runnable policies in the following order.
 4. For mapped model implementations, prefer one single-node decode case per
    family. See `review_shadow_rules.py` for the module mapping and tie breaks.
 
-Within each group, ties use sorted keys. The report lists overflow for manual
-review. A single valid Copilot inline `PPU_SANITY_V1=` object fills any remaining
-slots in order. The source is **shadow rules** for rules alone, **shadow** for
+Within each group, ties use sorted keys. A single valid Copilot inline
+`PPU_SANITY_V1=` object adds distinct eligible suggestions in their original
+order. Each reason can be up to 2,048 characters. A broad change can select
+the whole runnable catalog. The source is **shadow rules** for rules alone, **shadow** for
 Copilot alone and **shadow both** for agreement. A skip, malformed response,
 unavailable review or missing comment leaves the rules intact.
 
 When a PR only changes recipes and optionally model policies or Markdown /
 reStructuredText files, Copilot can corroborate affected cases but cannot
 add an unchanged preset back. If runtime code also changes, Copilot can
-still suggest complementary coverage within the same three slots.
+still suggest complementary coverage.
 
 On the setup PR the following hypothetical test plan is deliberately incomplete.
 Only when there are no rule matches and the real recommendation marker is absent, a separate

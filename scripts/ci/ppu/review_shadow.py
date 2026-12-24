@@ -12,7 +12,6 @@ COPILOT = 175728472
 REVIEWERS = {COPILOT: "Copilot", 176961590: "Gemini"}
 PLAN = "PPU_SANITY_V1="
 PROBE = "PPU_SANITY_PROBE_V1="
-MAX_CASES = 3
 
 
 def unique_object(pairs):
@@ -41,16 +40,18 @@ def parse_plan(bodies, prefix, catalog):
     ]
     if not lines:
         return "Missing marker"
-    if len(lines) != 1 or len(lines[0]) > 2048:
-        return "Invalid marker count or length"
+    if len(lines) != 1:
+        return "Invalid marker count"
     try:
         plan = json.loads(lines[0], object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         return "Invalid JSON or duplicate key"
-    if not isinstance(plan, dict) or not 1 <= len(plan) <= MAX_CASES:
-        return "Expected one to three policies or an explicit skip"
+    if not isinstance(plan, dict) or not plan:
+        return "Expected at least one policy or an explicit skip"
     if not all(isinstance(r, str) and r.strip() for r in plan.values()):
         return "Missing reason"
+    if any(len(r) > 2048 for r in plan.values()):
+        return "Reason too long"
     if prefix == PROBE and "skip" in plan:
         return "Expected calibration cases"
     if set(plan) != {"skip"} and not set(plan) <= catalog:
@@ -110,7 +111,7 @@ def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=F
         advice = {key: reason for key, reason in advice.items() if key in rules}
     plan = {}
     sources = {}
-    for key in list(dict.fromkeys([*rules, *advice]))[:MAX_CASES]:
+    for key in rules | advice:
         if key in rules:
             plan[key] = rules[key]
             sources[key] = "shadow rules"
@@ -142,7 +143,7 @@ def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=F
 
 
 def matrix_summary(matrix):
-    yield "### Selected Model Sanity · preview only"
+    yield f"### Selected Model Sanity · preview only ({len(matrix['include'])})"
     if not matrix["include"]:
         yield "No matrix rows. See the Copilot inline result below."
         return
@@ -169,11 +170,9 @@ def report(
         yield f"### Changed-file rules ({len(rules)})"
         if recipe_only:
             yield "Recipe changes only. Copilot suggestions are limited to affected Model Sanity policies."
-        yield f"Rules first, then distinct Copilot suggestions. Limit: {MAX_CASES} policies."
+        yield "All rule matches come first, followed by distinct eligible Copilot suggestions."
         for key, reason in rules.items():
             yield f"    {key} — {reason}"
-        if len(rules) > MAX_CASES:
-            yield f"**Over budget.** {len(rules) - MAX_CASES} rule candidates omitted. Review coverage manually."
     for uid, name in REVIEWERS.items():
         yield f"### {name}"
         review, inline = current_review(uid, sha, reviews, comments)

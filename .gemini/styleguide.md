@@ -7,7 +7,7 @@ single-line JSON object mapping each selected policy key to its reason.
 
 `PPU_SANITY_V1={"policy-key":"What changed and which execution path this case exercises"}`
 
-Choose one to three distinct filename stems from `test/ppu/policy/models/`
+Choose all relevant distinct filename stems from `test/ppu/policy/models/`
 that declare `tiers.model_sanity`. Check the effective preset, hardware,
 precision, and parallelism against the changed code. Prefer complementary
 coverage. If no Model Sanity case is relevant, give a reason using
