@@ -43,6 +43,7 @@ from recipe_commands import (
     light_perf_samples,
     probe_payload,
 )
+from recipe_pd_gid import candidates, gid_plans
 from recipe_policy import (
     STEADY_STATE_METRIC,
     default_checkpoint,
@@ -1488,42 +1489,55 @@ def _pd_read(root, name):
     return record
 
 
-def _pd_role_config(config, role, index, addresses):
+def _pd_mooncake_env(gid):
+    return {"MC_GID_INDEX": str(gid["index"]), "MC_IB_PORT": str(gid["port"])}
+
+
+def _pd_probe(gid, rank, addresses, prefill, barrier, digest):
+    # Bound native RDMA initialization and synchronous writes in a short-lived
+    # process. Never share its registered memory with a model server.
+    payload = dict(
+        rank=rank,
+        hosts=[addresses[i] for i in range(len(addresses))],
+        prefill=prefill,
+        devices=gid["devices"],
+        family=gid["family"],
+        barrier=str(barrier),
+        config_digest=digest,
+    )
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(Path(__file__).with_name("recipe_pd_probe.py")),
+            ],
+            input=json.dumps(payload),
+            text=True,
+            env={**os.environ, **_pd_mooncake_env(gid)},
+            check=True,
+            timeout=90,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f"PD RoCE probe failed on rank {rank}: {exc}", flush=True)
+        return False
+    return True
+
+
+def _pd_role_config(config, role, index, addresses, gid):
     pd = config["pd_config"]
     placements = role["placements"]
     placement = placements[index]
     rank = pd["nodes"][placement["node"]]["rank"]
     leader = pd["nodes"][placements[0]["node"]]["rank"]
-    env = {**os.environ, **role["resolved"]["server_env"]}
-    root = Path(os.environ.get("RECIPE_GID_SYSFS_ROOT", "/sys/class/infiniband"))
-    nics = sorted(p.name for p in root.iterdir() if p.is_dir())
-    for key in ("NCCL_IB_HCA", "PCCL_IB_HCA"):
-        selected = env.get(key, "")
-        if selected:
-            excluded = selected.startswith("^")
-            body = selected[1:] if excluded else selected
-            exact = body.startswith("=")
-            patterns = (body[1:] if exact else body).split(",")
-            nics = [
-                nic
-                for nic in nics
-                if any(
-                    nic == pattern.split(":")[0]
-                    if exact
-                    else nic.startswith(pattern.split(":")[0])
-                    for pattern in patterns
-                )
-                != excluded
-            ]
-    if not nics:
-        raise ValueError("PD requires assigned RDMA devices")
     flags, role_env = substitute_validation_placeholders(
         role["resolved"]["argv"][5:],
         role["resolved"]["server_env"],
         values={
             "kv_ip": addresses[rank],
             "kv_port": role["bootstrap_port"],
-            "ib_devices": ",".join(nics),
+            "ib_devices": ",".join(gid["devices"]),
             "node_rank": index,
             "master_addr": addresses[leader],
             "master_port": role.get("dist_port", role["nccl_port"]),
@@ -1545,6 +1559,7 @@ def _pd_role_config(config, role, index, addresses):
         MASTER_PORT=str(role.get("dist_port", role["nccl_port"])),
         SGLANG_HOST_IP=addresses[rank],
     )
+    role_env.update(_pd_mooncake_env(gid))
     # Apply the scoped bypass AFTER role overrides, not before the final merge.
     role_env.update({key: os.environ[key] for key in ("NO_PROXY", "no_proxy")})
     return {
@@ -1858,12 +1873,54 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 handlers[sig] = signal.signal(
                     sig, lambda signum, frame: interrupted.append(signum)
                 )
-        phase("server_startup")
-        write(f"pd-node-{rank}.json", host=_pd_host_address(rendezvous))
+        phase("multinode_network")
+        placements = [
+            (name, role, index)
+            for name, role in roles.items()
+            for index, placement in enumerate(role["placements"])
+            if nodes[placement["node"]]["rank"] == rank
+        ]
+        [(local_name, local_role, local_index)] = placements
+        net_env = {**os.environ, **local_role["resolved"]["server_env"]}
+        root = Path(os.environ.get("RECIPE_GID_SYSFS_ROOT", "/sys/class/infiniband"))
+        local_gids = candidates(root, net_env)
+        print(f"PD rank {rank} RoCE candidates: {local_gids}", flush=True)
+        write(
+            f"pd-node-{rank}.json", host=_pd_host_address(rendezvous), gids=local_gids
+        )
         docs = wait(lambda: records("pd-node", range(4)), ready_deadline)
         addresses = {r: _pd_ipv4(doc["host"]) for r, doc in enumerate(docs)}
         if len(set(addresses.values())) != 4:
             raise ValueError("PD requires four distinct node addresses")
+        prefill = [
+            nodes[p["node"]]["rank"]
+            for role in roles.values()
+            if role["kind"] == "prefill"
+            for p in role["placements"]
+        ]
+        offers = [doc["gids"] for doc in docs]
+        # All ranks compute the same plan. Do not launch any servers until all
+        # four workers have verified the actual prefill-to-decode transfers.
+        for plan in gid_plans(offers):
+            gid = plan[rank]
+            if gid not in local_gids:
+                raise ValueError("PD GID plan does not match assigned devices")
+            family = gid["family"]
+            print(f"PD rank {rank} probing RoCE: {gid}", flush=True)
+            ok = _pd_probe(gid, rank, addresses, prefill, barrier, digest)
+            prefix = f"pd-probed-{family}"
+            write(f"{prefix}-{rank}.json", ok=ok)
+            reports = wait(
+                lambda: records(prefix, range(4)),
+                min(ready_deadline, time.monotonic() + 120),
+            )
+            if all(report.get("ok") is True for report in reports):
+                print(f"PD rank {rank} verified RoCE: {gid}", flush=True)
+                break
+        else:
+            raise RuntimeError(
+                "PD RDMA preflight failed on every common address family"
+            )
         with _pd_no_proxy(addresses.values()), contextlib.ExitStack() as stack:
             endpoints = {
                 name: f"http://{addresses[nodes[role['placements'][0]['node']]['rank']]}:{role['port']}"
@@ -1894,14 +1951,11 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 )
             phase("recipe_validation")
             parser = _build_sglang_serve_parser()
-            for name, role in roles.items():
-                for index, placement in enumerate(role["placements"]):
-                    if nodes[placement["node"]]["rank"] == rank:
-                        cfg = _pd_role_config(config, role, index, addresses)
-                        validate_flags_with_parser(
-                            parser, cfg["argv"][5:], context=f"PD {name}"
-                        )
-                        launch(stack, name, cfg)
+            cfg = _pd_role_config(config, local_role, local_index, addresses, gid)
+            validate_flags_with_parser(
+                parser, cfg["argv"][5:], context=f"PD {local_name}"
+            )
+            launch(stack, local_name, cfg)
             if rank == 0:
                 preflight = (
                     "import sys; from sglang_router.router import Router; "

@@ -65,6 +65,15 @@ def measurement(spec, count, concurrency):
 
 
 class PDRuntimeTest(unittest.TestCase):
+    def add_nic(self, nic, port=1):
+        root = self.nics / nic / "ports" / str(port)
+        (root / "gids").mkdir(parents=True)
+        (root / "gid_attrs/types").mkdir(parents=True)
+        (root / "state").write_text("4: ACTIVE")
+        for index, addr in (("3", "::ffff:c000:201"), ("5", "fd00::1")):
+            (root / "gids" / index).write_text(addr)
+            (root / "gid_attrs/types" / index).write_text("RoCE v2")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -81,7 +90,7 @@ class PDRuntimeTest(unittest.TestCase):
         self.nics = self.root / "nics"
         self.nics.mkdir()
         for nic in ("mlx5_0", "mlx5_1", "other_0"):
-            (self.nics / nic).mkdir()
+            self.add_nic(nic)
         env = patch.dict(
             os.environ,
             RECIPE_GID_SYSFS_ROOT=str(self.nics),
@@ -172,14 +181,17 @@ class PDRuntimeTest(unittest.TestCase):
             self.assertNotIn("no_proxy", os.environ)
 
     def test_role_local_ranks_nics_and_assigned_devices(self):
+        gid = dict(family="ipv6", index=5, port=1, devices=["mlx5_1"])
         with runner._pd_no_proxy(self.addresses.values()):
             for role in self.config["pd_config"]["roles"].values():
                 for index, placement in enumerate(role["placements"]):
                     cfg = runner._pd_role_config(
-                        self.config, role, index, self.addresses
+                        self.config, role, index, self.addresses, gid
                     )
                     env, flags = cfg["server_env"], cfg["argv"][5:]
                     self.assertEqual(runner._flag_value(flags, "--host"), "0.0.0.0")
+                    self.assertEqual(env["MC_GID_INDEX"], "5")
+                    self.assertEqual(env["MC_IB_PORT"], "1")
                     self.assertEqual(env["RANK"], str(index))
                     self.assertEqual(env["NODE_RANK"], str(index))
                     self.assertEqual(env["NNODES"], str(len(role["placements"])))
@@ -217,8 +229,8 @@ class PDRuntimeTest(unittest.TestCase):
 
     def test_hca_list_modifiers_apply_to_every_entry(self):
         for nic in ("mlx5_2", "mlx5_20", "mlx5_10"):
-            (self.nics / nic).mkdir()
-        role = next(iter(self.config["pd_config"]["roles"].values()))
+            self.add_nic(nic)
+        self.add_nic("mlx5_2", port=2)
         for selected, expected in (
             ("=mlx5_1,mlx5_2", "mlx5_1,mlx5_2"),
             ("=mlx5_1:1,mlx5_2:2", "mlx5_1,mlx5_2"),
@@ -235,14 +247,11 @@ class PDRuntimeTest(unittest.TestCase):
                     ),
                     runner._pd_no_proxy(self.addresses.values()),
                 ):
-                    cfg = runner._pd_role_config(self.config, role, 0, self.addresses)
-                    self.assertEqual(
-                        runner._flag_value(cfg["argv"], "--disaggregation-ib-device"),
-                        expected,
-                    )
+                    gids = runner.candidates(self.nics, os.environ)
+                    devices = sorted({nic for gid in gids for nic in gid["devices"]})
+                    self.assertEqual(",".join(devices), expected)
         with patch.dict(os.environ, NCCL_IB_HCA="=missing", PCCL_IB_HCA=""):
-            with self.assertRaisesRegex(ValueError, "assigned RDMA devices"):
-                runner._pd_role_config(self.config, role, 0, self.addresses)
+            self.assertEqual(runner.candidates(self.nics, os.environ), [])
 
     def test_bench_command_warm_prefix_gate_and_incomplete_zero_exit(self):
         commands = []
@@ -490,7 +499,7 @@ class PDRuntimeTest(unittest.TestCase):
                 )
             stop.assert_called_once_with(process)
 
-    def runtime_case(self, case, rank=0):
+    def runtime_case(self, case, rank=0, *, retry=False):
         barrier = self.root / f"{case}-{rank}"
         barrier.mkdir(mode=0o700)
         digest = self.config["config_digest"]
@@ -508,11 +517,42 @@ class PDRuntimeTest(unittest.TestCase):
 
         for peer in range(4):
             if peer != rank:
-                write(f"pd-node-{peer}.json", peer, host=self.addresses[peer])
+                gids = runner.candidates(self.nics, os.environ)
+                for gid in gids:
+                    if peer >= 2:
+                        gid["index"] = 8 - gid["index"]
+                    family = gid["family"]
+                    write(
+                        f"pd-probed-{family}-{peer}.json",
+                        peer,
+                        ok=not (
+                            peer == 1
+                            and (case == "probe_failed" or (retry and family == "ipv6"))
+                        ),
+                    )
+                if case == "mixed":
+                    gids = [g for g in gids if g["index"] == 3]
+                write(
+                    f"pd-node-{peer}.json", peer, host=self.addresses[peer], gids=gids
+                )
                 write(f"pd-launched-{peer}.json", peer, parser_checked=True)
         processes, events = [], []
 
+        def run_command(args, **kwargs):
+            if args[-1].endswith("recipe_pd_probe.py"):
+                payload = json.loads(kwargs["input"])
+                family = payload["family"]
+                events.append(("probe", family))
+                self.assertEqual(
+                    kwargs["env"]["MC_GID_INDEX"], "5" if family == "ipv6" else "3"
+                )
+                self.assertEqual(payload["devices"], ["mlx5_1"])
+                self.assertEqual(payload["prefill"], [0, 1])
+                self.assertTrue(kwargs["timeout"])
+
         def launch(args, **kwargs):
+            if args[4] != "sglang_router.launch_router":
+                self.assertEqual(kwargs["env"]["MC_GID_INDEX"], "3" if retry else "5")
             self.assertEqual(kwargs["env"]["NO_PROXY"], kwargs["env"]["no_proxy"])
             self.assertIn(self.addresses[3], kwargs["env"]["no_proxy"])
             process = Mock(poll=Mock(return_value=None))
@@ -576,7 +616,7 @@ class PDRuntimeTest(unittest.TestCase):
                 else None,
             ),
             patch.object(runner.subprocess, "Popen", side_effect=launch),
-            patch.object(runner.subprocess, "run"),
+            patch.object(runner.subprocess, "run", side_effect=run_command),
             patch.object(runner, "_stop_process_group", side_effect=stop),
             patch.object(
                 runner, "_pd_health", return_value=case != "readiness_timeout"
@@ -617,6 +657,19 @@ class PDRuntimeTest(unittest.TestCase):
                     events.index(("write", "pd-cleanup.json")),
                 )
         return events
+
+    def test_probe_before_model_load_and_retry_on_peer_failure(self):
+        for case in ("mixed", "probe_failed"):
+            events = self.runtime_case(case)
+            self.assertFalse(any(tag == "launch" for tag, _ in events))
+        events = self.runtime_case("ok", retry=True)
+        self.assertEqual(
+            [value for tag, value in events if tag == "probe"], ["ipv6", "ipv4"]
+        )
+        self.assertLess(
+            events.index(("probe", "ipv4")),
+            next(i for i, event in enumerate(events) if event[0] == "launch"),
+        )
 
     def test_startup_success_workers_and_failure_cleanup_signal(self):
         for rank in range(4):

@@ -326,6 +326,12 @@ Both formats require config and tokenizer metadata. A `kimi_k25` checkpoint may 
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 
+#### Four-node PD network preflight
+
+The local collective GID stays separate from Mooncake. Before starting any server, PD workers exchange available RoCE v2 address families, ports and indices on the assigned NICs. A slot number is local to a node. For instance, index 3 may refer to an IPv4-mapped address on one node and an IPv6 address on another.
+
+Each worker tries its best local device group for a common address family. The first choice maximizes the minimum NIC count across workers, then total NIC count, with IPv6 preferred on a tie. Each Prefill worker writes a byte to each Decode worker using Mooncake. All four transfers must be verified before model loading. A failed probe retries the other common family if available. Check the `multinode_network` phase and per-rank `runtime.log` for candidates and selected settings. The server uses the verified `MC_GID_INDEX`, `MC_IB_PORT` and device list.
+
 ### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
 
 The cache component is maintained on `sail_ci_cd` under
