@@ -4,9 +4,20 @@
 import ast
 from pathlib import Path
 
-from ppu_recipe import DEFAULT_POLICY_ROOT, REPO_ROOT, _load_yaml, resolve_recipe
+import yaml
+from ppu_recipe import (
+    DEFAULT_POLICY_ROOT,
+    REPO_ROOT,
+    ValidationError,
+    _load_yaml,
+    _resolve_recipe_from_doc,
+    _run_git,
+    resolve_recipe,
+)
 
 ENVIRON = "python/sglang/srt/environ.py"
+RECIPES = "test/ppu/recipes/"
+POLICIES = "test/ppu/policy/models/"
 COMMUNICATION = (
     "python/sglang/srt/distributed/",
     "python/sglang/srt/managers/scheduler_pp",
@@ -38,7 +49,47 @@ def deprecated_names(source):
     }
 
 
-def rule_cases(changed, catalog):
+def recipe_only(changed):
+    """Limit suggestions when there is no independent runtime change to cover."""
+    return any(p.startswith(RECIPES) for p in changed) and all(
+        p.startswith((RECIPES, POLICIES)) or p.endswith((".md", ".rst"))
+        for p in changed
+    )
+
+
+def _base_recipe(base_ref, path):
+    # Read only the changed YAML from the same parent as the path diff.
+    if not base_ref:
+        return None
+    result = _run_git(REPO_ROOT, "show", "--end-of-options", f"{base_ref}:{path}")
+    if result.returncode:
+        return None
+    try:
+        doc = yaml.safe_load(result.stdout)
+    except (yaml.YAMLError, UnicodeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _recipe_change(base, policy, plan):
+    """Compare effective Model Sanity settings, including inherited overrides."""
+    fallback = "Recipe baseline unavailable or incompatible. Keeping policy"
+    if base is None:
+        return fallback
+    try:
+        before = _resolve_recipe_from_doc(
+            base, recipe_label=policy["recipe"], policy=policy, tier="model_sanity"
+        )
+    except (ValidationError, KeyError, TypeError, AttributeError, IndexError):
+        # An added preset or an older schema may not resolve with this policy.
+        return fallback
+    if before == plan:
+        return None
+    preset = plan["preset"] or "baseline"
+    return f"Effective Model Sanity configuration changed ({plan['variant']}, {preset})"
+
+
+def rule_cases(changed, catalog, *, base_ref=None):
     """Return ordered policy keys and reasons, including candidates over budget."""
     paths = set(changed)
     communication = any(path.startswith(COMMUNICATION) for path in paths)
@@ -59,7 +110,7 @@ def rule_cases(changed, catalog):
         if any(name == module or name.startswith(module + "_") for name in modules)
     }
     check_env = ENVIRON in paths or any(
-        p.startswith(("test/ppu/recipes/", "test/ppu/policy/models/")) for p in paths
+        p.startswith((RECIPES, POLICIES)) for p in paths
     )
     if not (check_env or communication or families):
         return {}
@@ -67,23 +118,28 @@ def rule_cases(changed, catalog):
         deprecated_names((REPO_ROOT / ENVIRON).read_text()) if check_env else set()
     )
     risks, topology, policies, recipes, representatives = {}, {}, {}, {}, {}
+    baselines = {}
     for key in sorted(catalog):
         policy_path = DEFAULT_POLICY_ROOT / "models" / f"{key}.yaml"
         doc = _load_yaml(policy_path)
         if policy_path.relative_to(REPO_ROOT).as_posix() in paths:
             policies[key] = "Model Sanity policy changed"
-        if doc["recipe"] in paths:
-            recipes[key] = "Serving recipe changed"
+        recipe = doc["recipe"]
+        recipe_changed = recipe in paths and key not in policies
         family = next((f for f in families if doc["model_id"].startswith(f)), None)
-        inspect_env = aliases and (
-            ENVIRON in paths or key in policies or key in recipes
-        )
-        if not (inspect_env or communication or family):
+        inspect_env = aliases and (ENVIRON in paths or key in policies)
+        if not (recipe_changed or inspect_env or communication or family):
             continue
         plan = resolve_recipe(
-            REPO_ROOT / doc["recipe"], policy_path=policy_path, tier="model_sanity"
+            REPO_ROOT / recipe, policy_path=policy_path, tier="model_sanity"
         )
-        if inspect_env:
+        if recipe_changed:
+            if recipe not in baselines:
+                baselines[recipe] = _base_recipe(base_ref, recipe)
+            reason = _recipe_change(baselines[recipe], doc, plan)
+            if reason:
+                recipes[key] = reason
+        if inspect_env or key in recipes:
             old = sorted(aliases.intersection(plan["server_env"]))
             if old:
                 risks[key] = (

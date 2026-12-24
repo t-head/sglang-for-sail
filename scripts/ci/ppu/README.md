@@ -45,6 +45,11 @@ catalog and have a reason.
 Keep recommendation lines in top-level text outside lists, quotes and code
 examples. Only this observation job needs `markdown-it-py` for parsing.
 
+On a new push to a same-repository PR, including a draft, an isolated job
+requests Copilot review for the latest head. It skips existing Copilot checks
+and manual reruns, and retries a pending previous review for up to 20 minutes.
+It never checks out PR code. Forks need native auto-review or a manual request.
+
 The snapshot runs when a PR opens, reopens, gets a new push, becomes ready
 for review or receives the `run-ci-ppu` label. It waits up to about seven
 minutes for Copilot to submit a review on that SHA. A later review can be
@@ -64,7 +69,13 @@ its first parent and rank runnable policies in the following order.
    This is a static risk signal. It does not start a server.
 2. For changes to distributed communication, IPC or pipeline scheduling,
    include a multi-node case using both TP and PP.
-3. Include directly changed policies, then policies using changed recipes.
+3. Include directly changed policies. For a changed recipe, compare each
+   policy's resolved Model Sanity configuration against the merge commit's
+   first parent. A change to a single preset selects its consumers. Shared
+   arguments, features and variants select all policies whose effective
+   settings change. Notes and Light Perf-only presets add no Model Sanity
+   rows. If a recipe or preset is new or its baseline cannot be resolved,
+   keep the affected policies and report the fallback.
 4. For mapped model implementations, prefer one single-node decode case per
    family. See `review_shadow_rules.py` for the module mapping and tie breaks.
 
@@ -73,6 +84,11 @@ review. A single valid Copilot inline `PPU_SANITY_V1=` object fills any remainin
 slots in order. The source is **shadow rules** for rules alone, **shadow** for
 Copilot alone and **shadow both** for agreement. A skip, malformed response,
 unavailable review or missing comment leaves the rules intact.
+
+When a PR only changes recipes and optionally model policies or Markdown /
+reStructuredText files, Copilot can corroborate affected cases but cannot
+add an unchanged preset back. If runtime code also changes, Copilot can
+still suggest complementary coverage within the same three slots.
 
 On the setup PR the following hypothetical test plan is deliberately incomplete.
 Only when there are no rule matches and the real recommendation marker is absent, a separate

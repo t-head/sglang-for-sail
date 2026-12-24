@@ -3,8 +3,15 @@ import json
 import unittest
 from unittest.mock import patch
 
+from ppu_recipe import REPO_ROOT, _load_yaml
 from review_shadow import PLAN, PROBE, describe, preview_matrix, report
-from review_shadow_rules import ENVIRON, deprecated_names, rule_cases
+from review_shadow_rules import (
+    ENVIRON,
+    _base_recipe,
+    deprecated_names,
+    recipe_only,
+    rule_cases,
+)
 
 
 class ReviewShadowTest(unittest.TestCase):
@@ -206,6 +213,21 @@ class ReviewShadowTest(unittest.TestCase):
         self.assertIn("Over budget", summary)
         self.assertIn(keys[-1], summary)
 
+    def test_copilot_cannot_restore_unaffected_presets_on_recipe_only_pr(self):
+        tp8, other = "deepseek-v4-flash-tp8", "deepseek-v4-flash-810e-w8a8"
+        catalog = {tp8, other}
+        rules = {tp8: "TP8 config changed"}
+        comment = {**self.comment, "body": PLAN + json.dumps({other: "DP", tp8: "TP"})}
+        args = ("head", [self.review], [comment], catalog)
+        rows = preview_matrix(*args, rules, recipe_only=True)["include"]
+        self.assertEqual(
+            [(r["model"], r["source"]) for r in rows], [(tp8, "shadow both")]
+        )
+        self.assertEqual(preview_matrix(*args, {}, recipe_only=True)["include"], [])
+        # In a mixed PR, a separate runtime change may warrant the other preset.
+        mixed = preview_matrix(*args, rules)["include"]
+        self.assertEqual([r["model"] for r in mixed], [tp8, other])
+
     @patch("recipe_select.select")
     def test_preview_rejects_missing_invalid_or_non_inline_input(self, select):
         for body in (
@@ -250,6 +272,11 @@ class ReviewShadowTest(unittest.TestCase):
 
 
 class ChangedFileRulesTest(unittest.TestCase):
+    recipe = "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+    tp8 = "deepseek-v4-flash-tp8"
+    dp = "deepseek-v4-flash-810e-w8a8"
+    baseline = "deepseek-v4-flash"
+
     @classmethod
     def setUpClass(cls):
         from recipe_select import select
@@ -303,6 +330,73 @@ other = EnvIntWithAlias(0, deprecated_name=get_name())
 raise RuntimeError("must not execute")
 '''
         self.assertEqual(deprecated_names(source), {"OLD_FLAG"})
+
+    def _compare_recipe(self, base, *other_paths):
+        with patch("review_shadow_rules._base_recipe", return_value=base) as load:
+            rules = rule_cases(
+                [self.recipe, *other_paths], self.catalog, base_ref="HEAD^1"
+            )
+        load.assert_called_once_with("HEAD^1", self.recipe)
+        return rules
+
+    def test_one_or_two_effective_presets(self):
+        base = _load_yaml(REPO_ROOT / self.recipe)
+        base["presets"]["tp8"]["env"]["SGLANG_OPT_FLASHMLA_SPARSE_PREFILL"] = "1"
+        rules = self._compare_recipe(base)
+        self.assertEqual(list(rules), [self.tp8])
+        self.assertIn("tp8", rules[self.tp8])
+        base["presets"]["dp_ep_low_latency"]["args"][-1] = "4"
+        self.assertEqual(set(self._compare_recipe(base)), {self.tp8, self.dp})
+
+    def test_unchanged_sibling_cannot_reenter_through_alias_rule(self):
+        base = _load_yaml(REPO_ROOT / self.recipe)
+        base["presets"]["dp_ep_low_latency"]["env"].clear()
+        with patch(
+            "review_shadow_rules.deprecated_names",
+            return_value={"SGLANG_OPT_FLASHMLA_SPARSE_PREFILL"},
+        ):
+            self.assertEqual(list(self._compare_recipe(base)), [self.dp])
+
+    def test_shared_variant_and_disabled_features(self):
+        base = _load_yaml(REPO_ROOT / self.recipe)
+        base["features"]["deepep"]["env"]["NCCL_CUMEM_ENABLE"] = "0"
+        self.assertEqual(list(self._compare_recipe(base)), [self.baseline])
+        base["variants"]["default"]["extra_env"]["DG_USE_MOE_DYNAMIC_TILE"] = "0"
+        self.assertEqual(set(self._compare_recipe(base)), {self.baseline, self.tp8})
+
+    def test_unused_preset_and_notes_do_not_select_sanity(self):
+        base = _load_yaml(REPO_ROOT / self.recipe)
+        base["notes"] = "Previous notes"
+        del base["presets"]["light_perf_prefill"]
+        self.assertEqual(self._compare_recipe(base), {})
+        policy = f"test/ppu/policy/models/{self.dp}.yaml"
+        self.assertEqual(list(self._compare_recipe(base, policy)), [self.dp])
+        self.assertTrue(recipe_only([self.recipe, policy, "test/ppu/README.md"]))
+        self.assertFalse(recipe_only([self.recipe, ENVIRON]))
+        self.assertFalse(recipe_only([policy]))
+
+    def test_missing_base_or_new_preset_keeps_affected_policies(self):
+        self.assertEqual(
+            set(self._compare_recipe(None)), {self.baseline, self.tp8, self.dp}
+        )
+        base = _load_yaml(REPO_ROOT / self.recipe)
+        del base["presets"]["tp8"]
+        rules = self._compare_recipe(base)
+        self.assertEqual(list(rules), [self.tp8])
+        self.assertIn("unavailable or incompatible", rules[self.tp8])
+
+    @patch("review_shadow_rules._run_git")
+    def test_base_recipe_reads_only_the_parent_blob(self, git):
+        git.return_value.returncode = 0
+        git.return_value.stdout = b"presets: {tp8: {}}"
+        self.assertEqual(_base_recipe("HEAD^1", self.recipe), {"presets": {"tp8": {}}})
+        git.assert_called_once_with(
+            REPO_ROOT, "show", "--end-of-options", f"HEAD^1:{self.recipe}"
+        )
+        git.return_value.stdout = b"malformed: ["
+        self.assertIsNone(_base_recipe("HEAD^1", self.recipe))
+        git.return_value.returncode = 128
+        self.assertIsNone(_base_recipe("HEAD^1", self.recipe))
 
     @patch(
         "review_shadow_rules.deprecated_names",

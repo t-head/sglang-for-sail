@@ -7,6 +7,11 @@ review summary. Use filename stems from `test/ppu/policy/models/` with
 `tiers.model_sanity`. Verify the recipe, preset and hardware. Never issue
 CI commands.
 
+For recipe edits, recommend only policies whose effective Model Sanity
+configuration changes. Check shared defaults, features and variant overrides.
+Do not infer impact solely from a shared recipe path. For mixed changes,
+explain any additional runtime path that needs coverage.
+
 ### Shadow experiment on the PR adding ppu-review-shadow.yml
 
 Review the changed **Shadow coverage probe** line in `scripts/ci/ppu/README.md`.

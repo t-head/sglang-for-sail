@@ -93,7 +93,7 @@ def current_review(uid, sha, reviews, comments):
     return review, inline
 
 
-def preview_matrix(sha, reviews, comments, catalog, rules=None):
+def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=False):
     from recipe_select import BOARD_BY_HARDWARE, select
 
     _, inline = current_review(COPILOT, sha, reviews, comments)
@@ -101,11 +101,13 @@ def preview_matrix(sha, reviews, comments, catalog, rules=None):
     rules = rules or {}
     advice = parse_plan(bodies, PLAN, catalog)
     # A calibration example can only produce explicitly labeled probe checks.
-    probe = not rules and advice == "Missing marker"
+    probe = not recipe_only and not rules and advice == "Missing marker"
     if probe:
         advice = parse_plan(bodies, PROBE, catalog)
     if not isinstance(advice, dict) or "skip" in advice:
         advice = {}
+    if recipe_only:
+        advice = {key: reason for key, reason in advice.items() if key in rules}
     plan = {}
     sources = {}
     for key in list(dict.fromkeys([*rules, *advice]))[:MAX_CASES]:
@@ -156,13 +158,17 @@ def matrix_summary(matrix):
     yield "\n".join(table)
 
 
-def report(sha, reviews, comments, catalog, matrix=None, rules=None):
+def report(
+    sha, reviews, comments, catalog, matrix=None, rules=None, *, recipe_only=False
+):
     yield f"## PPU review shadow at `{sha}`"
     yield "Observation only. No cases are scheduled."
     if matrix is not None:
         yield from matrix_summary(matrix)
     if rules is not None:
         yield f"### Changed-file rules ({len(rules)})"
+        if recipe_only:
+            yield "Recipe changes only. Copilot suggestions are limited to affected Model Sanity policies."
         yield f"Rules first, then distinct Copilot suggestions. Limit: {MAX_CASES} policies."
         for key, reason in rules.items():
             yield f"    {key} — {reason}"
@@ -208,21 +214,32 @@ def main():
     parser.add_argument(
         "--changed-files", type=Path, help="NUL-separated paths from git diff -z"
     )
+    parser.add_argument("--base-ref", help="Parent used for the changed-file diff")
     parser.add_argument("--output", type=Path, help="GitHub Actions preview outputs")
     args = parser.parse_args()
     catalog = {row["model"] for row in select("model_sanity")["include"]}
     reviews = json.loads(args.reviews.read_text())
     comments = json.loads(args.comments.read_text())
     rules = {}
+    restrict_advice = False
     if args.changed_files:
-        from review_shadow_rules import rule_cases
+        from review_shadow_rules import recipe_only, rule_cases
 
         paths = (
-            args.changed_files.read_bytes().decode(errors="surrogateescape").split("\0")
+            args.changed_files.read_bytes()
+            .decode(errors="surrogateescape")
+            .rstrip("\0")
+            .split("\0")
         )
-        rules = rule_cases(paths, catalog)
-    matrix = preview_matrix(args.sha, reviews, comments, catalog, rules)
-    print("\n\n".join(report(args.sha, reviews, comments, catalog, matrix, rules)))
+        rules = rule_cases(paths, catalog, base_ref=args.base_ref)
+        restrict_advice = recipe_only(paths)
+    matrix = preview_matrix(
+        args.sha, reviews, comments, catalog, rules, recipe_only=restrict_advice
+    )
+    summary = report(
+        args.sha, reviews, comments, catalog, matrix, rules, recipe_only=restrict_advice
+    )
+    print("\n\n".join(summary))
     if args.output:
         with args.output.open("a") as output:
             print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=output)
