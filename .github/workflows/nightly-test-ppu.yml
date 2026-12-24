@@ -23,6 +23,7 @@ on:
         options:
           - model_sanity
           - light_perf
+          - fast_sanity
           - cpu_unit_test
           - ppu_unit_test
       target_ref:
@@ -146,7 +147,7 @@ jobs:
     with:
       label: ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
+      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' || (inputs.tier == 'fast_sanity' && inputs.validate_snapshots && github.ref == 'refs/heads/Soda4542/dg-live-1223' && inputs.target_ref == 'release/v1.0.0' && inputs.model_filter == 'qwen3.8-flash-next')) }}
 
   pr-gate-multinode:
     if: >-
@@ -197,6 +198,28 @@ jobs:
       needs.pr-gate.outputs.protected_sha != '' &&
       needs.pr-gate.outputs.protected_sha == needs.pr-gate.outputs.sha
     uses: ./.github/workflows/dg-live-validation.yml
+    with:
+      source: ${{ needs.pr-gate.outputs.sha }}
+      protected: ${{ needs.pr-gate.outputs.protected_sha }}
+    secrets:
+      STORE: ${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
+  fast-snapshot-validation:
+    needs: pr-gate
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.validate_snapshots &&
+      github.ref == 'refs/heads/Soda4542/dg-live-1223' &&
+      inputs.tier == 'fast_sanity' && inputs.model_filter == 'qwen3.8-flash-next' && inputs.collection == 'ptg' &&
+      inputs.target_ref == 'release/v1.0.0' &&
+      !inputs.skip_wheel_build && inputs.wheel_artifact_run_id == '' &&
+      inputs.image_digest == '' && inputs.image_tag == '' &&
+      needs.pr-gate.outputs.approved == 'true' &&
+      needs.pr-gate.outputs.protected_sha != '' &&
+      needs.pr-gate.outputs.protected_sha == needs.pr-gate.outputs.sha
+    uses: ./.github/workflows/dg-fast-validation.yml
     with:
       source: ${{ needs.pr-gate.outputs.sha }}
       protected: ${{ needs.pr-gate.outputs.protected_sha }}

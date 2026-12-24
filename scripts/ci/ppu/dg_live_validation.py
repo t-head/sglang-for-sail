@@ -141,15 +141,26 @@ def prepare():
             )
         },
     )
+    fast = ENV["TIER"] == "fast_sanity"
+    plan["phases"] = ["cold", "hot"] if fast else list(ROUNDS)
+    if fast:
+        plan["env"].update(
+            PPU_CI_HF_CACHE_ROOT=cfg["PPU_CI_HF_CACHE_ROOT"],
+            PPU_CI_RECIPE_IMAGE_KEY=resolved["image_key"],
+            RECIPE_PPU_COUNT="8",
+            PPU_CI_SKIP_WHEEL_INSTALL="false",
+        )
     PLAN.write_text(json.dumps(plan))
     mounts = {
         "image": resolved["pull_ref"],
         "logs": logs,
         "cleanup": f"{scratch.parent}:/dg-ci-runs:rw",
     }
-    for phase in ROUNDS:
+    for phase in plan["phases"]:
         work = scratch / phase
         mounts["compute_" + phase] = f"{work}/compute:/dg-case-output:rw"
+        if fast:
+            mounts["compute_" + phase] += f",{work}/jit:/recipe-jit:rw"
         publisher = (
             f"{work}/compute:/dg-case-input:ro,{work}/publisher:/dg-publisher:rw"
         )
@@ -206,13 +217,18 @@ def prepare_pod(phase, publishing):
         EXPECTED_IMAGE_DIGEST=plan["digest"],
         PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=plan["root"],
         PPU_CI_LIGHT_PERF_CASE_IDS=" ".join(ROUNDS[phase]),
-        RECIPE_PPU_COUNT="1",
+        RECIPE_PPU_COUNT=plan["env"].get("RECIPE_PPU_COUNT", "1"),
     )
     marker = ROOT / ".dg-approved"
     command = """
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
-    deepgemm_prepare light_perf "$1"
-    [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == per_case && "$deepgemm_seed_publish" == shared:* ]]
+    deepgemm_prepare "$TIER" "$1"
+    if [[ "$TIER" == fast_sanity ]]; then
+        [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared_update ]]
+    else
+        [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == per_case ]]
+    fi
+    [[ "$deepgemm_seed_publish" == shared:* ]]
     printf '%s' "$deepgemm_seed_publish" > "$2"
     """
     run_hook(command, ENV, COMPONENT, ROOT, marker)
@@ -623,7 +639,7 @@ def accept():
     )
     plan.update(result["continuation"])
     plan.pop("completed_worker")
-    phases = list(ROUNDS) + ["done"]
+    phases = plan.get("phases", list(ROUNDS)) + ["done"]
     plan["phase"] = phases[phases.index(phase) + 1]
     PLAN.write_text(json.dumps(plan))
     emit(record)
@@ -634,6 +650,10 @@ def main():
     operation = sys.argv[1]
     if operation == "prepare":
         prepare()
+    elif operation in ("serve", "verify-fast"):
+        import dg_live_fast
+
+        dg_live_fast.run(sys.argv[2], operation == "verify-fast")
     elif operation == "worker":
         worker(sys.argv[2])
     elif operation == "seal":
@@ -677,12 +697,23 @@ if __name__ == "__main__":
     try:
         main()
     except (Exception, SystemExit) as error:
-        if len(sys.argv) > 1 and sys.argv[1] in ("worker", "publish"):
+        if len(sys.argv) > 1 and sys.argv[1] in (
+            "worker",
+            "publish",
+            "serve",
+            "verify-fast",
+        ):
             frames = traceback.extract_tb(error.__traceback__)
             line = next(
-                (f.lineno for f in reversed(frames) if f.filename == __file__), 0
+                (
+                    f.lineno
+                    for f in reversed(frames)
+                    if f.filename == __file__ or f.filename.endswith("/dg_live_fast.py")
+                ),
+                0,
             )
-            print("DG_FAILURE", sys.argv[1], line, type(error).__name__, flush=True)
+            role = "worker" if sys.argv[1] in ("worker", "serve") else "publish"
+            print("DG_FAILURE", role, line, type(error).__name__, flush=True)
             raise
         if isinstance(error, SystemExit):
             raise
