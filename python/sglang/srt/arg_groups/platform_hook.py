@@ -417,15 +417,18 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         "fp8_e5m2",
     ):
         return {}
+    prefill_backend, decode_backend = attention_backends_of(view)
+    # Require both phases to use flashmla_sparse_q8 on DSA so prefill and decode
+    # PD workers always agree on the transfer KV dtype (mixed pairs and
+    # shared-pool flashmla draft fall through to the compatibility checks below).
     if (
         get_platform().device_sm == 89
         and view.kv_cache_dtype == "fp8_e4m3"
-        and attention_backends_of(view) == ("dsa", "dsa")
+        and not _draft_flashmla_reads_target_fp8_pool(view)
+        and (prefill_backend, decode_backend) == ("dsa", "dsa")
         and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
     ):
         return {}
-
-    prefill_backend, decode_backend = attention_backends_of(view)
     # Sparse FlashMLA prefill + FlashMLA KV decode: the sparse kernel only
     # consumes bf16, and the framework dequantizes the fp8 prefix KV
     # (dequantize_k_cache_paged_dsa) in front of it while the pool itself is
