@@ -258,7 +258,9 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "pd_prefill",
         "prefill",
         "prefill_long",
+        "tp4_dspark_longctx",
         "tp8",
+        "tp8_dspark_longctx",
     }
 )
 # Retired CI tier slot names accepted only when expanding historical non-strict
