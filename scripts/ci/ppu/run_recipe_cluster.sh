@@ -836,6 +836,13 @@ PY
         deepgemm_prepare "$mode" "$root"
     fi
 
+    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+        # The new backend mounts the NAS roots read-only. Only the existing
+        # per-job evidence directory (not the retention root) needs writes.
+        [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
+        INPUT_HOST_VOLUMES+="${INPUT_HOST_VOLUMES:+,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
+    fi
+
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
 import os

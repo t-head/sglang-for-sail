@@ -192,6 +192,7 @@ jobs:
           persist-credentials: false
       - id: check
         env:
+          PPU_CI_DEEPGEMM_PODS: 'true'
           PPU_CI_MODEL_FILTER: ${{ inputs.model_filter || '' }}
         run: python3 -I -B scripts/ci/ppu/recipe_cluster_config.py --check
 
@@ -760,6 +761,7 @@ jobs:
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PODS: 'true'
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
@@ -1027,6 +1029,7 @@ jobs:
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PODS: 'true'
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
@@ -1293,6 +1296,7 @@ jobs:
       RECIPE_NNODES: ${{ matrix.nnodes }}
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PODS: 'true'
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
@@ -1519,6 +1523,109 @@ jobs:
           name: ${{ env.TIER }}-${{ matrix.model }}-${{ github.run_attempt }}
           path: ppu-public/recipe.json
           if-no-files-found: error
+
+  deepgemm-maintenance:
+    name: Publish checked DeepGEMM deltas and clean attempt scratch
+    needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
+    if: >-
+      always() && vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '' &&
+      needs.plan.result == 'success' && needs.plan.outputs.deduped-noop != 'true' &&
+      contains(fromJSON('["fast_sanity","model_sanity","light_perf","e2e_perf"]'), needs.plan.outputs.tier) &&
+      (needs.recipe-sanity.result != 'skipped' || needs.recipe-sanity-810e.result != 'skipped' ||
+       needs.recipe-sanity-multinode.result != 'skipped')
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.protected-source-sha }}
+      PPU_CI_EXTERNAL_WHEEL: ${{ needs.plan.outputs.input-run-id != github.run_id && needs.plan.outputs.input-artifact-id || '' }}
+    steps:
+      # Never check out candidate code in the maintenance job.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: refs/heads/sail_ci_cd
+          path: .cache-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: 497f428746aa63fa29d2035c2f2063a7c64aad6a
+          sparse-checkout: cluster-run
+          path: .ppu-infra
+          persist-credentials: false
+      - name: Resolve the trusted maintenance runtime and attempt
+        id: store
+        env:
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/ppu/prepare_deepgemm_maintenance.py
+          python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py setup
+      - name: Fetch checked recipe evidence for this attempt
+        if: "!cancelled() && steps.store.outputs.eligible == 'true'"
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.TIER }}-*-${{ github.run_attempt }}
+          path: evidence
+      - name: Select passing models, ranks and Light Perf cases
+        id: approve
+        if: "!cancelled() && steps.store.outputs.eligible == 'true' && steps.store.outcome == 'success'"
+        env:
+          DG_MODELS: ${{ needs.plan.outputs.all-models }}
+        run: python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py approve
+      - name: Publish verified deltas from read-only worker output
+        id: publish
+        if: "!cancelled() && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true'"
+        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-publish-${{ env.TIER }}
+          image: ${{ steps.store.outputs.image }}
+          source_dir: /workspace/source
+          command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py publish
+          timeout_minutes: '40'
+          host_volumes: ${{ steps.store.outputs.publish_mount }}
+          dmesg_policy: never
+          log_dir: ${{ steps.store.outputs.logs }}
+      - name: Remove only this tier's private directories even after cancellation
+        id: clean
+        if: always() && steps.store.outcome == 'success'
+        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-clean-${{ env.TIER }}
+          image: ${{ steps.store.outputs.image }}
+          source_dir: /workspace/source
+          command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py clean
+          timeout_minutes: '40'
+          host_volumes: ${{ steps.store.outputs.cleanup_mount }}
+          dmesg_policy: never
+          log_dir: ${{ steps.store.outputs.logs }}
 
   recipe-sanity-finish:
     outputs:
