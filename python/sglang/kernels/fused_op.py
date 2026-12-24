@@ -116,6 +116,7 @@ BACKEND_METHODS: Dict[KernelBackend, str] = {
     KernelBackend.CAKE: "forward_cake",
     KernelBackend.PLUGIN: "forward_plugin",
     KernelBackend.FLASHINFER: "forward_flashinfer",
+    KernelBackend.FLASHMLA: "forward_flashmla",
     KernelBackend.DEEPGEMM: "forward_deepgemm",
     KernelBackend.AITER: "forward_aiter",
     KernelBackend.HALOPS: "forward_halops",
@@ -138,6 +139,7 @@ DEFAULT_PRIORITY: Tuple[KernelBackend, ...] = (
     KernelBackend.AOT,
     KernelBackend.JIT,
     KernelBackend.FLASHINFER,
+    KernelBackend.FLASHMLA,
     KernelBackend.DEEPGEMM,
     KernelBackend.CUTE_DSL,
     KernelBackend.HELION,
@@ -492,6 +494,9 @@ class BaseFusedOp(nn.Module, ABC):
 
     def forward_flashinfer(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no flashinfer backend")
+
+    def forward_flashmla(self, *args, **kwargs):
+        raise NotImplementedError(f"{self._op_label()}: no flashmla backend")
 
     def forward_deepgemm(self, *args, **kwargs):
         raise NotImplementedError(f"{self._op_label()}: no deepgemm backend")
