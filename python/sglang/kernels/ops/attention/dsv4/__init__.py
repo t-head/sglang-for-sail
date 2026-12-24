@@ -44,6 +44,7 @@ from .topk import (
     topk_transform_kpool_v2,
     topk_transform_paged,
     topk_transform_paged_v2,
+    topk_transform_paged_v2_bf16,
     topk_transform_ragged_v2,
 )
 from .utils import make_name
@@ -71,6 +72,7 @@ __all__ = [
     "topk_transform_candidates",
     "topk_transform_512_bf16",
     "topk_transform_paged_v2",
+    "topk_transform_paged_v2_bf16",
     "topk_transform_ragged_v2",
     "topk_transform_candidates",
     "top_k_per_row_prefill",
