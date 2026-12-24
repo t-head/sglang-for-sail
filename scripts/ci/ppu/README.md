@@ -314,7 +314,15 @@ The runner uses the pinned T-Head Cluster Run backend. Each single-node Recipe j
 | `PPU_CI_RUNTIME_IMAGE` | Existing single-device test image |
 | `PPU_CI_TARGET_MODEL_PATH`, `PPU_CI_EAGLE3_MODEL_PATH`, `PPU_CI_DFLASH_MODEL_PATH`, `PPU_CI_EVAL_CACHE` | Existing single-device assets in the worker view |
 
-The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_HUB_CACHE` at the shared cache. The Recipe's `hf_model_id` resolves the checkpoint offline before server launch. Models without an explicit runner pin use the cache's local `refs/main`; the worker resolves it once to a concrete snapshot and includes that revision in the configuration digest. The Pod must see the cache and the targets of its snapshot links. Besides standard `tokenizer.json` snapshots, `kimi_k25` checkpoints can use their complete TikToken files.
+The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_HUB_CACHE` at the shared cache. Keep the shared `hub/` directory mounted even when a model uses a raw checkpoint.
+
+#### Offline Recipe checkpoints
+
+An explicit HF revision for the selected `hf_model_id` takes precedence. To use a raw checkpoint for an unpinned model, add an optional top-level `checkpoints` object alongside `settings` in the digest-pinned private configuration. Map the exact Recipe variant's `owner/name` to its absolute directory inside the worker. For example, `"checkpoints": {"example/model-int8": "/weights/example/model-int8"}` applies only to that variant. Only the matching path is forwarded. Keep these directories immutable and readable by every selected node. A missing or incomplete mapped checkpoint fails the job.
+
+Without a mapping, the worker uses the offline HF snapshot selected by `refs/main`. Only if that file is missing does it look beside `PPU_CI_HF_CACHE_ROOT` under `checkpoints/LLM/<owner>/<name>` or `checkpoints/LLM/<owner>/v<version>/<name>` (for example `v3.8`). Exactly one matching directory must exist. An invalid HF revision or broken pinned snapshot still fails. The worker never downloads weights.
+
+Both formats require config and tokenizer metadata. A `kimi_k25` checkpoint may use its complete TikToken files. Real-weight runs also check the weight shards. A local revision records model metadata and the file inventory (including sizes and modification times) in the configuration digest. This avoids hashing large weight contents. Multi-node sanity and PD jobs check this revision across ranks.
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 

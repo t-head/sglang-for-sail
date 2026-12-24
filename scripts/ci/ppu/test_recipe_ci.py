@@ -2070,6 +2070,96 @@ class RecipeContractTest(unittest.TestCase):
                     cached_model_path(repo_id, None)
                 self.assertEqual(download.call_count, 1)
 
+    @contextlib.contextmanager
+    def _local_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            hub = root / "hf_cache/hub"
+            ref = hub / "models--fixture--model/refs/main"
+            ref.parent.mkdir(parents=True)
+            raw = root / "checkpoints/LLM/fixture/v3.8/model"
+            raw.mkdir(parents=True)
+            for name in ("config.json", "tokenizer.json"):
+                (raw / name).write_text("{}")
+            (raw / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"weight": "part.safetensors"}})
+            )
+            (raw / "part.safetensors").write_bytes(b"fixture")
+            download = Mock()
+            modules = {
+                "huggingface_hub": SimpleNamespace(snapshot_download=download),
+                "huggingface_hub.file_download": SimpleNamespace(
+                    repo_folder_name=Mock(return_value=ref.parent.parent.name)
+                ),
+                "huggingface_hub.utils": SimpleNamespace(validate_repo_id=Mock()),
+            }
+            env = {"HF_HUB_CACHE": str(hub), "PPU_CI_HF_CACHE_ROOT": str(hub.parent)}
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.dict(sys.modules, modules),
+            ):
+                yield "fixture/model", raw, ref, download
+
+    def test_local_checkpoint_mapping_and_pin(self):
+        with self._local_checkpoint() as (repo, raw, ref, download):
+            revision = "b" * 40
+            ref.write_text(revision)
+            snapshot = ref.parent.parent / "snapshots" / revision
+            shutil.copytree(raw, snapshot)
+            download.return_value = str(snapshot)
+            os.environ.update(
+                PPU_CI_CHECKPOINT_REPO=repo, PPU_CI_CHECKPOINT_PATH=str(raw)
+            )
+            path, version = cached_model_path(repo, None)
+            self.assertEqual(path, str(raw))
+            self.assertRegex(version, r"^local:[0-9a-f]{64}$")
+            download.assert_not_called()
+            self.assertEqual(
+                cached_model_path(repo, revision), (str(snapshot), revision)
+            )
+            (raw / "part.safetensors").unlink()
+            with self.assertRaises(ValueError):
+                cached_model_path(repo, None)
+            self.assertEqual(
+                cached_model_path(repo, None, require_weights=False)[0], path
+            )
+            (raw / "tokenizer.json").unlink()
+            with self.assertRaises(ValueError):
+                cached_model_path(repo, None, require_weights=False)
+            os.environ["PPU_CI_CHECKPOINT_REPO"] = "fixture/other"
+            self.assertEqual(cached_model_path(repo, None), (str(snapshot), revision))
+
+    def test_local_checkpoint_discovery(self):
+        with self._local_checkpoint() as (repo, raw, ref, download):
+            ref.write_text("invalid")
+            with self.assertRaises(ValueError):
+                cached_model_path(repo, None)
+            ref.unlink()
+            self.assertEqual(cached_model_path(repo, None)[0], str(raw))
+            other = raw.parent.parent / raw.name
+            shutil.copytree(raw, other)
+            with self.assertRaises(ValueError):
+                cached_model_path(repo, None)
+            raw.rename(raw.with_name("other"))
+            self.assertEqual(cached_model_path(repo, None)[0], str(other))
+            other.rename(other.with_name("other"))
+            with self.assertRaises(FileNotFoundError):
+                cached_model_path(repo, None)
+            download.assert_not_called()
+
+    def test_local_checkpoint_gang_revision(self):
+        from recipe_runner import _resolve_gang_snapshot
+
+        with self._local_checkpoint() as (repo, raw, ref, download):
+            kwargs = dict(nnodes=2, barrier_dir=ref.parent / "barrier", timeout_s=1)
+            leader = _resolve_gang_snapshot(repo, None, node_rank=0, **kwargs)
+            peer = _resolve_gang_snapshot(repo, None, node_rank=1, **kwargs)
+            self.assertEqual(leader, peer)
+            (raw / "config.json").write_text('{"version": 2}')
+            with self.assertRaises(ValueError):
+                _resolve_gang_snapshot(repo, None, node_rank=1, **kwargs)
+            download.assert_not_called()
+
     def test_serving_features_follow_the_selected_preset(self):
         recipe = FIXTURE_ROOT / "test/ppu/recipes/zai-org/GLM-5.3.yaml"
         prefill = resolve_recipe(recipe, preset="prefill")
@@ -3034,6 +3124,30 @@ class RunEvidenceTest(unittest.TestCase):
 
 
 class ClusterConfigBootstrapTest(unittest.TestCase):
+    def test_private_checkpoint_is_scoped_to_selected_variant(self):
+        from recipe_cluster_config import _checkpoint_env
+
+        key = "fixture-loader-810e-bf16"
+        repo = "fixture/fixture-loader-bf16"
+        env = {"GITHUB_WORKSPACE": str(FIXTURE_ROOT), "MODEL_KEY": key}
+        paths = {repo: "/weights/selected", "fixture/other": "/weights/other"}
+        for tier in ("model_sanity", "fast_sanity", "light_perf"):
+            env["TIER"] = tier
+            self.assertEqual(
+                _checkpoint_env(paths, env),
+                {
+                    "PPU_CI_CHECKPOINT_REPO": repo,
+                    "PPU_CI_CHECKPOINT_PATH": paths[repo],
+                },
+            )
+        env["MODEL_KEY"] = "fixture-loader"
+        self.assertEqual(_checkpoint_env(paths, env), {})
+        self.assertEqual(_checkpoint_env(paths, {"TIER": "unit_test"}), {})
+        self.assertEqual(_checkpoint_env(paths, {"TIER": "model_sanity"}), {})
+        for invalid in ("relative", "/base/../other", "/one,two", "/one\ntwo"):
+            with self.assertRaises(ValueError):
+                _checkpoint_env({repo: invalid}, env)
+
     def test_active_runs_keep_their_pinned_private_config(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

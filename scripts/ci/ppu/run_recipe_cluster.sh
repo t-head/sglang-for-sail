@@ -833,6 +833,8 @@ else:
     ]
     if os.environ.get("PPU_CI_SKIP_WHEEL_INSTALL") == "true":
         keys += ["PPU_CI_RECIPE_TREE_SHA256"]
+    if os.environ.get("PPU_CI_CHECKPOINT_PATH"):
+        keys += ["PPU_CI_CHECKPOINT_REPO", "PPU_CI_CHECKPOINT_PATH"]
     if os.environ["TIER"] == "model_sanity":
         keys += ["PPU_CI_GSM8K_PATH"]
     if os.environ["TIER"] == "unit_test":
@@ -867,6 +869,7 @@ for key, value in values.items():
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
         "PPU_CI_HF_MODEL_REVISION_REPO",
+        "PPU_CI_CHECKPOINT_REPO",
         "PPU_CI_SKIP_WHEEL_INSTALL",
         "PPU_CI_RECIPE_TREE_SHA256",
         "PPU_CI_POD_STOP_GRACE_SECONDS",
@@ -904,6 +907,7 @@ PY
         "${PPU_CI_K8S_STAGE_ROOT:-}" \
         "$PPU_CI_WORKER_ARTIFACT_DIR" \
         "${PPU_CI_HF_CACHE_ROOT:-}" \
+        "${PPU_CI_CHECKPOINT_PATH:-}" \
         "${PPU_CI_GSM8K_PATH:-}" \
         "${PPU_CI_TARGET_MODEL_PATH:-}" \
         "${PPU_CI_EAGLE3_MODEL_PATH:-}" \
