@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Plan isolated worker mounts on CPU. Only the maintenance Pods open the store."""
+
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deepgemm_snapshot as dg
+import publish_deepgemm_snapshot as writer
+
+TIERS = {"fast_sanity", "model_sanity", "light_perf", "e2e_perf"}
+BOARDS = {"ZW-M890P", "OAM-810E"}
+PLAN = Path(".deepgemm-maintenance.json")
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def run_path(root, run, tier):
+    # The CPU container has no NAS mount. Check syntax only, never resolve here.
+    require(
+        re.fullmatch(r"/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+deepgemm", root),
+        "invalid snapshot root",
+    )
+    require(re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run), "invalid attempt")
+    require(tier in TIERS, "unexpected tier")
+    return Path(root) / ".ci-runs" / run / tier
+
+
+def case_path(base, board, model):
+    require(
+        board in BOARDS and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", model),
+        "unexpected board or model",
+    )
+    return base / board / model
+
+
+def from_env():
+    env = os.environ
+    return dict(
+        root=env["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"],
+        run=env["GITHUB_RUN_ID"] + "-" + env["GITHUB_RUN_ATTEMPT"],
+        tier=env["TIER"],
+    )
+
+
+def eligible(env):
+    source = env["PPU_CI_SOURCE_SHA"]
+    if not re.fullmatch("[0-9a-f]{40}", source) or env.get("PPU_CI_EXTERNAL_WHEEL"):
+        return False
+    event = env["GITHUB_EVENT_NAME"]
+    if event == "push":
+        return (
+            env["GITHUB_REF_PROTECTED"] == "true"
+            and env["GITHUB_REF"].startswith("refs/heads/")
+            and env["GITHUB_SHA"] == source
+        )
+    return (
+        event in ("schedule", "workflow_dispatch")
+        and env.get("PPU_CI_DEEPGEMM_PROTECTED_SHA") == source
+    )
+
+
+def outputs(**fields):
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        for name, value in fields.items():
+            require(not re.search(r"[\r\n]", str(value)), "invalid output")
+            if name not in ("eligible", "publish"):
+                print(f"::add-mask::{value}")
+            print(f"{name}={value}", file=out)
+
+
+def setup():
+    plan = from_env()
+    base = run_path(**plan)
+    root = Path(plan["root"])
+    plan["source"] = os.environ["PPU_CI_SOURCE_SHA"]
+    plan["eligible"] = eligible(os.environ)
+    PLAN.write_text(json.dumps(plan))
+    outputs(
+        eligible=str(plan["eligible"]).lower(),
+        publish_mount=f"{root}/v1:{root}/v1:rw",
+        cleanup_mount=f"{base.parent.parent}:/dg-ci-runs:rw",
+    )
+
+
+def approved(plan, matrix, evidence):
+    # Use only this attempt's already checked GitHub evidence. Never discover
+    # publishable cases by walking worker-controlled directories.
+    require(plan["eligible"], "unapproved source")
+    tier = plan["tier"]
+    attempt = plan["run"].split("-")[1]
+    cases = []
+    for entry in matrix["include"]:
+        model = entry["model"]
+        board = entry.get("board", "ZW-M890P")
+        case_path(Path("."), board, model)
+        record = evidence / f"{tier}-{model}-{attempt}" / "recipe.json"
+        if not record.is_file():
+            continue
+        row = json.loads(dg.regular(record).read_bytes())
+        if not (
+            row.get("outcome") == "pass"
+            and row.get("source_sha") == plan["source"]
+            and row.get("tier") == tier
+            and row.get("model") == model
+            and row.get("board", "ZW-M890P") == board
+            and re.fullmatch("@sha256:[0-9a-f]{64}", row.get("runtime_image", ""))
+        ):
+            continue
+        count = entry.get("nnodes", 1)
+        require(type(count) is int and 0 < count <= 128, "invalid rank count")
+        suffixes = [""]
+        if tier == "light_perf":
+            suffixes = [
+                name
+                for name in entry["light_perf_case_ids"].split()
+                if re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", name)
+                and row.get("case_status", {}).get(name) is True
+            ]
+        for rank in range(count):
+            for name in suffixes:
+                cases.append((board, model, rank, name))
+    return cases
+
+
+def publish_one(root, path, board):
+    require(
+        path.resolve() == path and not os.access(path, os.W_OK), "unsafe export mount"
+    )
+    build = dg.regular(dg.directory(path) / "BUILD")
+    require(build.stat().st_size <= 512, "oversize build metadata")
+    sdk, version = build.read_text().splitlines()
+    store = dg.namespace(root, sdk, version, board)
+    revision = writer.publish(store, path)
+    print(f"DeepGEMM publisher verified {revision}", flush=True)
+
+
+def publish(plan):
+    root = Path(plan["root"])
+    base = run_path(plan["root"], plan["run"], plan["tier"])
+    require(
+        plan["eligible"]
+        and root.resolve() == root
+        and not os.access(root, os.W_OK)
+        and os.access(root / "v1", os.W_OK)
+        and not os.access(base, os.W_OK),
+        "incorrect publisher permissions",
+    )
+    failed = 0
+    for board, model, rank, name in plan["cases"]:
+        require(
+            type(rank) is int
+            and 0 <= rank < 128
+            and (not name or re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", name)),
+            "invalid case",
+        )
+        folder = case_path(base, board, model) / "exports" / f"rank-{rank}"
+        delta = folder / name
+        if not os.path.lexists(delta / "BUILD"):
+            continue
+        try:
+            publish_one(root, delta, board)
+        except (OSError, ValueError, TimeoutError, RuntimeError) as exc:
+            print(f"DeepGEMM publication skipped ({type(exc).__name__})", flush=True)
+            failed += 1
+    require(not failed, "incomplete publication")
+
+
+def clean(plan, mount=Path("/dg-ci-runs")):
+    # This Pod has no writable snapshot mount. Refuse symlinks and remove
+    # only the current tier, including outputs of failed or cancelled workers.
+    base = run_path(plan["root"], plan["run"], plan["tier"])
+    target = mount / base.parent.name / base.name
+    require(
+        mount.resolve() == mount
+        and target.resolve() == target
+        and shutil.rmtree.avoids_symlink_attacks,
+        "unsafe cleanup target",
+    )
+    if os.path.lexists(target):
+        shutil.rmtree(dg.directory(target))
+    try:
+        target.parent.rmdir()
+    except (FileNotFoundError, OSError):
+        # Other tiers in the same workflow may still be active.
+        pass
+    require(not os.path.lexists(target), "cleanup incomplete")
+    print("DeepGEMM attempt scratch removed", flush=True)
+
+
+def main(action):
+    if action == "worker":
+        base = run_path(**from_env())
+        print(case_path(base, os.environ["PPU_CI_BOARD"], os.environ["MODEL_KEY"]))
+    elif action == "setup":
+        setup()
+    elif action == "approve":
+        plan = json.loads(PLAN.read_text())
+        require(
+            eligible(os.environ) and plan["source"] == os.environ["PPU_CI_SOURCE_SHA"],
+            "approval changed",
+        )
+        plan["cases"] = approved(
+            plan, json.loads(os.environ["DG_MODELS"]), Path("evidence")
+        )
+        PLAN.write_text(json.dumps(plan))
+        print(f"DeepGEMM approved exports: {len(plan['cases'])}")
+        outputs(publish=str(bool(plan["cases"])).lower())
+    elif action == "publish":
+        publish(json.loads(PLAN.read_text()))
+    elif action == "clean":
+        plan = json.loads(PLAN.read_text())
+        require(
+            not os.access(Path(plan["root"]) / "v1", os.W_OK),
+            "writable snapshots during cleanup",
+        )
+        clean(plan)
+    else:
+        raise ValueError("unknown role")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

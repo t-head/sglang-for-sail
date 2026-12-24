@@ -36,7 +36,7 @@ _deepgemm_shared_target() {
             ;;
         *) return 1 ;;
     esac
-    [[ -d "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" &&
+    [[ ( "${PPU_CI_DEEPGEMM_PODS:-}" == true || -d "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ) &&
        "${EXPECTED_IMAGE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
     printf '%s/%s/%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" "$PPU_CI_BOARD" "$EXPECTED_IMAGE_DIGEST"
 }
@@ -89,6 +89,14 @@ deepgemm_prepare() {
         mkdir -m 700 -- "$stage" || return 1
         if [[ "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" == /* && "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" != *[$'\r\n']* ]]; then
             printf '%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" > "$stage/ROOT" || return 1
+            if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+                local scratch
+                scratch=$(TIER="$mode" python3 -I -B "$_deepgemm_component/snapshot_pod.py" worker) || return 1
+                # Only this worker's scratch is writable. The backend supplies the
+                # read-only root and the runner separately mounts recipe evidence.
+                export INPUT_HOST_VOLUMES="$scratch:/recipe-jit:rw"
+                touch "$stage/POD" || return 1
+            fi
             shared_mode=shared
             if shared_target=$(_deepgemm_shared_target); then
                 shared_mode=shared_update
@@ -150,6 +158,8 @@ deepgemm_finalize() {
     local -a case_ids
     (( rc == 0 )) && [[ -n "$deepgemm_seed_publish" ]] || return 0
     if [[ "$deepgemm_seed_publish" == shared:* ]]; then
+        # A dedicated Pod publishes from checked evidence after the matrix.
+        [[ "${PPU_CI_DEEPGEMM_PODS:-}" != true ]] || return 0
         shared_target=$(_deepgemm_shared_target) || return 0
         [[ "$deepgemm_seed_publish" == "shared:$shared_target" ]] || return 0
     fi

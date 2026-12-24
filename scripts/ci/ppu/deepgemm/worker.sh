@@ -4,14 +4,20 @@
 _deepgemm_component=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 deepgemm_worker_prepare() {
-    local cache_work candidate_cache
+    local cache_work candidate_cache cache_parent=${TMPDIR:-/tmp}
     local -a copy_args
     seed_stage="$source_dir/.ppu-deepgemm-seed${1:+/$1}"
     cache_export="$artifact_dir/deepgemm-cache-export${1:+/$1}"
     unset PPU_CI_DEEPGEMM_HITS PPU_CI_DEEPGEMM_INCOMPLETE
     seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
     if [[ -n "$seed_mode" ]]; then
-        cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX") || return 1
+        if [[ -f "$source_dir/.ppu-deepgemm-seed/POD" ]]; then
+            local rank=${PPU_CI_NODE_RANK:-0}
+            [[ "$rank" =~ ^[0-9]+$ ]] || return 1
+            cache_parent=/recipe-jit
+            cache_export="$cache_parent/exports/rank-$rank${1:+/$1}"
+        fi
+        cache_work=$(mktemp -d "$cache_parent/sglang-recipe-deepgemm.XXXXXX") || return 1
         cleanup_dirs+=("$cache_work")
         candidate_cache="$cache_work/deepgemm"
         mkdir -m 700 -- "$candidate_cache" || return 1
