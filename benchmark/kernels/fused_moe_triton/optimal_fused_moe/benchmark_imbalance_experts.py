@@ -12,9 +12,6 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import torch
 import triton.language as tl
-from acext import fusedmoe_wrapper as acext_fusedmoe_warpper
-from acext import get_enum_from_booleans
-from acext import get_fusedmoe_status_wrapper as get_acext_fusedmoe_status_wrapper
 from sgl_kernel import silu_and_mul
 
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import invoke_fused_moe_kernel
@@ -39,7 +36,6 @@ def _func_argtype(name):
     functions = [
         optimal_moe,
         reference_fused_moe,
-        reference_acext_impl,
         actual_fused_moe,
     ]
     func_map = dict(zip([func.__name__.lower() for func in functions], functions))
@@ -453,67 +449,6 @@ def reference_fused_moe(
         return output
 
 
-def reference_acext_impl(
-    tokens: torch.Tensor,
-    weight1: torch.Tensor,
-    weight2: torch.Tensor,
-    topk_weight: torch.Tensor,
-    topk_ids: torch.Tensor,
-    debug=False,
-):
-
-    def pad_to_multiple_of_16(value):
-        padding = (16 - value % 16) % 16
-        return value + padding
-
-    Q_type = get_enum_from_booleans(
-        use_fp8_w8a8=False,
-        use_int8_w8a8=False,
-        use_int8_w8a16=False,
-        use_int4_w4a16=False,
-        use_fp8_w8a16=False,
-    )
-    use_acext_impl = get_acext_fusedmoe_status_wrapper(
-        tokens,
-        weight1,
-        weight2,
-        topk_weight,
-        topk_ids,
-        None,
-        pad_to_multiple_of_16(int(tokens.shape[0] * topk_ids.shape[1])),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0,
-        1,
-        Q_type,
-    )
-    if use_acext_impl != 0:
-        print("ACEXT Refuse, please Check!!!!")
-        exit()
-    output = torch.empty_like(tokens)
-    acext_fusedmoe_warpper(
-        tokens,
-        weight1,
-        weight2,
-        topk_weight,
-        topk_ids,
-        output,
-        pad_to_multiple_of_16(int(tokens.shape[0] * topk_ids.shape[1])),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        False,
-    )
-    return output
-
-
 def reference_torch_impl(
     tokens: torch.Tensor,
     weight1: torch.Tensor,
@@ -642,5 +577,4 @@ def main(opts) -> None:
 
 
 if __name__ == "__main__":
-    # os.environ["USE_ACEXT_CUDA"] = "0"
     main(parse_args())

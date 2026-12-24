@@ -2312,7 +2312,10 @@ class ModelConfig:
             return
 
         # Deferred: the registry imports every quantization method's kernels.
-        from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+        from sglang.srt.layers.quantization import (
+            QUANTIZATION_METHODS,
+            validate_removed_quantization,
+        )
 
         supported_quantization = [*QUANTIZATION_METHODS]
         rocm_supported_quantization = [
@@ -2375,6 +2378,7 @@ class ModelConfig:
         }
         if self.quantization is not None:
             self.quantization = self.quantization.lower()
+            validate_removed_quantization(self.quantization)
 
         # Parse quantization method from the HF and ModelSlim model config, if available.
         # Only one function should return config, other should return None.
@@ -2397,6 +2401,7 @@ class ModelConfig:
             quant_method = quant_cfg.get(
                 "quant_method", "" if not self.quantization else self.quantization
             ).lower()
+            validate_removed_quantization(quant_method)
 
             # ModelOpt FP4 and mixed checkpoints can quantize only the target
             # model; an embedded MTP draft may stay unquantized, so an explicit
