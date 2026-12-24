@@ -39,7 +39,15 @@ on:
         type: boolean
         default: false
   workflow_call:
+    outputs:
+      model-sanity-result:
+        description: Result of the requested Model Sanity execution, empty when omitted
+        value: ${{ jobs.ppu-model-sanity.outputs.sanity-result }}
     inputs:
+      pr_model_matrix:
+        description: Optional JSON array of model, board, nnodes and ppu_count from the PR dispatcher
+        type: string
+        default: ''
       ppu_lane:
         description: "PPU approval lane: fast_sanity or e2e-perf"
         type: string
@@ -537,6 +545,35 @@ jobs:
           path: ppu-public/legacy.json
           if-no-files-found: error
 
+  ppu-model-sanity:
+    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Soda4542/ppu-model-sanity-e2e' &&
+        github.workflow_ref == 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/Soda4542/ppu-model-sanity-e2e' && inputs.ref == github.sha)) &&
+      inputs.run_legacy_sanity != true && inputs.ppu_lane != 'e2e-perf' &&
+      inputs.pr_model_matrix != '' && inputs.pr_model_matrix != '[]' &&
+      needs.pr-gate.outputs.approved == 'true' && needs.check-changes.outputs.ppu == 'true' &&
+      needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha &&
+      needs.ppu-build.result == 'success' && needs.ppu-build.outputs.wheel-artifact-id != '' &&
+      needs.ppu-cluster-config.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      ref: ${{ needs.check-changes.outputs.source-sha }}
+      tier: model_sanity
+      pr_model_matrix: ${{ inputs.pr_model_matrix }}
+      skip_wheel_build: true
+      wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   ppu-fast-sanity:
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
@@ -554,6 +591,7 @@ jobs:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: ${{ inputs.preflight_only && 'cluster_preflight' || (github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && 'model_sanity' || 'fast_sanity') }}
       model_filter: ${{ github.event_name == 'workflow_dispatch' && inputs.model_filter || '' }}
+      rehearsal_fast_matrix: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_model_matrix || '' }}
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
     secrets:

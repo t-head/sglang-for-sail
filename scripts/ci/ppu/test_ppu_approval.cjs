@@ -531,6 +531,22 @@ test("multinode host-access approval requires dedicated run-ci-ppu-multinode lab
   assert.deepEqual(await approved.resolve(multi), {approved: true, sha: head, targetBranch: base});
 });
 
+test("multi-node dispatch rejects approval withdrawn or replaced during the permission check", async () => {
+  for (const reapply of [false, true]) {
+    const f = fixture("run-ci-ppu-multinode");
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+    f.timeline[0].id = 1;
+    f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+    f.github.rest.repos.getCollaboratorPermissionLevel = async () => {
+      f.timeline.push({...f.timeline[0], id: 2, event: "unlabeled"});
+      if (reapply) f.timeline.push({...f.timeline[0], id: 3});
+      else f.pr.labels = [];
+      return {data: {permission: "maintain"}};
+    };
+    assert.equal(await approved(f), false);
+  }
+});
+
 test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
   for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-ppu-e2e-perf"]) {
     const single = fixture(label);
