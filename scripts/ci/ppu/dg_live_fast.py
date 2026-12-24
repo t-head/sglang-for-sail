@@ -516,3 +516,128 @@ def run(phase, publishing):
             Path("/dg-case-output"), phase, build, prior, before, False
         )
         send("case", record)
+
+
+def diagnose_failed():
+    """Recover only non-sensitive counters from this matrix's unsuccessful recipes."""
+    plan = json.loads(live.PLAN.read_text())
+    base = Path(plan["root"]) / ".ci-runs" / "51491715826-1"
+    require(
+        base.resolve() == base and os.statvfs(base).f_flag & os.ST_RDONLY,
+        "expected read-only evidence",
+    )
+    for phase in ("cold", "hot"):
+        for raw in (base / phase).glob("*/*/compute/artifacts"):
+            model = raw.parent.parent.name
+            require(
+                raw.resolve() == raw and re.fullmatch("[a-z0-9.-]+", model),
+                "invalid path",
+            )
+            if (raw.parent / "metrics.json").is_file():
+                continue
+
+            def read(name):
+                path = raw / name
+                if (
+                    path.resolve() != path
+                    or not path.is_file()
+                    or path.stat().st_size > 512 * 1024**2
+                ):
+                    return ""
+                return path.read_text(errors="replace")
+
+            stage = read("worker-phase.txt").strip()
+            runtime = read("runtime.log")
+            server = read("results/sglang_serve_fast_full.log")
+            if not runtime:
+                continue
+            hits = read("dg-hits.json")
+            commands = [s for s in server.splitlines() if "Running NVCC command:" in s]
+            keys = {
+                k
+                for s in commands
+                for k in re.findall(r"kernel\.[\w.-]+\.([0-9a-f]{32})", s)
+            }
+            groups = re.findall(r"DeepGEMM warmup[^\r\n]*100%[^\r\n]*", server)
+            flags = [
+                "incomplete non-streaming response",
+                "incomplete SSE response",
+                "out of memory",
+                "CUDA error",
+                "AssertionError",
+                "Readiness timeout",
+                "not supported",
+                "unimplemented",
+                "NCCL error",
+                "PCCL error",
+                "illegal memory access",
+                "device-side assert",
+                "is not divisible",
+                "not enough memory",
+                "not implemented",
+                "out of resources",
+                "No space left",
+                "timeout",
+                "not compiled",
+                "Unsupported",
+                "Failed to compile",
+                "invalid device function",
+                "DeepGEMM warmup",
+                "DeepGEMM JIT Compiling",
+                "is not available",
+                "no kernel image",
+            ]
+            combined = (runtime + "\n" + server).lower()
+            frames = re.findall(
+                r'File "[^"\n]*/([a-zA-Z_0-9]{1,65}\.py)", line (\d{1,6}), in ([\w]{1,55})',
+                server,
+            )
+            # Keep line numbers only for checked-in framework code.
+            matches = sorted(
+                {
+                    (name, line)
+                    for name, line, _ in frames
+                    if name
+                    in (
+                        "model_runner.py",
+                        "scheduler.py",
+                        "compile_utils.py",
+                        "deepseek_v4.py",
+                        "deepseek_v2.py",
+                        "attention_backend.py",
+                        "server_args.py",
+                        "quantization.py",
+                        "deep_gemm.py",
+                        "moe_runner.py",
+                        "worker.py",
+                        "cuda_graph_runner.py",
+                    )
+                }
+            )
+            record = dict(
+                phase=phase,
+                model=model,
+                step=stage if re.fullmatch("[a-z_]+", stage) else "unknown",
+                hits=len(set(json.loads(hits))) if hits else None,
+                commands=len(commands),
+                key_ids=len(keys),
+                complete_warmups=len(groups),
+                flags=[f for f in flags if f.lower() in combined],
+                frames=matches[-12:],
+            )
+            send("detail", record)
+
+
+def details():
+    job = ENV["DG_COMPUTE_JOB"]
+    require(re.fullmatch("[a-z0-9-]+", job), "job name")
+    log = Path(json.loads(live.state_file().read_text())["logs"]) / job / "monitor.log"
+    for message in sorted(
+        set(
+            re.findall(
+                r"DG_MATRIX detail ([A-Za-z0-9+/=]{20,4096})",
+                log.read_text(errors="replace"),
+            )
+        )
+    ):
+        live.emit(json.loads(base64.b64decode(message, validate=True)))

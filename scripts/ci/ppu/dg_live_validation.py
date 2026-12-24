@@ -671,6 +671,13 @@ def main():
         if operation == "matrix-seal":
             seal()
         dg_live_fast.accept(operation == "matrix-accept")
+    elif operation in ("failed-observations", "failed-details"):
+        import dg_live_fast
+
+        if operation == "failed-observations":
+            dg_live_fast.diagnose_failed()
+        else:
+            dg_live_fast.details()
     elif operation == "worker":
         worker(sys.argv[2])
     elif operation == "seal":

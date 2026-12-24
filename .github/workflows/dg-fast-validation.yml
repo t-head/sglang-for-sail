@@ -27,13 +27,13 @@ permissions:
   actions: read
 
 concurrency:
-  group: ppu-dg-live-validation
+  group: ${{ inputs.model_filter == 'inspect-failures' && 'ppu-dg-read-only-diagnostics' || 'ppu-dg-live-validation' }}
   cancel-in-progress: false
 
 jobs:
   ppu-build:
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      inputs.model_filter != 'inspect-failures' && github.event_name == 'workflow_dispatch' &&
       github.repository == 't-head/sglang-for-sail' &&
       github.ref == 'refs/heads/Soda4542/dg-live-1223' &&
       inputs.source == inputs.protected && inputs.source != ''
@@ -89,7 +89,7 @@ jobs:
 
   select:
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      inputs.model_filter != 'inspect-failures' && github.event_name == 'workflow_dispatch' &&
       github.repository == 't-head/sglang-for-sail' &&
       github.ref == 'refs/heads/Soda4542/dg-live-1223' &&
       inputs.source == inputs.protected && inputs.source != ''
@@ -502,3 +502,81 @@ jobs:
           host_volumes: ${{ steps.setup.outputs.cleanup }}
           dmesg_policy: never
           log_dir: ${{ steps.setup.outputs.logs }}
+
+  failed-observations:
+    name: Recover counters from failed Fast Sanity cases
+    if: >-
+      inputs.model_filter == 'inspect-failures' && github.event_name == 'workflow_dispatch' &&
+      github.repository == 't-head/sglang-for-sail' &&
+      github.ref == 'refs/heads/Soda4542/dg-live-1223' &&
+      inputs.source == inputs.protected && inputs.source != ''
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    env:
+      TIER: fast_sanity
+      PPU_CI_BOARD: ZW-M890P
+      PPU_CI_SOURCE_SHA: ${{ inputs.source }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ inputs.protected }}
+      PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+      MODEL_KEY: matrix-cleanup
+      DG_MATRIX_ROLE: cleanup
+      RECIPE_NNODES: '1'
+      DG_COMPONENT_SHA: 'd7f68340435fbf6a5ecc6b635c7048f4caad5d7b'
+    steps:
+      - name: Check out the approved release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - name: Check out the temporary validation driver
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ job.workflow_sha }}
+          path: .live-tools
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - name: Pin the snapshot component from PR 1013
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DG_COMPONENT_SHA }}
+          path: .live-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          path: .ppu-infra
+          sparse-checkout: cluster-run
+          persist-credentials: false
+      - name: Verify the protected revision and pin worker and publisher inputs
+        id: setup
+        env:
+          PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ secrets.STORE }}
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py prepare
+      - name: Read failed recipe counters without a writable NAS mount
+        id: evidence
+        if: always() && steps.setup.outcome == 'success'
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-check-results
+          image: ${{ steps.setup.outputs.image }}
+          source_dir: /workspace/source
+          command: python3 -IB /workspace/source/.live-tools/scripts/ci/ppu/dg_live_validation.py failed-observations
+          timeout_minutes: '75'
+          dmesg_policy: never
+          log_dir: ${{ steps.setup.outputs.logs }}
+      - name: Report diagnostic counters
+        env:
+          DG_COMPUTE_JOB: ${{ steps.evidence.outputs.job_name }}
+        run: python3 -IB .live-tools/scripts/ci/ppu/dg_live_validation.py failed-details
