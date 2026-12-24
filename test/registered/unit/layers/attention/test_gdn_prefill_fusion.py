@@ -869,7 +869,9 @@ def test_actual_extend_routes_and_updates_state_once(
         gdn_conv_gates_prefix_unified=fused,
     )
     split = Mock(return_value=(q, k, v))
+    extend_mode = SimpleNamespace(is_target_verify=lambda: False)
     context = dict(
+        ForwardMode=SimpleNamespace(EXTEND=extend_mode),
         torch=SimpleNamespace(Tensor=TensorMeta),
         _is_hip=False,
         is_cpu=lambda: False,
@@ -921,7 +923,8 @@ def test_actual_extend_routes_and_updates_state_once(
         ),
     )
     batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+        forward_mode=extend_mode,
+        tbo_parent_token_range=None,
         extend_seq_lens_cpu=[9],
         extend_prefix_lens=object(),
     )
@@ -970,6 +973,10 @@ def test_actual_extend_routes_and_updates_state_once(
     assert fused.call_count == int(conv)
     assert native.call_count == gates.call_count == split.call_count == int(not conv)
     assert packed.call_count == int(not (conv or wu or norm))
+    if packed.called:
+        assert packed.call_args.kwargs["pla_prefill_metadata"] is (
+            None if staged else metadata
+        )
     assert conv_state.updates == state.updates == extend.call_count == 1
     assert stage.call_count == int(staged)
     assert unstage.call_count == int(staged and not failure)

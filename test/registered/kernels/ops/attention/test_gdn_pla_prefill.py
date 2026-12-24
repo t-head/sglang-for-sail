@@ -158,6 +158,10 @@ class TestPLAPrefillNumerics(CustomTestCase):
         )
         backend = object.__new__(GDNAttnBackend)
         backend.mis_metadata = None
+        # __init__ normally sets these. This test exercises the packed PLA route.
+        backend.fuse_prefill_conv_gates = False
+        backend.fuse_prefill_kkt_wu = False
+        backend.fuse_prefill_chunk_output_norm = False
         backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
         kernel = backend.kernel_dispatcher.extend_kernel = TritonGDNKernel()
         backend._convolve_prefill = Mock(return_value=d["packed"])

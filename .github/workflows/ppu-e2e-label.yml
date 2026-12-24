@@ -16,7 +16,7 @@ jobs:
       (github.event.action == 'opened' || github.event.action == 'synchronize')
     permissions:
       pull-requests: write
-    uses: t-head/sglang-for-sail/.github/workflows/ppu-e2e-review.yml@64814e3cb355abb62af24f25263fcc003bfeec6e
+    uses: t-head/sglang-for-sail/.github/workflows/ppu-e2e-review.yml@a701fb3a9546190d898dd7d9e1977feb1ac3e865
   dispatch:
     name: dispatch
     if: >-
@@ -33,7 +33,7 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-    uses: t-head/sglang-for-sail/.github/workflows/ppu-e2e-dispatch.yml@64814e3cb355abb62af24f25263fcc003bfeec6e
+    uses: t-head/sglang-for-sail/.github/workflows/ppu-e2e-dispatch.yml@a701fb3a9546190d898dd7d9e1977feb1ac3e865
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
