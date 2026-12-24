@@ -395,3 +395,21 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="moe.ppu_mega_moe_pre_dispatch_mask",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ppu_mega_moe_mask:fuse_mega_moe_pre_dispatch_mask",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.ppu_mega_moe_post_combine_mask",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ppu_mega_moe_mask:fuse_mega_moe_post_combine_mask_",
+        capabilities=CUDA_ONLY,
+    )
+)
