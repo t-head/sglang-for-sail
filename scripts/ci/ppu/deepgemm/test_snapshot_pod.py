@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Storage and authorization boundaries for the dedicated maintenance Pods."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import deepgemm_snapshot as dg
+import snapshot_pod as pod
+
+HERE = Path(__file__).resolve().parent
+BOARD = "ZW-M890P"
+MODEL = "model-a"
+SHA = "b" * 40
+DIGEST = "sha256:" + "a" * 64
+
+
+class SnapshotPodTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name).resolve()
+        self.root = self.work / "operator_cache/deepgemm"
+        self.plan = dict(
+            root=str(self.root),
+            run="42-3",
+            tier="model_sanity",
+            source=SHA,
+            eligible=True,
+        )
+        self.matrix = {"include": [{"model": MODEL}]}
+
+    def receipt(self, **overrides):
+        tier = self.plan["tier"]
+        evidence = self.work / f"{tier}-{MODEL}-3/recipe.json"
+        evidence.parent.mkdir(exist_ok=True)
+        row = dict(
+            model=MODEL,
+            source_sha=SHA,
+            tier=tier,
+            runtime_image="@" + DIGEST,
+            outcome="pass",
+        )
+        row.update(overrides)
+        evidence.write_text(json.dumps(row))
+        return pod.approved(self.plan, self.matrix, self.work)
+
+    def test_cpu_without_store_plans_private_mount_and_does_not_write(self):
+        env = dict(
+            os.environ,
+            TIER="model_sanity",
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_RUN_ID="42",
+            GITHUB_RUN_ATTEMPT="3",
+            GITHUB_WORKSPACE=str(self.work),
+            PPU_CI_BOARD=BOARD,
+            MODEL_KEY=MODEL,
+            RECIPE_NNODES="1",
+            RECIPE_PPU_COUNT="2",
+            EXPECTED_IMAGE_DIGEST=DIGEST,
+            PPU_CI_SOURCE_SHA=SHA,
+            PPU_CI_DEEPGEMM_PROTECTED_SHA=SHA,
+            PPU_CI_DEEPGEMM_PODS="true",
+            PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(self.root),
+        )
+        check = """
+exec 3>&1
+source "$1/runner.sh"
+deepgemm_prepare "$TIER" "$GITHUB_WORKSPACE/legacy"
+echo "$PPU_CI_DEEPGEMM_SEED_MODE"
+echo "$INPUT_HOST_VOLUMES"
+deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
+"""
+        for event, expected in [
+            ("workflow_dispatch", "shared_update"),
+            ("pull_request_target", "shared"),
+        ]:
+            ws = self.work / event
+            ws.mkdir()
+            result = subprocess.run(
+                ["bash", "-euc", check, "test", HERE],
+                env={**env, "GITHUB_EVENT_NAME": event, "GITHUB_WORKSPACE": str(ws)},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(
+                result.stdout.splitlines(),
+                [
+                    expected,
+                    f"{self.root}/.ci-runs/42-3/model_sanity/{BOARD}/{MODEL}:/recipe-jit:rw",
+                ],
+            )
+            self.assertTrue((ws / ".ppu-deepgemm-seed/POD").is_file())
+            self.assertFalse(self.root.exists())
+
+    def test_only_trusted_source_may_request_a_writer(self):
+        env = dict(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/release/test",
+            GITHUB_REF_PROTECTED="true",
+            GITHUB_SHA=SHA,
+            PPU_CI_SOURCE_SHA=SHA,
+        )
+        self.assertTrue(pod.eligible(env))
+        for override in (
+            dict(GITHUB_REF_PROTECTED="false"),
+            dict(GITHUB_SHA="c" * 40),
+            dict(GITHUB_REF="refs/tags/test"),
+            dict(GITHUB_EVENT_NAME="pull_request_target"),
+            dict(PPU_CI_EXTERNAL_WHEEL="999"),
+        ):
+            self.assertFalse(pod.eligible({**env, **override}))
+        for event in ("schedule", "workflow_dispatch"):
+            env.update(GITHUB_EVENT_NAME=event)
+            self.assertFalse(pod.eligible(env))
+            self.assertTrue(pod.eligible(dict(env, PPU_CI_DEEPGEMM_PROTECTED_SHA=SHA)))
+
+    def test_checked_evidence_is_bound_to_this_run_and_rank(self):
+        self.assertFalse(pod.approved(self.plan, self.matrix, self.work))
+        for row in (
+            dict(source_sha="c" * 40),
+            dict(outcome="fail"),
+            dict(tier="fast_sanity"),
+            dict(board="OAM-810E"),
+            dict(runtime_image="latest"),
+            dict(model="another"),
+        ):
+            self.assertFalse(self.receipt(**row))
+        self.matrix["include"][0]["nnodes"] = 2
+        self.assertEqual(self.receipt(), [(BOARD, MODEL, i, "") for i in range(2)])
+        self.plan["run"] = "42-4"
+        self.assertFalse(pod.approved(self.plan, self.matrix, self.work))
+
+    def test_light_perf_only_selects_approved_successes(self):
+        self.plan["tier"] = "light_perf"
+        self.matrix["include"][0]["light_perf_case_ids"] = "prefill decode"
+        self.assertEqual(
+            self.receipt(case_status={"prefill": True, "decode": False, "other": True}),
+            [(BOARD, MODEL, 0, "prefill")],
+        )
+
+    def test_publication_and_cleanup_are_bounded(self):
+        self.plan["cases"] = self.receipt()
+        base = self.root / ".ci-runs/42-3/model_sanity"
+        export = base / BOARD / MODEL / "exports/rank-0"
+        key = "kernel.gemm." + "1" * 32
+        for folder in (export, base / BOARD / "unapproved/exports/rank-0"):
+            entry = folder / "cache" / key
+            entry.mkdir(parents=True)
+            (folder / "BUILD").write_text("sdk\nlib+1\n")
+            (entry / "kernel.cu").write_text("source")
+            (entry / "kernel.cubin").write_bytes(b"binary")
+        (self.root / "v1").mkdir()
+        with self.assertRaises(ValueError):
+            pod.publish(self.plan)
+        real_access = os.access
+
+        def access(path, mode):
+            if mode == os.W_OK:
+                return Path(path) == self.root / "v1"
+            return real_access(path, mode)
+
+        with (
+            patch.object(os, "access", side_effect=access),
+            patch.object(pod.writer, "publish", wraps=pod.writer.publish) as writer,
+        ):
+            pod.publish(self.plan)
+            self.assertEqual(writer.call_count, 1)
+            self.assertEqual(writer.call_args.args[1], export)
+        store = dg.namespace(self.root, "sdk", "lib+1", BOARD)
+        rev = dg.current(store)
+        retained = base.parent / "fast_sanity"
+        retained.mkdir()
+        other = self.root / ".ci-runs/42-4/model_sanity"
+        other.mkdir(parents=True)
+        for _ in range(2):
+            pod.clean(self.plan, self.root / ".ci-runs")
+        self.assertFalse(base.exists())
+        self.assertTrue(retained.exists() and other.exists())
+        self.assertEqual(dg.current(store), rev)
+        self.assertEqual(dg.restore(store, self.work / "fresh"), 1)
+
+    def test_cleanup_rejects_symlinks_and_invalid_attempts(self):
+        for run in ("../42-1", "42-3/..", "42-0"):
+            with self.assertRaises(ValueError):
+                pod.run_path(str(self.root), run, "model_sanity")
+        link = self.root / ".ci-runs/42-3/model_sanity"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.work)
+        with self.assertRaises(ValueError):
+            pod.clean(self.plan, self.root / ".ci-runs")
+        self.assertTrue(self.work.is_dir())

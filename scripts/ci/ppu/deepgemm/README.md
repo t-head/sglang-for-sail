@@ -8,21 +8,27 @@ Leave `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` unset to keep the per-branch cache.
 
 ## Configure the trusted Recipe runner
 
-Configure only `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT`, an existing canonical absolute
-path. Use the trusted runner environment or a release workflow that accepts
-this field in its pinned private Cluster Run settings. The runner stages
-the path and reader with the job. No SDK or package version needs to be
-configured per repository, branch or image.
+Set the Actions variable `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` to the existing
+canonical store path. The Nightly workflow enables
+`PPU_CI_DEEPGEMM_PODS=true` with the read-only Cluster Run backend.
+The CPU job validates the path and prepares mount instructions. It never
+opens the snapshot store. The separate CI configuration, staging and
+evidence mounts are still needed.
 
-Mount the same store at that path for the runner and Pods. Grant the Pods
-read-only access to the entire tree using a read-only mount or storage
-permissions. Restrict write access to trusted finalizers. A host mount
-alone does not enforce read-only access. A worker that can write to the
-root or selected namespace skips restore and export. These checks catch
-misconfiguration. Storage permissions must enforce isolation independently
-of the worker script. Use a common storage identity for publishers so
-each can lock, hard-link files and prune old revisions. vLLM SAIL can mount
-the same store under another path.
+| Role | Writable storage under the configured root |
+| --- | --- |
+| Compute Pod | `.ci-runs/<run>-<attempt>/<tier>/<board>/<model>` mounted at `/recipe-jit` |
+| Publisher Pod | `v1` only |
+| Cleanup Pod | `.ci-runs` only |
+| CPU runner | None |
+
+Workers read the shared store and keep JIT output private. Worker exports
+use `exports/rank-<index>` within the scratch mount, with a case subdirectory
+for Light Perf. The publisher and cleaner run trusted code in separate
+Pods using the default digest-pinned maintenance image. Neither checks out
+the PR head. Use a common storage identity for publishers so each can lock,
+hard-link files and prune old revisions. vLLM SAIL can mount the same store
+under another path.
 
 ## How the cache grows
 
@@ -44,17 +50,17 @@ key count measures available kernels, not actual hits.
    directory. Successful eligible runs export only new keys and both build
    identifiers. The worker checks the versions again before export. A change
    skips export. No new keys means no export and no new revision.
-3. At finalize the runner validates both build identifiers and supplies its
-   own root and scheduled board. It rechecks publication eligibility. A
-   push must test the exact commit on the protected branch. For scheduled
-   and manual jobs, the release workflow passes the approval gate's
-   `PPU_CI_DEEPGEMM_PROTECTED_SHA`. It must equal the tested SHA. The
-   dispatcher's own protected status alone cannot authorize a release build.
-   Workflows without this approval output remain read-only for these events.
-4. Each successful job publishes after result validation. Light Perf requires
-   a passing result for the individual case. Multi-node Model Sanity, E2E Perf
-   and Fast Sanity collect each rank's private delta separately after the
-   job succeeds. Other jobs in the matrix can still be running.
+3. After the matrix finishes, the maintenance job checks the source SHA and
+   trigger again. A push must test the exact commit on a protected branch.
+   Scheduled and manual jobs require the approved protected SHA. A protected
+   dispatcher alone is insufficient. External wheels cannot authorize writes.
+4. The CPU selects only successful, image-verified records uploaded for this
+   attempt, matching the tier, model, board and source in the plan. Light
+   Perf also requires a passing result for each selected case. The dedicated
+   publisher reads those ranks' exports from the read-only scratch tree. It
+   never discovers new publication candidates by scanning worker output.
+   A separate cleanup step runs even on failure or cancellation and removes
+   only this attempt's tier. Other tiers, reruns and snapshots are preserved.
 5. Concurrent producers may compile the same key. Each publisher merges with
    the latest revision under lock. An unreadable active snapshot disables
    export for that run. Publication errors leave the Recipe result unchanged.
