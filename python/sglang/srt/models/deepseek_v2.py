@@ -290,6 +290,18 @@ _enable_pcg_dsv2_dual_stream = (
 )
 
 
+@contextmanager
+def _gate_up_budget(sms):
+    import deep_gemm
+
+    previous = deep_gemm.get_num_sms()
+    try:
+        deep_gemm.set_num_sms(sms)
+        yield
+    finally:
+        deep_gemm.set_num_sms(previous)
+
+
 class DeepseekV2MLP(nn.Module):
     def __init__(
         self,
@@ -352,6 +364,7 @@ class DeepseekV2MLP(nn.Module):
         forward_batch=None,
         gemm_output_zero_allocator: BumpAllocator = None,
         gateup_pre_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        gate_up_sms: Optional[int] = None,
     ):
         if self.is_replicated and x.shape[0] == 0:
             return x
@@ -381,7 +394,11 @@ class DeepseekV2MLP(nn.Module):
             out, _ = self.down_proj((out_fp4, out_scale))
             return out
 
-        if gateup_pre_quant is not None:
+        if gate_up_sms is not None:
+            operand = gateup_pre_quant if gateup_pre_quant is not None else x
+            with _gate_up_budget(gate_up_sms):
+                gate_up, _ = self.gate_up_proj(operand)
+        elif gateup_pre_quant is not None:
             # SGLANG_OPT_MOE_QUANT_ONCE: reuse the caller's per-token-group-128
             # fp8 (q, scale) of x for the gate_up GEMM instead of re-quantizing
             # inside the fp8 linear method. q rows may be padded to a multiple
@@ -1862,6 +1879,7 @@ class DeepseekV2MoE(nn.Module):
         hidden_states,
         gemm_output_zero_allocator: BumpAllocator = None,
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        gate_up_sms: Optional[int] = None,
     ):
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
             if pre_quant_input is None:
@@ -1881,6 +1899,11 @@ class DeepseekV2MoE(nn.Module):
                         candidate.values.record_stream(cur_stream)
                         candidate.scale.record_stream(cur_stream)
                         pre_quant_input = candidate
+            if gate_up_sms is not None:
+                out = self.shared_experts(
+                    hidden_states, gateup_pre_quant=pre_quant_input, gate_up_sms=gate_up_sms
+                )
+                return out[: hidden_states.shape[0]]
             if pre_quant_input is not None:
                 # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
                 # multiple of 4; the padded rows flow through the MLP (all ops

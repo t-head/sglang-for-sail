@@ -378,6 +378,78 @@ def _supports_fp4_recv_stats() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=None)
+def _prefill_shared_stream(device):
+    return torch.cuda.Stream(device=device)
+
+
+def _shared_schedule(moe, forward_batch):
+    if (
+        not _is_sail
+        or _device_sm != 89
+        or forward_batch is None
+        or not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        or getattr(moe.experts, "_ultra_ep_manager", None) is not None
+        or getattr(moe.config, "model_type", None) != "deepseek_v41"
+        or moe.config.hidden_size != 5120
+        or not get_exec().features.enable_decoder_swa_bounded_replay
+        or get_is_capture_mode()
+        or is_dsa_enable_prefill_cp()
+        or moe.num_fused_shared_experts
+        or moe.mega_shared_l1_weights is not None
+        or _mega_moe_mma_type(moe.experts) != "mxf4xmxf4"
+    ):
+        return None
+    sources = getattr(moe.config, "kv_source_layer_ids", None)
+    if not sources or not 0 <= moe.layer_id < moe.config.num_hidden_layers:
+        return None
+    # enter_late_layer_dp publishes the same real tail counts to every peer.
+    # Do not choose a schedule using this rank's padded activation length.
+    counts = forward_batch.global_num_tokens_cpu
+    parallel = get_parallel()
+    if not (
+        counts is not None
+        and len(counts) == parallel.attn_dp_size == 8
+        and parallel.moe_ep_group.device_group.size() == 8
+        and parallel.attn_cp_size == parallel.attn_tp_size == 1
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    if moe.layer_id >= max(sources):
+        return "tail" if all(0 < n <= 2048 for n in counts) else None
+    if not all(n == 4096 for n in counts):
+        return None
+    import deep_gemm
+
+    if (
+        callable(getattr(deep_gemm, "set_mega_moe_phase_config", None))
+        and deep_gemm.get_num_sms() == 39
+        and torch.cuda.get_device_properties("cuda").multi_processor_count == 39
+        and _mega_moe_max_num_sms() in (None, 39)
+    ):
+        return "front"
+    return None
+
+
+def _run_staged_prefill(phase, launch, shared, hidden_states):
+    main = torch.cuda.current_stream(hidden_states.device)
+    side = _prefill_shared_stream(hidden_states.device)
+    try:
+        phase(7, 0)
+        launch()
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            hidden_states.record_stream(side)
+            shared()
+        phase(8, 29)
+        launch()
+        phase(4, 0)
+        launch()
+    finally:
+        phase(0, 0)
+        main.wait_stream(side)
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -419,7 +491,27 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    shared_stream = None
+    schedule = None if fork_mega_moe else _shared_schedule(moe, forward_batch)
+    staged_shared = None
+    if schedule == "front":
+        shared_output = None
+
+        def staged_shared():
+            nonlocal shared_output
+            shared_output = moe._forward_shared_experts(hidden_states, gate_up_sms=10)
+
+    elif schedule == "tail":
+        current_stream = torch.cuda.current_stream(hidden_states.device)
+        shared_stream = _prefill_shared_stream(hidden_states.device)
+        shared_stream.wait_stream(current_stream)
+        with torch.cuda.stream(shared_stream):
+            hidden_states.record_stream(shared_stream)
+            shared_output = moe._forward_shared_experts(hidden_states)
+    else:
+        shared_output = (
+            None if fused_shared else moe._forward_shared_experts(hidden_states)
+        )
 
     with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as eplb_load_row:
         y = _run_mega_routed(
@@ -430,10 +522,21 @@ def forward_mega_moe(
             num_tokens,
             eplb_load_row=eplb_load_row,
             valid_rows=valid_rows,
+            staged_shared=staged_shared,
         )
 
+    if schedule == "front":
+        if shared_output is None:
+            # A different backend may have returned before the staged launch.
+            shared_output = moe._forward_shared_experts(hidden_states)
+        if shared_output is not None:
+            shared_output.record_stream(torch.cuda.current_stream(hidden_states.device))
     if fork_mega_moe:
         current_stream.wait_stream(moe.alt_stream)
+    if shared_stream is not None:
+        current_stream.wait_stream(shared_stream)
+        if shared_output is not None:
+            shared_output.record_stream(current_stream)
 
     if shared_output is not None:
         y.add_(shared_output)
@@ -643,6 +746,7 @@ def _run_mega_routed(
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
     valid_rows: Optional[torch.Tensor] = None,
+    staged_shared=None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
@@ -761,6 +865,7 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        staged_shared=staged_shared,
     )
 
 
@@ -804,6 +909,7 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    staged_shared=None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -1040,13 +1146,19 @@ def run_mega_routed_experts(
             mega_moe_kernel = getattr(deep_gemm, kernel_name)
         else:
             mega_moe_kernel = deep_gemm.fp8_fp4_mega_moe
-        mega_moe_kernel(
-            y,
-            experts.mega_l1_weights,
-            experts.mega_l2_weights,
-            buf,
-            **kernel_kwargs,
-        )
+        if staged_shared is None or eplb_load_row is not None:
+            mega_moe_kernel(
+                y, experts.mega_l1_weights, experts.mega_l2_weights, buf, **kernel_kwargs
+            )
+        else:
+            def launch():
+                mega_moe_kernel(
+                    y, experts.mega_l1_weights, experts.mega_l2_weights, buf, **kernel_kwargs
+                )
+
+            _run_staged_prefill(
+                deep_gemm.set_mega_moe_phase_config, launch, staged_shared, hidden_states
+            )
     y = y[:num_tokens]
     if fp8_channelwise and routed_scaling_factor != 1.0:
         # Match the verified FP8 runner: scale the combined BF16 rows before
