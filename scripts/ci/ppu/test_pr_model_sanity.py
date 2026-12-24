@@ -328,6 +328,7 @@ class ChangedFileRulesTest(unittest.TestCase):
     def test_communication_selects_a_real_tp_pp_topology(self):
         for change in (
             "srt/distributed/parallel_state.py",
+            "srt/managers/scheduler.py",
             "srt/managers/scheduler_pp_mixin.py",
             "kernels/ops/communication/new_op.py",
         ):
@@ -378,6 +379,24 @@ class ChangedFileRulesTest(unittest.TestCase):
                 list(rule_cases(changed, self.catalog)), ["qwen3.8-flash-next"]
             )
 
+    def test_shared_model_files_select_each_consumer_once(self):
+        shared = {self.baseline, "glm-5.3", "kimi-k2.6"}
+        catalog = shared | {"minimax-m3", "qwen3.8-flash-next"}
+        for files, expected in (
+            (["deepseek_v2.py"], shared),
+            (["deepseek_common/deepseek_weight_loader.py"], shared),
+            (["deepseek_common/utils.py"], shared | {"minimax-m3"}),
+            (["minimax_common/minimax_weight_loader.py"], {"minimax-m3"}),
+            (
+                ["deepseek_v2.py", "deepseek_common/utils.py", "glm5_next.py"],
+                shared | {"minimax-m3"},
+            ),
+            (["other/utils.py", "other/minimax_weight_loader.py"], set()),
+        ):
+            with self.subTest(files=files):
+                paths = ["python/sglang/srt/models/" + name for name in files]
+                self.assertEqual(set(rule_cases(paths, catalog)), expected)
+
     def test_alias_extraction_only_reads_literal_arguments(self):
         source = '''
 """Example(deprecated_name="IGNORE_ME")"""
@@ -386,6 +405,38 @@ other = EnvIntWithAlias(0, deprecated_name=get_name())
 raise RuntimeError("must not execute")
 '''
         self.assertEqual(deprecated_names(source), {"OLD_FLAG"})
+
+    def test_registry_keys_are_read_without_evaluating_their_values(self):
+        source = """
+_DEPRECATED_ENVS: dict[str, object] = {"OLD_FLAG": _DeprecatedEnv("NEW_FLAG")}
+REMOVED_ENVS = {"GONE": "use NEW_FLAG", dynamic(): "IGNORE", **more}
+OTHER = {"UNRELATED": "value"}
+def local():
+    REMOVED_ENVS = {"LOCAL": "ignore"}
+raise RuntimeError("must not execute")
+"""
+        self.assertEqual(deprecated_names(source), {"OLD_FLAG", "GONE"})
+
+    @patch("pr_model_sanity_rules._run_git")
+    def test_retiring_an_alias_keeps_its_unchanged_consumer(self, git):
+        flag = "SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8"
+        key = "glm-5.3-flash-810e-w8a8"
+        catalog = {key, "glm-5.3-flash"}
+        git.return_value.returncode = 0
+        git.return_value.stdout = (
+            f'flag = EnvBoolWithAlias(True, deprecated_name="{flag}")'.encode()
+        )
+        rules = rule_cases([ENVIRON], catalog, base_ref="parent")
+        git.assert_called_once_with(
+            REPO_ROOT, "show", "--end-of-options", f"parent:{ENVIRON}"
+        )
+        self.assertEqual(list(rules), [key])
+        self.assertIn(flag, rules[key])
+        git.return_value.stdout = b""
+        self.assertFalse(rule_cases([ENVIRON], catalog, base_ref="parent"))
+        git.return_value.returncode = 128
+        with self.assertRaisesRegex(RuntimeError, "environment registry"):
+            rule_cases([ENVIRON], catalog, base_ref="parent")
 
     def _compare_recipe(self, base, *other_paths):
         with patch("pr_model_sanity_rules._base_recipe", return_value=base) as load:

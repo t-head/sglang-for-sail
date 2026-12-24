@@ -17,11 +17,13 @@ data with the trusted release resolver. It never imports candidate scripts.
 The dispatcher keeps every distinct match from
 the following rules in priority order.
 
-1. When a policy, recipe or environment registry changes, flag deprecated
-   environment names present in the resolved Model Sanity configuration.
-   This is a static risk signal. It does not start a server.
-2. For changes to distributed communication, IPC or pipeline scheduling,
-   include a multi-node case using both TP and PP.
+1. Check affected Model Sanity configurations for deprecated or removed
+   environment names. For changes to `environ.py`, read literal aliases and
+   keys in `_DEPRECATED_ENVS` and `REMOVED_ENVS` at both the merge base and the
+   approved head. This catches policies that still set a deleted alias.
+2. For changes to distributed communication, IPC or pipeline scheduling
+   (including `managers/scheduler.py`), include multi-node cases using both
+   TP and PP.
 3. Include directly changed policies. For a changed recipe, compare each
    policy's resolved Model Sanity configuration against the PR merge base.
    A change to a single preset selects its consumers. Shared
@@ -30,7 +32,8 @@ the following rules in priority order.
    rows. If a recipe or preset is new or its baseline cannot be resolved,
    keep the affected policies and report the fallback.
 4. For mapped model implementations, prefer one single-node decode case per
-   family.
+   family. Shared modules can select several families. For example,
+   `models/deepseek_v2.py` covers DeepSeek V4, GLM-5 and Kimi K2.
 
 Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` for
 the model mapping and tie breaks. The report labels each case **Rules**,
@@ -53,14 +56,13 @@ a skip or invalid input leaves all deterministic matches intact. Review
 summaries, replies, stale comments and Gemini observations cannot add cases.
 The workflow passes only validated keys and hardware metadata to the runner.
 
-When a PR only changes recipes and optionally model policies or Markdown /
-reStructuredText files, Copilot can corroborate affected cases but cannot
+When a PR only changes recipes and optionally model policies or Markdown,
+MDX or reStructuredText files, Copilot can corroborate affected cases but cannot
 add an unchanged preset back. If runtime code also changes, Copilot can
 still suggest complementary coverage.
 
 A new recipe with no runnable Model Sanity policy adds no cases. Adding an
-environment variable alone does not trigger every model. The alias rule checks
-whether a resolved policy still uses a deprecated name.
+environment variable alone does not trigger every model.
 
 ### Execution and merge requirements
 
@@ -69,7 +71,9 @@ whether a resolved policy still uses a deprecated name.
 - If a selected policy needs multiple nodes, a maintainer can add
   `run-ci-ppu-multinode` before routine approval or during the planner’s
   20-minute wait. If the wait expires, approve multi-node coverage and
-  restart the PR run. The required cases cannot be silently dropped.
+  restart the PR run. The executor and the finish check revalidate the
+  approval after permission lookup. Removing and reapplying the label
+  during that lookup invalidates the earlier approval.
 - The **ppu-model-sanity** job reuses the exact PR wheel. The reusable
   workflow checks the three execution matrices against the frozen plan
   before scheduling. A case failure does not cancel its matrix siblings.

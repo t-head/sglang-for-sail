@@ -1087,6 +1087,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             {"branch": "release/v0.5.23"},
             {"label": "run-ci-ppu-e2e-perf"},
             {"label": "run-ci-ppu-multinode"},
+            {"run_legacy_sanity": True},
             {"event": "workflow_dispatch"},
             {"event": "workflow_call", "legacy_call": True},
             {"approved": "false"},
@@ -1094,6 +1095,43 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             result = self.routing(**change)
             self.assertFalse(result["selection"], change)
             self.assertEqual(result["matrix"], "", change)
+
+    def test_copilot_review_is_scoped_to_the_pr_even_for_identical_heads(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
+            Loader=WorkflowLoader,
+        )
+        script = workflow["jobs"]["request-review"]["steps"][0]["run"]
+        # Both PRs point to the same commit. Only PR 41 has a submitted review.
+        stub = r"""
+gh() {
+  case "$*" in
+    "api repos/org/repo/pulls/$PR --jq "*) echo "$PR_HEAD" ;;
+    *"repos/org/repo/pulls/41/reviews?"*)
+      jq -n --arg sha "$PR_HEAD" '[[{user: {id: 175728472, type: "Bot"},
+        commit_id: $sha, submitted_at: "now"}]]' ;;
+    *"repos/org/repo/pulls/42/reviews?"*) echo '[[]]' ;;
+    *"repos/org/repo/pulls/$PR/copilot-code-review") echo "requested $PR" >&2 ;;
+    *) echo "unexpected API call: $*" >&2; return 1 ;;
+  esac
+}
+"""
+        for pr, expected in (("41", ""), ("42", "requested 42")):
+            with self.subTest(pr=pr):
+                result = subprocess.run(
+                    ["bash", "-c", stub + script],
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "GITHUB_REPOSITORY": "org/repo",
+                        "PR_HEAD": "a" * 40,
+                        "PR": pr,
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=True,
+                )
+                self.assertEqual(result.stderr.strip(), expected)
 
     def test_manual_and_legacy_groups_and_finish_trust_are_preserved(self):
         for event in ("workflow_dispatch", "workflow_call"):

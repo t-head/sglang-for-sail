@@ -230,7 +230,7 @@ async function approvedPullRequest(github, context, label, ref) {
   }
   if ((labelTime > pushTime && await canWrite(github, context.repo, lastLabel.actor?.login)) ||
       await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushTime, canWrite)) {
-    if ((label === "run-ci-ppu" || label === "run-ci-ppu-e2e-perf") &&
+    if (["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-multinode"].includes(label) &&
         !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
       return deny("pr_metadata_mismatch");
     }

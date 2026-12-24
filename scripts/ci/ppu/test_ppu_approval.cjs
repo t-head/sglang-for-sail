@@ -646,7 +646,7 @@ test("performance approval remains current-head, label-specific and PR-only", as
   }
 });
 
-test("performance approval rejects PR changes during the permission lookup", async t => {
+test("performance and multi-node approvals reject changes during the permission lookup", async t => {
   for (const [name, update] of [
     ["label removed", f => {
       f.pr.labels = [];
@@ -657,20 +657,23 @@ test("performance approval rejects PR changes during the permission lookup", asy
     }],
     ["head changed", f => { f.pr.head.sha = other; }],
   ]) {
-    await t.test(name, async () => {
-      const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
-      f.timeline[0].id = 1;
-      f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
-      const permission = f.github.rest.repos.getCollaboratorPermissionLevel;
-      f.github.rest.repos.getCollaboratorPermissionLevel = async args => {
-        const result = await permission(args);
-        update(f);
-        return result;
-      };
-      assert.deepEqual(await approved.resolve({...f, includeReason: true}), {
-        approved: false, sha: "", reason: "pr_metadata_mismatch",
+    for (const label of ["run-ci-ppu-e2e-perf", "run-ci-ppu-multinode"]) {
+      await t.test(`${label}: ${name}`, async () => {
+        const f = fixture(label);
+        f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+        f.timeline[0].id = 1;
+        f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+        const permission = f.github.rest.repos.getCollaboratorPermissionLevel;
+        f.github.rest.repos.getCollaboratorPermissionLevel = async args => {
+          const result = await permission(args);
+          update(f);
+          return result;
+        };
+        assert.deepEqual(await approved.resolve({...f, includeReason: true}), {
+          approved: false, sha: "", reason: "pr_metadata_mismatch",
+        });
       });
-    });
+    }
   }
 });
 
@@ -1634,6 +1637,19 @@ test("required selected policies need exact approved build, jobs and checked evi
     const f = selectedFixture();
     mutate(f);
     await assert.rejects(requireFastSanity(f));
+  }
+});
+
+test("a retired yuhe-v100 job cannot supply evidence for release-v100", async () => {
+  // Nightly may de-duplicate historical jobs across the #616 cutover. The PR
+  // gate must match the same dispatcher as the approved build and Fast Sanity.
+  for (const kind of ["plan", "case"]) {
+    const f = selectedFixture();
+    const job = kind === "plan" ? f.plan : f.cases[0];
+    job.name = job.name.replace(/^release-v100 \//, "yuhe-v100 /");
+    await assert.rejects(requireFastSanity(f), kind === "plan"
+      ? /Missing successful Model Sanity execution/
+      : /Missing passing Model Sanity evidence/);
   }
 });
 

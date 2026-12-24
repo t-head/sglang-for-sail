@@ -16,6 +16,8 @@ from ppu_recipe import (
 )
 
 ENVIRON = "python/sglang/srt/environ.py"
+MODELS = "python/sglang/srt/models/"
+SCHEDULER = "python/sglang/srt/managers/scheduler.py"
 RECIPES = "test/ppu/recipes/"
 POLICIES = "test/ppu/policy/models/"
 COMMUNICATION = (
@@ -36,18 +38,42 @@ FAMILIES = {
     "qwen3_5": "Qwen/Qwen3.8",
     "qwen4_exp": "Qwen/Qwen3.8",
 }
+# Match exact paths for shared modules. Kimi uses the DeepSeek V2 runtime,
+# which also imports the shared utilities and weight loader.
+DEEPSEEK_V2_CONSUMERS = ("deepseek_v4", "glm5_next", "kimi_k25")
+SHARED_MODELS = {
+    MODELS + "deepseek_v2.py": DEEPSEEK_V2_CONSUMERS,
+    MODELS + "deepseek_common/utils.py": (*DEEPSEEK_V2_CONSUMERS, "minimax_m3"),
+    MODELS + "deepseek_common/deepseek_weight_loader.py": DEEPSEEK_V2_CONSUMERS,
+    MODELS + "minimax_common/minimax_weight_loader.py": ("minimax_m3",),
+}
 
 
 def deprecated_names(source):
-    """Read literal deprecated_name arguments without importing runtime code."""
+    """Read aliases and retired registry keys without executing runtime code."""
+    tree = ast.parse(source)
+    keys = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.keyword) and node.arg == "deprecated_name"
+    ]
+    for node in tree.body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(
+            node.value, ast.Dict
+        ):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(
+            isinstance(t, ast.Name) and t.id in {"_DEPRECATED_ENVS", "REMOVED_ENVS"}
+            for t in targets
+        ):
+            keys.extend(node.value.keys)
     return {
-        node.value.value
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.keyword)
-        and node.arg == "deprecated_name"
-        and isinstance(node.value, ast.Constant)
-        and isinstance(node.value.value, str)
-        and node.value.value.isidentifier()
+        key.value
+        for key in keys
+        if isinstance(key, ast.Constant)
+        and isinstance(key.value, str)
+        and key.value.isidentifier()
     }
 
 
@@ -94,16 +120,13 @@ def _recipe_change(base, policy, plan):
 def rule_cases(changed, catalog, *, base_ref=None):
     """Return all matching policies in priority order with their reasons."""
     paths = set(changed)
-    communication = any(path.startswith(COMMUNICATION) for path in paths)
+    communication = SCHEDULER in paths or any(
+        path.startswith(COMMUNICATION) for path in paths
+    )
     modules = {
         Path(path).stem
         for path in paths
-        if path.startswith(
-            (
-                "python/sglang/srt/models/",
-                "python/sglang/srt/arg_groups/model_overrides/",
-            )
-        )
+        if path.startswith((MODELS, "python/sglang/srt/arg_groups/model_overrides/"))
         and path.endswith(".py")
     }
     families = {
@@ -111,6 +134,8 @@ def rule_cases(changed, catalog, *, base_ref=None):
         for module, family in FAMILIES.items()
         if any(name == module or name.startswith(module + "_") for name in modules)
     }
+    for path in paths.intersection(SHARED_MODELS):
+        families.update(FAMILIES[module] for module in SHARED_MODELS[path])
     check_env = ENVIRON in paths or any(
         p.startswith((RECIPES, POLICIES)) for p in paths
     )
@@ -119,6 +144,14 @@ def rule_cases(changed, catalog, *, base_ref=None):
     aliases = (
         deprecated_names((REPO_ROOT / ENVIRON).read_text()) if check_env else set()
     )
+    if ENVIRON in paths and base_ref:
+        # An alias can disappear entirely while a policy still sets the old key.
+        previous = _run_git(
+            REPO_ROOT, "show", "--end-of-options", f"{base_ref}:{ENVIRON}"
+        )
+        if previous.returncode:
+            raise RuntimeError("Cannot read the merge-base environment registry")
+        aliases.update(deprecated_names(previous.stdout))
     risks, topology, policies, recipes, representatives = {}, {}, {}, {}, {}
     baselines = {}
     for key in sorted(catalog):
@@ -145,7 +178,8 @@ def rule_cases(changed, catalog, *, base_ref=None):
             old = sorted(aliases.intersection(plan["server_env"]))
             if old:
                 risks[key] = (
-                    "Model Sanity uses deprecated environment names: " + ", ".join(old)
+                    "Model Sanity uses deprecated or removed environment names: "
+                    + ", ".join(old)
                 )
         if (
             communication
