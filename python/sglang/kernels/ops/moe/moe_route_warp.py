@@ -59,6 +59,7 @@ def _jit_route_warp_module(
     has_bias: bool,
     muse_spark: bool,
     token_bias: bool,
+    expert_map_dtype: Optional[torch.dtype] = None,
 ) -> Module:
     args = make_cpp_args(
         num_experts,
@@ -72,6 +73,7 @@ def _jit_route_warp_module(
         is_arch_support_pdl(),
         muse_spark,
         token_bias,
+        expert_map_dtype if expert_map_dtype is not None else "void",
     )
     return load_jit(
         "moe_route_warp",
@@ -149,6 +151,7 @@ def moe_route_warp(
     bias_alt: Optional[torch.Tensor] = None,
     bias_alt_token_id: Optional[int] = None,
     dp_real_rows: Optional[torch.Tensor] = None,
+    static_expert_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Returns (weights [T, topk] fp32, ids [T, topk] int32); ``topk`` counts the
     fused shared-expert slots. ``bias`` is optional for softmax, which then
@@ -174,6 +177,9 @@ def moe_route_warp(
         has_bias=bias is not None,
         muse_spark=False,
         token_bias=input_ids is not None,
+        expert_map_dtype=static_expert_map.dtype
+        if static_expert_map is not None
+        else None,
     )
     out_w = torch.empty((num_tokens, topk), dtype=torch.float32, device=scores.device)
     out_i = torch.empty((num_tokens, topk), dtype=torch.int32, device=scores.device)
@@ -190,7 +196,7 @@ def moe_route_warp(
         bool(renormalize),
         bool(apply_routed_scaling_factor_on_output),
         1.0,
-        None,
+        static_expert_map,
         input_ids,
         bias_alt,
         0 if bias_alt_token_id is None else int(bias_alt_token_id),
@@ -240,6 +246,7 @@ def muse_spark_route_warp(
         has_bias=True,
         muse_spark=True,
         token_bias=False,
+        expert_map_dtype=torch.int32 if local_expert_mapping is not None else None,
     )
     if topk_weights is None:
         topk_weights = torch.empty(

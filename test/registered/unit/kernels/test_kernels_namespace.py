@@ -267,6 +267,19 @@ def test_minicpm_sala_package_exports_the_function_after_its_submodule():
     assert r.stdout.strip() == "function"
 
 
+def test_expert_copy_is_a_lazy_cuda_communication_kernel():
+    spec = K.select_kernel("communication.enqueue_expert_copies")
+    assert spec.backend is KernelBackend.JIT
+    assert (
+        spec.target
+        == "sglang.kernels.ops.communication.expert_copy:enqueue_expert_copies"
+    )
+    assert K.capabilities_satisfied(spec.capabilities, _SM90)
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+    module, attr = spec.target.split(":")
+    assert attr in _module_level_names(module)
+
+
 def _readme() -> str:
     return (Path(K.__file__).resolve().parent / "README.md").read_text()
 
