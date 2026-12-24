@@ -881,13 +881,17 @@ def _score_model_sanity(payload):
     for prompt, expected in MODEL_SANITY_QUESTIONS:
         messages = [{"role": "user", "content": prompt}]
         answer = _chat_completion({**payload, "messages": messages})
-        if not answer.get("finish_reason"):
-            raise ValueError("incomplete non-streaming response")
-        # Only the final answer counts. A reasoning-only completion scores zero.
+        finish = answer.get("finish_reason")
+        if finish not in ("stop", "length"):
+            raise ValueError(
+                f"incomplete non-streaming response (finish_reason={finish!r})"
+            )
+        # Without a reasoning parser, GLM returns reasoning and the answer together.
         content = answer["message"].get("content")
-        # Accept case, quoting and emphasis variations, but not partial answers.
-        matched = isinstance(content, str) and (
-            content.strip(" \t\r\n*_`'\".!").casefold() == expected.casefold()
+        final = content.rsplit("</think>", 1)[-1] if isinstance(content, str) else ""
+        # A truncated answer can look correct even when it is only a prefix.
+        matched = finish == "stop" and (
+            final.strip(" \t\r\n*_`'\".!").casefold() == expected.casefold()
         )
         answers.append(
             {
