@@ -1,0 +1,142 @@
+{
+  "schema_version": 2,
+  "model": "deepseek_v41_flash_1017_mxfp4",
+  "chip": "890p",
+  "performance": {
+    "bench-4000-1500-c48": {
+      "workload": {
+        "engine": "sglang_bench",
+        "input": {
+          "input_length": 4000,
+          "output_length": 1500,
+          "range_ratio": 1.0,
+          "prefix_length": 0
+        },
+        "concurrencies": [
+          48
+        ],
+        "request_count": 480,
+        "warmup_count": 1,
+        "seed": 42,
+        "ignore_eos": true,
+        "cache": "disabled"
+      },
+      "metrics": {
+        "output_throughput": {
+          "value": 8039.9,
+          "direction": "higher",
+          "unit": "tok/s",
+          "tolerance_pct": 15.0
+        },
+        "output_throughput_per_ppu": {
+          "value": 334.99583333333334,
+          "direction": "higher",
+          "unit": "tok/s/PPU",
+          "tolerance_pct": 15.0
+        },
+        "ttft_mean_ms": {
+          "value": 433.68,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15.0
+        },
+        "tpot_mean_ms": {
+          "value": 4.94,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15.0
+        }
+      }
+    },
+    "bench-8000-1000-c48": {
+      "workload": {
+        "engine": "sglang_bench",
+        "input": {
+          "input_length": 8000,
+          "output_length": 1000,
+          "range_ratio": 1.0,
+          "prefix_length": 0
+        },
+        "concurrencies": [
+          48
+        ],
+        "request_count": 480,
+        "warmup_count": 1,
+        "seed": 42,
+        "ignore_eos": true,
+        "cache": "disabled"
+      },
+      "metrics": {
+        "output_throughput": {
+          "value": 7366.05,
+          "direction": "higher",
+          "unit": "tok/s",
+          "tolerance_pct": 15.0
+        },
+        "output_throughput_per_ppu": {
+          "value": 306.91875,
+          "direction": "higher",
+          "unit": "tok/s/PPU",
+          "tolerance_pct": 15.0
+        },
+        "ttft_mean_ms": {
+          "value": 791.94,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15.0
+        },
+        "tpot_mean_ms": {
+          "value": 5.01,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15.0
+        }
+      }
+    },
+    "bench-64000-1500-c48": {
+      "workload": {
+        "engine": "sglang_bench",
+        "input": {
+          "input_length": 64000,
+          "output_length": 1500,
+          "range_ratio": 1.0,
+          "prefix_length": 0
+        },
+        "concurrencies": [
+          48
+        ],
+        "request_count": 480,
+        "warmup_count": 1,
+        "seed": 42,
+        "ignore_eos": true,
+        "cache": "disabled"
+      },
+      "metrics": {
+        "output_throughput": {
+          "value": 2211.04,
+          "direction": "higher",
+          "unit": "tok/s",
+          "tolerance_pct": 15.0
+        },
+        "output_throughput_per_ppu": {
+          "value": 92.12666666666667,
+          "direction": "higher",
+          "unit": "tok/s/PPU",
+          "tolerance_pct": 15.0
+        },
+        "ttft_mean_ms": {
+          "value": 24854.03,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15.0
+        },
+        "tpot_mean_ms": {
+          "value": 4.06,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15.0
+        }
+      }
+    }
+  }
+}

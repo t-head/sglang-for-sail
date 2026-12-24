@@ -1,0 +1,58 @@
+# M890 SGLang 1.0.0 model-test results 605861, 605849, 605866 (stage order).
+# Output tok/s is normalized by 16 decode devices in the source and by all
+# allocated devices in CI. The aggregate throughput is identical.
+schema_version: ppu-test-policy/v1
+recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml
+tiers:
+  e2e_perf:
+    pd: "1p1d"
+    golden_profile: "1p1d"
+    stages:
+      - id: bench-4000-1500-c48
+        kind: bench
+        engine: sglang_bench
+        input:
+          input_length: 4000
+          output_length: 1500
+          range_ratio: 1.0
+          prefix_length: 0
+        concurrencies: [48]
+        request_count: 480
+        warmup_count: 1
+        seed: 42
+        ignore_eos: true
+        cache: disabled
+        timeout_s: 1800
+        repeats: 1
+      - id: bench-8000-1000-c48
+        kind: bench
+        engine: sglang_bench
+        input:
+          input_length: 8000
+          output_length: 1000
+          range_ratio: 1.0
+          prefix_length: 0
+        concurrencies: [48]
+        request_count: 480
+        warmup_count: 1
+        seed: 42
+        ignore_eos: true
+        cache: disabled
+        timeout_s: 1800
+        repeats: 1
+      - id: bench-64000-1500-c48
+        kind: bench
+        engine: sglang_bench
+        input:
+          input_length: 64000
+          output_length: 1500
+          range_ratio: 1.0
+          prefix_length: 0
+        concurrencies: [48]
+        request_count: 480
+        warmup_count: 1
+        seed: 42
+        ignore_eos: true
+        cache: disabled
+        timeout_s: 1800
+        repeats: 1

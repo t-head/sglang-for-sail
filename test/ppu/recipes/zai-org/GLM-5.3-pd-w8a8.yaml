@@ -151,6 +151,31 @@ presets:
       SGLANG_SAIL_DEEPEP_RECV_HOOK: "False"
       SGLANG_ENABLE_JIT_DEEPGEMM: "1"
       SGLANG_HOST_IP: "{kv_ip}"
+deployments:
+  "1p1d":
+    cache: disabled
+    nodes:
+      prefill-0: {rank: 0, devices: 16}
+      decode-0: {rank: 1, devices: 16}
+    roles:
+      prefill:
+        preset: pd_prefill
+        placements:
+          - {node: prefill-0, devices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]}
+        port: 12345
+        nccl_port: 2020
+        bootstrap_port: 8998
+      decode:
+        preset: pd_decode
+        placements:
+          - {node: decode-0, devices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]}
+        port: 12345
+        nccl_port: 2020
+        bootstrap_port: 8998
+    router: {node: prefill-0, port: 8999, policy: random}
+    network: {host_network: true, rdma: true}
+    ready_timeout_s: 3600
+    request_timeout_s: 3600
 notes:
   - Doc 3.1.3 Zhenwu 810E W8A8-INT8 PD disaggregation (Prefill CP16 + Decode TP16, context 100k). The doc's --disaggregation-ib-device lists physical RDMA NIC names; it is mapped to {ib_devices} per schema, and prefill --disaggregation-bootstrap-port {kv_port} and SGLANG_HOST_IP are added per schema.
   - Removed from the doc per schema; --host/--port/--disable-radix-cache/--enable-metrics, PYTHONUNBUFFERED, and SGLANG_WARMUP_TIMEOUT.

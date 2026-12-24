@@ -636,10 +636,13 @@ PY
     case "$mode" in
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
+            pd_check=()
             if [[ "$mode" == e2e_perf ]]; then
-                [[ "$RECIPE_NNODES" == 4 && "$PPU_CI_BOARD" == ZW-M890P &&
+                [[ "$RECIPE_NNODES" -gt 1 && "$PPU_CI_BOARD" == ZW-M890P &&
                    "${RECIPE_PPU_COUNT:?}" == 8 &&
                    "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" == true ]] || exit 2
+                # Check the exact approved deployment before requesting host networking.
+                pd_check=(--check-pd-allocation "$RECIPE_NNODES" "$RECIPE_PPU_COUNT")
             fi
             if [[ "$mode" == unit_test ]]; then
                 case "$PPU_CI_BOARD:$MODEL_KEY" in
@@ -656,7 +659,7 @@ PY
                     *) exit 2 ;;
                 esac
                 PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
-                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD" "${pd_check[@]}"
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only contracts for a synthetic 2P1D performance deployment."""
+"""CPU-only contracts for synthetic disaggregated performance deployments."""
 
 import copy
 import hashlib
@@ -189,6 +189,50 @@ class RecipePDConfigTest(unittest.TestCase):
                 recipes.validate_paths([POLICY], sglang_parser_mode="skip")
             with self.assertRaises(ValueError):
                 self.resolve(policy=policy)
+
+    def test_no_prefix_deployment_uses_role_widths_and_its_own_golden(self):
+        recipe = recipes._load_yaml(RECIPE)
+        policy = recipes._load_yaml(POLICY)
+        deployment = copy.deepcopy(recipe["deployments"]["2p1d"])
+        deployment["roles"].pop("prefill-1")
+        deployment["nodes"].pop("prefill-1")
+        for rank, node in enumerate(deployment["nodes"].values()):
+            node["rank"] = rank
+        deployment["router"]["policy"] = "random"
+        deployment["cache"] = "disabled"
+        recipe["deployments"]["one-pair"] = deployment
+        cfg = policy["tiers"]["e2e_perf"]
+        cfg.update(pd="one-pair", golden_profile="one-pair")
+        stage = cfg["stages"][0]
+        stage["cache"] = "disabled"
+        stage["input"]["prefix_length"] = 0
+        golden = json.loads(GOLDEN.read_text())
+        workload = golden["performance"][stage["id"]]["workload"]
+        workload.update(cache="disabled", input=copy.deepcopy(stage["input"]))
+        separate = GOLDEN.with_name(GOLDEN.stem + "_one-pair.json")
+        read = Path.read_text
+
+        def profile(path, *args, **options):
+            if path == separate:
+                return json.dumps(golden)
+            return read(path, *args, **options)
+
+        with patch.object(Path, "read_text", profile):
+            config = self.resolve(recipe=recipe, policy=policy)
+            self.assertEqual((config["nodes"], config["ppu_count"]), (3, 24))
+            self.assertEqual(
+                recipes.golden_path_for(config)[0],
+                separate.relative_to(ROOT).as_posix(),
+            )
+            for role in config["pd_config"]["roles"].values():
+                self.assertIn("--disable-radix-cache", role["resolved"]["argv"])
+            deployment["cache"] = "enabled"
+            with self.assertRaisesRegex(ValueError, "cache conflicts"):
+                self.resolve(recipe=recipe, policy=policy)
+            deployment["cache"] = "disabled"
+            cfg["golden_profile"] = "../escape"
+            with self.assertRaisesRegex(ValueError, "profile"):
+                self.resolve(recipe=recipe, policy=policy)
 
     def test_invalid_allocation(self):
         pd = ("deployments", "2p1d")

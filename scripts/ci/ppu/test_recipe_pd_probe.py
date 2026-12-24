@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Hardware-free tests of the four-node Mooncake startup probe."""
+"""Hardware-free tests of the multi-node Mooncake startup probe."""
 
 import ctypes
 import json
@@ -34,7 +34,17 @@ class PDProbeTest(unittest.TestCase):
         )
         self.enterContext(patch.object(probe, "_pd_read", read_record))
 
-    def test_each_prefill_writes_both_decoders(self):
+    def test_each_prefill_writes_all_decode_ranks(self):
+        for hosts, prefill in (
+            (self.hosts, [0, 1]),
+            (self.hosts[:3], [0]),
+            (self.hosts[:3], [2]),
+        ):
+            with self.subTest(hosts=hosts, prefill=prefill):
+                self.check_transfers(hosts, prefill)
+
+    def check_transfers(self, hosts, prefill):
+        opts = {**self.opts, "hosts": hosts, "prefill": prefill}
         buffers = {}
         writes = set()
 
@@ -43,7 +53,7 @@ class PDProbeTest(unittest.TestCase):
             engine.initialize.return_value = 0
             engine.get_rpc_port.return_value = 9000
             engine.get_first_buffer_address.side_effect = buffers.__getitem__
-            session = f"{self.hosts[rank]}:9000"
+            session = f"{hosts[rank]}:9000"
 
             def register(ptr, size):
                 buffers[session] = ptr
@@ -59,13 +69,19 @@ class PDProbeTest(unittest.TestCase):
 
             engine.register_memory.side_effect = register
             engine.transfer_sync_write.side_effect = write
-            probe.probe(engine, rank=rank, **self.opts)
+            probe.probe(engine, rank=rank, **opts)
             engine.unregister_memory.assert_called_once_with(buffers[session])
 
-        with ThreadPoolExecutor(4) as pool:
-            list(pool.map(run, range(4)))
+        with ThreadPoolExecutor(len(hosts)) as pool:
+            list(pool.map(run, range(len(hosts))))
         self.assertEqual(
-            writes, {(r, f"{h}:9000") for r in [0, 1] for h in self.hosts[2:]}
+            writes,
+            {
+                (r, f"{h}:9000")
+                for r in prefill
+                for i, h in enumerate(hosts)
+                if i not in prefill
+            },
         )
         self.assertFalse(list(self.root.iterdir()))
 

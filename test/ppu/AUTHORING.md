@@ -26,7 +26,18 @@ and benchmark settings in `stages`. For a disaggregated deployment, define the n
 ranks, paired `pd_prefill` and `pd_decode` roles, router, network and timeouts under
 `deployments` in the recipe. The [1017 policy](policy/models/deepseek-v4.1-flash-1017.yaml)
 selects `tiers.e2e_perf.pd: "2p1d"` from its [recipe](recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml).
-Its benchmark stages and golden checks remain independent of placement.
+The [three-host policy](policy/models/deepseek-v4.1-flash-1017-1p1d.yaml) selects
+`1p1d` in the same recipe. Set `cache` on the deployment. Each role must own
+distinct nodes that match its preset, with contiguous global ranks starting at zero.
+Declare the router on rank zero. The router policy can be `random` (MiniLB),
+`round_robin`, `default`, or `cache_aware` (prefill policy).
+A catalog deployment may use different widths per role. E2E cluster runs require
+uniform full nodes supported by the targeted hardware pool.
+
+The benchmark's cache setting must agree with the deployment. Use zero prefix
+length for uncached random inputs, or a positive length for shared-prefix reuse.
+A separate `golden_profile` selects `performance_<model>_<chip>_<profile>.json`.
+Omitting the profile keeps the original `performance_<model>_<chip>.json` lookup.
 
 Light Perf uses the same serving variants and presets as deployment. Set the
 default variant in `tiers.light_perf.variant`. A case may select a different

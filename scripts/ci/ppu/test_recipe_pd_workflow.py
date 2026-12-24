@@ -5,7 +5,9 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -686,11 +688,82 @@ class PerformanceWorkflowTest(unittest.TestCase):
         )
         self.assertNotIn("private", json.dumps(selected))
 
+    def test_multinode_preflight_matches_selected_pd_deployment(self):
+        # Keep both allocations in one synthetic catalog. The privileged
+        # launcher must reject a matrix entry copied from the other deployment.
+        with tempfile.TemporaryDirectory() as temp, use_catalog() as source:
+            root = Path(temp).resolve()
+            shutil.copytree(source / "test", root / "test")
+            policies = root / "test/ppu/policy/models"
+            recipe = root / "test/ppu/recipes/fixture/PD.yaml"
+            text = recipe.read_text(encoding="utf-8")
+            deployment = text.split("deployments:\n", 1)[1]
+            small = re.sub(
+                r"^      prefill-1:.*?(?=^      decode)",
+                "",
+                deployment,
+                flags=re.M | re.S,
+            )
+            small = small.replace("2p1d", "1p1d")
+            small = small.replace("rank: 2", "rank: 1").replace("rank: 3", "rank: 2")
+            recipe.write_text(text + small, encoding="utf-8")
+            policy = (policies / f"{MODEL}.yaml").read_text(encoding="utf-8")
+            (policies / "pd-small.yaml").write_text(
+                policy.replace("2p1d", "1p1d"), encoding="utf-8"
+            )
+            with use_catalog(root):
+                for key, nodes, other in ((MODEL, 4, 3), ("pd-small", 3, 4)):
+                    with self.subTest(key=key):
+                        self.assertEqual(
+                            recipe_select.cluster_allocation(
+                                policies / f"{key}.yaml", "e2e_perf"
+                            ),
+                            (8, nodes),
+                        )
+                        self.assertEqual(
+                            recipe_select.select(
+                                "e2e_perf", key, hardware="zhenwu_m890"
+                            ),
+                            {
+                                "include": [
+                                    {"model": key, "ppu_count": 8, "nnodes": nodes}
+                                ]
+                            },
+                        )
+                        for count, width in (
+                            (nodes, 8),
+                            (other, 8),
+                            (nodes * 2, 4),
+                        ):
+                            result = subprocess.run(
+                                [
+                                    sys.executable,
+                                    "-ISB",
+                                    str(ROOT / "scripts/ci/ppu/recipe_publish.py"),
+                                    "--check-board",
+                                    key,
+                                    "ZW-M890P",
+                                    "--check-pd-allocation",
+                                    str(count),
+                                    str(width),
+                                ],
+                                env={**os.environ, "PPU_CI_POLICY_ROOT": str(policies)},
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            self.assertEqual(
+                                result.returncode,
+                                0 if (count, width) == (nodes, 8) else 1,
+                                result.stderr,
+                            )
+
     def test_plan_routes_perf_without_multinode_approval_and_binds_sha(self):
         run = step(self.nightly["jobs"]["plan"], "plan")["run"]
         matrix = {
             "include": [
                 {"model": MODEL, "ppu_count": 8, "nnodes": 4},
+                {"model": "pd-small", "ppu_count": 8, "nnodes": 3},
                 {"model": "invalid-selected", "validation_error": True},
             ]
         }
@@ -751,10 +824,10 @@ class PerformanceWorkflowTest(unittest.TestCase):
             self.assertEqual(outputs["source"], SHA)
             self.assertEqual(
                 json.loads(outputs["multinode_models"])["include"],
-                matrix["include"][:1],
+                matrix["include"][:2],
             )
             self.assertEqual(
-                json.loads(outputs["models"])["include"], matrix["include"][1:]
+                json.loads(outputs["models"])["include"], matrix["include"][2:]
             )
             for update in (
                 {"APPROVED_SHA": "b" * 40},
@@ -858,10 +931,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
         self.assertIn("'E2E Performance'", multi["name"])
         self.assertIn("${{ matrix.nnodes }}x${{ matrix.ppu_count }}", multi["name"])
         self.assertEqual(multi["strategy"]["max-parallel"], "1")
-        self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes || 2 }}")
-        self.assertEqual(
-            multi["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count || 8 }}"
-        )
+        self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes }}")
+        self.assertEqual(multi["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count }}")
         self.assertEqual(multi["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "true")
         self.assertEqual(multi["runs-on"], jobs["recipe-sanity"]["runs-on"])
         self.assertIn("needs.plan.outputs.tier == 'e2e_perf'", multi["if"])
