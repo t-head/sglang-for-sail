@@ -732,8 +732,9 @@ def _iter_variant_preset_targets(
         baseline_hws = [default_hw] + [
             hw for hw in sorted(compat_hw) if hw != default_hw
         ]
-        for hw in baseline_hws:
-            targets.append((vname, None, hw))
+        if not vcfg.get("pd_only"):
+            for hw in baseline_hws:
+                targets.append((vname, None, hw))
         for pname, pcfg in presets_blk.items():
             if pcfg.get("variants") is not None and vname not in pcfg["variants"]:
                 continue
@@ -745,6 +746,12 @@ def _iter_variant_preset_targets(
             else:
                 for hw in baseline_hws:
                     targets.append((vname, pname, hw))
+        if vcfg.get("pd_only"):
+            roles = {role for name, role, _ in targets if name == vname}
+            if roles != {"pd_prefill", "pd_decode"}:
+                raise ValidationError(
+                    f"{vctx}: pd_only requires exactly pd_prefill and pd_decode"
+                )
     return targets
 
 
@@ -777,9 +784,9 @@ def _validate_topology_block(
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
         )
-    if kind == "multi_node" and (nodes < 2 or devices != 8):
+    if kind == "multi_node" and (nodes < 2 or devices not in {8, 16}):
         raise ValidationError(
-            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node == 8"
+            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node in (8, 16)"
         )
     if kind == "multi_node_ep" and nodes < 2:
         raise ValidationError(
@@ -2675,6 +2682,15 @@ def _resolve_recipe_from_doc(
         raise ValidationError(
             f"{recipe_label}: light_perf requires model and tokenizer asset mappings"
         )
+    if var_blk.get("pd_only") and eff_preset not in {"pd_prefill", "pd_decode"}:
+        raise ValidationError(f"{recipe_label}: select pd_prefill or pd_decode")
+    if var_blk.get("requires_assets_map") and include_runner_flags:
+        missing_assets = sorted(set(eff_assets.values()) - assets_map.keys())
+        if missing_assets:
+            raise ValidationError(
+                f"{recipe_label}: variant {eff_variant!r} requires local asset mapping for "
+                f"{', '.join(missing_assets)}; provide --assets-map with a quantized checkpoint"
+            )
     asset_name = eff_assets["model"]
     bound_hf_model_id = var_blk.get("hf_model_id") or ppu_blk.get("hf_model_id")
     hf_model_id = eff_identity["hf_model_id"]
@@ -3580,10 +3596,17 @@ def validate_serving_recipe_structure(
                 "golden_model_key",
                 "served_name",
                 "allow_shared_fields",
+                "requires_assets_map",
+                "pd_only",
             },
             required={"precision"},
             context=f"{context}.variants.{v_label}",
         )
+        for field in ("requires_assets_map", "pd_only"):
+            if field in vcfg and type(vcfg[field]) is not bool:
+                raise ValidationError(
+                    f"{context}.variants.{v_label}.{field} must be a boolean"
+                )
         if "allow_shared_fields" in vcfg:
             shared = _check_str_list(
                 vcfg["allow_shared_fields"],
@@ -4810,7 +4833,7 @@ def iter_recipe_catalog_entries(
     allow_internal_visibility: bool = False,
     allowed_preset_slots: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Expand every compatible ``variant x preset`` entry (including each variant baseline)."""
+    """Expand compatible presets and standalone variants."""
     rdoc = recipe if recipe is not None else _load_yaml(recipe_path)
     validate_serving_recipe_structure(
         rdoc,
@@ -4894,6 +4917,7 @@ def _collect_all_recipe_flag_sets(
                 cache="enabled",
                 dummy_weights=True,
                 layer_override=2,
+                include_runner_flags=False,
             )
             fs_flags, _ = _validate_resolved_topology_and_placeholders(
                 fs_res, context=f"{recipe_path.name}:{hw}:fast_sanity_2l"
