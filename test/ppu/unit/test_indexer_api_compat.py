@@ -4,6 +4,7 @@ import ast
 import os
 import sys
 import unittest
+from dataclasses import InitVar
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +16,9 @@ ATTENTION = ROOT / "python/sglang/srt/layers/attention"
 
 
 def load_symbol(path, name, namespace, *, stop_after=None):
+    # Resolve postponed dataclass annotations in the test module.
+    namespace.setdefault("__name__", __name__)
+    namespace.setdefault("InitVar", InitVar)
     tree = ast.parse(path.read_text())
     node = next(
         n
@@ -508,6 +512,7 @@ class TestIndexerAPI(unittest.TestCase):
                 compressed_seq_lens=torch.tensor([3, 4, 5, 6, 0], dtype=torch.int32),
                 use_topk_v2=False,
                 rows_per_request=3,
+                planner_indices=torch.tensor([7, 7, 7, 12, -5], dtype=torch.int32),
                 q_fp8_shape=torch.Size((5, 1, 32, 64)),
                 qk_dtype=torch.int8,
                 request_indices=torch.tensor(owners, dtype=torch.int32),
@@ -596,8 +601,9 @@ class TestIndexerAPI(unittest.TestCase):
         )
         namespace["iter_row_chunks"] = Mock(side_effect=AssertionError("not chunked"))
 
-        def make(lens, owners, build=True):
+        def make(lens, owners, build=True, planner_indices=None):
             return metadata_class(
+                planner_indices=planner_indices,
                 page_size=256,
                 compressed_page_size=64,
                 page_table=torch.zeros(len(lens), 2, dtype=torch.int32),
@@ -610,7 +616,11 @@ class TestIndexerAPI(unittest.TestCase):
                 build_paged_mqa_logits_metadata=build,
             )
 
-        captured = make([3, 5, 7, 0], [7, 7, 12, 12])
+        prepared = torch.tensor([7, 7, 12, -4], dtype=torch.int32)
+        captured = make([3, 5, 7, 0], [7, 7, 12, 12], planner_indices=prepared)
+        self.assertEqual(
+            captured.deep_gemm_metadata.indices.data_ptr(), prepared.data_ptr()
+        )
         replay = make([9, 0, 13, 0], [7, 7, 12, 12])
         pointer = captured.deep_gemm_metadata.tensor.data_ptr()
         owners_pointer = captured.deep_gemm_metadata.indices.data_ptr()
@@ -908,6 +918,67 @@ class TestIndexerAPI(unittest.TestCase):
             self.assertEqual(metadata.q_fp8_shape, (expected.numel(), 1, 32, 64))
         with self.assertRaisesRegex(ValueError, "match query rows"):
             init_indexer(model, core, request_indices=torch.tensor([7]))
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name(),
+    "requires a SAIL device",
+)
+class TestLowRatioMetadata(unittest.TestCase):
+    def test_verify_graph_replay(self):
+        from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+            build_page_table_positions_small,
+            expand_index_page_table,
+            prepare_indexer_rows,
+        )
+
+        slots = torch.randint(0, 1 << 24, (3, 257 * 256), device="cuda")
+        reqs = torch.tensor([2, 0, 1], device="cuda").repeat_interleave(4)
+        owners = reqs.clone()
+        lens = torch.arange(123, 135, device="cuda", dtype=torch.int32)
+
+        def run():
+            meta = build_page_table_positions_small(
+                req_to_token=slots,
+                req_pool_indices_repeated=reqs,
+                seq_lens_casual=lens,
+                max_seq_len=slots.shape[1] - 1,
+                page_size=256,
+                swa_window=128,
+                rows_per_request=4,
+            )
+            pages = expand_index_page_table(meta.page_table, 2)
+            rows = prepare_indexer_rows(owners, lens, lens // 2)
+            return meta, pages, rows
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            meta, pages, rows = run()
+        for i in range(2):
+            reqs.copy_(reqs.roll(4))
+            owners[i] = -3
+            lens[5 + i] = 1
+            graph.replay()
+            table = slots[:, ::256][reqs] // 256
+            self.assertTrue(torch.equal(table, meta.page_table))
+            self.assertTrue(torch.equal(meta.positions_casual, lens - 1))
+            self.assertTrue(torch.equal(meta.swa_topk_lengths, lens.clamp_max(128)))
+            self.assertTrue(torch.equal(pages[:, ::2], table * 2))
+            self.assertTrue(torch.equal(pages[:, 1::2], table * 2 + 1))
+            for ratio in (1, 2):
+                ids, lengths, plan = rows[ratio]
+                expected = (lens // ratio).masked_fill(owners < 0, 0)
+                dummy = -torch.arange(len(lens), device="cuda") - 1
+                self.assertTrue(torch.equal(ids, owners))
+                self.assertTrue(torch.equal(lengths, expected))
+                self.assertTrue(
+                    torch.equal(plan, torch.where(expected > 0, owners, dummy))
+                )
 
 
 @unittest.skipUnless(

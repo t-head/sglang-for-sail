@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import dataclass, field, fields
+from dataclasses import InitVar, dataclass, field, fields
 from typing import Any, Iterator, List, Optional
 
 import torch
@@ -192,6 +192,7 @@ class PagedIndexerMetadata:
     request_indices: Optional[torch.Tensor] = None
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     build_paged_mqa_logits_metadata: bool = True
+    planner_indices: InitVar[Optional[torch.Tensor]] = None
     deep_gemm_metadata: Any = field(init=False, repr=False)
     topk_metadata: torch.Tensor = field(init=False, repr=False)
     nonpaged_plan: Optional[NonPagedIndexerPlan] = field(
@@ -206,7 +207,7 @@ class PagedIndexerMetadata:
         init=False, repr=False, default=None
     )
 
-    def __post_init__(self):
+    def __post_init__(self, planner_indices=None):
         if is_sail():
             # Build PPU schedules once per forward/chunk, shared by all layers.
             num_rows = self.compressed_seq_lens.numel()
@@ -241,13 +242,20 @@ class PagedIndexerMetadata:
                     head_dim *= 2  # Packed MXFP4 storage width -> logical D.
                     if self.request_indices is not None:
                         indices = self.request_indices[rows]
+                # Chunk-local dummy ids start at -1 again for every chunk.
+                prepared = (
+                    indices is not None
+                    and planner_indices is not None
+                    and self.rows_per_chunk is None
+                )
                 return sail_paged_mqa_metadata(
                     self.compressed_seq_lens[rows],
                     self.compressed_page_size,
                     self.q_fp8_shape[2],
                     head_dim,
                     self.qk_dtype,
-                    indices,
+                    planner_indices if prepared else indices,
+                    indices_prepared=prepared,
                 )
 
             if self.rows_per_chunk is not None:
@@ -428,8 +436,6 @@ class PagedIndexerMetadata:
             "topk_metadata_chunks",
         ]
         assert (self.request_indices is None) == (other.request_indices is None)
-        if self.request_indices is not None:
-            copy_fields.append("request_indices")
         copy_metadata(
             src=other,
             dst=self,
@@ -477,6 +483,17 @@ def expand_index_page_table(
     blocks_per_page = slots_per_page // index_page_size
     if blocks_per_page == 1:
         return page_table
+    if (
+        page_table.is_cuda
+        and is_sail()
+        and page_table.stride(1) == 1
+        and blocks_per_page in (2, 4)
+    ):
+        from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+            expand_index_page_table as expand_triton,
+        )
+
+        return expand_triton(page_table, blocks_per_page)
     bs, n = page_table.shape
     base = page_table.to(torch.int64) * blocks_per_page
     offsets = torch.arange(blocks_per_page, device=page_table.device, dtype=torch.int64)

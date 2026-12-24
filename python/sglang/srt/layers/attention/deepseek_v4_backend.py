@@ -26,6 +26,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     ExpandPrefillCausally,
     late_layer_tail_layout,
     late_layer_tail_lens,
+    prepare_indexer_rows,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -1569,6 +1570,7 @@ class DeepseekV4AttnBackend(
         rows_per_request: int = 1,
         build_paged_mqa_logits_metadata: bool = True,
         request_indices: Optional[torch.Tensor] = None,
+        prepared_rows: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -1595,7 +1597,10 @@ class DeepseekV4AttnBackend(
             )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
-        if is_sail() and request_indices is not None:
+        planner_indices = None
+        if prepared_rows is not None:
+            request_indices, c_seq_lens, planner_indices = prepared_rows
+        elif is_sail() and request_indices is not None:
             if (
                 request_indices.ndim != 1
                 or request_indices.numel() != c_seq_lens.numel()
@@ -1625,6 +1630,7 @@ class DeepseekV4AttnBackend(
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
             request_indices=request_indices if is_sail() else None,
+            planner_indices=planner_indices,
             build_paged_mqa_logits_metadata=build_paged_mqa_logits_metadata,
             qk_dtype=(
                 torch.int8
@@ -2464,6 +2470,15 @@ class DeepseekV4AttnBackend(
             out_loc=out_cache_loc,
             need_compress=True,
             num_groups=bs,
+            # Only uniform, unpadded verification has identical page-table rows.
+            page_group_size=(
+                4
+                if is_sail()
+                and not is_ragged
+                and out_cache_loc.shape[0] == num_q_tokens
+                and num_draft_tokens == 4
+                else 1
+            ),
         )
         indexer_request_indices = req_pool_indices_repeated
         if is_sail() and (
@@ -2504,6 +2519,9 @@ class DeepseekV4AttnBackend(
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
         rows_per_request = 1 if is_ragged else num_draft_tokens
+        prepared = self._prepare_low_ratio_rows(
+            core_attn_metadata, indexer_request_indices
+        )
         return DSV4Metadata(
             core_attn_metadata,
             indexer_metadata,
@@ -2513,6 +2531,7 @@ class DeepseekV4AttnBackend(
                     compress_ratio=1,
                     rows_per_request=rows_per_request,
                     request_indices=indexer_request_indices,
+                    prepared_rows=prepared.get(1),
                     use_prefill_cuda_graph=graph_backed,
                 )
                 if 1 in low
@@ -2524,6 +2543,7 @@ class DeepseekV4AttnBackend(
                     compress_ratio=2,
                     rows_per_request=rows_per_request,
                     request_indices=indexer_request_indices,
+                    prepared_rows=prepared.get(2),
                     use_prefill_cuda_graph=graph_backed,
                 )
                 if 2 in low
@@ -2558,16 +2578,23 @@ class DeepseekV4AttnBackend(
         )
 
         low = core_attn_metadata.low_ratios
+        prepared = self._prepare_low_ratio_rows(core_attn_metadata, req_pool_indices)
         c1_indexer_metadata = (
             self.init_forward_metadata_indexer(
-                core_attn_metadata, compress_ratio=1, request_indices=req_pool_indices
+                core_attn_metadata,
+                compress_ratio=1,
+                request_indices=req_pool_indices,
+                prepared_rows=prepared.get(1),
             )
             if 1 in low
             else None
         )
         c2_indexer_metadata = (
             self.init_forward_metadata_indexer(
-                core_attn_metadata, compress_ratio=2, request_indices=req_pool_indices
+                core_attn_metadata,
+                compress_ratio=2,
+                request_indices=req_pool_indices,
+                prepared_rows=prepared.get(2),
             )
             if 2 in low
             else None
@@ -5247,6 +5274,14 @@ class DeepseekV4AttnBackend(
         return result.seq_lens_casual, result.req_pool_indices_repeated
 
     @staticmethod
+    def _prepare_low_ratio_rows(core, owners):
+        if not is_sail() or core.low_ratios != (1, 2):
+            return {}
+        return prepare_indexer_rows(
+            owners, core.c1_topk_lengths_clamp1, core.c2_topk_lengths_clamp1
+        )
+
+    @staticmethod
     def _can_expand_uniform(seq_lens, req_pool_indices, bs):
         return (
             is_sail()
@@ -5301,6 +5336,7 @@ class DeepseekV4AttnBackend(
         num_groups: Optional[int] = None,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         request_window_live_rows: Optional[int] = None,
+        page_group_size: int = 1,
     ) -> DSV4AttnMetadata:
         small_metadata = (
             not is_prefill
@@ -5321,7 +5357,9 @@ class DeepseekV4AttnBackend(
                 build_low_ratio_metadata,
             )
 
-            build_pages = build_page_table_positions_small
+            build_pages = functools.partial(
+                build_page_table_positions_small, rows_per_request=page_group_size
+            )
         prep = build_pages(
             req_to_token=req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,

@@ -166,6 +166,28 @@ def test_v900_two_level_replay(monkeypatch: pytest.MonkeyPatch, wheel: bool) -> 
         lens[:-1].copy_(lens[:-1].roll(1))
         table.copy_(table.roll(1, 0))
 
+    def fused():
+        return candidate_blocks.select_decode_blocks(scores, lens, 2048, table, 128)
+
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fused()
+    torch.cuda.current_stream().wait_stream(stream)
+    fused_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(fused_graph, stream=stream):
+        fused_result = fused()
+    for _ in range(2):
+        lens[:-1].copy_(lens[:-1].roll(1))
+        table.copy_(table.roll(1, 0))
+        graph.replay()
+        fused_graph.replay()
+        # The final row has > k infinities. Its tied ids can vary across
+        # wheel calls, but the newest block and valid length must agree.
+        for actual, expected in zip(fused_result[:2], result[1:3]):
+            assert torch.equal(actual[:-1], expected[:-1])
+        assert torch.equal(fused_result[2], result[3])
+        assert fused_result[0][-1, -1].item() == 2048
+
     # Force an allowed selector result which omits the latest of 2049 tied keys.
     def omit_newest(x, k, **kw):
         return None, torch.arange(k, dtype=torch.int32, device=device)[None, :]
@@ -180,6 +202,14 @@ def test_v900_two_level_replay(monkeypatch: pytest.MonkeyPatch, wheel: bool) -> 
     )
     assert fixed.unique().numel() == 2048
     assert (fixed == 2048).any()
+    blocks, pages, valid = candidate_blocks.select_decode_blocks(
+        scores[-1:], lens[-1:], 2048, table[-1:], 128
+    )
+    expected = fixed.clone()
+    expected_pages = sort_candidate_blocks(expected, lens[-1:], table[-1:], 128)
+    assert torch.equal(blocks, expected)
+    assert torch.equal(pages, expected_pages)
+    assert valid.item() == 16377
 
 
 def test_two_level_nonstandard_k() -> None:
