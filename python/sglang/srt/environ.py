@@ -1436,7 +1436,7 @@ class Envs:
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
     # Diffusion fused normalization
-    SGLANG_DIFFUSION_NORM_BACKEND = EnvStr("cutedsl")
+    SGLANG_DIFFUSION_NORM_BACKEND = EnvStr("auto")
     SGLANG_DIFFUSION_NORM_DEBUG = EnvBool(False)
     SGLANG_SAIL_DIFFUSION_RING2 = EnvBool(False)
 

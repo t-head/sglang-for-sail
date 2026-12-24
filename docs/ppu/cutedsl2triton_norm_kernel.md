@@ -2,10 +2,11 @@
 
 ## Summary
 
-On SAIL PPU, set `SGLANG_DIFFUSION_NORM_BACKEND=triton` before starting SGLang to use
-the Triton scale/shift operators and the fused Z-Image gates. The default
-(`cutedsl`) keeps the release's CuTeDSL scale/shift and native Z-Image paths.
-Other CUDA devices ignore this setting and keep the original kernels.
+With the default `SGLANG_DIFFUSION_NORM_BACKEND=auto`, SAIL PPUs with compute
+capability 8.9 or earlier use Triton for supported scale/shift operations and
+Z-Image gates. On these devices, set `cutedsl` before starting SGLang to
+restore the original paths or `triton` to explicitly select Triton.
+Newer PPUs and all non-SAIL devices ignore this setting, including `triton`.
 The Triton implementation supports FP16, BF16 and FP32 and uses the rounded
 first output as input to the second normalization.
 

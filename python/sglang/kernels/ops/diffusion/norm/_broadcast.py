@@ -1,4 +1,4 @@
-"""Broadcast views shared by the Triton and CuTeDSL diffusion norms."""
+"""Broadcast views for Triton diffusion norms without importing CuTeDSL."""
 
 from typing import Optional, Union
 

@@ -43,6 +43,8 @@ from sglang.kernels.spec import (
 )
 
 _CPU = frozenset({CapabilityRequirement.CPU})
+# The registry describes SM limits. Runtime dispatch also requires SAIL.
+_SAIL_NORM_SM89_MAX = frozenset({CapabilityRequirement.cuda(max_sm=(8, 9))})
 # Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
 _CUDA_SM9X_SM10X = frozenset(
     {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
@@ -245,25 +247,25 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.sail_norm_scale_shift",
         KernelBackend.TRITON,
         "sglang.kernels.ops.diffusion.norm.scale_residual_norm_triton:fused_norm_scale_shift_triton",
-        CUDA_ONLY,
+        _SAIL_NORM_SM89_MAX,
     ),
     (
         "diffusion.gated_residual_norm_scale_shift",
         KernelBackend.TRITON,
         "sglang.kernels.ops.diffusion.norm.scale_residual_norm_triton:fused_scale_residual_norm_scale_shift_triton",
-        CUDA_ONLY,
+        _SAIL_NORM_SM89_MAX,
     ),
     (
         "diffusion.norm_tanh_mul_add",
         KernelBackend.TRITON,
         "sglang.kernels.ops.diffusion.norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_triton",
-        CUDA_ONLY,
+        _SAIL_NORM_SM89_MAX,
     ),
     (
         "diffusion.norm_tanh_mul_add_norm_scale",
         KernelBackend.TRITON,
         "sglang.kernels.ops.diffusion.norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_norm_scale_triton",
-        CUDA_ONLY,
+        _SAIL_NORM_SM89_MAX,
     ),
     (
         "diffusion.norm_scale_shift",

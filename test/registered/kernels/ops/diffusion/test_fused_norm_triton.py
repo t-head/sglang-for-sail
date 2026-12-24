@@ -14,12 +14,14 @@ norm-twice variant).
 
 import sys
 from typing import Optional, Tuple
+from unittest.mock import patch
 
 import pytest
 import torch
 from einops import rearrange
 from torch import Tensor
 
+from sglang.kernels.ops.diffusion.norm._norm_backend import use_triton_norm
 from sglang.kernels.ops.diffusion.norm.norm_tanh_mul_add_norm_scale_triton import (
     fused_norm_tanh_mul_add_norm_scale_triton,
     fused_norm_tanh_mul_add_triton,
@@ -29,12 +31,38 @@ from sglang.kernels.ops.diffusion.norm.scale_residual_norm_triton import (
     fused_scale_residual_norm_scale_shift_triton,
     validate_scale_shift,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_cuda_ci(est_time=120, stage="nightly", runner_config="1-gpu-large")
 
 DEVICE = "cuda"
+
+
+@pytest.mark.parametrize("backend", ["auto", "triton", "cutedsl"])
+@pytest.mark.parametrize(
+    "sail, sm, eligible",
+    [
+        (True, (8, 0), True),
+        (True, (8, 9), True),
+        (True, (9, 0), False),
+        (False, (8, 0), False),
+        (False, (8, 9), False),
+        (False, (9, 0), False),
+        (False, (10, 0), False),
+    ],
+)
+def test_triton_norm_dispatch(backend, sail, sm, eligible):
+    with (
+        patch("sglang.srt.utils.is_sail", return_value=sail),
+        patch.object(torch.cuda, "get_device_capability", return_value=sm) as get_sm,
+        envs.SGLANG_DIFFUSION_NORM_BACKEND.override(backend),
+    ):
+        assert use_triton_norm() is (eligible and backend != "cutedsl")
+        if not sail:
+            get_sm.assert_not_called()
+
 
 SHAPE_MAP = {
     "1": lambda B, S, F, D: (1,),
