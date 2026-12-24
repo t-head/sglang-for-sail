@@ -608,6 +608,9 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
   if (lane === "e2e-perf") {
     f.needs["plan-performance"] = {result: "success", outputs: {has_cases: "true"}};
   }
+  if (target === "release-v100" && lane === "fast_sanity") {
+    f.needs["plan-model-sanity"] = {result: "success", outputs: {source: head, count: "0", matrix: "[]"}};
+  }
   return {...f, lane, jobs, artifacts, target, calls};
 }
 
@@ -1578,4 +1581,88 @@ test("performance completion explains live revocation even when delegated jobs a
   const valid = fastSanityFixture("release/v1.0.0", "e2e-perf");
   valid.jobs.length = 0;
   await assert.rejects(requireFastSanity(valid), /^Error: The delegated workflow did not complete E2E Performance for this PR head\.$/);
+});
+
+
+function selectedFixture() {
+  const f = fastSanityFixture("release/v1.0.0");
+  const rows = [
+    {model: "qwen3.8-flash-next", board: "ZW-M890P", nnodes: 1, ppu_count: 8},
+    {model: "glm-5.3-flash-810e-w8a8", board: "OAM-810E", nnodes: 1, ppu_count: 8},
+  ];
+  const prefix = "release-v100 / ppu-model-sanity / ";
+  f.needs["plan-model-sanity"].outputs = {source: head, count: "2", matrix: JSON.stringify(rows)};
+  f.needs[f.target].outputs = {"model-sanity-result": "success"};
+  const plan = {...f.jobs[1], name: prefix + "plan",
+    steps: [{name: "Require the exact approved PR matrix and wheel", conclusion: "success"}]};
+  const cases = rows.map(row => ({...f.jobs[2], name: prefix + `Model Sanity (${row.model})`}));
+  f.jobs.push(plan, ...cases);
+  return {...f, rows, plan, cases};
+}
+
+test("only a verified empty selection can omit PR Model Sanity", async () => {
+  await requireFastSanity(fastSanityFixture("release/v1.0.0"));
+  for (const mutate of [
+    f => delete f.needs["plan-model-sanity"],
+    f => {f.needs["plan-model-sanity"].result = "skipped";},
+    f => {f.needs["plan-model-sanity"].outputs.source = other;},
+    f => {f.needs["plan-model-sanity"].outputs.matrix = "";},
+    f => {f.needs["plan-model-sanity"].outputs.count = "1";},
+    f => {f.needs[f.target].outputs = {"model-sanity-result": "success"};},
+  ]) {
+    const f = fastSanityFixture("release/v1.0.0");
+    mutate(f);
+    await assert.rejects(requireFastSanity(f));
+  }
+});
+
+test("required selected policies need exact approved build, jobs and checked evidence", async () => {
+  await requireFastSanity(selectedFixture());
+  for (const mutate of [
+    f => {f.needs["plan-model-sanity"].result = "failure";},
+    f => {f.needs["plan-model-sanity"].outputs.matrix = JSON.stringify([f.rows[0], f.rows[0]]);},
+    f => delete f.needs[f.target].outputs,
+    f => {f.needs[f.target].outputs["model-sanity-result"] = "failure";},
+    f => {f.plan.steps = [];},
+    f => {f.plan.conclusion = "skipped";},
+    f => {f.jobs.pop();},
+    f => {f.cases[0].steps = f.cases[0].steps.slice(1);},
+    f => {f.cases[1].steps = f.cases[1].steps.slice(0, 1);},
+    f => {f.cases[0].name = f.cases[0].name.replace("ppu-model-sanity", "ppu-fast-sanity");},
+    ...["failure", "cancelled", "timed_out", "skipped"].map(status => f => {f.cases[0].conclusion = status;}),
+  ]) {
+    const f = selectedFixture();
+    mutate(f);
+    await assert.rejects(requireFastSanity(f));
+  }
+});
+
+test("selected Model Sanity retries honor the most recent plan", async () => {
+  const f = selectedFixture();
+  f.cases[0].conclusion = "failure";
+  f.jobs.push({...f.cases[0], run_attempt: 2, conclusion: "success",
+    started_at: "2026-12-15T10:01:00Z", completed_at: "2026-12-15T10:02:00Z"});
+  await requireFastSanity({...f, runAttempt: 2});
+  f.jobs.push({...f.plan, run_attempt: 2,
+    started_at: "2026-12-15T10:00:00Z", completed_at: "2026-12-15T10:00:30Z"});
+  await assert.rejects(requireFastSanity({...f, runAttempt: 2}), /Missing passing Model Sanity/);
+});
+
+test("multi-node approval must stay current through completion", async t => {
+  const {waitForMultinode} = require("./pr_model_sanity.cjs");
+  const policy = require("./ppu_approval.cjs");
+  const f = selectedFixture();
+  f.rows[0].nnodes = 2;
+  f.cases[0].name = f.cases[0].name.replace(")", ", 2x8)");
+  f.needs["plan-model-sanity"].outputs.matrix = JSON.stringify(f.rows);
+  let granted = false;
+  t.mock.method(policy, "resolve", async ({label}) => ({
+    approved: label === "run-ci-ppu" || granted, sha: head, targetBranch: "release/v1.0.0",
+  }));
+  const args = {...f, core: {notice() {}}};
+  await waitForMultinode(args, async () => {granted = true;});
+  await requireFastSanity(f);
+  granted = false;
+  await assert.rejects(requireFastSanity(f), /Multi-node approval changed/);
+  await assert.rejects(waitForMultinode(args, async () => {}), /Missing run-ci-ppu-multinode/);
 });

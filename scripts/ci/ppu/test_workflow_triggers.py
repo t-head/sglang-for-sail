@@ -419,7 +419,13 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
         self.assertEqual(
             self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["needs"],
-            ["pr-gate", "plan-performance", "release-v0523", "release-v100"],
+            [
+                "pr-gate",
+                "plan-performance",
+                "plan-model-sanity",
+                "release-v0523",
+                "release-v100",
+            ],
         )
         for name, workflow in self.workflows.items():
             conc = workflow["concurrency"]["group"]
@@ -499,6 +505,9 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         attempt=1,
         plan="success",
         has_cases="true",
+        selection="success",
+        selection_sha="a" * 40,
+        selection_matrix="[]",
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -510,6 +519,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             "gate": jobs["pr-gate"]["if"],
             "label": jobs["pr-gate"]["with"]["label"],
             "plan": jobs["plan-performance"]["if"],
+            "selection": jobs["plan-model-sanity"]["if"],
+            "matrix": jobs["release-v100"]["with"]["pr_model_matrix"],
             "v100": jobs["release-v100"]["if"],
             "sha": jobs["release-v100"]["with"]["ref"],
             "lane": jobs["release-v100"]["with"]["ppu_lane"],
@@ -558,6 +569,10 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                         "target_branch": branch,
                     },
                 },
+                "plan-model-sanity": {
+                    "result": selection,
+                    "outputs": {"source": selection_sha, "matrix": selection_matrix},
+                },
                 "plan-performance": {
                     "result": plan,
                     "outputs": {"has_cases": has_cases},
@@ -592,6 +607,9 @@ const gate = scope.needs['pr-gate'];
 if (gate?.result === null) gate.result = resolve(expressions.gate) ? 'success' : 'skipped';
 if (expressions.plan && !resolve(expressions.plan)) {
   scope.needs['plan-performance'] = {result: 'skipped', outputs: {}};
+}
+if (expressions.selection && !resolve(expressions.selection)) {
+  scope.needs['plan-model-sanity'] = {result: 'skipped', outputs: {}};
 }
 if (expressions.finish_lane) scope.env = {PPU_LANE: resolve(expressions.finish_lane)};
 console.log(JSON.stringify(Object.fromEntries(
@@ -1049,6 +1067,33 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertNotIn(
             "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
         )
+
+    def test_only_approved_v100_routine_prs_forward_a_current_matrix(self):
+        for matrix in ("[]", '[{"model":"deepseek-v4-flash-tp8"}]'):
+            result = self.routing(selection_matrix=matrix)
+            self.assertTrue(result["selection"])
+            self.assertEqual(result["matrix"], matrix)
+            self.assertTrue(result["v100"])
+        for change in (
+            {"selection": "failure"},
+            {"selection": "cancelled"},
+            {"selection": "skipped"},
+            {"selection_sha": "b" * 40},
+            {"selection_matrix": ""},
+            {"approved": "false"},
+        ):
+            self.assertFalse(self.routing(**change)["v100"], change)
+        for change in (
+            {"branch": "release/v0.5.23"},
+            {"label": "run-ci-ppu-e2e-perf"},
+            {"label": "run-ci-ppu-multinode"},
+            {"event": "workflow_dispatch"},
+            {"event": "workflow_call", "legacy_call": True},
+            {"approved": "false"},
+        ):
+            result = self.routing(**change)
+            self.assertFalse(result["selection"], change)
+            self.assertEqual(result["matrix"], "", change)
 
     def test_manual_and_legacy_groups_and_finish_trust_are_preserved(self):
         for event in ("workflow_dispatch", "workflow_call"):

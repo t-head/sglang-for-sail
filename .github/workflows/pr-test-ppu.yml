@@ -154,6 +154,121 @@ jobs:
              contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
              github.event.label.name == 'run-ci-ppu-e2e-perf') && 'run-ci-ppu-e2e-perf' || 'run-ci-ppu' }}
 
+  plan-model-sanity:
+    name: Select required Model Sanity cases
+    needs: pr-gate
+    if: >-
+      !cancelled() && github.event_name == 'pull_request_target' &&
+      !inputs.legacy_call && !inputs.run_legacy_sanity &&
+      needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' &&
+      needs.pr-gate.outputs.target_branch == 'release/v1.0.0' &&
+      !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        github.event.label.name == 'run-ci-ppu-e2e-perf')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      source: ${{ steps.plan.outputs.source }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    env:
+      PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
+    steps:
+      - name: Check out the trusted dispatcher and selection rules
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/
+          persist-credentials: false
+      - name: Load the target release's trusted policy resolver
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/release/v1.0.0
+          path: release
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - name: Read the full PR delta and candidate data without checking out PR scripts
+        id: delta
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          STACKED: ${{ github.event.pull_request.stack != null }}
+        run: |
+          set -euo pipefail
+          # Include unmerged parent changes on stacked PRs, as the docs gate does.
+          if [[ "$STACKED" == true ]]; then PR_BASE=$(git rev-parse HEAD); fi
+          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]
+          base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$PR_BASE...$PR_HEAD?per_page=1" --jq .merge_base_commit.sha)
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --no-write-fetch-head --depth=1 --filter=blob:none origin "$base" "$PR_HEAD"
+          git diff --no-renames --name-only -z "$base" "$PR_HEAD" > "$RUNNER_TEMP/changed"
+          data=(test/ppu python/sglang/srt/environ.py)
+          git ls-tree -r "$PR_HEAD" -- "${data[@]}" > "$RUNNER_TEMP/tree"
+          if grep -qE '^(120000|160000) ' "$RUNNER_TEMP/tree"; then
+            echo '::error::Expected regular files in the PR selection inputs.'
+            exit 1
+          fi
+          git restore --worktree --ignore-skip-worktree-bits --source="$PR_HEAD" -- "${data[@]}"
+          printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
+      - name: Collect current-head Copilot review and inline comments
+        id: review
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          deadline=$((SECONDS + 420))
+          while true; do
+            gh api --paginate --slurp "$api/reviews?per_page=100" \
+              | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
+            if jq -e --arg sha "$PR_HEAD" 'any(.[]; .user.id == 175728472 and
+              .user.type == "Bot" and .commit_id == $sha and .submitted_at != null)' \
+              "$RUNNER_TEMP/reviews.json" >/dev/null || (( SECONDS >= deadline )); then
+              break
+            fi
+            sleep 20
+          done
+          gh api --paginate --slurp "$api/comments?per_page=100" \
+            | jq 'add // []' > "$RUNNER_TEMP/comments.json"
+      - name: Freeze the required policies for this approved head
+        id: plan
+        env:
+          REVIEW_STATUS: ${{ steps.review.outcome }}
+          MERGE_BASE: ${{ steps.delta.outputs.base }}
+        run: |
+          set -euo pipefail
+          if [[ "$REVIEW_STATUS" != success ]]; then
+            echo '::warning::Review unavailable. Applying changed-file rules only.'
+            echo '[]' > "$RUNNER_TEMP/reviews.json"
+            echo '[]' > "$RUNNER_TEMP/comments.json"
+          fi
+          # Commentary stays in the report. Only catalog keys and topology leave this job.
+          PYTHONPATH="$GITHUB_WORKSPACE/release/scripts/ci/ppu" \
+            python3 -B scripts/ci/ppu/pr_model_sanity.py "$PR_HEAD" \
+            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
+            --changed-files "$RUNNER_TEMP/changed" --base-ref "$MERGE_BASE" \
+            --output "$GITHUB_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+      - name: Wait for revision-specific multi-node approval when selected
+        if: steps.plan.outputs.multinode == 'true'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const {waitForMultinode} = require('./scripts/ci/ppu/pr_model_sanity.cjs');
+            await waitForMultinode({github, context, core});
+
   plan-performance:
     needs: pr-gate
     if: >-
@@ -271,17 +386,21 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   release-v100:
-    needs: [pr-gate, plan-performance]
+    needs: [pr-gate, plan-performance, plan-model-sanity]
     if: >-
       !cancelled() && needs.pr-gate.result == 'success' &&
       github.event_name == 'pull_request_target' && needs.pr-gate.outputs.approved == 'true' &&
       needs.pr-gate.outputs.target_branch == 'release/v1.0.0' &&
-      (!(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-         github.event.label.name == 'run-ci-ppu-e2e-perf') ||
-       (needs.plan-performance.result == 'success' && needs.plan-performance.outputs.has_cases == 'true'))
+      ((contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        github.event.label.name == 'run-ci-ppu-e2e-perf' &&
+        needs.plan-performance.result == 'success' && needs.plan-performance.outputs.has_cases == 'true') ||
+       (needs.plan-model-sanity.result == 'success' &&
+        needs.plan-model-sanity.outputs.source == needs.pr-gate.outputs.sha &&
+        needs.plan-model-sanity.outputs.matrix != ''))
     uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@release/v1.0.0
     with:
       ref: ${{ needs.pr-gate.outputs.sha }}
+      pr_model_matrix: ${{ needs.plan-model-sanity.outputs.matrix || '' }}
       ppu_lane: >-
         ${{ (github.event_name == 'pull_request_target' &&
              contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
@@ -332,7 +451,7 @@ jobs:
             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
             github.event.label.name == 'run-ci-ppu-e2e-perf') &&
            'pr-test-ppu-e2e-perf-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, plan-performance, release-v0523, release-v100]
+    needs: [pr-gate, plan-performance, plan-model-sanity, release-v0523, release-v100]
     if: always() && needs.pr-gate.result != 'skipped'
     runs-on: ubuntu-latest
     env:
