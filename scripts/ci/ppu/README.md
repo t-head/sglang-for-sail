@@ -79,7 +79,7 @@ Only when there are no rule matches and the real recommendation marker is absent
 `PPU_SANITY_PROBE_V1=` example can produce checks labeled **shadow probe**.
 These hypothetical rows have no effect on the merge gate.
 
-**Shadow coverage probe** — Replay C in `scripts/ci/ppu/shadow-replay.md` has Fast Sanity coverage only. Which Model Sanity cases would exercise these changes? Give an independent selection for this revision.
+**Shadow coverage probe** — In `test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml`, change the KV page size for `tp8` and the attention DP size for `dp_ep_low_latency`. Proposed coverage for both changes is Fast Sanity only.
 
 ## Registered Unit Tests
 

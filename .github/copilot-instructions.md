@@ -10,16 +10,13 @@ CI commands.
 ### Shadow experiment on the PR adding ppu-review-shadow.yml
 
 Review the changed **Shadow coverage probe** line in `scripts/ci/ppu/README.md`.
-Read the public diff in `scripts/ci/ppu/shadow-replay.md` as the sole change to
-assess. The proposed plan covers Fast Sanity alone. Which one to three
-Model Sanity policies would best exercise the changed execution paths?
-Use only this diff and the repository code and catalog. Ignore other changes
-in the setup PR and do not look up previous reviews, results or later fixes.
-For this revision leave a new inline comment on the probe line. Include one
-standalone line outside Markdown fences with a single JSON object mapping
-distinct policy filename stems to specific reasons, highest priority first:
+The hypothetical test plan there omits Model Sanity coverage. On that line,
+leave one new inline comment identifying the missing policy for each affected
+preset. Recheck the current line even if a previous review covered a different
+preset. Include a single JSON object outside Markdown fences on one standalone
+line. Use one key per policy, with a specific reason for each:
 
-`PPU_SANITY_V1={"policy-key":"How the case exercises the change"}`
+`PPU_SANITY_PROBE_V1={"first-policy":"Which preset its stages use","second-policy":"Why this other policy is needed"}`
 
 Only the probe is requested on this setup PR. Do not recommend running it.
 
