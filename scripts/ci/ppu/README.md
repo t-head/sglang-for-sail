@@ -20,7 +20,7 @@ PPU approval and retries require write access or higher. Put the command on the 
 
 Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. PR authors can use `/rerun-failed-ci` for eligible non-PPU failures such as lint. PPU retries still require write access and an approved push. Do not add `run-ci` for PPU tests.
 
-Model Sanity still requires `run-ci-ppu-nightly`. Multi-node models (`nnodes >= 2`) require privileged host-network Pods and the additional `run-ci-ppu-multinode` label. Without it, routine Fast Sanity and unfiltered Model Sanity skip multi-node models. Explicit multi-node Model Sanity filters fail in `plan` without that approval. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+A separate full Model Sanity run requires `run-ci-ppu-nightly`. Multi-node models (`nnodes >= 2`) require privileged host-network Pods and the additional `run-ci-ppu-multinode` label. Without it, routine Fast Sanity and unfiltered Model Sanity skip multi-node models. Explicit multi-node Model Sanity filters fail in `plan` without that approval. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
 
 For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests and Light Perf. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
 
@@ -32,6 +32,24 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 ```
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
+
+## Model Sanity execution interface for approved PRs
+
+The default-branch dispatcher can pass `pr_model_matrix` to the reusable
+`pr-test-ppu.yml` workflow. Omitting it or passing `[]` leaves existing
+PR jobs unchanged. A nonempty value is a JSON array of exact allocations.
+
+```json
+[{"model":"deepseek-v4-flash-tp8","board":"ZW-M890P","nnodes":1,"ppu_count":8}]
+```
+
+The executor uses the approved PR head and the same wheel as Fast Sanity.
+It validates the filter and checks the resolved single-node and multi-node
+groups before any selected case starts. Multi-node runs also require
+`run-ci-ppu-multinode` approval for this revision. A failed or missing
+required group cannot produce a successful `model-sanity-result` output.
+The caller owns case selection, the empty-plan decision and the required
+merge check. Manual dispatch and full Nightly keep their existing inputs.
 
 ## Registered Unit Tests
 

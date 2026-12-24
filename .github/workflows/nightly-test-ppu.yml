@@ -60,6 +60,10 @@ on:
       target_ref:
         type: string
         default: ''
+      pr_model_matrix:
+        description: Frozen selection from the approved PR workflow only
+        type: string
+        default: ''
       model_filter:
         type: string
         default: ''
@@ -133,13 +137,18 @@ jobs:
        github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request_target') &&
       (github.event_name != 'pull_request_target' || inputs.tier == 'fast_sanity' || inputs.tier == 'e2e_perf' ||
        github.event.action != 'labeled' ||
+       (inputs.tier == 'model_sanity' && inputs.pr_model_matrix != '' && github.event.label.name == 'run-ci-ppu') ||
        ((inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') &&
         contains(fromJSON('["run-ci-ppu"]'), github.event.label.name)) ||
        ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') &&
         contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name)))
     uses: ./.github/workflows/ppu-approval.yml
     with:
-      label: ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
+      label: >-
+        ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' ||
+          (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
+           (github.event_name == 'pull_request_target' && inputs.tier == 'model_sanity' &&
+            inputs.pr_model_matrix != '')) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
       allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
@@ -234,6 +243,7 @@ jobs:
           TRIGGER_LABEL: ${{ github.event.label.name || '' }}
           INPUT_REF: ${{ inputs.ref || '' }}
           INPUT_TARGET_REF: ${{ inputs.target_ref || '' }}
+          PR_MODEL_MATRIX: ${{ inputs.pr_model_matrix }}
           MODEL_FILTER: ${{ inputs.model_filter || '' }}
           HARDWARE_FILTER: ${{ inputs.hardware_filter || '' }}
           IMAGE_TAG: ${{ inputs.image_tag || '' }}
@@ -278,6 +288,20 @@ jobs:
                 exit 1
                 ;;
             esac
+          fi
+          if [[ -n "${PR_MODEL_MATRIX:-}" ]]; then
+            # Never allow an empty PR filter to expand to the entire catalog.
+            [[ "$EVENT_NAME" == pull_request_target && "$TIER" == model_sanity &&
+               "$WORKFLOW_REF" == t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@* &&
+               "$source" == "$PR_HEAD" && "$APPROVED_SHA" == "$PR_HEAD" &&
+               "$INPUT_REF" == "$source" && "$SKIP_BUILD" == true && "$WHEEL_ID" =~ ^[1-9][0-9]*$ &&
+               -z "$HARDWARE_FILTER" && -z "$MODEL_FILTER" ]] || exit 1
+            MODEL_FILTER=$(jq -er '
+              select(type == "array" and length > 0) |
+              select(all(.[]; .model | type == "string" and test("^[a-z0-9][a-z0-9.-]*$"))) |
+              map(.model) | select(length == (unique | length)) | join(",")
+            ' <<< "$PR_MODEL_MATRIX")
+            [[ -n "$MODEL_FILTER" ]] || exit 1
           fi
           select_args=("$TIER" --model-filter "$MODEL_FILTER")
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
@@ -457,6 +481,33 @@ jobs:
           fi
           printf 'source=%s\nall_models=%s\nmodels=%s\nhas_single_node=%s\nmodels_810e=%s\nhas_810e=%s\nhardware=%s\nmultinode_models=%s\nhas_multi_node=%s\nartifact=%s\nrun_id=%s\nskip_wheel_install=%s\ndeduped_noop=%s\n' \
             "$source" "$all_models" "$models" "$has_single_node" "$models_810e" "$has_810e" "$EFFECTIVE_HARDWARE" "$multinode_models" "$has_multi_node" "$WHEEL_ID" "$WHEEL_RUN" "$SKIP_WHEEL_INSTALL" "$deduped_noop" >> "$GITHUB_OUTPUT"
+      - name: Require the exact approved PR matrix and wheel
+        if: inputs.pr_model_matrix != ''
+        env:
+          EXPECTED: ${{ inputs.pr_model_matrix }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          WHEEL_ID: ${{ inputs.wheel_artifact_id }}
+          PLAN: ${{ toJSON(steps.plan.outputs) }}
+        run: |
+          set -euo pipefail
+          # Compare the actual three execution matrices, including board and width.
+          jq -e --argjson expected "$EXPECTED" \
+            --arg sha "$HEAD_SHA" --arg wheel "$WHEEL_ID" --arg run "$GITHUB_RUN_ID" '
+            def normalize: map({model, ppu_count, board: (.board // "ZW-M890P"), nnodes: (.nnodes // 1)});
+            def pool($key; $flag; $rows):
+              (.[$key] | fromjson | .include | normalize) == $rows and
+              .[$flag] == (($rows | length > 0) | tostring);
+            .tier == "model_sanity" and .source == $sha and .artifact == $wheel and
+            .run_id == $run and .deduped_noop == "false" and .skip_wheel_install == "false" and
+            ($expected | length > 0) and
+            (.all_models | fromjson | .include | normalize) == $expected and
+            pool("models"; "has_single_node"; ($expected | map(select(.nnodes == 1 and .board == "ZW-M890P")))) and
+            pool("models_810e"; "has_810e"; ($expected | map(select(.nnodes == 1 and .board == "OAM-810E")))) and
+            pool("multinode_models"; "has_multi_node"; ($expected | map(select(.nnodes > 1))))
+          ' <<< "$PLAN" >/dev/null || {
+            echo '::error::Model Sanity dispatch differs from the approved plan or candidate build.'
+            exit 1
+          }
       - name: Prepare offline test dependencies for PPU workers
         if: env.TIER == 'unit_test'
         run: |
