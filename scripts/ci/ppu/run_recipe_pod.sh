@@ -528,6 +528,12 @@ if (( nnodes > 1 )); then
     printf '%s\n' multinode_network > "$PPU_CI_ARTIFACT_DIR/worker-phase.txt"
     run_pod_capture PPU_CI_DIST_INIT_ADDR bash scripts/ci/ppu/recipe_multinode_rendezvous.sh "$ranks_dir"
     export PPU_CI_DIST_INIT_ADDR
+    # Keep the allocation masks for PD. Local collective selection below may
+    # narrow them to NICs that only work for one node's preferred GID family.
+    if [[ "$TIER" == e2e_perf ]]; then
+        export PPU_CI_PD_NCCL_IB_HCA="${NCCL_IB_HCA:-}"
+        export PPU_CI_PD_PCCL_IB_HCA="${PCCL_IB_HCA:-}"
+    fi
     hca_list_file="$PPU_CI_ARTIFACT_DIR/roce-hca-list.txt"
     run_pod_capture NCCL_IB_GID_INDEX bash scripts/ci/ppu/recipe_multinode_gid_index.sh --hca-list-file "$hca_list_file"
     export NCCL_IB_GID_INDEX
