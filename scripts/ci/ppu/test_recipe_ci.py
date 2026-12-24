@@ -230,6 +230,65 @@ class TestLightPerf(unittest.TestCase):
             },
         )
 
+    def test_glm_prefill_gates_each_length_on_its_median(self):
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml")
+        case, decode = policy["tiers"]["light_perf"]["cases"]
+        self.assertTrue(case["warmup_per_shape"])
+        self.assertEqual(case["samples_per_shape"], 3)
+        self.assertNotIn("warmup_per_shape", decode)
+        self.assertNotIn("samples_per_shape", decode)
+        floors = case["threshold"]["min_tokens_per_s"]
+        rows = [
+            {
+                "run_name": case["id"],
+                "batch_size": 1,
+                "input_len": length,
+                "output_len": 1,
+                "prefill_throughput": floors[length] * scale,
+            }
+            for length in case["input"]["input_len"]
+            for scale in (0.5, 1.1, 1.0)
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.jsonl"
+
+            def check(samples):
+                output.write_text("".join(json.dumps(row) + "\n" for row in samples))
+                return check_one_batch_results(output, case)
+
+            passed, measured = check(rows)
+            self.assertTrue(passed)
+            self.assertEqual(
+                [(row["input_len"], row["tokens_per_s"]) for row in measured],
+                list(floors.items()),
+            )
+            with self.assertRaisesRegex(ValueError, "missing one_batch"):
+                check(rows[:-1])
+            with self.assertRaisesRegex(ValueError, "duplicate one_batch"):
+                check(rows + rows[:1])
+            rows[0]["prefill_throughput"] = None
+            self.assertFalse(check(rows)[0])
+            rows[0]["prefill_throughput"] = rows[1]["prefill_throughput"] = 1
+            self.assertFalse(check(rows)[0])
+
+    def test_light_perf_sampling_requires_one_batch_prefill(self):
+        path = DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml"
+        for idx, field, value in (
+            (0, "warmup_per_shape", "true"),
+            (0, "samples_per_shape", True),
+            (0, "samples_per_shape", 2),
+            (1, "warmup_per_shape", True),
+            (1, "samples_per_shape", 3),
+            (0, "engine", "one_batch_server"),
+        ):
+            with self.subTest(case=idx, field=field, value=value):
+                policy = _load_yaml(path)
+                policy["tiers"]["light_perf"]["cases"][idx][field] = value
+                with self.assertRaisesRegex(ValidationError, "per_shape"):
+                    validate_policy_structure(
+                        policy, context=str(path), tier="light_perf"
+                    )
+
     def test_multi_node_light_perf_worker_args(self):
         config = {
             "nodes": 2,
@@ -782,6 +841,29 @@ class TestLightPerf(unittest.TestCase):
                             self.assertEqual(
                                 argv[argv.index("--run-name") + 1], case_id
                             )
+                            if job["model"] == "glm-5.3":
+                                is_prefill = case_id.endswith("_prefill")
+                                self.assertEqual(
+                                    call.kwargs["env"].get(
+                                        "SGLANG_BENCHMARK_WARMUP_PER_SHAPE"
+                                    ),
+                                    "1" if is_prefill else None,
+                                )
+                                lengths = argv[
+                                    argv.index("--input-len") + 1 : argv.index(
+                                        "--output-len"
+                                    )
+                                ]
+                                self.assertEqual(
+                                    lengths,
+                                    [
+                                        str(n)
+                                        for n in (4096, 16384, 65536, 102400)
+                                        for _ in range(3)
+                                    ]
+                                    if is_prefill
+                                    else ["4096"],
+                                )
                             if mode:
                                 self.assertEqual(argv[7], case_id.rsplit("_", 1)[-1])
                                 self.assertEqual(

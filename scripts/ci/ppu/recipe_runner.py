@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from statistics import median
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -1976,12 +1977,16 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
     )
     throughput_ratio = 1 - threshold.get("allowed_drop_ratio", 0)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
-    measured = set()
-    measurements = []
-    passed = True
+    samples = case.get("samples_per_shape", 1)
+    by_shape = {}
     for row in rows:
         key = (row["batch_size"], row["input_len"], row["output_len"])
-        if row["run_name"] != case["id"] or key not in expected or key in measured:
+        group = by_shape.setdefault(key, [])
+        if (
+            row["run_name"] != case["id"]
+            or key not in expected
+            or len(group) >= samples
+        ):
             raise ValueError(f"{case['id']}: unexpected or duplicate one_batch result")
         if (
             engine == "one_batch_server"
@@ -1990,23 +1995,30 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
             raise ValueError(
                 f"{case['id']}: server did not generate the requested tokens"
             )
-        measured.add(key)
-        value = row.get(threshold["metric"])
-        valid_throughput = type(value) in (int, float) and 0 <= value < math.inf
-        if valid_throughput:
-            measurements.append(
-                {
-                    "batch_size": key[0],
-                    "input_len": key[1],
-                    "output_len": key[2],
-                    "tokens_per_s": value,
-                }
-            )
-        passed &= valid_throughput and value >= floors[key[1]] * throughput_ratio
-    if measured != expected:
+        group.append(row.get(threshold["metric"]))
+    missing = [key for key in expected if len(by_shape.get(key, ())) != samples]
+    if missing:
         raise ValueError(
-            f"{case['id']}: missing one_batch results for {sorted(expected - measured)}"
+            f"{case['id']}: missing one_batch results for {sorted(missing)}"
         )
+
+    passed = True
+    measurements = []
+    for (batch_size, length, output_len), values in by_shape.items():
+        # A median must not hide a failed or malformed sample.
+        if not all(type(v) in (int, float) and 0 < v < math.inf for v in values):
+            passed = False
+            continue
+        value = median(values)
+        measurements.append(
+            {
+                "batch_size": batch_size,
+                "input_len": length,
+                "output_len": output_len,
+                "tokens_per_s": value,
+            }
+        )
+        passed &= value >= floors[length] * throughput_ratio
     return passed, measurements
 
 
@@ -2118,6 +2130,8 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
         case_id = case["id"]
         worker_args, node_rank = light_perf_worker_args(config, os.environ)
         env = {**os.environ, **config["server_env"]}
+        if case.get("warmup_per_shape"):
+            env["SGLANG_BENCHMARK_WARMUP_PER_SHAPE"] = "1"
         multi_node = config["nodes"] > 1
         if multi_node:
             shared_results = Path(os.environ["PPU_CI_WORKER_ARTIFACT_DIR"])
@@ -2135,7 +2149,13 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
             "--batch-size",
             str(shape["batch_size"]),
             "--input-len",
-            *map(str, shape["input_len"]),
+            # one_batch iterates the Cartesian product in order. Keep all
+            # samples of each length together in the same model process.
+            *(
+                str(length)
+                for length in shape["input_len"]
+                for _ in range(case.get("samples_per_shape", 1))
+            ),
             "--output-len",
             str(shape["output_len"]),
             "--run-name",

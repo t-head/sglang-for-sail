@@ -65,14 +65,16 @@ tiers:
       - id: glm_5_3_mxfp4_fp8_tp_prefill
         preset: light_perf
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
+        warmup_per_shape: true
+        samples_per_shape: 3
         threshold:
           metric: prefill_throughput
           allowed_drop_ratio: 0.10
           min_tokens_per_s:
-            4096: 16082.777739966006
-            16384: 500.4875342710371
-            65536: 6783.848728226697
-            102400: 4878.553071600058
+            4096: 16318.87490018624
+            16384: 13727.285902313293
+            65536: 6822.646812912965
+            102400: 4896.134757263638
       - id: glm_5_3_mxfp4_fp8_tp_decode
         preset: light_perf
         input: {batch_size: 16, input_len: [4096], output_len: 1536}

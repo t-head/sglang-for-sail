@@ -115,11 +115,19 @@ optional `benchmark` blocks apply only to Light Perf. The tier block can
 disable recipe features, set the benchmark topology, and add or remove flags.
 Each case can then add or remove flags for its own workload. Cases retain their original `one_batch` or
 `one_batch_server` engine. The server benchmark uses synthetic `random-ids`
-prompts. Each shape uses the lowest throughput measured for that shape in the
+prompts. By default, each shape uses the lowest throughput measured in the
 three reference CI runs as its baseline
 ([run 1](https://github.com/t-head/sglang-for-sail/actions/runs/45749088627),
 [run 2](https://github.com/t-head/sglang-for-sail/actions/runs/45781044140),
 [run 3](https://github.com/t-head/sglang-for-sail/actions/runs/45781086154)).
+GLM-5.3 prefill uses `warmup_per_shape: true` and `samples_per_shape: 3`.
+For each input length, `one_batch` runs one unscored warmup followed by three
+measurements in the same process. The gate compares the median throughput
+with the corresponding warmed [reference median](https://github.com/t-head/sglang-for-sail/actions/runs/51487788773).
+The private JSONL retains all measured samples. Missing, extra or invalid
+samples fail the case. Other cases keep the single initial warmup and one
+measurement per shape.
+
 Policies store the original measurements in token/s.
 `threshold.min_tokens_per_s` accepts a single baseline for the entire case
 or a mapping from every declared `input_len` to its own baseline.

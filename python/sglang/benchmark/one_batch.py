@@ -74,6 +74,7 @@ from sglang.srt.distributed.parallel_state import (
     destroy_model_parallel,
 )
 from sglang.srt.entrypoints.engine import _set_envs_and_config
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
@@ -1122,36 +1123,26 @@ def latency_test(
     # Load the model
     model_runner, tokenizer = load_model(server_args, port_args, gpu_id, tp_rank)
 
-    # Prepare inputs for warm up
-    reqs = prepare_synthetic_inputs_for_latency_test(
-        bench_args.batch_size[0], bench_args.input_len[0]
-    )
-
-    # Warm up
-    rank_print("Warmup ...")
-    latency_test_run_once(
-        bench_args.run_name,
-        model_runner,
-        rank_print,
-        reqs,
-        bench_args.batch_size[0],
-        bench_args.input_len[0],
-        min(32, bench_args.output_len[0]),  # shorter decoding to speed up the warmup
-        log_decode_step=0,
-        profile=False,
-        profile_record_shapes=False,
-        profile_activities=("CPU", "GPU"),
-        profile_prefix="",
-        profile_stage="all",
-        tp_rank=tp_rank,
-        profile_start_step=None,
-        profile_steps=None,
-    )
-
-    rank_print("Benchmark ...")
-
     custom_inputs = _read_prompts_from_file(bench_args.prompt_filename, rank_print)
     custom_inputs = [tokenizer.encode(p.strip()) for p in custom_inputs]
+    result_list = _run_latency_sweep(
+        bench_args, model_runner, rank_print, tp_rank, custom_inputs
+    )
+
+    # Write results in jsonlines format on rank 0.
+    if tp_rank == 0 and bench_args.result_filename:
+        with open(bench_args.result_filename, "a") as fout:
+            for result in result_list:
+                fout.write(json.dumps(result) + "\n")
+
+    if cfg.tp_size > 1:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inputs):
+    warmup_per_shape = envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.get()
+    warmed_shapes = set()
     custom_input_len = len(custom_inputs)
 
     # Run the sweep
@@ -1179,6 +1170,33 @@ def latency_test(
                     [bs_aligned_inputs[-1]] * (bs - custom_input_len)
                 )
 
+        shape = (bs, il, ol)
+        if not warmed_shapes or (warmup_per_shape and shape not in warmed_shapes):
+            rank_print(f"Warmup {shape} ..." if warmup_per_shape else "Warmup ...")
+            # Keep the default synthetic warmup and bound its decode cost.
+            # The forward pass mutates requests, so never reuse them for timing.
+            reqs = prepare_synthetic_inputs_for_latency_test(
+                bs, il, bs_aligned_inputs if warmup_per_shape else None
+            )
+            latency_test_run_once(
+                bench_args.run_name,
+                model_runner,
+                rank_print,
+                reqs,
+                bs,
+                il,
+                min(32, ol),
+                log_decode_step=0,
+                profile=False,
+                profile_record_shapes=False,
+                profile_activities=("CPU", "GPU"),
+                profile_prefix="",
+                profile_stage="all",
+                tp_rank=tp_rank,
+            )
+            warmed_shapes.add(shape)
+            rank_print("Benchmark ...")
+
         reqs = prepare_synthetic_inputs_for_latency_test(bs, il, bs_aligned_inputs)
         ret = latency_test_run_once(
             bench_args.run_name,
@@ -1201,15 +1219,7 @@ def latency_test(
         if ret is not None:
             result_list.append(ret)
 
-    # Write results in jsonlines format on rank 0.
-    if tp_rank == 0 and bench_args.result_filename:
-        with open(bench_args.result_filename, "a") as fout:
-            for result in result_list:
-                fout.write(json.dumps(result) + "\n")
-
-    if cfg.tp_size > 1:
-        destroy_model_parallel()
-        destroy_distributed_environment()
+    return result_list
 
 
 def main(server_args, bench_args):
