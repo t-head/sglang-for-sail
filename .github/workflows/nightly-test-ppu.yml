@@ -125,6 +125,7 @@ concurrency:
 
 env:
   PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+  PPU_CI_DEEPGEMM_PODS: 'true'
   PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}
   GIT_CONFIG_NOSYSTEM: '1'
   TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
@@ -145,9 +146,9 @@ jobs:
         contains(fromJSON('["run-ci-ppu-nightly","run-ci-ppu-multinode"]'), github.event.label.name)))
     uses: ./.github/workflows/ppu-approval.yml
     with:
-      label: ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
+      label: ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' || (inputs.tier == 'model_sanity' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Soda4542/dg-live-1223' && inputs.target_ref == 'release/v1.0.0' && inputs.model_filter == 'glm-5.3-flash' && !inputs.validate_snapshots)) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' || (inputs.tier == 'fast_sanity' && inputs.validate_snapshots && github.ref == 'refs/heads/Soda4542/dg-live-1223' && inputs.target_ref == 'release/v1.0.0' && (inputs.model_filter == '' || inputs.model_filter == 'qwen3.8-flash-next' || inputs.model_filter == 'inspect-failures' || inputs.model_filter == 'deepseek-v4-pro-810e-w4a8,deepseek-v4.1-flash-810e-w8a8,qwen3.8-flash-next-810e-bf16'))) }}
+      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' || (inputs.tier == 'model_sanity' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/Soda4542/dg-live-1223' && inputs.target_ref == 'release/v1.0.0' && inputs.model_filter == 'glm-5.3-flash' && !inputs.validate_snapshots) || (inputs.tier == 'fast_sanity' && inputs.validate_snapshots && github.ref == 'refs/heads/Soda4542/dg-live-1223' && inputs.target_ref == 'release/v1.0.0' && (inputs.model_filter == '' || inputs.model_filter == 'qwen3.8-flash-next' || inputs.model_filter == 'inspect-failures' || inputs.model_filter == 'deepseek-v4-pro-810e-w4a8,deepseek-v4.1-flash-810e-w8a8,qwen3.8-flash-next-810e-bf16'))) }}
 
   pr-gate-multinode:
     if: >-
@@ -177,7 +178,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
           path: .ppu-infra
           persist-credentials: false
       - id: check
@@ -721,7 +722,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -739,7 +740,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: ${{ job.workflow_sha }}
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -764,14 +765,20 @@ jobs:
           trusted="$RUNNER_TEMP/ppu-trusted-ci"
           component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
           if [[ -d "$component" ]]; then
+            # The validation branch contains both pending PRs.
+            rm -rf -- "$trusted/scripts/ci/ppu/deepgemm"
             mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
+          if [[ "$TIER" == model_sanity && "$MODEL_KEY" == glm-5.3-flash ]]; then
+            cp "$trusted/scripts/ci/ppu/recipe_container.sh" scripts/ci/ppu/recipe_container.sh
+            python3 -I -B -c 'import os; print("CPU sees snapshot root:", os.path.isdir(os.environ["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"]))'
           fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -984,7 +991,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -1002,7 +1009,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: ${{ job.workflow_sha }}
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1027,14 +1034,20 @@ jobs:
           trusted="$RUNNER_TEMP/ppu-trusted-ci"
           component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
           if [[ -d "$component" ]]; then
+            # The validation branch contains both pending PRs.
+            rm -rf -- "$trusted/scripts/ci/ppu/deepgemm"
             mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
+          if [[ "$TIER" == model_sanity && "$MODEL_KEY" == glm-5.3-flash ]]; then
+            cp "$trusted/scripts/ci/ppu/recipe_container.sh" scripts/ci/ppu/recipe_container.sh
+            python3 -I -B -c 'import os; print("CPU sees snapshot root:", os.path.isdir(os.environ["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"]))'
           fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -1238,7 +1251,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -1256,7 +1269,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: ${{ job.workflow_sha }}
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1281,14 +1294,20 @@ jobs:
           trusted="$RUNNER_TEMP/ppu-trusted-ci"
           component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
           if [[ -d "$component" ]]; then
+            # The validation branch contains both pending PRs.
+            rm -rf -- "$trusted/scripts/ci/ppu/deepgemm"
             mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
+          fi
+          if [[ "$TIER" == model_sanity && "$MODEL_KEY" == glm-5.3-flash ]]; then
+            cp "$trusted/scripts/ci/ppu/recipe_container.sh" scripts/ci/ppu/recipe_container.sh
+            python3 -I -B -c 'import os; print("CPU sees snapshot root:", os.path.isdir(os.environ["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"]))'
           fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run multi-node PPU Pods via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -1391,6 +1410,109 @@ jobs:
           name: ${{ env.TIER }}-${{ matrix.model }}-${{ github.run_attempt }}
           path: ppu-public/recipe.json
           if-no-files-found: error
+
+  deepgemm-maintenance:
+    name: Publish checked DeepGEMM deltas and clean attempt scratch
+    needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
+    if: >-
+      always() && vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '' &&
+      needs.plan.result == 'success' && needs.plan.outputs.deduped-noop != 'true' &&
+      contains(fromJSON('["fast_sanity","model_sanity","light_perf","e2e_perf"]'), needs.plan.outputs.tier) &&
+      (needs.recipe-sanity.result != 'skipped' || needs.recipe-sanity-810e.result != 'skipped' ||
+       needs.recipe-sanity-multinode.result != 'skipped')
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.protected-source-sha }}
+      PPU_CI_EXTERNAL_WHEEL: ${{ needs.plan.outputs.input-run-id != github.run_id && needs.plan.outputs.input-artifact-id || '' }}
+    steps:
+      # Never check out candidate code in the maintenance job.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: ${{ job.workflow_sha }}
+          path: .cache-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
+          sparse-checkout: cluster-run
+          path: .ppu-infra
+          persist-credentials: false
+      - name: Resolve the trusted maintenance runtime and attempt
+        id: store
+        env:
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/ppu/prepare_deepgemm_maintenance.py
+          python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py setup
+      - name: Fetch checked recipe evidence for this attempt
+        if: "!cancelled() && steps.store.outputs.eligible == 'true'"
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.TIER }}-*-${{ github.run_attempt }}
+          path: evidence
+      - name: Select passing models, ranks and Light Perf cases
+        id: approve
+        if: "!cancelled() && steps.store.outputs.eligible == 'true' && steps.store.outcome == 'success'"
+        env:
+          DG_MODELS: ${{ needs.plan.outputs.all-models }}
+        run: python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py approve
+      - name: Publish verified deltas from read-only worker output
+        id: publish
+        if: "!cancelled() && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true'"
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-publish-${{ env.TIER }}
+          image: ${{ steps.store.outputs.image }}
+          source_dir: /workspace/source
+          command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py publish
+          timeout_minutes: '40'
+          host_volumes: ${{ steps.store.outputs.publish_mount }}
+          dmesg_policy: never
+          log_dir: ${{ steps.store.outputs.logs }}
+      - name: Remove only this tier's private directories even after cancellation
+        id: clean
+        if: always() && steps.store.outcome == 'success'
+        uses: t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-clean-${{ env.TIER }}
+          image: ${{ steps.store.outputs.image }}
+          source_dir: /workspace/source
+          command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py clean
+          timeout_minutes: '40'
+          host_volumes: ${{ steps.store.outputs.cleanup_mount }}
+          dmesg_policy: never
+          log_dir: ${{ steps.store.outputs.logs }}
 
   recipe-sanity-finish:
     outputs:
