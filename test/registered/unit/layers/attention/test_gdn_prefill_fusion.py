@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -870,6 +871,7 @@ def test_actual_extend_routes_and_updates_state_once(
     )
     split = Mock(return_value=(q, k, v))
     context = dict(
+        ForwardMode=ForwardMode,
         torch=SimpleNamespace(Tensor=TensorMeta),
         _is_hip=False,
         is_cpu=lambda: False,
@@ -921,7 +923,8 @@ def test_actual_extend_routes_and_updates_state_once(
         ),
     )
     batch = SimpleNamespace(
-        forward_mode=SimpleNamespace(is_target_verify=lambda: False),
+        forward_mode=ForwardMode.EXTEND,
+        tbo_parent_token_range=None,
         extend_seq_lens_cpu=[9],
         extend_prefix_lens=object(),
     )
@@ -970,6 +973,9 @@ def test_actual_extend_routes_and_updates_state_once(
     assert fused.call_count == int(conv)
     assert native.call_count == gates.call_count == split.call_count == int(not conv)
     assert packed.call_count == int(not (conv or wu or norm))
+    if packed.called:
+        expected_metadata = None if staged else metadata
+        assert packed.call_args.kwargs["pla_prefill_metadata"] is expected_metadata
     assert conv_state.updates == state.updates == extend.call_count == 1
     assert stage.call_count == int(staged)
     assert unstage.call_count == int(staged and not failure)
