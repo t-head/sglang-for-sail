@@ -627,7 +627,11 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    backend_sha=b8bccd58db59ba91b42fef8dd89749585afae94d
+    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+        backend_sha=0ef9756fe814ab970d4039847a903da2931b5f00
+    fi
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == "$backend_sha" ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
@@ -795,6 +799,13 @@ PY
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
+    fi
+
+    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+        # The new backend mounts the NAS roots read-only. Only the existing
+        # per-job evidence directory (not the retention root) needs writes.
+        [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
+        INPUT_HOST_VOLUMES+="${INPUT_HOST_VOLUMES:+,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
     fi
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
@@ -1209,6 +1220,17 @@ if [[ "$mode" == legacy ]]; then
     exit "$rc"
 fi
 
+if [[ "$mode" == model_sanity && "$MODEL_KEY" == glm-5.3-flash && -f "$raw/dg-counts.json" && ! -L "$raw/dg-counts.json" ]]; then
+    python3 -IB - "$raw/dg-counts.json" >&3 <<'COUNTS'
+import json,sys,re
+r=json.load(open(sys.argv[1]))
+for n in ["restored","used","compiled"]:
+    assert type(r[n])==int and 0<=r[n]<=1000000
+for n in ["hits_sig","all_sig"]:
+    assert re.fullmatch("[a-f0-9]{64}",r[n])
+print("DG_OBSERVED",json.dumps({k:r[k] for k in ["restored","used","compiled","hits_sig","all_sig"]}))
+COUNTS
+fi
 python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
 if [[ -f "$raw/public-candidate.json" ]] && jq -e '.private_retention == true' "$raw/public-candidate.json" >/dev/null 2>&1; then
     if ! write_archive_committed_marker || ( [[ "$cluster_clean_ok" == true ]] && ! purge_archived_local_logs ); then
