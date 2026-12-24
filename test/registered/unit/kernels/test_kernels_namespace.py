@@ -18,6 +18,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 _CPU = PlatformInfo(device_type="cpu")
+_SM89 = PlatformInfo(device_type="cuda", cuda_arch_major=8, cuda_arch_minor=9)
+_SM89_SAIL = PlatformInfo(
+    device_type="cuda", cuda_arch_major=8, cuda_arch_minor=9, is_sail=True
+)
 _SM90 = PlatformInfo(device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0)
 _SM100 = PlatformInfo(device_type="cuda", cuda_arch_major=10, cuda_arch_minor=0)
 _HIP = PlatformInfo(device_type="hip")
@@ -137,6 +141,30 @@ def test_qsa_native_fp8_scoring_requires_supported_device(
         else:
             with pytest.raises(ValueError, match="Native FP8 QSA MQA requires"):
                 _tilelang_scoring_dtype(fp8, fp8)
+
+
+def test_ppu_flashmla_sparse_quantized_kernel_is_inventoried():
+    for op, target in (
+        (
+            "attention.flash_mla_sparse_quantized_fwd",
+            "sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_sparse_quantized_fwd",
+        ),
+        (
+            "attention.flash_mla_sparse_quantized_decode_fwd",
+            "sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_sparse_quantized_decode_fwd",
+        ),
+    ):
+        spec = K.registry.get_backend(op, KernelBackend.FLASHMLA)
+        assert spec.target == target
+        assert op.split(".", 1)[1] in _module_level_names(
+            "sglang.kernels.ops.attention"
+        )
+        module, attr = spec.target.split(":")
+        assert attr in _module_level_names(module)
+        assert K.capabilities_satisfied(spec.capabilities, _SM89_SAIL)
+        assert not K.capabilities_satisfied(spec.capabilities, _SM89)
+        assert not K.capabilities_satisfied(spec.capabilities, _SM90)
+        assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
 def test_unknown_op_or_backend_raises():
