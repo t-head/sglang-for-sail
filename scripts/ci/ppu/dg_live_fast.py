@@ -594,6 +594,36 @@ def diagnose_failed():
         base.resolve() == base and os.statvfs(base).f_flag & os.ST_RDONLY,
         "expected read-only evidence",
     )
+    # A controller can time out after the recipe wrote a complete result.
+    sys.path.insert(0, str(live.COMPONENT))
+    import deepgemm_snapshot as dg
+    import recipe_deepgemm_cache as cache
+
+    build = cache.runtime_build()
+    for name in (
+        "deepseek-v4-flash-tp8",
+        "deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+    ):
+        folder = base / "hot" / "ZW-M890P" / name / "compute"
+        require(folder.resolve() == folder, "invalid case path")
+        flags = dict(
+            model=name,
+            phase="hot",
+            directory=folder.is_dir(),
+            metrics=(folder / "metrics.json").is_file(),
+            runtime=(folder / "artifacts/runtime.log").is_file(),
+        )
+        if flags["metrics"]:
+            store = dg.namespace(Path(plan["root"]), *build.splitlines(), "ZW-M890P")
+            rev, before = snapshot(store)
+            try:
+                measured, _, _ = inspect(folder, "hot", build, rev, before, True)
+                flags.update(measured)
+            except (OSError, ValueError, KeyError, SystemExit):
+                flags["verification_error"] = True
+        send("detail", flags)
     for phase in ("cold", "hot"):
         for raw in (base / phase).glob("*/*/compute/artifacts"):
             model = raw.parent.parent.name
