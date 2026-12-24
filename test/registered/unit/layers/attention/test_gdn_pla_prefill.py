@@ -378,6 +378,9 @@ class TestPLAPrefillContract(CustomTestCase):
                 )
 
         backend = Backend()
+        backend.fuse_prefill_conv_gates = False
+        backend.fuse_prefill_kkt_wu = False
+        backend.fuse_prefill_chunk_output_norm = False
         backend.mis_metadata = None
         backend.requires_contiguous_prefill_state = False
         backend.state_layer_cache = lambda _: SimpleNamespace(
