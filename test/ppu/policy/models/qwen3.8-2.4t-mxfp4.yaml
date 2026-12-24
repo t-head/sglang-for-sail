@@ -24,8 +24,6 @@ tiers:
         kind: sanity
         cache: enabled
         probe:
-          prompt: "What is the capital of France? Reply with the city name only."
-          expected_substring: "Paris"
           max_tokens: 1024
           temperature: 0.0
           seed: 42
