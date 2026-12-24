@@ -2,6 +2,7 @@
 launched micro-batch in the PP loop, before an aborted chunk's row is reused."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -106,11 +107,10 @@ class _PPStage:
         self.scheduler = s
         self.done = {}
 
-    def run(self):
-        # Communication is mocked: no dedicated communication stream.
+    def run(self, *, comm_overlap=False):
         with (
             get_parallel().override(pp_size=2, pp_async_batch_depth=0),
-            envs.SGLANG_PP_COMM_OVERLAP.override(False),
+            envs.SGLANG_PP_COMM_OVERLAP.override(comm_overlap),
         ):
             try:
                 Scheduler.event_loop_pp(self.scheduler)
@@ -151,6 +151,7 @@ class _PPStage:
 class _LoggingStream:
     def __init__(self, name, log):
         self.name = name
+        self.cuda_stream = id(self)
         self._log = log
 
     def wait_event(self, event):
@@ -166,7 +167,9 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
         enter_scope(self, published_topology(role="scheduler", pp_size=2))
         enter_scope(self, envs.SGLANG_FORCE_COARSE_WAR_BARRIER.override(False))
 
-    def _run(self, reads_end_early, *, graph=False, first_rank=False):
+    def _run(
+        self, reads_end_early, *, graph=False, first_rank=False, comm_overlap=False
+    ):
         log = []
         stage = _PPStage(
             schedule_stream=_LoggingStream("schedule", log),
@@ -180,26 +183,51 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
             log=log,
             graph=graph,
         )
+        scheduler = stage.scheduler
+        if comm_overlap:
+            scheduler.device = "cuda"
+            scheduler.copy_stream = _LoggingStream("copy", log)
+            scheduler.device_module = SimpleNamespace(
+                Stream=lambda priority: _LoggingStream("comm", log),
+                stream=lambda stream: nullcontext(),
+            )
         if first_rank:
-            scheduler = stage.scheduler
             scheduler.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=False)
             scheduler._pp_send_reqs_to_next_stage = lambda reqs: []
             scheduler._pp_send_proxy_to_next_stage = lambda result: None
-        stage.run()
+        stage.run(comm_overlap=comm_overlap)
         return log
 
     def test_sail_ipc_orders_pp_exchange_after_the_current_graph(self):
         # Each slot must wait for its own graph, even when processing the
         # previous slot's result. Eager and non-IPC runs keep their overlap.
-        def check(*, expect_wait, first_rank=False, sail=True, ipc=True, graph=True):
+        def check(
+            *,
+            expect_wait,
+            first_rank=False,
+            comm_overlap=False,
+            sail=True,
+            ipc=True,
+            graph=True,
+        ):
             with (
-                self.subTest(first_rank=first_rank, sail=sail, ipc=ipc, graph=graph),
+                self.subTest(
+                    first_rank=first_rank,
+                    comm_overlap=comm_overlap,
+                    sail=sail,
+                    ipc=ipc,
+                    graph=graph,
+                ),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
                 mock.patch.object(pp_mod, "is_sail", return_value=sail),
                 envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(ipc),
                 get_parallel().override(tp_size=8, attn_tp_size=8, moe_tp_size=8),
             ):
                 log = self._run(
-                    reads_end_early=True, graph=graph, first_rank=first_rank
+                    reads_end_early=True,
+                    graph=graph,
+                    first_rank=first_rank,
+                    comm_overlap=comm_overlap,
                 )
                 launches = [i for i, op in enumerate(log) if op[1] == "launch"]
                 exchanges = [i for i, op in enumerate(log) if op[1] == "exchange"]
@@ -207,11 +235,15 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
                 self.assertEqual(len(exchanges), 2)
                 for start, end in zip(launches, exchanges):
                     self.assertLess(start, end)
-                    wait = ("schedule", "wait", log[end][2])
-                    self.assertEqual(wait in log[start:end], expect_wait)
+                    stream = "comm" if comm_overlap else "schedule"
+                    waits = [op for op in log[start:end] if op[1] == "wait"]
+                    self.assertEqual(
+                        waits, [(stream, "wait", log[end][2])] if expect_wait else []
+                    )
 
-        check(expect_wait=True, first_rank=True)
-        check(expect_wait=True)
+        for first_rank in (True, False):
+            check(expect_wait=True, first_rank=first_rank)
+            check(expect_wait=True, first_rank=first_rank, comm_overlap=True)
         check(expect_wait=False, graph=False)
         check(expect_wait=False, ipc=False)
         check(expect_wait=False, sail=False)
