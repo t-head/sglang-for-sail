@@ -279,5 +279,375 @@ class TestInt8Int4Contracts(CustomTestCase):
         self.assertEqual(result, (64, 7))
 
 
+class TestEinsumChannelPrecompileContracts(CustomTestCase):
+    def test_einsum_channel_executor_includes_max_m_and_passes_recipe(self):
+        calls = []
+
+        def fake_fp8_einsum(expr, lhs, rhs, out, recipe=None):
+            calls.append(
+                (
+                    expr,
+                    tuple(lhs[0].shape),
+                    tuple(lhs[1].shape),
+                    tuple(rhs[0].shape),
+                    tuple(rhs[1].shape),
+                    tuple(out.shape),
+                    recipe,
+                )
+            )
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    compile_utils,
+                    "deep_gemm",
+                    SimpleNamespace(fp8_einsum=fake_fp8_einsum),
+                    create=True,
+                )
+            )
+            for name in ("empty", "ones", "zeros"):
+                factory = getattr(torch, name)
+                stack.enter_context(
+                    patch.object(torch, name, side_effect=_allocate_on_meta(factory))
+                )
+            executor = _BaseWarmupExecutor.create(
+                DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
+                max_m=16,
+                n=1024,
+                k=4096,
+                num_groups=8,
+            )
+            executor.execute(1)
+            executor.execute(16)
+            executor.execute(17)  # exceeds max_m -> skipped
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0],
+            (
+                "bhr,hdr->bhd",
+                (1, 8, 4096),
+                (1, 8, 1),
+                (8, 1024, 4096),
+                (8, 1024, 1),
+                (1, 8, 1024),
+                (1, 1, 4096),
+            ),
+        )
+        self.assertEqual(
+            calls[1],
+            (
+                "bhr,hdr->bhd",
+                (16, 8, 4096),
+                (16, 8, 1),
+                (8, 1024, 4096),
+                (8, 1024, 1),
+                (16, 8, 1024),
+                (1, 1, 4096),
+            ),
+        )
+
+    def test_einsum_channel_executor_preserves_reduced_max_m_on_retry(self):
+        real_empty = torch.empty
+        calls = []
+
+        def empty_fail_above_3072(size, *args, **kwargs):
+            if size and size[0] > 3072:
+                raise torch.OutOfMemoryError("simulated OOM")
+            kwargs["device"] = "meta"
+            return real_empty(size, *args, **kwargs)
+
+        def fake_fp8_einsum(expr, lhs, rhs, out, recipe=None):
+            calls.append(lhs[0].shape[0])
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    compile_utils,
+                    "deep_gemm",
+                    SimpleNamespace(fp8_einsum=fake_fp8_einsum),
+                    create=True,
+                )
+            )
+            stack.enter_context(
+                patch.object(torch, "empty", side_effect=empty_fail_above_3072)
+            )
+            executor = _BaseWarmupExecutor.create(
+                DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
+                max_m=4096,
+                n=1024,
+                k=4096,
+                num_groups=8,
+            )
+            self.assertEqual(executor.max_m, 3073)
+            executor.execute(3072)
+            executor.execute(3073)
+            executor.execute(4096)
+
+        self.assertEqual(calls, [3072])
+
+    def test_einsum_channel_executor_skips_cleanly_when_all_allocations_fail(self):
+        calls = []
+
+        def always_fail(*args, **kwargs):
+            raise torch.OutOfMemoryError("simulated OOM")
+
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    compile_utils,
+                    "deep_gemm",
+                    SimpleNamespace(
+                        fp8_einsum=lambda *a, **kw: calls.append(a),
+                    ),
+                    create=True,
+                )
+            )
+            stack.enter_context(patch.object(torch, "empty", side_effect=always_fail))
+            executor = _BaseWarmupExecutor.create(
+                DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
+                max_m=1024,
+                n=1024,
+                k=4096,
+                num_groups=8,
+            )
+            self.assertEqual(executor.max_m, 0)
+            executor.execute(1)
+            executor.execute(1024)
+
+        self.assertEqual(calls, [])
+
+    def test_entrypoint_fp8_einsum_hooks_sail_channelwise_only(self):
+        lhs = (
+            torch.empty((4, 8, 64), dtype=torch.float8_e4m3fn),
+            torch.empty((4, 8, 1), dtype=torch.float32),
+        )
+        rhs = (
+            torch.empty((8, 32, 64), dtype=torch.float8_e4m3fn),
+            torch.empty((8, 32, 1), dtype=torch.float32),
+        )
+        out = torch.empty((4, 8, 32), dtype=torch.bfloat16)
+        kernel = Mock()
+        hook = Mock(return_value=nullcontext())
+        fake_deep_gemm = SimpleNamespace(fp8_einsum=kernel)
+
+        with (
+            patch.object(entrypoint, "_is_sail", True),
+            patch.object(entrypoint, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(entrypoint, "deep_gemm", fake_deep_gemm, create=True),
+            patch.object(compile_utils, "deep_gemm_execution_hook", hook),
+        ):
+            entrypoint.fp8_einsum("bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 1, 64))
+            hook.assert_called_once_with(
+                4, 32, 64, 8, DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL
+            )
+            kernel.assert_called_once_with(
+                "bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 1, 64)
+            )
+            hook.reset_mock()
+            kernel.reset_mock()
+            # Blockwise recipe must bypass the channelwise precompile hook.
+            entrypoint.fp8_einsum("bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 128, 128))
+            hook.assert_not_called()
+            kernel.assert_called_once_with(
+                "bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 128, 128)
+            )
+
+        hook.reset_mock()
+        kernel.reset_mock()
+        with (
+            patch.object(entrypoint, "_is_sail", False),
+            patch.object(entrypoint, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(entrypoint, "deep_gemm", fake_deep_gemm, create=True),
+            patch.object(compile_utils, "deep_gemm_execution_hook", hook),
+        ):
+            entrypoint.fp8_einsum("bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 1, 64))
+            hook.assert_not_called()
+            kernel.assert_called_once_with(
+                "bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 1, 64)
+            )
+
+    def test_entrypoint_fp8_einsum_works_when_jit_disabled(self):
+        lhs = (
+            torch.empty((2, 4, 64), dtype=torch.float8_e4m3fn),
+            torch.empty((2, 4, 1), dtype=torch.float32),
+        )
+        rhs = (
+            torch.empty((4, 32, 64), dtype=torch.float8_e4m3fn),
+            torch.empty((4, 32, 1), dtype=torch.float32),
+        )
+        out = torch.empty((2, 4, 32), dtype=torch.bfloat16)
+        raw_kernel = Mock()
+        hook = Mock(return_value=nullcontext())
+
+        with (
+            patch.object(entrypoint, "_is_sail", True),
+            patch.object(entrypoint, "ENABLE_JIT_DEEPGEMM", False),
+            patch.object(compile_utils, "deep_gemm_execution_hook", hook),
+            patch.dict(
+                "sys.modules", {"deep_gemm": SimpleNamespace(fp8_einsum=raw_kernel)}
+            ),
+        ):
+            entrypoint.fp8_einsum("bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 1, 64))
+
+        hook.assert_not_called()
+        raw_kernel.assert_called_once_with(
+            "bhr,hdr->bhd", lhs, rhs, out, recipe=(1, 1, 64)
+        )
+
+    def test_precompile_capture_skip_reuse_and_group_key_isolation(self):
+        compiled = []
+
+        def fake_compile(kernel_type, n, k, num_groups, m_list, **kwargs):
+            compiled.append((kernel_type, n, k, num_groups, tuple(m_list)))
+
+        with (
+            patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", True),
+            patch.object(compile_utils, "_DO_COMPILE_ALL", True),
+            patch.object(compile_utils, "_IN_PRECOMPILE_STAGE", True),
+            patch.object(compile_utils, "_BUILTIN_M_LIST", [1, 8]),
+            patch.object(compile_utils, "_INITIALIZATION_DICT", {}),
+            patch.object(
+                compile_utils, "_local_rank_compile_lock", return_value=nullcontext()
+            ),
+            patch.object(
+                compile_utils,
+                "_compile_deep_gemm_one_type_all",
+                side_effect=fake_compile,
+            ),
+        ):
+            # During CUDA graph capture: skip without marking key initialized.
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=True
+            ):
+                compile_utils._maybe_compile_deep_gemm_one_type_all(
+                    DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL, 1024, 4096, 8
+                )
+            self.assertEqual(compiled, [])
+            self.assertEqual(compile_utils._INITIALIZATION_DICT, {})
+
+            # First eager call compiles once; repeat reuses key; G=1 has distinct key.
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ):
+                compile_utils._maybe_compile_deep_gemm_one_type_all(
+                    DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL, 1024, 4096, 8
+                )
+                compile_utils._maybe_compile_deep_gemm_one_type_all(
+                    DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL, 1024, 4096, 8
+                )
+                compile_utils._maybe_compile_deep_gemm_one_type_all(
+                    DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL, 1024, 4096, 1
+                )
+
+        self.assertEqual(
+            compiled,
+            [
+                (DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL, 1024, 4096, 8, (1, 8)),
+                (DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL, 1024, 4096, 1, (1, 8)),
+            ],
+        )
+
+    def test_memory_budget_truncation_includes_reduced_max_m(self):
+        executed = []
+        mode = [0]
+
+        def fake_fp8_einsum(expr, lhs, rhs, out, recipe=None):
+            executed.append(lhs[0].shape[0])
+
+        with (
+            patch.object(
+                compile_utils,
+                "deep_gemm",
+                SimpleNamespace(
+                    fp8_einsum=fake_fp8_einsum,
+                    get_compile_mode=lambda: mode[0],
+                    set_compile_mode=lambda val: mode.__setitem__(0, val),
+                ),
+                create=True,
+            ),
+            patch.object(compile_utils, "disable_symmetric_memory_context"),
+            patch.object(compile_utils, "restore_symmetric_memory_context"),
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=0.2),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch, "empty", side_effect=_allocate_on_meta(torch.empty)),
+        ):
+            compile_utils._compile_deep_gemm_one_type_all(
+                DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
+                n=1024,
+                k=4096,
+                num_groups=8,
+                m_list=[1, 2048, 4096],
+            )
+        self.assertEqual(executed, [1, 2048])
+        self.assertEqual(mode[0], 0)
+
+    def test_compile_all_restores_compile_mode_on_exception(self):
+        mode = [0]
+
+        def get_mode():
+            return mode[0]
+
+        def set_mode(val):
+            mode[0] = val
+
+        def failing_exec(executor, m):
+            self.assertEqual(mode[0], 1)
+            raise RuntimeError("boom")
+
+        executor_type = compile_utils._EinsumWarmupExecutor_channel
+        with (
+            patch.object(executor_type, "execute", failing_exec),
+            patch.object(
+                compile_utils,
+                "deep_gemm",
+                SimpleNamespace(get_compile_mode=get_mode, set_compile_mode=set_mode),
+                create=True,
+            ),
+            patch.object(compile_utils, "disable_symmetric_memory_context"),
+            patch.object(compile_utils, "restore_symmetric_memory_context"),
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=16.0),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch, "empty", side_effect=_allocate_on_meta(torch.empty)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                compile_utils._compile_deep_gemm_one_type_all(
+                    DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
+                    n=1024,
+                    k=4096,
+                    num_groups=8,
+                    m_list=[1, 8],
+                )
+        self.assertEqual(mode[0], 0)
+
+    def test_compile_all_skips_einsum_when_compile_mode_api_missing(self):
+        with (
+            patch.object(
+                compile_utils,
+                "deep_gemm",
+                SimpleNamespace(fp8_einsum=Mock()),
+                create=True,
+            ),
+            patch.object(compile_utils, "disable_symmetric_memory_context"),
+            patch.object(compile_utils, "restore_symmetric_memory_context") as restore,
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=16.0),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(_BaseWarmupExecutor, "create") as create_exec,
+        ):
+            compile_utils._compile_deep_gemm_one_type_all(
+                DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
+                n=1024,
+                k=4096,
+                num_groups=8,
+                m_list=[1, 8],
+            )
+        create_exec.assert_not_called()
+        restore.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
