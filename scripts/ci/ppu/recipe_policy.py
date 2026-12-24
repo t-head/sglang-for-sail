@@ -835,6 +835,7 @@ def _validate_light_perf(
                 "variant",
                 "preset",
                 "warmup_per_shape",
+                "samples_per_shape",
             },
             required=keys,
             context=location,
@@ -891,12 +892,18 @@ def _validate_light_perf(
         ):
             raise ValidationError(f"{location}: expected positive, distinct shapes")
         if "warmup_per_shape" in case and (
-            type(case["warmup_per_shape"]) is not bool
-            or engine != "one_batch"
+            type(case["warmup_per_shape"]) is not bool or shape["output_len"] != 1
+        ):
+            raise ValidationError(
+                f"{location}: warmup_per_shape requires a boolean and prefill"
+            )
+        if "samples_per_shape" in case and (
+            type(case["samples_per_shape"]) is not int
+            or case["samples_per_shape"] not in (1, 3)
             or shape["output_len"] != 1
         ):
             raise ValidationError(
-                f"{location}: warmup_per_shape requires a boolean and one_batch prefill"
+                f"{location}: samples_per_shape must be 1 or 3 for prefill"
             )
         threshold = _check_keys(
             case["threshold"],

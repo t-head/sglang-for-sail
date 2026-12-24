@@ -1984,10 +1984,8 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
         if threshold["metric"] == STEADY_STATE_METRIC:
             measurement.update(_steady_state_measurement(row), samples=samples)
         group.append(measurement if valid_throughput else None)
-        if collecting:
-            passed &= valid_throughput and value > 0
-        else:
-            passed &= valid_throughput and value >= floors[key[1]] * throughput_ratio
+        # Every sample must be usable, even when it is not the median.
+        passed &= valid_throughput and value > 0
     if set(by_shape) != expected or any(
         len(group) != samples for group in by_shape.values()
     ):
@@ -1999,6 +1997,11 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
         for group in by_shape.values()
         if None not in group
     ]
+    if not collecting:
+        passed &= all(
+            row["tokens_per_s"] >= floors[row["input_len"]] * throughput_ratio
+            for row in measurements
+        )
     return passed, measurements
 
 

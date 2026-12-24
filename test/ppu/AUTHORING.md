@@ -52,9 +52,13 @@ in the policy takes precedence. Specify only one. A tier budget must cover
 every direct `one_batch` shape. A steady-state decode case in the same job
 uses the serving recipe's cache size.
 
-For a `one_batch` prefill sweep, set `warmup_per_shape: true` on the case to
-warm up each input length before timing it. Warmup results are discarded.
-By default only the first shape is warmed up.
+For prefill with either benchmark, set `warmup_per_shape: true` to run
+one untimed request at each input length before its measured requests.
+Set `samples_per_shape: 3` to report and gate on the median throughput of
+three consecutive measurements per length. This setting also applies after
+calibration. The default is one measurement per length. Without per-shape
+warmup, `one_batch` warms the first shape and `one_batch_server` warms each
+batch size with 1024 input tokens and 16 output tokens.
 
 ## 2. Recipe Boundaries (What Must Never Appear in Recipes)
 

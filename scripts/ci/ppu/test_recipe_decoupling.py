@@ -118,18 +118,27 @@ class RecipeBoundaryTest(unittest.TestCase):
         self.assertEqual(flags.count("--max-total-tokens"), 1)
         self.assertEqual(flags[flags.index("--max-total-tokens") + 1], "524288")
 
-    def test_per_shape_warmup_requires_one_batch_prefill(self):
+    def test_per_shape_sampling_only_applies_to_prefill(self):
         raw = serving._load_yaml(self.models / "fixture-server.yaml")
-        for target, value in ((0, "true"), (1, True)):
-            with self.subTest(target=target, value=value):
-                changed = copy.deepcopy(raw)
-                changed["tiers"]["light_perf"]["cases"][target]["warmup_per_shape"] = (
-                    value
-                )
-                with self.assertRaisesRegex(
-                    serving.ValidationError, "warmup_per_shape"
-                ):
-                    policy.validate_policy_structure(changed, context="policy")
+        prefill, decode = raw["tiers"]["light_perf"]["cases"]
+        prefill.update(warmup_per_shape=True, samples_per_shape=3)
+        policy.validate_policy_structure(raw, context="policy")
+        prefill["engine"] = "one_batch_server"
+        prefill["threshold"]["metric"] = "input_throughput"
+        policy.validate_policy_structure(raw, context="policy")
+        for target, key, value in (
+            (prefill, "warmup_per_shape", "true"),
+            (decode, "warmup_per_shape", True),
+            (decode, "samples_per_shape", 3),
+            (prefill, "samples_per_shape", True),
+            (prefill, "samples_per_shape", 2),
+        ):
+            with (
+                self.subTest(case=target["id"], key=key, value=value),
+                patch.dict(target, {key: value}),
+                self.assertRaisesRegex(serving.ValidationError, key),
+            ):
+                policy.validate_policy_structure(raw, context="policy")
 
     def test_recipe_edit_propagates_without_policy_edits(self):
         with tempfile.TemporaryDirectory() as folder:

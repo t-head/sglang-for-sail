@@ -148,7 +148,7 @@ def light_perf_samples(case: dict) -> int:
         and threshold.get("baseline_established") is False
     ):
         return 3
-    return 1
+    return case.get("samples_per_shape", 1)
 
 
 def light_perf_argv(
@@ -156,14 +156,20 @@ def light_perf_argv(
 ) -> list[str]:
     """Append the workload to the selected recipe's benchmark invocation."""
     shape = case["input"]
+    samples = light_perf_samples(case)
+    # Both benchmarks iterate over the Cartesian product. Keep the measured
+    # prefill samples next to their warmup, before moving to the next length.
+    prefill = shape["output_len"] == 1
     argv = [
         *worker_args,
-        # The server warms up each distinct batch size once, then runs the
-        # Cartesian product of the supplied sizes and lengths in order.
         "--batch-size",
-        *([str(shape["batch_size"])] * light_perf_samples(case)),
+        *([str(shape["batch_size"])] * (1 if prefill else samples)),
         "--input-len",
-        *map(str, shape["input_len"]),
+        *(
+            str(length)
+            for length in shape["input_len"]
+            for _ in range(samples if prefill else 1)
+        ),
         "--output-len",
         str(shape["output_len"]),
         "--run-name",
