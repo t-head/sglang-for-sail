@@ -52,7 +52,7 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
-from sglang.srt.runtime_context import get_exec, get_platform, get_spec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
 from sglang.srt.utils.device import is_sail
 
@@ -199,6 +199,9 @@ def resolve_compressed_kv_layout(
         ), f"unknown compressed KV layout {option!r}"
         if option == "auto":
             option = None
+    if kv_layout is KVLayout.UNIFORM_FP8:
+        assert option in (None, "fp8"), "uniform FP8 caches cannot store FP4 rows"
+        return KVLayout.UNIFORM_FP8
     if kv_layout is KVLayout.V4:
         assert option in (None, "fp8"), "the V4 main cache only pairs with V4 caches"
         return KVLayout.V4
@@ -242,12 +245,39 @@ def flashmla_supports_v41_kv_layouts() -> bool:
     return advertises(flash_mla_with_kvcache)
 
 
+def uses_native_fp8_uniform_kv() -> bool:
+    """Keep sizing and allocation consistent for explicitly packed Prefill."""
+    if not envs.SGLANG_OPT_DSV41_MEGA_FP8.get():
+        return False
+    mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+    packed = mode == "v41_new" or (
+        mode == "auto" and envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower() == "fp4"
+    )
+    return not (packed and get_disagg().disaggregation_mode == "prefill")
+
+
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
     AITER attention."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
+    if envs.SGLANG_OPT_DSV41_MEGA_FP8.get():
+        if not is_sail() or get_platform().device_sm != 89:
+            raise ValueError("native FP8 MegaAttention requires PPU sm89")
+        if get_exec().kernel.dsv4_attn_backend != "flashmla_mega":
+            raise ValueError(
+                "native FP8 MegaAttention requires --dsv4-attn-backend flashmla_mega"
+            )
+        if uses_native_fp8_uniform_kv():
+            if mode not in ("auto", "v4", "uniform_fp8") or option not in (
+                "auto",
+                "fp8",
+            ):
+                raise ValueError(
+                    "native FP8 MegaAttention uses uniform FP8 in both KV pools"
+                )
+            return KVLayout.UNIFORM_FP8, "fp8"
     # The PPU MegaAttention reads the interleaved V4.1 rows that SAIL's "auto"
     # already selects; only CUDA MegaAttention needs the block-split layout.
     if (
@@ -1310,6 +1340,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             KVLayout.V4,
             KVLayout.V41,
             KVLayout.V41_NEW,
+            KVLayout.UNIFORM_FP8,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
         c4_logical_size = c128_size * 32
@@ -1342,12 +1373,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 "SGLANG_DSV4_UNIFIED_KV_FP8 is on; this pool stays bf16 "
                 "(unified_fp8=False)"
             )
-        # Uniform 512-dim e4m3 layout for the trtllm attention backend
-        self.uniform_fp8 = (
-            not self._unified_kv
-        ) and get_exec().kernel.dsv4_attn_backend == "trtllm"
+        # TRT and native FP8 MegaAttention share the unit-scale 512-byte format.
+        self.uniform_fp8 = (not self._unified_kv) and (
+            get_exec().kernel.dsv4_attn_backend == "trtllm"
+            or self.kv_layout is KVLayout.UNIFORM_FP8
+        )
         if self.uniform_fp8:
-            assert self.kv_layout is KVLayout.V4, (
+            assert self.kv_layout in (KVLayout.V4, KVLayout.UNIFORM_FP8), (
                 "--dsv4-attn-backend trtllm keeps its own uniform 512-byte pages; "
                 f"it cannot be combined with SGLANG_DSV4_KV_LAYOUT={self.kv_layout.value}"
             )
