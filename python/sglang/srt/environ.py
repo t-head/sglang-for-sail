@@ -1435,6 +1435,11 @@ class Envs:
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
+    # Diffusion fused normalization
+    SGLANG_DIFFUSION_NORM_BACKEND = EnvStr("auto")
+    SGLANG_DIFFUSION_NORM_DEBUG = EnvBool(False)
+    SGLANG_SAIL_DIFFUSION_RING2 = EnvBool(False)
+
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
     # PPU: produce the wq_b input quant inside the q_a RMSNorm launch instead

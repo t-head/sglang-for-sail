@@ -11,7 +11,6 @@ import torch
 import torch.nn as nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 from sglang.kernels.ops.diffusion import (
     build_inv_indices,
     fused_pack_qkv,
@@ -94,6 +93,14 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils import is_sail
+
+if is_sail():
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+        flash_attn_varlen_func,
+    )
+else:
+    from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 
 _PYTORCH_DEFAULT_CUDA_SDP_BACKENDS = [
     SDPBackend.CUDNN_ATTENTION,

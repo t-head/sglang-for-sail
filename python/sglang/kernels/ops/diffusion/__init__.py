@@ -43,6 +43,8 @@ from sglang.kernels.spec import (
 )
 
 _CPU = frozenset({CapabilityRequirement.CPU})
+# The registry describes SM limits. Runtime dispatch also requires SAIL.
+_SAIL_NORM_SM89_MAX = frozenset({CapabilityRequirement.cuda(max_sm=(8, 9))})
 # Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
 _CUDA_SM9X_SM10X = frozenset(
     {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
@@ -240,6 +242,30 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.norm_scale_shift_jit:kda_norm_scale_shift",
         CUDA_SM100_PLUS,
+    ),
+    (
+        "diffusion.sail_norm_scale_shift",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.scale_residual_norm_triton:fused_norm_scale_shift_triton",
+        _SAIL_NORM_SM89_MAX,
+    ),
+    (
+        "diffusion.gated_residual_norm_scale_shift",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.scale_residual_norm_triton:fused_scale_residual_norm_scale_shift_triton",
+        _SAIL_NORM_SM89_MAX,
+    ),
+    (
+        "diffusion.norm_tanh_mul_add",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_triton",
+        _SAIL_NORM_SM89_MAX,
+    ),
+    (
+        "diffusion.norm_tanh_mul_add_norm_scale",
+        KernelBackend.TRITON,
+        "sglang.kernels.ops.diffusion.norm.norm_tanh_mul_add_norm_scale_triton:fused_norm_tanh_mul_add_norm_scale_triton",
+        _SAIL_NORM_SM89_MAX,
     ),
     (
         "diffusion.norm_scale_shift",
@@ -619,6 +645,18 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     ),
     (
+        "diffusion.merge_ring_pair",
+        KernelBackend.TRITON,
+        "merge_ring_pair",
+        CUDA_ONLY,
+    ),
+    (
+        "diffusion.sail_bf16_linear",
+        KernelBackend.DEEPGEMM,
+        "sail_bf16_linear",
+        CUDA_ONLY,
+    ),
+    (
         "diffusion.pack_qkv_destination_major",
         KernelBackend.TRITON,
         "pack_qkv_destination_major",
@@ -747,6 +785,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
     "fused_scale_residual_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
+    "fused_norm_tanh_mul_add_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
+    "fused_norm_tanh_mul_add_norm_scale_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
     "fused_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
     "fused_scale_residual_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
     "fused_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
@@ -901,6 +941,8 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
+    "merge_ring_pair": "attention.ring_merge_triton",
+    "sail_bf16_linear": "gemm.sail_bf16",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
@@ -1001,7 +1043,15 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from importlib import import_module
 
-    value = getattr(import_module(_owner(module)), name)
+    symbol = name
+    if module == "norm.scale_residual_norm_cutedsl":
+        from .norm._norm_backend import use_triton_norm
+
+        if use_triton_norm():
+            module = "norm.scale_residual_norm_triton"
+            symbol = name if name == "validate_scale_shift" else f"{name}_triton"
+
+    value = getattr(import_module(_owner(module)), symbol)
     globals()[name] = value  # cache; later lookups skip __getattr__ entirely
     return value
 
