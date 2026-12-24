@@ -39,8 +39,10 @@ def _jit_index_k_module(
 
 
 @cache_once
-def _jit_index_q_module(head_dim: int, rope_dim: int) -> Module:
-    args = make_cpp_args(head_dim, rope_dim, is_arch_support_pdl())
+def _jit_index_q_module(
+    head_dim: int, rope_dim: int, weights_dtype: torch.dtype
+) -> Module:
+    args = make_cpp_args(head_dim, rope_dim, is_arch_support_pdl(), weights_dtype)
     return load_jit(
         make_name("index_q_rope_pack"),
         *args,
@@ -98,12 +100,14 @@ def index_q_rope_pack_weights(
     positions: torch.Tensor,
     head_weights: torch.Tensor,
     weight_scale: float,
+    *,
+    weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rotate, quantize twice and pack one indexer query per (token, head), plus
     the indexer's head weights, one launch.
 
     Head weights match ``head_weights(x).float()``: multiply in fp32,
-    round to nearest-even bf16, then widen to fp32.
+    round to nearest-even bf16, then optionally widen to fp32.
 
     :param head_weights: ``[num_tokens, heads]`` bf16, the raw ``weights_proj``
                          output (before the scale).
@@ -112,15 +116,18 @@ def index_q_rope_pack_weights(
                          bf16 tensor multiply.
     :return: ``(payload, scale, weights)`` -- ``[num_tokens * heads, index_head_dim // 2]``
              int8, ``[num_tokens * heads]`` int32 (the four ue8m0 block exponents
-             packed little-endian) and ``[num_tokens, heads]`` fp32.
+             packed little-endian) and ``[num_tokens, heads]`` in weights_dtype.
     """
     num_tokens, heads, head_dim = input.shape
     rows = num_tokens * heads
     payload = input.new_empty((rows, head_dim // 2), dtype=torch.int8)
     scale = input.new_empty((rows,), dtype=torch.int32)
-    weights = input.new_empty((num_tokens, heads), dtype=torch.float32)
+    if weights_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("Expected BF16 or FP32 index weights")
+    weights = input.new_empty((num_tokens, heads), dtype=weights_dtype)
 
-    _jit_index_q_module(head_dim, freqs_cis.shape[-1]).index_q_weights(
+    module = _jit_index_q_module(head_dim, freqs_cis.shape[-1], weights_dtype)
+    module.index_q_weights(
         input,
         freqs_cis,
         positions,

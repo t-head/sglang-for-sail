@@ -168,9 +168,10 @@ def _index_q_and_weights(
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
     projected_index_q: Optional[torch.Tensor] = None,
+    weights_dtype: torch.dtype = torch.float32,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
-    ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
+    ue8m0 scales, and bf16 or fp32 head weights ``[rows, heads]``."""
     rows, heads = x.shape[0], indexer.n_local_heads
     q = projected_index_q
     if q is None:
@@ -181,6 +182,7 @@ def _index_q_and_weights(
         positions,
         indexer.head_weights_raw(x),
         indexer.head_weight_scale,
+        weights_dtype=weights_dtype,
     )
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
 
@@ -198,6 +200,7 @@ def get_deep_gemm_decode_data(
         projected_index_q=inputs.projected_index_q,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
+        weights_dtype=torch.bfloat16 if is_sail() else torch.float32,
     )
     bs = q_fp4.shape[0]
     q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
