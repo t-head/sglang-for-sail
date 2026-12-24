@@ -133,6 +133,9 @@ class TestTrackConvStateDtype(CustomTestCase):
         qkv = torch.randn(4, 6, dtype=torch.float16)
         empty = torch.empty(0, dtype=torch.long)
         backend = object.__new__(GDNAttnBackend)
+        backend.fuse_prefill_conv_gates = False
+        backend.fuse_prefill_kkt_wu = False
+        backend.fuse_prefill_chunk_output_norm = False
         backend.forward_metadata = ForwardMetadata(
             query_start_loc=torch.tensor([0, 2, 4]),
             mamba_cache_indices=torch.tensor([6, 2]),
@@ -226,6 +229,9 @@ class TestTrackConvStateDtype(CustomTestCase):
                         torch.tensor([0]) if with_intermediate else None
                     )
                     backend = Backend()
+                    backend.fuse_prefill_conv_gates = False
+                    backend.fuse_prefill_kkt_wu = False
+                    backend.fuse_prefill_chunk_output_norm = False
                     backend.forward_metadata = metadata
                     backend.mis_metadata = None
                     backend.requires_contiguous_prefill_state = contiguous

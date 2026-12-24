@@ -81,6 +81,42 @@ for _mod, _fn in _TRITON_KERNELS:
     _register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_kernel(
+    KernelSpec(
+        op="attention.gdn_chunk_kkt_solve_wu",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.fla.gdn_chunk_kkt_solve_wu:"
+            "gdn_chunk_kkt_solve_wu"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.gdn_conv_gates_prefix_unified",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.gdn_conv_gates_prefix_unified:"
+            "gdn_conv_gates_prefix_unified"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.gdn_chunk_output_gated_rmsnorm",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.gdn_chunk_output_gated_rmsnorm:"
+            "gdn_chunk_output_gated_rmsnorm"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+
 _register_op("attention.qk_norm_rope", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op("attention.dcp_push_combine", KernelBackend.JIT, capabilities=CUDA_ONLY)
 
