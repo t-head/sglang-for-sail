@@ -1,11 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import os
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from ppu_recipe import REPO_ROOT, _load_yaml
-from review_shadow import PLAN, describe, matrix_summary, preview_matrix, report
-from review_shadow_rules import (
+from pr_model_sanity import (
+    PLAN,
+    describe,
+    dispatch_outputs,
+    matrix_summary,
+    report,
+    select_matrix,
+)
+from pr_model_sanity_rules import (
     ENVIRON,
     _base_recipe,
     deprecated_names,
@@ -14,7 +25,7 @@ from review_shadow_rules import (
 )
 
 
-class ReviewShadowTest(unittest.TestCase):
+class PRModelSanityTest(unittest.TestCase):
     catalog = {"model-a", "model-b"}
     marker = PLAN + '{"model-a":"Uses the changed kernel"}'
     review = {
@@ -148,7 +159,7 @@ class ReviewShadowTest(unittest.TestCase):
             "qwen3.8-2.4t-mxfp4": "Multi-node topology",
         }
         comment = {**self.comment, "body": PLAN + json.dumps(plan)}
-        matrix = preview_matrix("head", [self.review], [comment], set(plan))
+        matrix = select_matrix("head", [self.review], [comment], set(plan))
         rows = matrix["include"]
         self.assertEqual([row["model"] for row in rows], list(plan))
         self.assertEqual([row["reason"] for row in rows], list(plan.values()))
@@ -156,7 +167,7 @@ class ReviewShadowTest(unittest.TestCase):
             [(r["board"], r["nnodes"], r["ppu_count"]) for r in rows],
             [("ZW-M890P", 1, 8), ("OAM-810E", 1, 8), ("ZW-M890P", 2, 8)],
         )
-        self.assertTrue(all(row["source"] == "shadow" for row in rows))
+        self.assertTrue(all(row["source"] == "Copilot" for row in rows))
 
     def test_rules_survive_missing_stale_invalid_skip_and_probe_comments(self):
         key = "deepseek-v4-flash-tp8"
@@ -175,27 +186,25 @@ class ReviewShadowTest(unittest.TestCase):
                 }
             ],
         ):
-            rows = preview_matrix("head", [self.review], comments, catalog, rules)[
+            rows = select_matrix("head", [self.review], comments, catalog, rules)[
                 "include"
             ]
             self.assertEqual([r["model"] for r in rows], [key])
-            self.assertEqual(rows[0]["source"], "shadow rules")
-        self.assertEqual(
-            preview_matrix("head", [], [], catalog, rules)["include"], rows
-        )
+            self.assertEqual(rows[0]["source"], "Rules")
+        self.assertEqual(select_matrix("head", [], [], catalog, rules)["include"], rows)
 
     def test_rules_first_then_all_distinct_suggestions(self):
         keys = ["minimax-m3", "deepseek-v4-flash-tp8", "glm-5.3", "kimi-k2.6"]
         rules = {keys[0]: "Policy", keys[1]: "Recipe"}
         advice = {keys[1]: "TP8", keys[2]: "Attention", keys[3]: "Cache"}
         comments = [{**self.comment, "body": PLAN + json.dumps(advice)}]
-        rows = preview_matrix("head", [self.review], comments, set(keys), rules)[
+        rows = select_matrix("head", [self.review], comments, set(keys), rules)[
             "include"
         ]
         self.assertEqual([r["model"] for r in rows], keys)
         self.assertEqual(
             [r["source"] for r in rows],
-            ["shadow rules", "shadow both", "shadow", "shadow"],
+            ["Rules", "Rules + Copilot", "Copilot", "Copilot"],
         )
         self.assertEqual(rows[1]["reason"], "Recipe | Copilot: TP8")
 
@@ -211,7 +220,7 @@ class ReviewShadowTest(unittest.TestCase):
         self.assertGreater(len(marker), 2048)
         comment = {**self.comment, "body": marker}
         for rules, comments in ((plan, []), ({}, [comment]), (plan, [comment])):
-            matrix = preview_matrix("head", [self.review], comments, catalog, rules)
+            matrix = select_matrix("head", [self.review], comments, catalog, rules)
             self.assertEqual([row["model"] for row in matrix["include"]], keys)
 
     def test_reason_length_is_checked_per_policy(self):
@@ -224,17 +233,17 @@ class ReviewShadowTest(unittest.TestCase):
         rules = {tp8: "TP8 config changed"}
         comment = {**self.comment, "body": PLAN + json.dumps({other: "DP", tp8: "TP"})}
         args = ("head", [self.review], [comment], catalog)
-        rows = preview_matrix(*args, rules, recipe_only=True)["include"]
+        rows = select_matrix(*args, rules, recipe_only=True)["include"]
         self.assertEqual(
-            [(r["model"], r["source"]) for r in rows], [(tp8, "shadow both")]
+            [(r["model"], r["source"]) for r in rows], [(tp8, "Rules + Copilot")]
         )
-        self.assertEqual(preview_matrix(*args, {}, recipe_only=True)["include"], [])
+        self.assertEqual(select_matrix(*args, {}, recipe_only=True)["include"], [])
         # In a mixed PR, a separate runtime change may warrant the other preset.
-        mixed = preview_matrix(*args, rules)["include"]
+        mixed = select_matrix(*args, rules)["include"]
         self.assertEqual([r["model"] for r in mixed], [tp8, other])
 
     @patch("recipe_select.select")
-    def test_preview_rejects_missing_invalid_or_non_inline_input(self, select):
+    def test_selection_rejects_missing_invalid_or_non_inline_input(self, select):
         for body in (
             "",
             PLAN + '{"skip":"Docs"}',
@@ -245,7 +254,7 @@ class ReviewShadowTest(unittest.TestCase):
             PLAN + '{"skip":"Docs"}\n' + 'PPU_SANITY_PROBE_V1={"model-b":"Example"}',
         ):
             comment = {**self.comment, "body": body}
-            matrix = preview_matrix("head", [self.review], [comment], self.catalog)
+            matrix = select_matrix("head", [self.review], [comment], self.catalog)
             self.assertEqual(matrix["include"], [])
         for change in (
             {"original_commit_id": "old", "commit_id": "head"},
@@ -255,14 +264,14 @@ class ReviewShadowTest(unittest.TestCase):
             {"user": {"id": 176961590, "type": "Bot"}},
         ):
             comment = {**self.comment, **change}
-            matrix = preview_matrix("head", [self.review], [comment], self.catalog)
+            matrix = select_matrix("head", [self.review], [comment], self.catalog)
             self.assertEqual(matrix["include"], [])
         select.assert_not_called()
 
     def test_previous_calibration_markers_never_create_cases(self):
         probe = 'PPU_SANITY_PROBE_V1={"model-b":"Old example"}'
         comment = {**self.comment, "body": probe}
-        matrix = preview_matrix("head", [self.review], [comment], self.catalog)
+        matrix = select_matrix("head", [self.review], [comment], self.catalog)
         self.assertEqual(matrix["include"], [])
         self.assertIn("Missing marker", self.summary([self.review], [comment]))
 
@@ -275,7 +284,7 @@ class ReviewShadowTest(unittest.TestCase):
         ]
         plan = dict.fromkeys(keys, "Changed configuration")
         comment = {**self.comment, "body": PLAN + json.dumps(plan)}
-        matrix = preview_matrix("head", [self.review], [comment], set(keys), plan)
+        matrix = select_matrix("head", [self.review], [comment], set(keys), plan)
         summary = "\n".join(matrix_summary(matrix))
         self.assertIn("| ZW-M890P | 1 | 8 | 2 | 16 |", summary)
         self.assertIn("| ZW-M890P | 2 | 8 | 1 | 16 |", summary)
@@ -283,6 +292,179 @@ class ReviewShadowTest(unittest.TestCase):
         self.assertNotIn(
             "Planned PPU demand", "\n".join(matrix_summary({"include": []}))
         )
+
+
+class RequiredDispatchTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from test_recipe_pd_workflow import workflow
+
+        cls.pr = workflow("pr-test-ppu.yml")["jobs"]
+        cls.nightly = workflow("nightly-test-ppu.yml")["jobs"]
+        cls.sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+
+    def test_approval_cannot_leak_to_full_nightly_or_manual_runs(self):
+        from test_recipe_pd_workflow import caller_context, job_enabled, rendered
+
+        gate = self.nightly["pr-gate"]
+        for label, matrix, enabled, approval in (
+            ("run-ci-ppu", "", False, "run-ci-ppu-nightly"),
+            ("run-ci-ppu", "[{}]", True, "run-ci-ppu"),
+            ("run-ci-ppu-nightly", "", True, "run-ci-ppu-nightly"),
+            ("run-ci-ppu-multinode", "", True, "run-ci-ppu-nightly"),
+        ):
+            ctx = caller_context(label, tier="model_sanity", pr_model_matrix=matrix)
+            self.assertEqual(job_enabled(gate, ctx, {}), enabled)
+            self.assertEqual(rendered(gate["with"]["label"], ctx), approval)
+        job = self.pr["ppu-model-sanity"]
+        self.assertEqual(job["with"]["tier"], "model_sanity")
+        self.assertEqual(
+            job["with"]["wheel_artifact_id"],
+            self.pr["ppu-fast-sanity"]["with"]["wheel_artifact_id"],
+        )
+        self.assertEqual(job["with"]["skip_wheel_build"], "true")
+        self.assertEqual(
+            job["with"]["model_filter"], "${{ needs.plan-model-sanity.outputs.filter }}"
+        )
+        self.assertEqual(
+            job["with"]["pr_model_matrix"],
+            "${{ needs.plan-model-sanity.outputs.matrix }}",
+        )
+        self.assertIn(
+            "requireModelSanity",
+            self.pr["pr-test-ppu-finish"]["steps"][-1]["with"]["script"],
+        )
+
+    def run_plan(self, chosen, **change):
+        from test_recipe_pd_workflow import step
+
+        env = dict(
+            os.environ,
+            TIER="model_sanity",
+            EVENT_NAME="pull_request_target",
+            EVENT_ACTION="labeled",
+            TRIGGER_LABEL="run-ci-ppu",
+            PR_NUMBER="42",
+            PR_HEAD=self.sha,
+            APPROVED_SHA=self.sha,
+            INPUT_REF=self.sha,
+            INPUT_TARGET_REF="",
+            MULTINODE_APPROVED="true",
+            MULTINODE_APPROVED_SHA=self.sha,
+            MODEL_FILTER=chosen["filter"],
+            PR_MODEL_MATRIX=chosen["matrix"],
+            HARDWARE_FILTER="",
+            SKIP_BUILD="true",
+            WHEEL_RUN="",
+            WHEEL_ID="99",
+            GITHUB_RUN_ID="101",
+            WORKFLOW_REF="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/sail_ci_cd",
+            IMAGE_TAG="",
+            IMAGE_DIGEST="",
+        )
+        env.update(change)
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "out"
+            result = subprocess.run(
+                ["bash", "-c", step(self.nightly["plan"], "plan")["run"]],
+                cwd=REPO_ROOT,
+                env={**env, "GITHUB_OUTPUT": str(output)},
+                capture_output=True,
+                text=True,
+            )
+            outputs = (
+                dict(line.split("=", 1) for line in output.read_text().splitlines())
+                if output.exists()
+                else {}
+            )
+            return result, outputs
+
+    def run_guard(self, chosen, outputs):
+        check = next(
+            s
+            for s in self.nightly["plan"]["steps"]
+            if "Require the exact approved" in s.get("name", "")
+        )
+        return subprocess.run(
+            ["bash", "-c", check["run"]],
+            cwd=REPO_ROOT,
+            env=dict(
+                os.environ,
+                EXPECTED=chosen["matrix"],
+                FILTER=chosen["filter"],
+                HEAD_SHA=self.sha,
+                WHEEL_ID="99",
+                GITHUB_RUN_ID="101",
+                PLAN=json.dumps(outputs),
+            ),
+            capture_output=True,
+            text=True,
+        )
+
+    def test_real_selector_and_workflow_preserve_every_case_and_wheel(self):
+        from recipe_select import select
+
+        keys = [row["model"] for row in select("model_sanity")["include"]]
+        rules = dict.fromkeys(keys, "Reason stays in the report")
+        matrix = select_matrix(self.sha, [], [], set(keys), rules)
+        chosen = dispatch_outputs(self.sha, matrix)
+        self.assertNotIn("Reason", json.dumps(chosen))
+        self.assertEqual(chosen["multinode"], "true")
+        result, outputs = self.run_plan(chosen)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        guard = self.run_guard(chosen, outputs)
+        self.assertEqual(guard.returncode, 0, guard.stdout + guard.stderr)
+        for name, value in (
+            ("source", "b" * 40),
+            ("artifact", "100"),
+            ("run_id", "102"),
+            ("skip_wheel_install", "true"),
+            ("has_810e", "false"),
+            ("deduped_noop", "true"),
+            ("models", '{"include":[]}'),
+            ("models_810e", '{"include":[]}'),
+            ("multinode_models", '{"include":[]}'),
+        ):
+            with self.subTest(name=name):
+                self.assertNotEqual(
+                    self.run_guard(chosen, {**outputs, name: value}).returncode, 0
+                )
+        for change in (
+            {"MODEL_FILTER": ""},
+            {"WHEEL_ID": ""},
+            {"MULTINODE_APPROVED": "false"},
+            {"PR_HEAD": "b" * 40},
+            {"WORKFLOW_REF": "other.yml"},
+            {"MODEL_FILTER": keys[0]},
+        ):
+            with self.subTest(change=change):
+                result, _ = self.run_plan(chosen, **change)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_empty_plan_never_expands_the_selector(self):
+        from test_recipe_pd_workflow import caller_context, job_enabled
+
+        empty = dispatch_outputs(self.sha, {"include": []})
+        self.assertEqual(empty["count"], "0")
+        self.assertEqual(empty["matrix"], "[]")
+        self.assertEqual(empty["filter"], "")
+        needs = {
+            name: {"result": "success", "outputs": {}}
+            for name in self.pr["ppu-model-sanity"]["needs"]
+        }
+        needs["plan-model-sanity"]["outputs"] = empty
+        needs["pr-gate"]["outputs"] = {"approved": "true", "sha": self.sha}
+        needs["check-changes"]["outputs"] = {"source-sha": self.sha}
+        needs["ppu-build"]["outputs"] = {"wheel-artifact-id": "99"}
+        self.assertFalse(
+            job_enabled(
+                self.pr["ppu-model-sanity"], caller_context("run-ci-ppu"), needs
+            )
+        )
+        result, _ = self.run_plan(empty)
+        self.assertNotEqual(result.returncode, 0)
 
 
 class ChangedFileRulesTest(unittest.TestCase):
@@ -330,7 +512,7 @@ class ChangedFileRulesTest(unittest.TestCase):
                 [
                     "docs/communication.md",
                     "test/ppu/README.md",
-                    "scripts/ci/ppu/review_shadow.py",
+                    "scripts/ci/ppu/pr_model_sanity.py",
                 ],
                 self.catalog,
             )
@@ -346,7 +528,7 @@ raise RuntimeError("must not execute")
         self.assertEqual(deprecated_names(source), {"OLD_FLAG"})
 
     def _compare_recipe(self, base, *other_paths):
-        with patch("review_shadow_rules._base_recipe", return_value=base) as load:
+        with patch("pr_model_sanity_rules._base_recipe", return_value=base) as load:
             rules = rule_cases(
                 [self.recipe, *other_paths], self.catalog, base_ref="HEAD^1"
             )
@@ -366,7 +548,7 @@ raise RuntimeError("must not execute")
         base = _load_yaml(REPO_ROOT / self.recipe)
         base["presets"]["dp_ep_low_latency"]["env"].clear()
         with patch(
-            "review_shadow_rules.deprecated_names",
+            "pr_model_sanity_rules.deprecated_names",
             return_value={"SGLANG_OPT_FLASHMLA_SPARSE_PREFILL"},
         ):
             self.assertEqual(list(self._compare_recipe(base)), [self.dp])
@@ -399,7 +581,7 @@ raise RuntimeError("must not execute")
         self.assertEqual(list(rules), [self.tp8])
         self.assertIn("unavailable or incompatible", rules[self.tp8])
 
-    @patch("review_shadow_rules._run_git")
+    @patch("pr_model_sanity_rules._run_git")
     def test_base_recipe_reads_only_the_parent_blob(self, git):
         git.return_value.returncode = 0
         git.return_value.stdout = b"presets: {tp8: {}}"
@@ -413,7 +595,7 @@ raise RuntimeError("must not execute")
         self.assertIsNone(_base_recipe("HEAD^1", self.recipe))
 
     @patch(
-        "review_shadow_rules.deprecated_names",
+        "pr_model_sanity_rules.deprecated_names",
         return_value={"SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8"},
     )
     def test_only_effective_model_sanity_env_gets_priority(self, _):

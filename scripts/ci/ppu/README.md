@@ -14,15 +14,15 @@ PPU approval and retries require write access or higher. Put the command on the 
 
 | Action | PR comment | Manual alternative |
 | --- | --- | --- |
-| Start Fast Sanity, unit tests and Light Perf | `/tag-and-rerun-ci ppu` | Add `run-ci-ppu` |
+| Start Fast Sanity, unit tests, Light Perf and selected Model Sanity | `/tag-and-rerun-ci ppu` | Add `run-ci-ppu` |
 | Approve a new push or restart the full suite | `/approve-ci` | Remove and reapply `run-ci-ppu` |
 | Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Select **Re-run failed jobs** on the PPU run |
 
 Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. PR authors can use `/rerun-failed-ci` for eligible non-PPU failures such as lint. PPU retries still require write access and an approved push. Do not add `run-ci` for PPU tests.
 
-Model Sanity still requires `run-ci-ppu-nightly`. Multi-node models (`nnodes >= 2`) require privileged host-network Pods and the additional `run-ci-ppu-multinode` label. Without it, routine Fast Sanity and unfiltered Model Sanity skip multi-node models. Explicit multi-node Model Sanity filters fail in `plan` without that approval. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+On `release/v1.0.0`, routine PR approval includes every selected single-node Model Sanity case. For any selected multi-node policy, also approve `run-ci-ppu-multinode` for the same push. Multi-node cases use privileged host-network Pods. To request a separate full Nightly run, use `run-ci-ppu-nightly` and optionally the multi-node label. Refresh each requested approval after every push.
 
-For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests and Light Perf. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
+For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests, Light Perf and selected Model Sanity cases. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
 
 The CLI examples use `release/x.x.x` as the workflow branch. Substitute the branch you want to test.
 
@@ -33,40 +33,19 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
 
-## Model Sanity selection in shadow mode
+## Required Model Sanity on pull requests
 
-On `release/v1.0.0` PRs, open **PPU Review Shadow** in Actions to compare
-Copilot and Gemini recommendations for the recorded head SHA. Only Copilot
-line comments can add cases. Gemini is observed separately. The workflow
-reports review bodies and new top-level line comments separately. A summary,
-file comment, thread reply or comment on an earlier revision cannot count as
-an inline selection. It distinguishes missing reviews, malformed responses and
-explicit skips. Each proposed policy must be in the runnable Model Sanity
-catalog and have a reason.
-Keep recommendation lines in top-level text outside lists, quotes and code
-examples. Only this observation job needs `markdown-it-py` for parsing.
+Open **PR Test (PPU) → Select required Model Sanity cases** for the approved
+head SHA, policy keys, reasons and hardware demand. Rows group identical
+board and node configurations. The PPU total in each row assumes the cases
+start together. The execution pools limit parallelism to four 890P jobs, two
+810E jobs and one multi-node job. The plan has no case limit.
 
-On a new push to a same-repository PR, including a draft, an isolated job
-requests Copilot review for the latest head. It skips existing Copilot checks
-and manual reruns, and retries a pending previous review for up to 20 minutes.
-It never checks out PR code. Forks need native auto-review or a manual request.
-
-The snapshot runs when a PR opens, reopens, gets a new push, becomes ready
-for review or receives the `run-ci-ppu` label. It waits up to about seven
-minutes for Copilot to submit a review on that SHA. A later review can be
-collected by rerunning **PPU Review Shadow** on the same head.
-
-In PR **Checks**, open **Select Model Sanity cases (shadow)** for the matrix
-and source comments. Each selected policy gets a GitHub-hosted preview check
-showing the board, nodes, PPUs per node and reason. The preview never calls
-a PPU workflow, builds a wheel or runs a model. Green preview checks only
-confirm report generation. The demand table groups distinct cases by board,
-nodes and PPUs per node. For example, two 1 × 8 cases and a 2 × 8 case
-on the same board would use 32 PPUs if they all ran at once. This figure
-does not predict queue time or measure utilization.
-
-The matrix includes **all distinct eligible selections**. Rules inspect the
-merge commit against its first parent and rank runnable policies in this order.
+The default branch dispatches the trusted release workflow. Its planner reads
+the complete Git delta from the merge base to the approved head, including
+both sides of renames. It reads the candidate policy, recipe and environment
+data with the release planner. The planner keeps every distinct match from
+the following rules in priority order.
 
 1. When a policy, recipe or environment registry changes, flag deprecated
    environment names present in the resolved Model Sanity configuration.
@@ -74,21 +53,33 @@ merge commit against its first parent and rank runnable policies in this order.
 2. For changes to distributed communication, IPC or pipeline scheduling,
    include a multi-node case using both TP and PP.
 3. Include directly changed policies. For a changed recipe, compare each
-   policy's resolved Model Sanity configuration against the merge commit's
-   first parent. A change to a single preset selects its consumers. Shared
+   policy's resolved Model Sanity configuration against the PR merge base.
+   A change to a single preset selects its consumers. Shared
    arguments, features and variants select all policies whose effective
    settings change. Notes and Light Perf-only presets add no Model Sanity
    rows. If a recipe or preset is new or its baseline cannot be resolved,
    keep the affected policies and report the fallback.
 4. For mapped model implementations, prefer one single-node decode case per
-   family. See `review_shadow_rules.py` for the module mapping and tie breaks.
+   family.
 
-Within each group, ties use sorted keys. A single valid Copilot inline
-`PPU_SANITY_V1=` object adds distinct eligible suggestions in their original
-order. Each reason can be up to 2,048 characters. A broad change can select
-the whole runnable catalog. The source is **shadow rules** for rules alone,
-**shadow** for Copilot alone and **shadow both** for agreement. A skip, malformed response,
-unavailable review or missing comment leaves the rules intact.
+Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` for
+the model mapping and tie breaks. The report labels each case **Rules**,
+**Copilot** or **Rules + Copilot**.
+
+### Copilot suggestions
+
+An isolated GitHub-hosted job requests Copilot review when a same-repository
+PR opens or receives a new push. It never checks out candidate code. It
+skips repeated requests on reruns and retries review conflicts for up to
+20 minutes. Forks need native auto-review or a manual request.
+
+The planner waits up to about seven minutes for Copilot and accepts a single
+standalone `PPU_SANITY_V1=` JSON object in a new top-level line comment from
+the latest submitted review on this SHA. The keys must be runnable policy
+slugs and each reason can contain up to 2,048 characters. A missing review,
+a skip or invalid input leaves all deterministic matches intact. Review
+summaries, replies, stale comments and Gemini observations cannot add cases.
+The workflow passes only validated keys and hardware metadata to the runner.
 
 When a PR only changes recipes and optionally model policies or Markdown /
 reStructuredText files, Copilot can corroborate affected cases but cannot
@@ -99,23 +90,24 @@ A new recipe with no runnable Model Sanity policy adds no cases. Adding an
 environment variable alone does not trigger every model. The alias rule checks
 whether a resolved policy still uses a deprecated name.
 
-### Planned transition to required checks
+### Execution and merge requirements
 
-The current workflow only previews selections. From the first real run, every
-selected policy must pass the existing `pr-test-ppu-finish` gate. Track the
-implementation and acceptance criteria in [#277](https://github.com/t-head/sglang-for-sail/issues/277).
-
-- Recompute the plan in trusted CI for the approved head. Freeze it before
-  dispatch, reuse that head's wheel and pass only validated policy keys.
-  A new push invalidates the old plan, approvals and results.
-- Skip Model Sanity only for a valid empty plan. An empty selector filter
-  expands to the full catalog, so never dispatch it. Missing multi-node
-  approval must keep the gate blocked until approval and execution.
-- Require a successful result for every selected policy on the approved
-  revision. A planning error, missing result, failure, timeout or cancellation
-  must block the gate. Preserve the existing PR suites and full Nightly runs.
-- Limit concurrency by board and topology while keeping every selected case.
-  Track queue time, PPU-hours and time to a green PR check separately.
+- A valid empty plan skips Model Sanity. The workflow never forwards an empty
+  filter, which would select the entire catalog.
+- If a selected policy needs multiple nodes, a maintainer can add
+  `run-ci-ppu-multinode` before routine approval or during the planner’s
+  20-minute wait. If the wait expires, approve multi-node coverage and
+  restart the PR run. The required cases cannot be silently dropped.
+- The **ppu-model-sanity** job reuses the exact PR wheel. The reusable
+  workflow checks the three execution matrices against the frozen plan
+  before scheduling. A case failure does not cancel its matrix siblings.
+- `pr-test-ppu-finish` requires successful execution and checked evidence
+  for every selected policy. Planning errors, missing results, failures,
+  cancellations and timeouts block merge. Retry failed jobs on the same
+  approved push. A later Copilot recommendation requires a full restart
+  to produce a new plan.
+- A new push invalidates the previous approval and results. Review the latest
+  head before reapproving. Scheduled Nightly coverage stays unchanged.
 
 ## Registered Unit Tests
 
@@ -285,7 +277,7 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 
 | Scenario | How to trigger | What runs |
 | --- | --- | --- |
-| Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the CPU and single-device PPU unit suites (PR Fast has no `model_filter` and stays single-node) |
+| Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Fast Sanity, Light Perf, CPU and PPU unit suites, and all selected Model Sanity cases. Refresh `run-ci-ppu-multinode` when selected. |
 | Re-run PR CI after push / force-push | Post `/approve-ci` with `run-ci-ppu` present or reapply the label. Refresh nightly and multi-node labels separately. | Approve the new revision for each selected workload |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
 | Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
@@ -319,7 +311,7 @@ gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
 
 - **Skipped approval gate.** A failed-job retry can reuse a successful gate with `approved=false`. For routine PPU CI, request fresh approval using the command or label in the table above. For nightly or multi-node tests, refresh the corresponding labels.
 - **Why `skipped` runs on non-PPU labels stay `skipped` on rerun**: Label events for unrelated labels (including `run-ci`) are routed to `ignored-label-pr-gate` and skipped. Because a workflow run's event payload is frozen to that triggering label, rerunning a `skipped` run will always skip again.
-- **Multiple runs on the same head SHA.** In **Checks**, open the latest **PR Test (PPU)** attempt for the current commit and check `pr-test-ppu-finish`. The default-branch dispatcher names the run `PPU CI for PR #<number>`. Check **Nightly Test (PPU)** separately for Model Sanity. CI approval does not replace any human reviews required by the target branch.
+- **Multiple runs on the same head SHA.** In **Checks**, open the latest **PR Test (PPU)** attempt for the current commit and check `pr-test-ppu-finish`. The default-branch dispatcher names the run `PPU CI for PR #<number>`. Check **Nightly Test (PPU)** separately if you requested a full Nightly run. CI approval does not replace any human reviews required by the target branch.
 
 ## Provision the cluster runner
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Rank runnable Model Sanity policies using the merged PR's paths and recipes."""
+"""Rank runnable Model Sanity policies using the approved PR's paths and recipes."""
 
 import ast
 from pathlib import Path

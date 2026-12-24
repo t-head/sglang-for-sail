@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Preview Model Sanity coverage from changed files and Copilot line comments."""
+"""Select required Model Sanity cases from changed files and Copilot line comments."""
 
 import argparse
 import json
@@ -92,7 +92,7 @@ def current_review(uid, sha, reviews, comments):
     return review, inline
 
 
-def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=False):
+def select_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=False):
     from recipe_select import BOARD_BY_HARDWARE, select
 
     _, inline = current_review(COPILOT, sha, reviews, comments)
@@ -108,13 +108,13 @@ def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=F
     for key in rules | advice:
         if key in rules:
             plan[key] = rules[key]
-            sources[key] = "shadow rules"
+            sources[key] = "Rules"
             if key in advice:
                 plan[key] += " | Copilot: " + advice[key]
-                sources[key] = "shadow both"
+                sources[key] = "Rules + Copilot"
         else:
             plan[key] = advice[key]
-            sources[key] = "shadow"
+            sources[key] = "Copilot"
     # Never pass an empty filter to the selector. It would expand to every model.
     if not plan:
         return {"include": []}
@@ -137,9 +137,9 @@ def preview_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=F
 
 
 def matrix_summary(matrix):
-    yield f"### Selected Model Sanity · preview only ({len(matrix['include'])})"
+    yield f"### Required Model Sanity cases ({len(matrix['include'])})"
     if not matrix["include"]:
-        yield "No matrix rows. See the Copilot inline result below."
+        yield "No matching cases. Skip Model Sanity dispatch for this revision."
         return
     shapes = Counter(
         (row["board"], row["nnodes"], row["ppu_count"]) for row in matrix["include"]
@@ -171,8 +171,7 @@ def matrix_summary(matrix):
 def report(
     sha, reviews, comments, catalog, matrix=None, rules=None, *, recipe_only=False
 ):
-    yield f"## PPU review shadow at `{sha}`"
-    yield "Observation only. No cases are scheduled."
+    yield f"## PR Model Sanity plan for `{sha}`"
     if matrix is not None:
         yield from matrix_summary(matrix)
     if rules is not None:
@@ -199,6 +198,21 @@ def report(
         yield describe([review.get("body")], catalog)
 
 
+def dispatch_outputs(sha, matrix):
+    """Keep review text out of job outputs, filters and runner configuration."""
+    rows = [
+        {key: row[key] for key in ("model", "board", "nnodes", "ppu_count")}
+        for row in matrix["include"]
+    ]
+    return {
+        "source": sha,
+        "filter": ",".join(row["model"] for row in rows),
+        "matrix": json.dumps(rows, separators=(",", ":")),
+        "count": str(len(rows)),
+        "multinode": str(any(row["nnodes"] > 1 for row in rows)).lower(),
+    }
+
+
 def main():
     from recipe_select import select
 
@@ -206,39 +220,33 @@ def main():
     parser.add_argument("sha")
     parser.add_argument("reviews", type=Path)
     parser.add_argument("comments", type=Path)
-    parser.add_argument(
-        "--changed-files", type=Path, help="NUL-separated paths from git diff -z"
-    )
-    parser.add_argument("--base-ref", help="Parent used for the changed-file diff")
-    parser.add_argument("--output", type=Path, help="GitHub Actions preview outputs")
+    parser.add_argument("--changed-files", type=Path, required=True)
+    parser.add_argument("--base-ref", required=True)
+    parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+
+    from pr_model_sanity_rules import recipe_only, rule_cases
+
     catalog = {row["model"] for row in select("model_sanity")["include"]}
+    if not catalog:
+        raise ValueError("The Model Sanity catalog is empty")
     reviews = json.loads(args.reviews.read_text())
     comments = json.loads(args.comments.read_text())
-    rules = {}
-    restrict_advice = False
-    if args.changed_files:
-        from review_shadow_rules import recipe_only, rule_cases
-
-        paths = (
-            args.changed_files.read_bytes()
-            .decode(errors="surrogateescape")
-            .rstrip("\0")
-            .split("\0")
-        )
-        rules = rule_cases(paths, catalog, base_ref=args.base_ref)
-        restrict_advice = recipe_only(paths)
-    matrix = preview_matrix(
+    paths = args.changed_files.read_bytes().decode(errors="surrogateescape").split("\0")
+    if paths[-1]:
+        raise ValueError("Incomplete Git path list")
+    rules = rule_cases(paths[:-1], catalog, base_ref=args.base_ref)
+    restrict_advice = recipe_only(paths[:-1])
+    matrix = select_matrix(
         args.sha, reviews, comments, catalog, rules, recipe_only=restrict_advice
     )
     summary = report(
         args.sha, reviews, comments, catalog, matrix, rules, recipe_only=restrict_advice
     )
     print("\n\n".join(summary))
-    if args.output:
-        with args.output.open("a") as output:
-            print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=output)
-            print("count=" + str(len(matrix["include"])), file=output)
+    with args.output.open("a") as output:
+        for key, value in dispatch_outputs(args.sha, matrix).items():
+            print(f"{key}={value}", file=output)
 
 
 if __name__ == "__main__":
