@@ -484,6 +484,72 @@ def select_prefill_block_ids(
     topk_ragged(keys, nblocks, out=out, offsets=offsets)
 
 
+def _overlap_prefill_topk(
+    data: DeepGEMMPrefillData,
+    kv: Tuple[torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    zero_offsets: torch.Tensor,
+) -> bool:
+    """Run selection on a side stream while scoring the next MXFP4 tile."""
+    from sglang.kernels.ops.attention.dsv4.index_logits import (
+        FLAT_LOGITS_WIDTH_ALIGN,
+        flat_index_logits_rows_per_tile,
+        flat_index_logits_widen_to_fp8,
+        index_logits_dtype,
+    )
+
+    # Forty full waves of four query rows on a 39-SM PPU.
+    rows = 6240
+    if (
+        data.q_sf is None
+        or data.q_fp4.shape[1] != 32
+        or data.num_rows < 2 * rows
+        or out.shape != (data.num_rows, 512)
+        or out.dtype != torch.int32
+        or not out.is_contiguous()
+        or not out.is_cuda
+        or torch.cuda.is_current_stream_capturing()
+        or flat_index_logits_widen_to_fp8()
+        or index_logits_dtype() != torch.bfloat16
+    ):
+        return False
+
+    align = FLAT_LOGITS_WIDTH_ALIGN
+    width = (max(data.lens_per_request, default=0) + align - 1) // align * align
+    if not 0 < width <= 65536:
+        return False
+    # Reserve scratch for both in-flight tiles using the existing planner.
+    if flat_index_logits_rows_per_tile(
+        rows, width, heads=32, budget_bytes=_deep_gemm_score_budget_bytes() // 2
+    ) < rows:
+        return False
+
+    main = torch.cuda.current_stream(out.device)
+    side = torch.cuda.Stream(device=out.device)
+    previous = None
+    try:
+        for start in range(0, data.num_rows, rows):
+            target = slice(start, start + rows)
+            for tile, logits in score_tiles(data.narrow(target), kv):
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    topk_ragged(
+                        logits,
+                        data.compress_lens[target][tile],
+                        out=out[target][tile],
+                        offsets=zero_offsets[target][tile],
+                    )
+                    done = side.record_event()
+                # The allocator may reuse the previous tile on main only
+                # after selection finishes reading it on the side stream.
+                if previous is not None:
+                    main.wait_event(previous[0])
+                previous = (done, logits)
+    finally:
+        main.wait_stream(side)
+    return True
+
+
 def dense_prefill_topk(
     data: DeepGEMMPrefillData,
     kv: Tuple[torch.Tensor, torch.Tensor],
@@ -502,6 +568,12 @@ def dense_prefill_topk(
 
     # Score columns are request-relative, so a zero offset emits request-local positions.
     zero_offsets = torch.zeros_like(data.request_starts)
+    if (
+        is_sail()
+        and not two_level
+        and _overlap_prefill_topk(data, kv, out, zero_offsets)
+    ):
+        return
     two_level = two_level and 0 < out.shape[1] < 2048
     if two_level:
         from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
