@@ -8,6 +8,7 @@ from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
+    CapabilityRequirement,
     KernelBackend,
     KernelSpec,
 )
@@ -150,5 +151,17 @@ register_kernel(
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.quantization.bf16x3_split:split_fp32_to_bf16x3",
         capabilities=CUDA_ONLY,
+    )
+)
+
+
+register_kernel(
+    KernelSpec(
+        op="quantization.prepare_ppu_mla_q_fp8",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.ppu_mla_q_fp8:prepare_q",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
     )
 )
