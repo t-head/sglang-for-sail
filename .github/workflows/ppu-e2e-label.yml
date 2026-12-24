@@ -1,0 +1,40 @@
+# Temporary label integration test for this repository. Never merge.
+name: PPU Model Sanity label test
+run-name: 'PPU label test PR #${{ github.event.pull_request.number }} · ${{ github.event.action }} ${{ github.event.label.name }}'
+on:
+  pull_request:
+    branches: [Soda4542/e2e-release-v100]
+    types: [opened, synchronize, labeled, unlabeled, ready_for_review, converted_to_draft]
+permissions: {}
+jobs:
+  review:
+    if: >-
+      github.repository == 't-head/sglang-for-sail' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'Soda4542/e2e-glm53-flash' &&
+      github.event.pull_request.user.login == 'Soda4542' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize')
+    permissions:
+      pull-requests: write
+    uses: t-head/sglang-for-sail/.github/workflows/ppu-e2e-review.yml@64814e3cb355abb62af24f25263fcc003bfeec6e
+  dispatch:
+    name: dispatch
+    if: >-
+      github.repository == 't-head/sglang-for-sail' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'Soda4542/e2e-glm53-flash' &&
+      github.event.pull_request.user.login == 'Soda4542' &&
+      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
+       github.event.label.name == 'run-ci-ppu')
+    concurrency:
+      group: ppu-e2e-label-dispatch-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: t-head/sglang-for-sail/.github/workflows/ppu-e2e-dispatch.yml@64814e3cb355abb62af24f25263fcc003bfeec6e
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
