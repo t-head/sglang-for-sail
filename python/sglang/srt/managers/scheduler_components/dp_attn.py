@@ -39,6 +39,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.encoder_swa_replay import folded_replay_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import PrefillCudaGraphRunner
+from sglang.srt.model_executor.runner_utils.nvtx_profile import batch_iteration_enabled
 from sglang.srt.observability.metrics_collector import (
     DPBalanceStats,
     DPCooperationInfo,
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
 
 
 _ENABLE_METRICS_DP_ATTENTION = envs.SGLANG_ENABLE_METRICS_DP_ATTENTION.get()
+_PROFILE_BATCH_ITERATION = batch_iteration_enabled()
 
 # The MLP-sync gather carries each attention-DP group's listener drain state
 # (see DPDrainColumn).
@@ -329,6 +331,13 @@ def _update_gather_batch(
     draft_require_mlp_tp_gather: Optional[bool] = None,
     skip_global_metadata=False,
 ):
+    if _PROFILE_BATCH_ITERATION:
+        # Record group activity before reducing token counts to the local count.
+        batch.nvtx_has_global_work = (
+            None
+            if skip_global_metadata
+            else any(n > 0 for n in mlp_sync_info.global_num_tokens)
+        )
     if not require_mlp_tp_gather:
         batch.global_num_tokens = [mlp_sync_info.num_tokens]
         batch.global_num_tokens_for_logprob = [mlp_sync_info.num_tokens_for_logprob]
@@ -758,6 +767,9 @@ def prepare_mlp_sync_batch_raw(
             draft_require_mlp_tp_gather,
             skip_global_metadata=not metadata_ready,
         )
+        if _PROFILE_BATCH_ITERATION and local_batch is not batch_to_gather:
+            # The outer PREBUILT batch shares the inner IDLE batch's flag.
+            local_batch.nvtx_has_global_work = batch_to_gather.nvtx_has_global_work
 
     # Set on `local_batch`, not `batch_to_gather`: for PREBUILT batches the
     # scheduler's `last_batch` is the prebuilt batch, not its inner idle batch.

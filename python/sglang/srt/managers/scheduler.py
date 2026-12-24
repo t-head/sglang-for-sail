@@ -359,6 +359,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.runner_utils.nvtx_profile import profile_batch_iteration
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -5385,6 +5386,7 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
+    @profile_batch_iteration
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
         self,
