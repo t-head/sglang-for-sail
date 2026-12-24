@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   observe:
-    name: Select Model Sanity cases (shadow)
+    name: Select Model Sanity cases (shadow replay A)
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
       (github.run_attempt > 1 || github.event.action != 'labeled' ||
@@ -76,6 +76,23 @@ jobs:
             echo '[]' > "$RUNNER_TEMP/reviews.json"
             echo '[]' > "$RUNNER_TEMP/comments.json"
           fi
+      - name: Get historical data for sample A (no historical scripts)
+        uses: actions/checkout@v4
+        with:
+          ref: 0672b22b85da2ba0dc668fadc71750906cb8ee82
+          path: historical
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /test/ppu/
+            /python/sglang/srt/environ.py
+      - name: Replay the historical merge delta using the current planner
+        run: |
+          set -euo pipefail
+          git -C historical diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+          mkdir -p historical/scripts/ci/ppu
+          cp scripts/ci/ppu/{ppu_recipe,recipe_select,review_shadow,review_shadow_rules}.py historical/scripts/ci/ppu/
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -91,7 +108,7 @@ jobs:
           # Review text is data, including anything resembling a runner command.
           token=$(cat /proc/sys/kernel/random/uuid)
           echo "::stop-commands::$token"
-          python3 -B scripts/ci/ppu/review_shadow.py "$PR_HEAD" \
+          python3 -B historical/scripts/ci/ppu/review_shadow.py "$PR_HEAD" \
             "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
             --changed-files "$RUNNER_TEMP/changed" \
             --output "$GITHUB_OUTPUT" | tee "$GITHUB_STEP_SUMMARY"
