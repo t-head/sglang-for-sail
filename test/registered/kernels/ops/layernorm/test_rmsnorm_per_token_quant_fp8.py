@@ -160,6 +160,16 @@ def test_matches_cpu_reference(num_tokens, hidden):
     _assert_fp8_matches_cpu(q.cpu(), q_ref)
 
 
+@pytest.mark.parametrize(
+    "num_tokens,hidden",
+    [(16, 1024), (16, 5120), (257, 5120)],
+    ids=["m16-k1024", "m16-k5120", "m257-k5120"],
+)
+def test_matches_cpu_reference_aiu_aligned(num_tokens, hidden):
+    """Cover hidden % 1024 == 0 (SAIL SM89 useAIU=true async-copy path)."""
+    test_matches_cpu_reference(num_tokens, hidden)
+
+
 @pytest.mark.parametrize("hidden", [1280, 512])
 def test_strided_rows_read_the_row_stride(hidden):
     """q_lora is the leading slice of the fused wqkv_a row, stride(0) > hidden."""

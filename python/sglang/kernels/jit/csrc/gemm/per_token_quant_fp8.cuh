@@ -882,9 +882,9 @@ __global__ void rmsnorm_per_token_quant_persistent_kernel(
               16);
         }
       }
-      __pipeline_commit();
-      __pipeline_wait_prior(0);
     }
+    __pipeline_commit();
+    __pipeline_wait_prior(0);
     __syncwarp();
 
     // Pass-1: E[x^2] over the row.
