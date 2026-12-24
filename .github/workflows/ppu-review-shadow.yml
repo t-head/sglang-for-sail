@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   observe:
-    name: Select Model Sanity cases (shadow replay B)
+    name: Select Model Sanity cases (shadow replay C)
     if: >-
       github.repository == 't-head/sglang-for-sail' &&
       (github.run_attempt > 1 || github.event.action != 'labeled' ||
@@ -76,10 +76,10 @@ jobs:
             echo '[]' > "$RUNNER_TEMP/reviews.json"
             echo '[]' > "$RUNNER_TEMP/comments.json"
           fi
-      - name: Get historical data for sample B (no historical scripts)
+      - name: Get historical data for sample C (no historical scripts)
         uses: actions/checkout@v4
         with:
-          ref: 50e0b2734ea0747b15c3c47a4f7071d635f5e350
+          ref: 646722ae8d111281511ed2c51cbf2c9d21194d07
           path: historical
           fetch-depth: 2
           persist-credentials: false
@@ -112,6 +112,69 @@ jobs:
             "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
             --changed-files "$RUNNER_TEMP/changed" \
             --output "$GITHUB_OUTPUT" | tee "$GITHUB_STEP_SUMMARY"
+          echo "::$token::"
+
+  archived:
+    name: Archived Copilot replay ${{ matrix.sample }} (shadow)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sample: A
+            code: 0672b22b85da2ba0dc668fadc71750906cb8ee82
+            review: 2968cee0ba588b518bcc24fc79773172cb79bd07
+          - sample: B
+            code: 50e0b2734ea0747b15c3c47a4f7071d635f5e350
+            review: b1b7255fb5e0300acd28ffa86d334e00dfa57d97
+          - sample: C
+            code: 646722ae8d111281511ed2c51cbf2c9d21194d07
+            review: 3e7668526cbfa711142ae4d7bded3ac045f363ef
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci/ppu
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.code }}
+          path: historical
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /test/ppu/
+            /python/sglang/srt/environ.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - name: Get the archived review data for the control
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          for resource in reviews comments; do
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR/$resource?per_page=100" \
+              | jq 'add // []' > "$RUNNER_TEMP/$resource.json"
+          done
+      - name: Hold the archived review input fixed and report the hybrid plan
+        env:
+          ARCHIVED_HEAD: ${{ matrix.review }}
+        run: |
+          set -euo pipefail
+          git -C historical diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+          mkdir -p historical/scripts/ci/ppu
+          cp scripts/ci/ppu/{ppu_recipe,recipe_select,review_shadow,review_shadow_rules}.py historical/scripts/ci/ppu/
+          token=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$token"
+          echo '## Archived review control only. No current PR selection or model execution.' >> "$GITHUB_STEP_SUMMARY"
+          PYTHONPATH=historical/scripts/ci/ppu python3 -B -c \
+            'import review_shadow as sh; sh.PLAN = sh.PROBE; sh.main()' "$ARCHIVED_HEAD" \
+            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
+            --changed-files "$RUNNER_TEMP/changed" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "::$token::"
 
   preview:
