@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import http.client
 import importlib.util
 import ipaddress
@@ -1205,7 +1206,66 @@ def run_evaluation(stage, config):
     return json.loads((RESULTS / "gsm8k-result.json").read_text())
 
 
+def _model_revision(repo_id):
+    pinned_repo = os.environ.get("PPU_CI_HF_MODEL_REVISION_REPO")
+    if pinned_repo is None or repo_id == pinned_repo:
+        return os.environ.get("PPU_CI_HF_MODEL_REVISION")
+    return None
+
+
+def _dataset_checkpoint(repo_id):
+    """Look only in the dataset's conventional owner[/version]/name layout."""
+    cache_root = os.environ.get("PPU_CI_HF_CACHE_ROOT")
+    if not cache_root or repo_id.count("/") != 1:
+        return None
+    owner, name = repo_id.split("/", 1)
+    root = Path(cache_root).parent / "checkpoints" / "LLM"
+    parent = root / owner
+    if not parent.is_dir():
+        return None
+    if not parent.resolve().is_relative_to(root.resolve()):
+        raise ValueError("out-of-tree dataset checkpoint owner")
+    candidates = [parent / name]
+    candidates.extend(
+        version / name
+        for version in parent.iterdir()
+        if re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*", version.name)
+    )
+    matches = [path for path in candidates if path.is_dir()]
+    if not matches:
+        return None
+    if len(matches) != 1 or not matches[0].resolve().is_relative_to(root.resolve()):
+        raise ValueError("ambiguous or out-of-tree dataset checkpoint")
+    return matches[0]
+
+
+def _local_checkpoint(path, *, require_weights):
+    if not path.is_absolute() or ".." in path.parts or not path.is_dir():
+        raise ValueError("local checkpoint directory is unavailable")
+    path = path.resolve(strict=True)
+    files = _validate_checkpoint(path, require_weights=require_weights)
+    # Track the metadata and shard inventory without reading entire model weights.
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        file = path / name
+        if not file.resolve(strict=True).is_relative_to(path):
+            raise ValueError("local checkpoint file outside model directory")
+        info = file.stat()
+        digest.update(json.dumps([name, info.st_size, info.st_mtime_ns]).encode())
+        if name in {"config.json", "model.safetensors.index.json", "tokenizer.json"}:
+            digest.update(file.read_bytes())
+    revision = "local:" + digest.hexdigest()
+    print(f"Using local checkpoint {revision}", flush=True)
+    return str(path), revision
+
+
 def cached_model_path(repo_id, revision, *, require_weights=True):
+    # An explicit HF revision always wins, including a peer's locked snapshot.
+    if revision is None and os.environ.get("PPU_CI_CHECKPOINT_REPO") == repo_id:
+        return _local_checkpoint(
+            Path(os.environ["PPU_CI_CHECKPOINT_PATH"]), require_weights=require_weights
+        )
+
     from huggingface_hub import snapshot_download
 
     cache = Path(os.environ["HF_HUB_CACHE"])
@@ -1215,7 +1275,15 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
 
         validate_repo_id(repo_id)
         repo_dir = cache / repo_folder_name(repo_id=repo_id, repo_type="model")
-        revision = (repo_dir / "refs/main").read_text().strip()
+        try:
+            revision = (repo_dir / "refs/main").read_text().strip()
+        except FileNotFoundError:
+            local = _dataset_checkpoint(repo_id)
+            if local is None:
+                raise FileNotFoundError(
+                    f"no offline refs/main or dataset checkpoint for {repo_id}"
+                ) from None
+            return _local_checkpoint(local, require_weights=require_weights)
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("expected a pinned model snapshot")
     snapshot = Path(
@@ -1228,10 +1296,17 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
     )
     if snapshot.name != revision:
         raise ValueError("expected a pinned model snapshot")
+    _validate_checkpoint(snapshot, require_weights=require_weights)
+    return str(snapshot.resolve(strict=True)), revision
+
+
+def _validate_checkpoint(snapshot, *, require_weights):
+    files = {"config.json", "tokenizer.json"}
     config_path = snapshot / "config.json"
-    if not config_path.is_file():
+    if not config_path.is_file() or not config_path.stat().st_size:
         raise ValueError("offline model snapshot lacks config metadata")
-    if not (snapshot / "tokenizer.json").is_file():
+    tokenizer = snapshot / "tokenizer.json"
+    if not tokenizer.is_file() or not tokenizer.stat().st_size:
         config = json.loads(config_path.read_text())
         kimi_tokenizer_files = (
             "tokenizer_config.json",
@@ -1244,12 +1319,15 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
             for name in kimi_tokenizer_files
         ):
             raise ValueError("offline model snapshot lacks tokenizer metadata")
+        files.remove("tokenizer.json")
+        files.update(kimi_tokenizer_files)
     if require_weights:
         try:
             index_text = (snapshot / "model.safetensors.index.json").read_text()
         except FileNotFoundError:
             shards = {"model.safetensors"}
         else:
+            files.add("model.safetensors.index.json")
             shards = set(json.loads(index_text)["weight_map"].values())
         if not shards or any(
             Path(name).is_absolute()
@@ -1259,7 +1337,8 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
             for name in shards
         ):
             raise ValueError("offline model snapshot has missing shards")
-    return str(snapshot.resolve(strict=True)), revision
+        files.update(shards)
+    return files
 
 
 def _resolve_gang_snapshot(
@@ -1320,6 +1399,11 @@ def _resolve_gang_snapshot(
                 locked_revision, str
             ):
                 raise ValueError("mismatched gang snapshot metadata")
+            if locked_revision.startswith("local:"):
+                local = cached_model_path(hf_model_id, None)
+                if local[1] != locked_revision:
+                    raise ValueError("mismatched gang checkpoint revision")
+                return local
             return cached_model_path(hf_model_id, locked_revision)
         time.sleep(poll_s)
     raise TimeoutError("timed out waiting for rank 0 snapshot revision")
@@ -2076,7 +2160,7 @@ def run_light_perf(policy_path, assets_map, queue_s):
         config = configs[0]
         model_path, snapshot_revision = cached_model_path(
             config["hf_model_id"],
-            os.environ.get("PPU_CI_HF_MODEL_REVISION"),
+            _model_revision(config["hf_model_id"]),
             require_weights=any(not plan["dummy_weights"] for plan in configs),
         )
         assets_map = RESULTS.parent / "light-perf-assets.json"
@@ -2283,14 +2367,7 @@ def run(policy_path, tier, queue_s):
             or eff_launched != list(range(expected_width))
         ):
             raise ValueError("incorrect recipe identity or device width")
-    revision = os.environ.get("PPU_CI_HF_MODEL_REVISION")
-    revision_repo = os.environ.get("PPU_CI_HF_MODEL_REVISION_REPO")
-    if (
-        revision is not None
-        and revision_repo is not None
-        and effective["hf_model_id"] != revision_repo
-    ):
-        revision = None
+    revision = _model_revision(effective["hf_model_id"])
     uses_cache_ref = revision is None and "PPU_CI_HF_CACHE_ROOT" in os.environ
     snapshot_wait_timeout = (
         MODEL_SANITY_READY_TIMEOUTS.get(policy["model_id"], 2400)

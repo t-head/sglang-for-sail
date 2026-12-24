@@ -8,7 +8,7 @@ import re
 import stat
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -71,6 +71,54 @@ def staging_root(backend):
     return Path(root)
 
 
+def _checkpoint_env(checkpoints, environ):
+    """Expose only the configured path for this job's exact model variant."""
+    if not isinstance(checkpoints, dict):
+        raise ValueError("invalid private checkpoint mapping")
+    if not checkpoints:
+        return {}
+
+    from ppu_recipe import (
+        _effective_variant_identity,
+        _load_yaml,
+        _validate_hf_model_id,
+    )
+    from recipe_policy import load_policy
+
+    for repo, path in checkpoints.items():
+        _validate_hf_model_id(repo, context="checkpoint")
+        if (
+            not isinstance(path, str)
+            or not PurePosixPath(path).is_absolute()
+            or ".." in PurePosixPath(path).parts
+            or re.search(r"[,\x00-\x1f]", path)
+        ):
+            raise ValueError("invalid private checkpoint path")
+
+    tier = environ.get("TIER")
+    if tier not in {"fast_sanity", "model_sanity", "light_perf", "e2e_perf"}:
+        return {}
+    key = environ.get("MODEL_KEY")
+    if not key:  # The configuration preflight has no selected job.
+        return {}
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", key):
+        raise ValueError("invalid model key")
+    root = Path(environ["GITHUB_WORKSPACE"])
+    policy = load_policy(
+        root / "test/ppu/policy/models" / f"{key}.yaml", tier=tier, base_dir=root
+    )
+    recipe = _load_yaml(root / policy["recipe"])
+    variant = policy.get("variant", "default")
+    if tier == "light_perf":
+        variant = policy["tiers"][tier]["variant"]
+    repo = _effective_variant_identity(
+        recipe["ppu"], recipe["model"], recipe["variants"][variant]
+    )["hf_model_id"]
+    if repo not in checkpoints:
+        return {}
+    return {"PPU_CI_CHECKPOINT_REPO": repo, "PPU_CI_CHECKPOINT_PATH": checkpoints[repo]}
+
+
 def load_settings(directory, expected):
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ValueError("invalid configuration digest")
@@ -98,6 +146,7 @@ def load_settings(directory, expected):
     values = document["settings"]
     if set(values) - SETTINGS or not all(isinstance(v, str) for v in values.values()):
         raise ValueError("unknown configuration key")
+    values.update(_checkpoint_env(document.get("checkpoints", {}), os.environ))
     return values
 
 
