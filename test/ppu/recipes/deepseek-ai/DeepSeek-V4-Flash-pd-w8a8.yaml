@@ -3,7 +3,7 @@ ppu:
   framework: sglang
   visibility: public
   assets: {model: deepseek-v4-flash-810e-w8a8, tokenizer: deepseek-v4-flash-810e-w8a8}
-  hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-W8A8-INT8
+  hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-Quant-W-INT8-PerChannel-A-INT8-PerToken
   golden_model_key: deepseek_v4_flash_w8a8
   served_name: deepseek-v4-flash-810e-w8a8
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
