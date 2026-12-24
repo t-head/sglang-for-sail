@@ -81,4 +81,4 @@ tiers:
         # The serving recipe admits 16 concurrent requests. Collect a matching
         # single-batch baseline before enforcing a throughput floor.
         input: {batch_size: 16, input_len: [4096], output_len: 1536}
-        threshold: {metric: output_throughput, baseline_established: false}
+        threshold: {metric: output_throughput, min_tokens_per_s: 970.53, allowed_drop_ratio: 0.10}
