@@ -30,13 +30,14 @@ class TestDSALayerShardUtils(CustomTestCase):
         self.assertEqual(ranges, [(0, 1), (1, 2), (2, 2), (2, 2)])
 
     def test_prefetch_uses_sync_fallback_without_dedicated_communicator(self):
-        broadcasts = []
-        counter = SimpleNamespace(wait_until=lambda _: self.fail("unexpected wait"))
+        events = []
+        counter = SimpleNamespace(wait_until=lambda idx: events.append(("wait", idx)))
         pool = SimpleNamespace(
             remote_kv_layer_id=None,
             pending_remote_kv_broadcast=False,
             pending_remote_kv_layer_id=None,
             layer_broadcast_comm=None,
+            layer_transfer_counter=None,
             remote_kv_buffer=object(),
             kv_buffer=[object()],
             start_layer=0,
@@ -45,7 +46,9 @@ class TestDSALayerShardUtils(CustomTestCase):
         )
 
         def broadcast(tensor, layer_id, *, src_tensor, use_layer_broadcast_comm):
-            broadcasts.append((tensor, layer_id, src_tensor, use_layer_broadcast_comm))
+            events.append(
+                ("broadcast", tensor, layer_id, src_tensor, use_layer_broadcast_comm)
+            )
 
         pool._broadcast_tensor_from_owner = broadcast
         # Bind the real method against a lightweight stand-in so the sync
@@ -57,7 +60,9 @@ class TestDSALayerShardUtils(CustomTestCase):
             layer_transfer_idx=3,
         )
 
-        self.assertEqual(len(broadcasts), 1)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0], ("wait", 3))
+        self.assertEqual(events[1][0], "broadcast")
         self.assertEqual(pool.remote_kv_layer_id, 0)
 
     def test_finalize_pending_broadcast_promotes_layer_id(self):

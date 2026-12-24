@@ -2540,13 +2540,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     def _wait_for_layer_loads(self) -> None:
         # Full replay skips the pool accessors. BCG's dynamic KDA waits do not
         # cover Full graph's KV/state reads, so Full still needs this barrier;
-        # so does a BCG replay of an external body, which reads the pools in-graph.
+        # so does a BCG replay of an external body (which reads the pools
+        # in-graph) or a LayerSplit pool whose captured KV prefetches run on
+        # kv_broadcast_stream without re-running Python wait_until() on replay.
+        pool = self.model_runner.token_to_kv_pool
         if not (
             self._is_full_backend
             or external_prefill_body(self.model_runner.model) is not None
+            or getattr(pool, "layer_shard_enabled", False)
         ):
             return
-        counter = self.model_runner.token_to_kv_pool.layer_transfer_counter
+        counter = pool.layer_transfer_counter
         if counter is not None and counter.consumer_index >= 0:
             counter.wait_until(counter.num_layers - 1)
 

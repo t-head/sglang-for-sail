@@ -876,6 +876,20 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
 
+    def test_breakable_replay_of_layer_split_pool_waits_for_every_layer(self):
+        counter = LayerWiseLoadCounter(num_layers=3)
+        counter.set_consumer(counter.update_producer())
+        runner = self._runner(counter, is_full_backend=False)
+        runner.model_runner.token_to_kv_pool.layer_shard_enabled = True
+        waiter = threading.Thread(target=runner._wait_for_layer_loads, daemon=True)
+        waiter.start()
+        waiter.join(timeout=0.2)
+        self.assertTrue(waiter.is_alive())
+        for layer in range(3):
+            counter.complete(0, layer)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+
 
 class TestPrefillCudaGraphRunnerBodyTables(CustomTestCase):
     def test_an_external_body_refills_its_tables_at_capture_and_replay(self):
