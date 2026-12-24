@@ -1,0 +1,68 @@
+# Temporary same-repository label test. Never merge.
+name: PPU revision approval
+on:
+  workflow_call:
+    inputs:
+      label:
+        description: Workload approval label (run-ci-ppu, run-ci-ppu-nightly, run-ci-ppu-multinode, or run-ci-ppu-e2e-perf)
+        required: true
+        type: string
+      ref:
+        type: string
+        default: ''
+      allow_release_target:
+        type: boolean
+        default: false
+    outputs:
+      approved:
+        value: ${{ jobs.approval.outputs.approved }}
+      sha:
+        value: ${{ jobs.approval.outputs.sha }}
+      target_branch:
+        description: Effective PR target (the release root for a stacked PR)
+        value: ${{ jobs.approval.outputs.target_branch }}
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  approval:
+    if: >-
+      github.event_name == 'pull_request' && github.repository == 't-head/sglang-for-sail' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'Soda4542/e2e-glm53-flash' && github.base_ref == 'Soda4542/e2e-release-v100' &&
+      github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu'
+    runs-on: ubuntu-latest
+    outputs:
+      approved: ${{ steps.policy.outputs.result }}
+      sha: ${{ steps.policy.outputs.sha }}
+      target_branch: ${{ steps.policy.outputs.target_branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        id: policy
+        env:
+          WORKLOAD_LABEL: ${{ inputs.label }}
+          CANDIDATE_REF: ${{ inputs.ref }}
+          ALLOW_RELEASE_TARGET: ${{ inputs.allow_release_target }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          PPU_CI_ALLOWED_DISPATCH_BOTS: ${{ vars.PPU_CI_ALLOWED_DISPATCH_BOTS }}
+        with:
+          script: |
+            const approved = require('./scripts/ci/ppu/ppu_approval.cjs');
+            const res = await approved.resolve({
+              github,
+              context,
+              label: process.env.WORKLOAD_LABEL,
+              ref: process.env.CANDIDATE_REF,
+              allowReleaseTarget: process.env.ALLOW_RELEASE_TARGET === "true",
+              workflowSha: process.env.WORKFLOW_SHA,
+              allowedDispatchBots: process.env.PPU_CI_ALLOWED_DISPATCH_BOTS || '',
+            });
+            core.setOutput('sha', res.sha);
+            core.setOutput('target_branch', res.targetBranch || '');
+            return res.approved;

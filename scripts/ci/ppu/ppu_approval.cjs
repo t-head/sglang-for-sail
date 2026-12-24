@@ -169,6 +169,19 @@ async function resolve({
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
       !["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-ppu-e2e-perf", "run-ci-cpu-unit"].includes(label)) return DENIED;
 
+  // Only the isolated listener may route a real pull_request through the PR checks.
+  if (context.eventName === "pull_request") {
+    const pr = context.payload.pull_request;
+    if (!pr || pr.stack || label !== "run-ci-ppu" ||
+        pr.user?.login !== "Soda4542" ||
+        pr.head?.repo?.full_name !== "t-head/sglang-for-sail" ||
+        pr.head.ref !== "Soda4542/e2e-glm53-flash" ||
+        pr.base?.ref !== "Soda4542/e2e-release-v100" ||
+        process.env.GITHUB_WORKFLOW_REF !==
+          `t-head/sglang-for-sail/.github/workflows/ppu-e2e-label.yml@refs/pull/${pr.number}/merge`) return DENIED;
+    return approvedPullRequest(github, context, label, ref);
+  }
+
   if (context.eventName === "pull_request_target") {
     return approvedPullRequest(github, context, label, ref);
   }
