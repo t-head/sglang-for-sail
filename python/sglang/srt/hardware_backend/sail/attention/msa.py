@@ -29,10 +29,6 @@ def _aligned_max_k_tiles(max_kv_len: int) -> int:
     return ((max_kv_len + 127) // 128 + 127) // 128 * 128
 
 
-def _is_nhd_layout_unambiguous(num_kv_heads: int) -> bool:
-    return num_kv_heads != _PAGE_SIZE
-
-
 def _prefill_chunk_token_cap(
     num_idx_heads: int,
     max_kv_len: int,
@@ -55,114 +51,71 @@ def _prefill_chunk_token_cap(
     return max(1, budget // per_token)
 
 
-def _plan_workspace_bytes(
-    qo_lens: list[int],
-    num_qo_heads: int,
-    *,
-    num_kv_heads: int,
-    page_size: int,
-    kv_block_num: int,
-    num_kv_splits: int,
-    output_maxscore: bool,
-    use_fp8_kvcache: bool,
-    device: torch.device,
-    graph_safe: bool = False,
+def _prefill_workspace_bytes(
+    backend, qo_lens: list[int], device, *, indexer: bool
 ) -> int:
-    """Match the planner's metadata rows and split-KV sizing for this shape."""
-    import msa_for_sail.api as msa_api
+    """Match the two prefill plans in msa_for_sail 0.1.1."""
+    import msa_for_sail.api as api
 
-    batch_size = len(qo_lens)
     total_q = sum(qo_lens)
-    max_qo_len = max(qo_lens)
-    is_sparse = kv_block_num > 0 and page_size > 0
-    cfg_qo_len = 1 if is_sparse and not output_maxscore else max_qo_len
-    num_sms = msa_api._get_num_cta(device)
-    if output_maxscore or kv_block_num <= 0:
-        qo_tile_size, _, occupancy = msa_api._get_indexer_qotile_and_occupancy(
-            cfg_qo_len, num_qo_heads, num_kv_heads, num_sms
+    num_sms = api._get_num_cta(device)
+    if indexer:
+        heads = backend._ppu_msa_num_idx_heads
+        kv_heads = 1
+        qo_len = max(qo_lens)
+        tile, _, occupancy = api._get_indexer_qotile_and_occupancy(
+            qo_len, heads, kv_heads, num_sms
         )
     else:
-        qo_tile_size, _, occupancy = msa_api._get_fmha_qotile_and_occupancy(
-            cfg_qo_len,
-            num_qo_heads,
-            num_kv_heads,
-            num_sms,
-            is_fp8=use_fp8_kvcache,
+        # Sparse attention expands each query token into a separate plan row.
+        heads = backend._ppu_msa_num_q_heads
+        kv_heads = backend.num_kv_heads
+        qo_len = 1
+        tile, _, occupancy = api._get_fmha_qotile_and_occupancy(
+            qo_len, heads, kv_heads, num_sms, is_fp8=backend._ppu_msa_use_fp8_kvcache
         )
-    num_ctas = min(num_sms * occupancy, 256)
-    pack_factor = msa_api._compute_pack_factor(cfg_qo_len, num_qo_heads, num_kv_heads)
-    packed_heads = num_qo_heads // pack_factor
-    plan_rows = total_q if is_sparse else batch_size
-    _, _, _, _, _, _, total_bytes = msa_api._plan_splits_and_sizes(
-        is_sparse,
-        qo_tile_size,
-        num_ctas,
-        plan_rows,
-        total_q if graph_safe else plan_rows,
-        total_q * pack_factor,
-        pack_factor,
-        packed_heads,
-        num_kv_splits,
-    )
-    return total_bytes
+    pack = api._compute_pack_factor(qo_len, heads, kv_heads)
+    # Graph-safe indexing and per-token sparse attention both size by total_q.
+    return api._plan_splits_and_sizes(
+        not indexer,
+        tile,
+        min(num_sms * occupancy, 256),
+        len(qo_lens) if indexer else total_q,
+        total_q,
+        total_q * pack,
+        pack,
+        heads // pack,
+        -1,
+    )[-1]
 
 
 @functools.lru_cache(maxsize=1)
 def ppu_msa_available() -> bool:
-    """True iff the msa_for_sail package exposes the graph-safe API.
-
-    Probes the *internal* planner signature (the public ``fmha_sail_plan``
-    only forwards ``**kwargs``) for the graph-safe arguments this module
-    relies on, so a drifted msa_for_sail build disables the path instead of
-    failing mid-serving.
-    """
+    """Check the internal planner signature because the public API forwards kwargs."""
     try:
-        from msa_for_sail import (
-            allocate_graph_workspace,
-            fmha_sail,
-            fmha_sail_plan,
-            sparse_topk_select,
-        )
+        import msa_for_sail as msa
+        import msa_for_sail.api as api
     except Exception:
         return False
-    if not (
-        callable(fmha_sail)
-        and callable(fmha_sail_plan)
-        and callable(sparse_topk_select)
-        and callable(allocate_graph_workspace)
-    ):
-        return False
-    try:
-        from msa_for_sail.api import (
-            _BuffTag,
-            _compute_pack_factor,
-            _detect_paged_kv_layout,
-            _fmha_sail,
-            _fmha_sail_plan,
-            _get_fmha_qotile_and_occupancy,
-            _get_indexer_qotile_and_occupancy,
-            _get_num_cta,
-            _get_workspace_buf,
-            _plan_splits_and_sizes,
-            _prefill_qlen_threshold,
-        )
 
-        if not hasattr(_BuffTag, "sparse_topk_workspace"):
-            return False
-        required_helpers = (
-            _get_workspace_buf,
-            _detect_paged_kv_layout,
-            _get_indexer_qotile_and_occupancy,
-            _get_fmha_qotile_and_occupancy,
-            _get_num_cta,
-            _compute_pack_factor,
-            _plan_splits_and_sizes,
-            _prefill_qlen_threshold,
+    try:
+        required = (
+            msa.allocate_graph_workspace,
+            msa.fmha_sail,
+            msa.fmha_sail_plan,
+            msa.sparse_topk_select,
+            api._get_workspace_buf,
+            api._detect_paged_kv_layout,
+            api._get_indexer_qotile_and_occupancy,
+            api._get_fmha_qotile_and_occupancy,
+            api._get_num_cta,
+            api._compute_pack_factor,
+            api._plan_splits_and_sizes,
+            api._prefill_qlen_threshold,
         )
-        if not all(callable(helper) for helper in required_helpers):
+        if not all(map(callable, required)):
             return False
-        plan_params = set(inspect.signature(_fmha_sail_plan).parameters)
-        need = {
+        plan_args = {
             "graph_safe",
             "given_workspace",
             "max_total_q",
@@ -171,17 +124,15 @@ def ppu_msa_available() -> bool:
             "max_kv_len_override",
             "use_fp8_kvcache",
         }
-        if not need <= plan_params:
-            return False
-        # Need fp8 Q/K OnlyScore and bf16 max_score support.
-        if "max_score_dtype" not in inspect.signature(_fmha_sail).parameters:
-            return False
-        select_params = set(inspect.signature(sparse_topk_select).parameters)
-        if not {"num_valid_pages", "output"} <= select_params:
-            return False
+        return (
+            hasattr(api._BuffTag, "sparse_topk_workspace")
+            and plan_args <= inspect.signature(api._fmha_sail_plan).parameters.keys()
+            and "max_score_dtype" in inspect.signature(api._fmha_sail).parameters
+            and {"num_valid_pages", "output"}
+            <= inspect.signature(msa.sparse_topk_select).parameters.keys()
+        )
     except (ImportError, AttributeError, TypeError, ValueError):
         return False
-    return True
 
 
 def _paged_nhd_view(cache: torch.Tensor) -> torch.Tensor:
@@ -227,23 +178,13 @@ class _PpuMsaForwardState:
         self.h_idx = h_idx
         self.qo_buf = torch.full((mb,), ql, dtype=torch.int32, device=device)
         self.kv_buf = torch.zeros(mb, dtype=torch.int32, device=device)
-        # Per-request valid page count (written by the pack kernel).
-        self.tok_pages_buf = torch.zeros(mb, dtype=torch.int32, device=device)
-        self.start_buf = torch.zeros(mb, dtype=torch.int32, device=device)
+        self.tok_pages = torch.zeros(t_cap, dtype=torch.int32, device=device)
         # The final packed request can select padding up to the aligned tile bound.
         self.k_tiles = _aligned_max_k_tiles(self.max_ctx)
         self.kv_indices = torch.zeros(
             (mb - 1) * mp + self.k_tiles, dtype=torch.int32, device=device
         )
-        if ql == 1:
-            # One query per request: the per-request page counts ARE the
-            # per-token ones, so the score-window kernel can read them as-is.
-            self.tok_pages_tok = self.tok_pages_buf
-            self.qo_offsets_page = None
-            self.prefix_buf = None
-        else:
-            # Per-token valid page counts: ceil((prefix + j + 1) / 128).
-            self.tok_pages_tok = torch.zeros(t_cap, dtype=torch.int32, device=device)
+        if ql > 1:
             self.qo_offsets_page = (
                 torch.arange(ql, dtype=torch.int32, device=device) + _PAGE_SIZE
             )
@@ -261,13 +202,14 @@ class _PpuMsaForwardState:
             )
         else:
             self.idx_q_fp8 = None
-        if backend._ppu_msa_attend and backend._ppu_msa_use_fp8_kvcache:
-            self.attend_q_fp8 = torch.zeros(
-                t_cap, h_q, 128, dtype=torch.float8_e4m3fn, device=device
+        if backend._ppu_msa_attend:
+            self.out_buf = torch.zeros(
+                t_cap, h_q, 128, dtype=output_dtype, device=device
             )
-        else:
-            self.attend_q_fp8 = None
-        self.out_buf = torch.zeros(t_cap, h_q, 128, dtype=output_dtype, device=device)
+            if backend._ppu_msa_use_fp8_kvcache:
+                self.attend_q_fp8 = torch.empty_like(
+                    self.out_buf, dtype=torch.float8_e4m3fn
+                )
 
 
 def _forward_build(
@@ -279,19 +221,7 @@ def _forward_build(
     *,
     seq_lens: torch.Tensor,
 ) -> None:
-    """Refresh per-forward metadata + build both plans (graph-safe).
-
-    Runs entirely on-device (no host reads), so it is legal both eagerly and
-    inside CUDA-graph capture; when captured, the replay re-executes every
-    kernel and recomputes the metadata from the static ``seq_lens`` buffer.
-
-    ``seq_lens`` must be the POST-WRITE KV lengths: committed prefix plus
-    ``st.qo_len`` (decode keeps its own single-token metadata on the
-    forward batch; a TARGET_VERIFY batch passes the lengths the community
-    path resolved, which are refreshed per replay when captured). Plan-kernel
-    count per forward: exactly one indexer (OnlyScore) plan and one attend
-    (sparse) plan.
-    """
+    """Build both plans on device from post-write KV lengths on every replay."""
     from msa_for_sail import fmha_sail_plan
 
     if n_phys_pages <= 0:
@@ -303,32 +233,22 @@ def _forward_build(
     qo_lens = st.qo_buf[:bs]
     kv_lens = st.kv_buf[:bs]
 
-    # qo_buf is invariantly qo_len (never rewritten after init), so it needs
-    # no per-forward refresh. One fused kernel fills the length-metadata
-    # triple and packs the page table, replacing the former metadata chain
-    # plus the separate pack launch; it reads only seq_lens and writes the
-    # fixed-address buffers, staying graph-safe.
     _pack_len_meta_into(
         st.kv_indices,
         backend.req_to_token,
         forward_batch.req_pool_indices,
         seq_lens,
-        st.kv_buf,
-        st.tok_pages_buf,
-        st.start_buf,
         bs,
         st.max_pages,
         n_phys_pages,
+        kv_lens=kv_lens,
+        tok_pages=st.tok_pages if st.qo_len == 1 else None,
     )
     n_q = bs * st.qo_len
     if st.qo_len > 1:
-        # Verify (and any multi-token forward): the score window and the
-        # causal top-k select need per-token valid page counts. Query j of a
-        # request sees prefix + j + 1 positions, so its page count is
-        # ceil((prefix + j + 1) / page). Device-only ops keep this graph-safe;
-        # a captured build re-executes them on replay.
-        torch.sub(st.kv_buf[:bs], st.qo_len, out=st.prefix_buf[:bs])
-        pages = st.tok_pages_tok[:n_q].view(bs, st.qo_len)
+        # Verify query j can see the prefix and the first j + 1 draft tokens.
+        torch.sub(kv_lens, st.qo_len, out=st.prefix_buf[:bs])
+        pages = st.tok_pages[:n_q].view(bs, st.qo_len)
         torch.add(
             st.prefix_buf[:bs].unsqueeze(1),
             st.qo_offsets_page.unsqueeze(0),
@@ -450,7 +370,7 @@ def _decode_layer(backend, st, bs, q, idx_q, idx_k_cache, k_cache, v_cache):
         sm_scale=backend._ppu_msa_idx_scale,
     )
     topk = st.topk_buf[:n_q]
-    _select_topk(backend, max_score, st.tok_pages_tok[:n_q], topk)
+    _select_topk(backend, max_score, st.tok_pages[:n_q], topk)
     if st.capture_built:
         # A different backend can replace the device-global cache after capture.
         from msa_for_sail.api import _BuffTag, _get_workspace_buf
@@ -465,7 +385,7 @@ def _decode_layer(backend, st, bs, q, idx_q, idx_k_cache, k_cache, v_cache):
     attend_q = q
     if backend._ppu_msa_use_fp8_kvcache:
         attend_q = st.attend_q_fp8[:n_q].copy_(q)
-    out = st.out_buf[:n_q].contiguous()
+    out = st.out_buf[:n_q]
     fmha_sail(
         attend_q,
         _paged_nhd_view(k_cache),
@@ -636,10 +556,6 @@ def _extend_build(
     h_kv = backend.num_kv_heads
     topk = backend.topk_blocks
 
-    # Padding tiles can resolve past the last request's packed pages.
-    kv_lens_dev = torch.empty(bs, dtype=torch.int32, device=device)
-    npages = torch.empty(bs, dtype=torch.int32, device=device)
-    starts = torch.empty(bs, dtype=torch.int32, device=device)
     max_pages_cap = (backend.max_kv_len + _PAGE_SIZE - 1) // _PAGE_SIZE
     # Zero-fill: padding tiles may read past sum_pages, and only the last
     # packed slice can pass the table end, by up to the aligned tile count.
@@ -655,9 +571,6 @@ def _extend_build(
         backend.req_to_token,
         forward_batch.req_pool_indices,
         seq_lens,
-        kv_lens_dev,
-        npages,
-        starts,
         bs,
         max_pages_cap,
         n_phys_pages,
@@ -701,18 +614,7 @@ def _extend_build(
         }
         # Adaptive split counts depend on the shape, so the longest chunk
         # does not necessarily need the largest workspace.
-        size = _plan_workspace_bytes(
-            qo,
-            h_idx,
-            num_kv_heads=1,
-            page_size=_PAGE_SIZE,
-            kv_block_num=-1,
-            num_kv_splits=-1,
-            output_maxscore=True,
-            use_fp8_kvcache=False,
-            device=device,
-            graph_safe=True,
-        )
+        size = _prefill_workspace_bytes(backend, qo, device, indexer=True)
         indexer_bytes = max(indexer_bytes, size)
         chunks.append(chunk)
         token_base += chunk["T"]
@@ -741,17 +643,7 @@ def _extend_build(
         # Eager CSR prefill manages its own workspace. Only short queries
         # need a dedicated buffer to keep the legacy plan alive across layers.
         if max(ext_list) <= _prefill_qlen_threshold(True):
-            size = _plan_workspace_bytes(
-                ext_list,
-                backend._ppu_msa_num_q_heads,
-                num_kv_heads=h_kv,
-                page_size=_PAGE_SIZE,
-                kv_block_num=topk,
-                num_kv_splits=-1,
-                output_maxscore=False,
-                use_fp8_kvcache=backend._ppu_msa_use_fp8_kvcache,
-                device=device,
-            )
+            size = _prefill_workspace_bytes(backend, ext_list, device, indexer=False)
             attend_workspace = torch.empty(size, dtype=torch.uint8, device=device)
         attend_plan = fmha_sail_plan(
             torch.tensor(ext_list, dtype=torch.int32),
@@ -779,12 +671,8 @@ def _extend_build(
             total_q, backend._ppu_msa_num_q_heads, 128, dtype=q.dtype, device=device
         )
         if backend._ppu_msa_use_fp8_kvcache:
-            state["attend_q_fp8"] = torch.zeros(
-                total_q,
-                backend._ppu_msa_num_q_heads,
-                128,
-                dtype=torch.float8_e4m3fn,
-                device=device,
+            state["attend_q_fp8"] = torch.empty_like(
+                state["out_buf"], dtype=torch.float8_e4m3fn
             )
     return state
 
@@ -977,19 +865,7 @@ def _num_idx_heads_after_tp(sparse_cfg, attn_tp_size: int) -> int:
     return total_idx // idx_tp
 
 
-def _sail_msa_bool_with_arch_default(name: str, sm_default: bool) -> bool:
-    """Return explicit env value if set, otherwise the architecture default."""
-    value = getattr(envs, name).get()
-    return sm_default if value is None else value
-
-
 def _ragged_verify_compact(speculative_algorithm) -> bool:
-    """Whether compact ragged verify graphs are active for this algorithm.
-
-    The spec bag carries the algorithm *name*; the registry object (which
-    knows ``supports_ragged_verify``) comes from ``from_string``, as in
-    ``ModelRunner``.
-    """
     from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -1036,7 +912,7 @@ def _msa_ppu_config_reason(
         return "idx_head_dim!=128"
     if head_dim != 128:
         return "main head_dim!=128"
-    if not _is_nhd_layout_unambiguous(num_kv_heads):
+    if num_kv_heads == _PAGE_SIZE:
         return "num_kv_heads==128 is layout-ambiguous"
     if num_idx_heads != num_kv_heads:
         return "num_idx_heads!=num_kv_heads"
@@ -1072,9 +948,8 @@ def _msa_ppu_config_reason(
 def _indexer_fp8_enabled() -> bool:
     from sglang.srt.utils.device import get_device_sm
 
-    return _sail_msa_bool_with_arch_default(
-        "SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8", get_device_sm() >= 89
-    )
+    value = envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8.get()
+    return get_device_sm() >= 89 if value is None else value
 
 
 def _validate_verify_layout():
@@ -1163,11 +1038,13 @@ def configure_msa(backend, runner) -> Optional[str]:
 
     sm89_plus = get_device_sm() >= 89
     # The FP8 indexer requires BF16 max_score even with an explicit override.
-    score_bf16 = indexer_fp8 or _sail_msa_bool_with_arch_default(
-        "SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16", sm89_plus
-    )
+    score_bf16 = envs.SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16.get()
+    if score_bf16 is None:
+        score_bf16 = sm89_plus
     backend._ppu_msa_indexer_fp8 = indexer_fp8
-    backend._ppu_msa_score_dtype = torch.bfloat16 if score_bf16 else torch.float32
+    backend._ppu_msa_score_dtype = (
+        torch.bfloat16 if indexer_fp8 or score_bf16 else torch.float32
+    )
     backend._ppu_msa_use_fp8_kvcache = (
         sm89_plus and main_pool.dtype == torch.float8_e4m3fn
     )
@@ -1202,35 +1079,24 @@ class _PpuMsaSharedState:
         from msa_for_sail import allocate_graph_workspace
 
         backend = self._backend
-        device = backend.kv_pool.main_pool.device
-        max_bs = backend._ppu_msa_max_bs
-        h_kv = backend.kv_pool.main_pool.head_num
-        topk = backend.topk_blocks
-        h_idx = backend._ppu_msa_num_idx_heads
-        h_q = backend._ppu_msa_num_q_heads
-
-        indexer_ws = allocate_graph_workspace(
-            max_bs,
-            h_idx,
-            num_kv_heads=1,
+        allocate = functools.partial(
+            allocate_graph_workspace,
+            backend._ppu_msa_max_bs,
             max_qo_len=qo_len,
             page_size=_PAGE_SIZE,
             num_kv_splits=-1,
-            device=device,
-            output_maxscore=True,
+            device=backend.kv_pool.main_pool.device,
+        )
+        indexer_ws = allocate(
+            backend._ppu_msa_num_idx_heads, num_kv_heads=1, output_maxscore=True
         )
         if not backend._ppu_msa_attend:
             return indexer_ws, None
-        attend_ws = allocate_graph_workspace(
-            max_bs,
-            h_q,
-            num_kv_heads=h_kv,
-            max_qo_len=qo_len,
-            page_size=_PAGE_SIZE,
-            kv_block_num=topk,
-            num_kv_splits=-1,
+        attend_ws = allocate(
+            backend._ppu_msa_num_q_heads,
+            num_kv_heads=backend.num_kv_heads,
+            kv_block_num=backend.topk_blocks,
             use_fp8_kvcache=backend._ppu_msa_use_fp8_kvcache,
-            device=device,
         )
         return indexer_ws, attend_ws
 
@@ -1241,11 +1107,8 @@ def init_msa_ppu_state(backend, runner) -> None:
 
     backend._ppu_msa_q_dtype = runner.dtype
     backend._ppu_msa_shared = _PpuMsaSharedState(backend)
-    backend._ppu_msa_dec = _PpuMsaForwardState(
-        backend,
-        backend.kv_pool.main_pool.device,
-        backend._ppu_msa_q_dtype,
-    )
+    device = backend.kv_pool.main_pool.device
+    backend._ppu_msa_dec = _PpuMsaForwardState(backend, device, runner.dtype)
     # Speculative decoding verifies a fixed draft width per request under the
     # decode graph; a dedicated state carries that width through the plan.
     spec = get_spec()
@@ -1255,12 +1118,7 @@ def init_msa_ppu_state(backend, runner) -> None:
         else 0
     )
     backend._ppu_msa_ver = (
-        _PpuMsaForwardState(
-            backend,
-            backend.kv_pool.main_pool.device,
-            backend._ppu_msa_q_dtype,
-            qo_len=verify_width,
-        )
+        _PpuMsaForwardState(backend, device, runner.dtype, qo_len=verify_width)
         if verify_width > 0
         else None
     )

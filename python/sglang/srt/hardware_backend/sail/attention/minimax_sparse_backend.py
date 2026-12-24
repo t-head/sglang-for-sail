@@ -201,19 +201,10 @@ class SailMiniMaxSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
                 # The inherited linear verify path requires per-token metadata.
                 self._init_linear_verify_metadata(forward_batch)
                 self._max_seqlen_k = self.max_kv_len
-                return self._forward_linear_verify_funnel(
-                    q,
-                    k,
-                    v,
-                    layer,
-                    forward_batch,
-                    save_kv_cache,
-                    idx_q=idx_q,
-                    idx_k=idx_k,
-                    idx_v=idx_v,
-                    out_quant=out_quant,
-                )
-            return super().forward_extend(
+                fallback = self._forward_linear_verify_funnel
+            else:
+                fallback = super().forward_extend
+            return fallback(
                 q,
                 k,
                 v,

@@ -27,6 +27,7 @@ def make_sail_msa_backend(
     }
     pool = mock.Mock(spec=MiniMaxSparseKVPool)
     pool.page_size = 128
+    pool.index_kv_pool = None
     pool.main_pool = SimpleNamespace(
         device=device, head_num=4, head_dim=128, dtype=kv_dtype, use_hnd=False
     )
@@ -65,4 +66,9 @@ def make_sail_msa_backend(
             dtype=torch.bfloat16,
             max_running_requests=1,
         )
-        return minimax_sparse_backend.SailMiniMaxSparseAttnBackend(runner)
+        backend = minimax_sparse_backend.SailMiniMaxSparseAttnBackend(runner)
+    backend._ppu_msa_q_dtype = runner.dtype
+    backend._ppu_msa_scale = backend._ppu_msa_idx_scale = 128**-0.5
+    backend._ppu_msa_shared = msa._PpuMsaSharedState(backend)
+    backend._ppu_msa_state = backend._ppu_msa_ver = None
+    return backend

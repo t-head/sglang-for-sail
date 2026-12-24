@@ -603,7 +603,6 @@ class TestSailMiniMaxBackend(CustomTestCase):
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
         backend = make_sail_msa_backend()
-        backend._ppu_msa_scale = HEAD_DIM**-0.5
         backend._msa_extend_meta = None
         backend._max_seqlen_q = 2
         backend.kv_pool = mock.MagicMock()
