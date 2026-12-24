@@ -39,7 +39,15 @@ on:
         type: boolean
         default: false
   workflow_call:
+    outputs:
+      model-sanity-result:
+        description: Result of the requested Model Sanity execution, empty when omitted
+        value: ${{ jobs.ppu-model-sanity.outputs.sanity-result }}
     inputs:
+      pr_model_matrix:
+        description: Optional JSON array of model, board, nnodes and ppu_count from the PR dispatcher
+        type: string
+        default: ''
       ppu_lane:
         description: "PPU approval lane: fast_sanity or e2e-perf"
         type: string
@@ -537,115 +545,13 @@ jobs:
           path: ppu-public/legacy.json
           if-no-files-found: error
 
-  plan-model-sanity:
-    name: Select required Model Sanity cases
-    needs: [check-changes, pr-gate]
-    if: >-
-      !cancelled() && github.event_name == 'pull_request_target' &&
-      needs.check-changes.result == 'success' && needs.check-changes.outputs.ppu == 'true' &&
-      needs.pr-gate.outputs.approved == 'true' &&
-      needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      source: ${{ steps.plan.outputs.source }}
-      filter: ${{ steps.plan.outputs.filter }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      count: ${{ steps.plan.outputs.count }}
-    env:
-      PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
-    steps:
-      - name: Check out only the trusted release planner
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/ci/ppu/
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
-      - name: Read the full PR delta and candidate data without checking out PR scripts
-        id: delta
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]
-          base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$PR_BASE...$PR_HEAD?per_page=1" --jq .merge_base_commit.sha)
-          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags --no-write-fetch-head --depth=1 --filter=blob:none origin "$base" "$PR_HEAD"
-          git diff --no-renames --name-only -z "$base" "$PR_HEAD" > "$RUNNER_TEMP/changed"
-          data=(test/ppu python/sglang/srt/environ.py)
-          git ls-tree -r "$PR_HEAD" -- "${data[@]}" > "$RUNNER_TEMP/tree"
-          if grep -qE '^(120000|160000) ' "$RUNNER_TEMP/tree"; then
-            echo '::error::Expected regular files in the PR selection inputs.'
-            exit 1
-          fi
-          git restore --worktree --ignore-skip-worktree-bits --source="$PR_HEAD" -- "${data[@]}"
-          printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
-      - name: Collect current-head Copilot review and inline comments
-        id: review
-        continue-on-error: true
-        timeout-minutes: 8
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/pulls/$PR"
-          deadline=$((SECONDS + 420))
-          while true; do
-            gh api --paginate --slurp "$api/reviews?per_page=100" \
-              | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
-            if jq -e --arg sha "$PR_HEAD" 'any(.[]; .user.id == 175728472 and
-              .user.type == "Bot" and .commit_id == $sha and .submitted_at != null)' \
-              "$RUNNER_TEMP/reviews.json" >/dev/null || (( SECONDS >= deadline )); then
-              break
-            fi
-            sleep 20
-          done
-          gh api --paginate --slurp "$api/comments?per_page=100" \
-            | jq 'add // []' > "$RUNNER_TEMP/comments.json"
-      - name: Freeze the required policies for this approved head
-        id: plan
-        env:
-          REVIEW_STATUS: ${{ steps.review.outcome }}
-          MERGE_BASE: ${{ steps.delta.outputs.base }}
-        run: |
-          set -euo pipefail
-          if [[ "$REVIEW_STATUS" != success ]]; then
-            echo '::warning::Review unavailable. Applying changed-file rules only.'
-            echo '[]' > "$RUNNER_TEMP/reviews.json"
-            echo '[]' > "$RUNNER_TEMP/comments.json"
-          fi
-          # Commentary stays in the report. Only catalog keys and topology leave this job.
-          python3 -B scripts/ci/ppu/pr_model_sanity.py "$PR_HEAD" \
-            "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
-            --changed-files "$RUNNER_TEMP/changed" --base-ref "$MERGE_BASE" \
-            --output "$GITHUB_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
-      - name: Wait for revision-specific multi-node approval when selected
-        if: steps.plan.outputs.multinode == 'true'
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const {waitForMultinode} = require('./scripts/ci/ppu/pr_model_sanity.cjs');
-            await waitForMultinode({github, context, core});
-
   ppu-model-sanity:
-    needs: [check-changes, pr-gate, plan-model-sanity, ppu-build, ppu-cluster-config]
+    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' &&
-      needs.pr-gate.outputs.approved == 'true' &&
-      needs.plan-model-sanity.result == 'success' && needs.plan-model-sanity.outputs.count != '' && needs.plan-model-sanity.outputs.count != '0' &&
-      needs.plan-model-sanity.outputs.filter != '' && needs.plan-model-sanity.outputs.matrix != '' &&
-      needs.plan-model-sanity.outputs.source == needs.check-changes.outputs.source-sha &&
+      inputs.run_legacy_sanity != true && inputs.ppu_lane != 'e2e-perf' &&
+      inputs.pr_model_matrix != '' && inputs.pr_model_matrix != '[]' &&
+      needs.pr-gate.outputs.approved == 'true' && needs.check-changes.outputs.ppu == 'true' &&
       needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha &&
       needs.ppu-build.result == 'success' && needs.ppu-build.outputs.wheel-artifact-id != '' &&
       needs.ppu-cluster-config.result == 'success'
@@ -657,8 +563,7 @@ jobs:
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: model_sanity
-      model_filter: ${{ needs.plan-model-sanity.outputs.filter }}
-      pr_model_matrix: ${{ needs.plan-model-sanity.outputs.matrix }}
+      pr_model_matrix: ${{ inputs.pr_model_matrix }}
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
     secrets:
@@ -777,7 +682,7 @@ jobs:
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
             !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, cpu-unit-test, ppu-unit-test, ppu-light-perf, plan-model-sanity, ppu-model-sanity]
+    needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, cpu-unit-test, ppu-unit-test, ppu-light-perf]
     if: >-
       always() && inputs.run_legacy_sanity != true &&
       !(inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
@@ -787,10 +692,7 @@ jobs:
       (needs.lane-validation.result != 'success' || needs.pr-gate.result != 'success' ||
        needs.pr-gate.outputs.approved == 'true' || needs.check-changes.result != 'skipped')
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: read
+    permissions: {}
     steps:
       - name: Require successful PPU CI checks
         env:
@@ -798,7 +700,6 @@ jobs:
           PREFLIGHT_ONLY: ${{ inputs.preflight_only || false }}
           SANITY_RESULT: ${{ needs.ppu-fast-sanity.outputs.sanity-result }}
           FAST_APPROVED: ${{ needs.pr-gate.outputs.approved }}
-          REQUIRE_MODEL_SANITY: ${{ github.event_name == 'pull_request_target' }}
           REQUIRE_UNIT_TESTS: >-
             ${{ inputs.preflight_only != true && (github.event_name == 'pull_request_target' ||
                 (github.event_name == 'workflow_dispatch' && inputs.run_unit_tests == true)) }}
@@ -819,26 +720,6 @@ jobs:
           jq -e '[.["lane-validation"], .["pr-gate"], .["check-changes"]] |
             all(.[]; .result == "success")' <<< "$NEEDS_JSON" >/dev/null
           if [[ "$PPU_IN_SCOPE" == "true" ]]; then
-            if [[ "$REQUIRE_MODEL_SANITY" == false ]]; then
-              NEEDS_JSON=$(jq 'del(.["plan-model-sanity"], .["ppu-model-sanity"])' <<< "$NEEDS_JSON")
-            elif [[ "$REQUIRE_MODEL_SANITY" == true ]]; then
-              # The evidence step below also validates the SHA and every expected job.
-              jq -e '.["plan-model-sanity"] as $plan | .["ppu-model-sanity"] as $run |
-                $plan.result == "success" and
-                (if $plan.outputs.count == "0" then
-                  $plan.outputs.matrix == "[]" and ($plan.outputs.filter // "") == "" and $run.result == "skipped"
-                else
-                  ($plan.outputs.count | tonumber) > 0 and $run.result == "success" and
-                  $run.outputs["sanity-result"] == "success"
-                end)' <<< "$NEEDS_JSON" >/dev/null || {
-                echo '::error::Missing or unsuccessful required Model Sanity plan or execution.'
-                exit 1
-              }
-              NEEDS_JSON=$(jq 'del(.["ppu-model-sanity"])' <<< "$NEEDS_JSON")
-            else
-              echo '::error::Missing Model Sanity scope.'
-              exit 1
-            fi
             if [[ "$REQUIRE_UNIT_TESTS" == true ]]; then
               if [[ "$CPU_UNIT_RESULT" != success ]]; then
                 echo '::error::The CPU unit test suite must pass.'
@@ -869,32 +750,11 @@ jobs:
               printf '%s\n' '::error::PPU scope requires successful Linux selftests, native build, runner preflight and Recipe Fast Sanity.'
               exit 1
             fi
-            printf '%s\n' 'Linux selftests, native build, runner preflight and requested suite results passed.'
+            printf '%s\n' 'Linux selftests, native build, runner preflight, Recipe Fast Sanity and requested test suites passed.'
           else
             [[ "$PPU_IN_SCOPE" == "false" ]] || exit 1
             printf '%s\n' 'PPU is outside this run scope; no PPU tests were requested.'
           fi
-      - uses: actions/checkout@v4
-        if: github.event_name == 'pull_request_target'
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout: scripts/ci/ppu
-          persist-credentials: false
-      - name: Require checked evidence for every selected Model Sanity policy
-        if: github.event_name == 'pull_request_target'
-        uses: actions/github-script@v8
-        env:
-          SELECTION: ${{ toJSON(needs.plan-model-sanity) }}
-          EXECUTION: ${{ toJSON(needs.ppu-model-sanity) }}
-        with:
-          retries: 3
-          script: |
-            const {requireModelSanity} = require('./scripts/ci/ppu/pr_model_sanity.cjs');
-            await requireModelSanity({
-              github, context, core, selection: JSON.parse(process.env.SELECTION),
-              execution: JSON.parse(process.env.EXECUTION),
-            });
 
   pr-test-ppu-e2e-perf-finish:
     name: pr-test-ppu-e2e-perf-finish

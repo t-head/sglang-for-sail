@@ -295,9 +295,13 @@ jobs:
                "$WORKFLOW_REF" == t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@* &&
                "$source" == "$PR_HEAD" && "$APPROVED_SHA" == "$PR_HEAD" &&
                "$INPUT_REF" == "$source" && "$SKIP_BUILD" == true && "$WHEEL_ID" =~ ^[1-9][0-9]*$ &&
-               -z "$HARDWARE_FILTER" && -n "$MODEL_FILTER" ]] || exit 1
-            jq -e --arg filter "$MODEL_FILTER" 'type == "array" and length > 0 and
-              (map(.model) | join(",")) == $filter' <<< "$PR_MODEL_MATRIX" >/dev/null
+               -z "$HARDWARE_FILTER" && -z "$MODEL_FILTER" ]] || exit 1
+            MODEL_FILTER=$(jq -er '
+              select(type == "array" and length > 0) |
+              select(all(.[]; .model | type == "string" and test("^[a-z0-9][a-z0-9.-]*$"))) |
+              map(.model) | select(length == (unique | length)) | join(",")
+            ' <<< "$PR_MODEL_MATRIX")
+            [[ -n "$MODEL_FILTER" ]] || exit 1
           fi
           select_args=("$TIER" --model-filter "$MODEL_FILTER")
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
@@ -481,14 +485,13 @@ jobs:
         if: inputs.pr_model_matrix != ''
         env:
           EXPECTED: ${{ inputs.pr_model_matrix }}
-          FILTER: ${{ inputs.model_filter }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           WHEEL_ID: ${{ inputs.wheel_artifact_id }}
           PLAN: ${{ toJSON(steps.plan.outputs) }}
         run: |
           set -euo pipefail
           # Compare the actual three execution matrices, including board and width.
-          jq -e --argjson expected "$EXPECTED" --arg filter "$FILTER" \
+          jq -e --argjson expected "$EXPECTED" \
             --arg sha "$HEAD_SHA" --arg wheel "$WHEEL_ID" --arg run "$GITHUB_RUN_ID" '
             def normalize: map({model, ppu_count, board: (.board // "ZW-M890P"), nnodes: (.nnodes // 1)});
             def pool($key; $flag; $rows):
@@ -496,7 +499,7 @@ jobs:
               .[$flag] == (($rows | length > 0) | tostring);
             .tier == "model_sanity" and .source == $sha and .artifact == $wheel and
             .run_id == $run and .deduped_noop == "false" and .skip_wheel_install == "false" and
-            ($expected | length > 0) and ($expected | map(.model) | join(",")) == $filter and
+            ($expected | length > 0) and
             (.all_models | fromjson | .include | normalize) == $expected and
             pool("models"; "has_single_node"; ($expected | map(select(.nnodes == 1 and .board == "ZW-M890P")))) and
             pool("models_810e"; "has_810e"; ($expected | map(select(.nnodes == 1 and .board == "OAM-810E")))) and

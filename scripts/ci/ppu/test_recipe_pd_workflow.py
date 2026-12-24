@@ -237,26 +237,6 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 needs[key]["result"] = "success"
             if context["inputs"].get("preflight_only"):
                 needs["ppu-build"]["result"] = "skipped"
-            if job_enabled(jobs["plan-model-sanity"], context, needs):
-                needs["ppu-build"]["outputs"]["wheel-artifact-id"] = "123"
-                needs["plan-model-sanity"] = {
-                    "result": "success",
-                    "outputs": {
-                        "count": "1",
-                        "filter": MODEL,
-                        "source": SHA,
-                        "matrix": json.dumps(
-                            [
-                                {
-                                    "model": MODEL,
-                                    "board": "ZW-M890P",
-                                    "nnodes": 1,
-                                    "ppu_count": 8,
-                                }
-                            ]
-                        ),
-                    },
-                }
             executions = {
                 execution: "sanity-result" for _, execution, _ in LANES.values()
             }
@@ -265,7 +245,6 @@ class PerformanceWorkflowTest(unittest.TestCase):
                     "cpu-unit-test": "result",
                     "ppu-unit-test": "sanity-result",
                     "ppu-light-perf": "sanity-result",
-                    "ppu-model-sanity": "sanity-result",
                 }
             )
             for execution, result_output in executions.items():
@@ -984,43 +963,6 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, expected)
 
-    def test_required_model_sanity_empty_plan_and_failure_paths(self):
-        context = caller_context("run-ci-ppu")
-        finish = "pr-test-ppu-finish"
-        jobs = self.pr["jobs"]
-        needs = self.caller_needs(context)
-        self.assertEqual(needs["ppu-model-sanity"]["result"], "success")
-        self.assertEqual(self.finish_result(finish, context, needs).returncode, 0)
-        for change in ({"source": "b" * 40}, {"filter": ""}, {"matrix": ""}):
-            altered = json.loads(json.dumps(needs))
-            altered["plan-model-sanity"]["outputs"].update(change)
-            self.assertFalse(job_enabled(jobs["ppu-model-sanity"], context, altered))
-        needs["ppu-model-sanity"]["outputs"] = {}
-        self.assertNotEqual(self.finish_result(finish, context, needs).returncode, 0)
-        needs["plan-model-sanity"]["outputs"] = {
-            "source": SHA,
-            "matrix": "[]",
-            "count": "0",
-        }
-        self.assertFalse(job_enabled(jobs["ppu-model-sanity"], context, needs))
-        self.assertNotEqual(self.finish_result(finish, context, needs).returncode, 0)
-        needs["ppu-model-sanity"]["result"] = "skipped"
-        self.assertEqual(self.finish_result(finish, context, needs).returncode, 0)
-        for change in ({"count": ""}, {"matrix": "[{}]"}, {"filter": MODEL}):
-            altered = json.loads(json.dumps(needs))
-            altered["plan-model-sanity"]["outputs"].update(change)
-            self.assertNotEqual(
-                self.finish_result(finish, context, altered).returncode, 0
-            )
-        for ctx in (
-            caller_context(event="push"),
-            caller_context(event="workflow_dispatch"),
-            caller_context("run-ci-ppu-e2e-perf", ppu_lane="e2e-perf"),
-        ):
-            other = self.caller_needs(ctx)
-            self.assertEqual(other["plan-model-sanity"]["result"], "skipped")
-            self.assertEqual(other["ppu-model-sanity"]["result"], "skipped")
-
     def test_independent_finish_shell_success_and_opposite_lane_is_ignored(self):
         jobs = self.pr["jobs"]
         common = {
@@ -1033,13 +975,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
         for lane, (gate, execution, finish) in LANES.items():
             expected_needs = common | {gate, execution}
             if lane == "fast_sanity":
-                expected_needs |= {
-                    "cpu-unit-test",
-                    "ppu-unit-test",
-                    "ppu-light-perf",
-                    "plan-model-sanity",
-                    "ppu-model-sanity",
-                }
+                expected_needs |= {"cpu-unit-test", "ppu-unit-test", "ppu-light-perf"}
             self.assertEqual(set(jobs[finish]["needs"]), expected_needs)
             context = caller_context(jobs[gate]["with"]["label"], ppu_lane=lane)
             other_gate, other_execution, other_finish = next(
@@ -1139,8 +1075,6 @@ class PerformanceWorkflowTest(unittest.TestCase):
             "cpu-unit-test",
             "ppu-unit-test",
             "ppu-light-perf",
-            "plan-model-sanity",
-            "ppu-model-sanity",
         }:
             altered = json.loads(json.dumps(needs))
             altered[dependency]["result"] = (

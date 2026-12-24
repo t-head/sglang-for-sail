@@ -470,8 +470,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
                 "cpu-unit-test",
                 "ppu-unit-test",
                 "ppu-light-perf",
-                "plan-model-sanity",
-                "ppu-model-sanity",
             ],
         )
         self.assertCountEqual(
@@ -715,11 +713,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
                                 for name in job["needs"]
                             }
                             needs[dependency] = {"result": status}
-                            if gate == "pr-gate" and in_scope:
-                                needs["plan-model-sanity"]["outputs"] = {"count": "1"}
-                                needs["ppu-model-sanity"]["outputs"] = {
-                                    "sanity-result": "success"
-                                }
                             result = subprocess.run(
                                 ["bash", "-e", "-o", "pipefail", "-c", finish["run"]],
                                 env=dict(
@@ -730,7 +723,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
                                     PERF_APPROVED=str(gate == "pr-gate-perf").lower(),
                                     SANITY_RESULT=needs[execution]["result"],
                                     PERF_RESULT=needs[execution]["result"],
-                                    REQUIRE_MODEL_SANITY="true",
                                     REQUIRE_UNIT_TESTS="true",
                                     CPU_UNIT_RESULT=needs.get("cpu-unit-test", {}).get(
                                         "result", ""
@@ -789,7 +781,6 @@ class TestPPUCIWorkflow(unittest.TestCase):
                         PREFLIGHT_ONLY="false",
                         FAST_APPROVED="true",
                         SANITY_RESULT="success",
-                        REQUIRE_MODEL_SANITY="false",
                         REQUIRE_UNIT_TESTS="true",
                         CPU_UNIT_RESULT="success",
                         PPU_UNIT_RESULT="success",

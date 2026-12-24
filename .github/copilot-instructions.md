@@ -1,23 +1,11 @@
-## PPU Model Sanity recommendations for code review
+## PPU Model Sanity review output
 
-Review test coverage on pull requests targeting `release/v1.0.0`. Report
-missing coverage in a new **inline review comment** on the affected line
-of the diff, including on re-review. Keep the recommendation out of the
-review summary. Use filename stems from `test/ppu/policy/models/` with
-`tiers.model_sanity`. Verify the recipe, preset and hardware. Never issue
-CI commands.
+For reviews and re-reviews targeting `release/v1.0.0`, put your Model Sanity
+coverage recommendation in one new top-level inline comment on a changed
+line. Use one standalone JSON line outside Markdown fences with policy
+filename stems from `test/ppu/policy/models/` and a reason for each.
 
-For recipe edits, recommend only policies whose effective Model Sanity
-configuration changes. Check shared defaults, features and variant overrides.
-Do not infer impact solely from a shared recipe path. For mixed changes,
-explain any additional runtime path that needs coverage.
+`PPU_SANITY_V1={"policy-key":"Reason this case covers the change"}`
 
-Include all relevant policy keys in one standalone line in the inline
-comment, in priority order, with a concise, specific reason for each.
-There is no case count limit.
-
-`PPU_SANITY_V1={"policy-key":"What changed and which execution path this case exercises"}`
-
-Check precision and parallelism against the changed code. When no case applies,
-put `PPU_SANITY_V1={"skip":"Reason no model run is needed"}` on the most
-relevant changed line.
+If no policy applies, write `PPU_SANITY_V1={"skip":"Reason"}` instead.
+Do not issue CI commands. The dispatcher validates all recommendations.
