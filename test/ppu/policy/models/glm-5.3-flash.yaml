@@ -63,7 +63,14 @@ tiers:
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
         warmup_per_shape: true
         samples_per_shape: 3
-        threshold: {metric: prefill_throughput, baseline_established: false}
+        threshold:
+          metric: prefill_throughput
+          allowed_drop_ratio: 0.10
+          min_tokens_per_s:
+            4096: 35887.76714321974
+            16384: 43469.74146936011
+            65536: 43300.98249114718
+            102400: 41406.28617172728
       - id: glm_5_3_flash_mxfp4_fp8_tp_decode
         cache: disabled
         input: {batch_size: 64, input_len: [4096], output_len: 1536}
