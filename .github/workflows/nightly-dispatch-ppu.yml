@@ -1,0 +1,160 @@
+# Draft only. Run the same-repository candidate through the existing manual approval path.
+name: Model Sanity integration rehearsal
+run-name: 'Model Sanity rehearsal for PR #${{ inputs.pr_number }}'
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open rehearsal PR number
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+concurrency:
+  group: model-sanity-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  approval:
+    if: >-
+      github.repository == 't-head/sglang-for-sail' &&
+      github.ref == 'refs/heads/Soda4542/ppu-model-sanity-e2e'
+    uses: ./.github/workflows/ppu-approval.yml
+    with:
+      label: run-ci-ppu
+      ref: ${{ github.sha }}
+
+  plan-model-sanity:
+    name: Select cases from the live PR
+    needs: approval
+    if: needs.approval.outputs.approved == 'true' && needs.approval.outputs.sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      source: ${{ steps.select.outputs.source }}
+      count: ${{ steps.select.outputs.count }}
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+            /test/ppu/
+            /python/sglang/srt/environ.py
+      - uses: actions/checkout@v4
+        with:
+          ref: 6e190fb77593da6d3e758524db024a0273258fb9
+          path: policy
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - name: Read actual PR changes and current review comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ ]]
+          api="repos/$GITHUB_REPOSITORY/pulls/$PR"
+          gh api "$api" > "$RUNNER_TEMP/pr.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF_NAME" '
+            .state=="open" and .draft and .head.repo.full_name==$repo and .head.sha==$sha and
+            .head.ref==$ref and .base.ref=="release/v1.0.0"' "$RUNNER_TEMP/pr.json"
+          base=$(jq -r .base.sha "$RUNNER_TEMP/pr.json")
+          ancestor=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA?per_page=1" --jq .merge_base_commit.sha)
+          [[ "$ancestor" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git fetch --no-tags --no-write-fetch-head --filter=blob:none --depth=1 origin "$ancestor"
+          git diff --no-renames --name-only -z "$ancestor" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
+          printf 'MERGE_BASE=%s\n' "$ancestor" >> "$GITHUB_ENV"
+          gh api --paginate --slurp "$api/reviews?per_page=100" | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
+          gh api --paginate --slurp "$api/comments?per_page=100" | jq 'add // []' > "$RUNNER_TEMP/comments.json"
+      - name: Run the pinned selector from PR 1042
+        id: select
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts/ci/ppu" \
+            python3 -B policy/scripts/ci/ppu/pr_model_sanity.py "$GITHUB_SHA" \
+              "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
+              --changed-files "$RUNNER_TEMP/changed" --base-ref "$MERGE_BASE" \
+              --output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Assert the expected selection before allocating hardware
+        env:
+          MATRIX: ${{ steps.select.outputs.matrix }}
+          SOURCE: ${{ steps.select.outputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" == "$GITHUB_SHA" ]]
+          jq -e '. == [{"model":"glm-5.3-flash","board":"ZW-M890P","nnodes":1,"ppu_count":2}]' <<< "$MATRIX"
+
+  release-v100:
+    needs: plan-model-sanity
+    if: needs.plan-model-sanity.outputs.source == github.sha && needs.plan-model-sanity.outputs.count == '1'
+    uses: ./.github/workflows/pr-test-ppu.yml
+    with:
+      ref: ${{ needs.plan-model-sanity.outputs.source }}
+      pr_model_matrix: ${{ needs.plan-model-sanity.outputs.matrix }}
+      run_all_tests: true
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
+  verify-rehearsal:
+    name: Verify selected Model Sanity results (rehearsal)
+    needs: [approval, plan-model-sanity, release-v100]
+    if: always() && needs.approval.result == 'success' && needs.approval.outputs.approved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6e190fb77593da6d3e758524db024a0273258fb9
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - name: Check actual jobs and artifacts with the Model Sanity gate from PR 1042
+        uses: actions/github-script@v8
+        env:
+          PR: ${{ inputs.pr_number }}
+          RESULTS: ${{ toJSON(needs) }}
+        with:
+          retries: 3
+          script: |
+            const {requireModelSanity} = require('./scripts/ci/ppu/pr_model_sanity.cjs');
+            const needs = JSON.parse(process.env.RESULTS);
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: Number(process.env.PR)});
+            if (pr.state !== 'open' || pr.head.sha !== context.sha || pr.base.ref !== 'release/v1.0.0')
+              throw new Error('Rehearsal PR changed or closed');
+            const target = 'release-v100';
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              ...context.repo, run_id: context.runId, attempt_number: Number(process.env.GITHUB_RUN_ATTEMPT), per_page: 100,
+            });
+            const latestByName = new Map(jobs.map(j => [j.name, {...j, executedIn: j.run_attempt}]));
+            const build = latestByName.get(target + ' / ppu-build');
+            const passed = job => job?.status === 'completed' && job.conclusion === 'success' && Number.isInteger(job.executedIn);
+            const stepPassed = (job, name) => job.steps?.some(s => s.name === name && s.conclusion === 'success');
+            const models = jobs.filter(j => j.name.includes(' / Model Sanity ('));
+            const table = [['Case job','Result','Logs'], ...models.map(j => [j.name, j.conclusion, j.html_url])];
+            await core.summary.addHeading('Model Sanity integration rehearsal')
+              .addRaw('PR #' + pr.number + ' at ' + context.sha, true)
+              .addRaw('Selected ' + (needs['plan-model-sanity'].outputs.count || '?') + ', observed ' + models.length, true)
+              .addTable(table).write();
+            if (!passed(build) || !stepPassed(build, 'Upload PPU wheels')) throw new Error('Missing candidate build');
+            const wheels = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              ...context.repo, run_id: context.runId, per_page: 100,
+            });
+            const wheel = wheels.find(a => a.name === 'ppu-wheels-' + context.runId + '-' + build.executedIn + '-' + context.sha);
+            if (!wheel || wheel.expired || !wheel.size_in_bytes) throw new Error('Missing candidate wheel');
+            await requireModelSanity({github, context: {...context, payload: {...context.payload, pull_request: pr}},
+              needs, target, latestByName, build, passed, stepPassed});
+            if (needs[target].result !== 'success' || models.length !== Number(needs['plan-model-sanity'].outputs.count))
+              throw new Error('Release workflow or selected case count mismatch');
+            await core.summary.addRaw('Passed. Verified the selected job, exact plan, candidate wheel ' + wheel.id +
+              ' and checked evidence. This independent manual run does not grant PR approval.', true).write();
