@@ -11,6 +11,18 @@ function routeCommand(body) {
   return "generic";
 }
 
+async function listJobsWithRetry(github, target, wait) {
+  // Large job pages can return 502. Retry only the read, never the rerun request.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...target, per_page: 30});
+    } catch (error) {
+      if (attempt >= 3 || ![500, 502, 503, 504].includes(error.status)) throw error;
+      await wait(1000 * 2 ** attempt);
+    }
+  }
+}
+
 async function handlePpuCommand({github, context, completedRun, wait = delay}) {
   const repo = context.repo;
   const issue = {...repo, issue_number: context.issue.number};
@@ -28,17 +40,9 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
   const hasLabel = candidate => candidate.labels.some(item => item.name === label);
   if (command === "/rerun-failed-ci" && !hasLabel(pr)) return;
 
-  let permission;
-  try {
-    ({data: {permission}} = await github.rest.repos.getCollaboratorPermissionLevel({
-      ...repo, username: comment.user.login,
-    }));
-  } catch (error) {
-    if (error.status !== 404) throw error;
-  }
-  if (!["write", "maintain", "admin"].includes(permission)) {
-    return reply("PPU CI commands require repository write access.");
-  }
+  const canRunCommand = () => approval.canWrite(github, repo, comment.user.login);
+  const denyCommand = () => reply("PPU CI commands require repository write access.");
+  if (!await canRunCommand()) return denyCommand();
 
   if (approval.resolveTargetBranch(pr) !== "release/v1.0.0" || pr.state !== "open" || pr.draft || !pr.head.repo) {
     return reply("PPU CI requires an open, ready-for-review PR targeting `release/v1.0.0`.");
@@ -58,6 +62,17 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
   }
   if (initial && !hasLabel(pr)) await github.rest.issues.addLabels({...issue, labels: [label]});
 
+  async function latestRun() {
+    const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+      ...repo, workflow_id: "pr-test-ppu.yml", event: "pull_request_target",
+      head_sha: sha, branch: ref, created: `>=${push.timestamp}`, per_page: 100,
+    });
+    return runs.filter(item =>
+      item.display_title === `PPU CI for PR #${pr.number}` &&
+      item.head_repository?.id === pr.head.repo.id
+    ).sort((a, b) => b.id - a.id)[0];
+  }
+
   // Allow a newly pushed run to appear in the Actions API.
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
@@ -67,44 +82,60 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
         current.state !== "open" || current.draft || !hasLabel(current)) {
       return reply("The PR head or PPU opt-in changed. No run was restarted.");
     }
-    const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
-      ...repo, workflow_id: "pr-test-ppu.yml", event: "pull_request_target",
-      head_sha: sha, branch: ref, created: `>=${push.timestamp}`, per_page: 100,
-    });
-    const candidate = runs.filter(item =>
-      item.display_title === `PPU CI for PR #${pr.number}` &&
-      item.head_repository?.id === pr.head.repo.id
-    ).sort((a, b) => b.id - a.id)[0];
+    const candidate = await latestRun();
     if (completedRun && candidate?.id !== completedRun.id) return;
     if (!candidate) {
       await delay(5_000);
       continue;
     }
 
-    // Failed-job retries inherit successful gates. Recheck the live PR against
-    // the original revision immediately before either restart.
+    // The list can lag behind cancellation or a new attempt.
+    const target = {...repo, run_id: candidate.id};
+    let checkedAttempt;
+    let jobs;
+    if (retry) {
+      const {data: run} = await github.rest.actions.getWorkflowRun(target);
+      if (run.status !== "completed") {
+        return reply(`PPU CI is still running. ${run.html_url}`);
+      }
+      if (run.conclusion === "success") {
+        return reply(`PPU CI has already succeeded. Use \`/approve-ci\` for a full run. ${run.html_url}`);
+      }
+      checkedAttempt = run.run_attempt;
+      try {
+        jobs = await listJobsWithRetry(github, target, wait);
+      } catch (error) {
+        const status = Number.isInteger(error.status) ? ` (HTTP ${error.status})` : "";
+        await reply(`Could not load the PPU job list${status}. No jobs were restarted. ` +
+          `Try \`/rerun-failed-ci ppu\` again later. ${run.html_url}`);
+        throw error;
+      }
+    }
+
+    // The command author and the maintainer who approved the push can differ.
     const live = await approval.resolve({
       github, label, ref: sha,
       context: {repo, eventName: "pull_request_target", payload: {pull_request: pr}},
     });
+    if (!await unedited(github, comment)) return;
+    if (retry) {
+      if (!await canRunCommand()) return denyCommand();
+      // Reapplying the label can start a different run for the same SHA.
+      if ((await latestRun())?.id !== candidate.id) {
+        return reply("The selected PPU run is no longer current. No jobs were restarted.");
+      }
+    }
+
+    const {data: run} = await github.rest.actions.getWorkflowRun(target);
+    if (completedRun && (run.run_attempt !== completedRun.run_attempt || run.status !== "completed")) return;
+    // A pending gate on a new attempt must not prompt a full restart.
+    if (retry && (run.run_attempt !== checkedAttempt || run.status !== "completed")) {
+      return reply(`The PPU run changed while checking jobs. No jobs were restarted. ${run.html_url}`);
+    }
     if (!live.approved || live.sha !== sha || live.targetBranch !== "release/v1.0.0") {
       return reply("This commit still needs PPU CI approval. Post `/approve-ci`.");
     }
-    if (!await unedited(github, comment)) return;
-
-    // The list can lag behind cancellation or a new attempt.
-    const target = {...repo, run_id: candidate.id};
-    const {data: run} = await github.rest.actions.getWorkflowRun(target);
-    if (completedRun && (run.run_attempt !== completedRun.run_attempt || run.status !== "completed")) return;
-    if (retry && run.status !== "completed") {
-      return reply(`PPU CI is still running. ${run.html_url}`);
-    }
-    if (retry && run.conclusion === "success") {
-      return reply(`PPU CI has already succeeded. Use \`/approve-ci\` for a full run. ${run.html_url}`);
-    }
-
     if (retry) {
-      const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {...target, per_page: 100});
       const gate = jobs.find(job => job.name === "pr-gate / approval");
       if (gate?.conclusion !== "success" ||
           gate.steps?.some(step => step.name === "PPU approval missing" && step.conclusion === "success") ||

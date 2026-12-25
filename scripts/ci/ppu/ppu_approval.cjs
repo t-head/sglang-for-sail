@@ -343,6 +343,7 @@ async function ppuApproved(args) {
 
 ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
+ppuApproved.canWrite = canWrite;
 ppuApproved.canSkipPpu = canSkipPpu;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;

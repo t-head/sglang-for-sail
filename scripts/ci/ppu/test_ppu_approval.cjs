@@ -120,6 +120,7 @@ function commandFixture() {
   const replies = [];
   const restarts = [];
   const cancellations = [];
+  const waits = [];
   github.rest.issues.createComment = ({body}) => replies.push(body);
   github.rest.issues.addLabels = ({labels}) => pr.labels.push(...labels.map(name => ({name})));
   github.rest.actions = {
@@ -135,6 +136,7 @@ function commandFixture() {
     id: 12, display_title: "PPU CI for PR #268", head_repository: pr.head.repo,
     status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
   };
+  const runs = [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
   const marker = {name: "PPU approval missing", conclusion: "success"};
   const jobs = [{name: "pr-gate / approval", status: "completed", conclusion: "success", steps: [marker]}];
   const paginate = github.paginate;
@@ -142,7 +144,7 @@ function commandFixture() {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
       assert.equal(args.branch, pr.head.ref);
-      return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
+      return runs;
     }
     if (route !== github.rest.actions.listJobsForWorkflowRun) return paginate(route, args);
     assert.equal(args.run_id, run.id);
@@ -154,9 +156,9 @@ function commandFixture() {
     const id = comments.length + 1;
     context.payload.comment = {id, node_id: String(id), body, user: {login}, created_at: timestamp, updated_at: timestamp};
     comments.push(structuredClone(context.payload.comment));
-    await handlePpuCommand({github, context, wait: async () => {}});
+    await handlePpuCommand({github, context, wait: async ms => waits.push(ms)});
   }
-  return {post, cancellations, github, pr, comments, replies, restarts, marker, jobs, run, context};
+  return {post, cancellations, github, pr, comments, replies, restarts, marker, jobs, run, runs, context, waits};
 }
 
 test("both PPU commands can restart a successful documentation-only run", async () => {
@@ -187,6 +189,109 @@ test("initial opt-in restarts the current run and approved retries target failed
   f.marker.conclusion = "skipped";
   await f.post("/rerun-failed-ci");
   assert.deepEqual(f.restarts, [["all", 12], ["failed", 12]]);
+});
+
+async function retryFixture(statuses, onSuccess = () => {}) {
+  const f = commandFixture();
+  await f.post("/tag-and-rerun-ci ppu");
+  f.marker.conclusion = "skipped";
+  f.restarts.length = 0;
+  f.replies.length = 0;
+  const paginate = f.github.paginate;
+  f.github.paginate = async (route, args) => {
+    if (route === f.github.rest.actions.listJobsForWorkflowRun) {
+      const status = statuses.shift();
+      if (status) throw Object.assign(new Error("private API details"), {status});
+      assert.equal(args.per_page, 30);
+      onSuccess(f);
+    }
+    return paginate(route, args);
+  };
+  return f;
+}
+
+test("PPU retry recovers from transient job list errors and restarts failed jobs once", async () => {
+  const f = await retryFixture([502, 500, 503]);
+  await f.post("/rerun-failed-ci ppu");
+  assert.deepEqual(f.waits, [1000, 2000, 4000]);
+  assert.deepEqual(f.restarts, [["failed", f.run.id]]);
+  assert.deepEqual(f.replies, [`Retrying failed PPU jobs. ${f.run.html_url}`]);
+});
+
+test("PPU retry reports unavailable job lists and never retries a permission error", async () => {
+  for (const status of [504, 403]) {
+    const f = await retryFixture([status, status, status, status]);
+    await assert.rejects(f.post("/rerun-failed-ci ppu"), {status});
+    assert.deepEqual(f.waits, status === 504 ? [1000, 2000, 4000] : []);
+    assert.deepEqual(f.restarts, []);
+    assert.equal(f.replies.length, 1);
+    assert.match(f.replies[0], new RegExp(`HTTP ${status}`));
+    assert.ok(f.replies[0].includes(f.run.html_url));
+    assert.match(f.replies[0], /No jobs were restarted/);
+    assert.doesNotMatch(f.replies[0], /private API details/);
+  }
+});
+
+test("PPU retry checks approval and run identity after the job list recovers", async () => {
+  for (const change of ["approval", "attempt", "running", "gate"]) {
+    const f = await retryFixture([502], current => {
+      if (change === "approval") current.comments[0].lastEditedAt = current.comments[0].created_at;
+      if (change === "attempt") current.run.run_attempt++;
+      if (change === "running") current.run.status = "in_progress";
+      if (change === "gate") current.jobs.push({name: "release-v100 / pr-gate / approval", conclusion: "failure"});
+    });
+    await f.post("/rerun-failed-ci");
+    assert.deepEqual(f.waits, [1000]);
+    assert.deepEqual(f.restarts, [], change);
+  }
+});
+
+test("PPU retry rechecks the command writer even when a different maintainer approved", async () => {
+  const f = await retryFixture([502], current => {
+    current.github.rest.repos.getCollaboratorPermissionLevel = async ({username}) => ({
+      data: {permission: username === "maintainer" ? "write" : "read"},
+    });
+  });
+  await f.post("/rerun-failed-ci ppu", "other-writer");
+  assert.deepEqual(f.waits, [1000]);
+  assert.deepEqual(f.restarts, []);
+  assert.match(f.replies[0], /write access/);
+});
+
+test("PPU retry does not recommend full approval for a new attempt's pending gate", async () => {
+  const f = await retryFixture([502], current => {
+    current.run.run_attempt++;
+    current.run.status = "in_progress";
+    current.run.conclusion = null;
+    current.jobs[0].status = "in_progress";
+    current.jobs[0].conclusion = null;
+  });
+  await f.post("/rerun-failed-ci ppu");
+  assert.deepEqual(f.restarts, []);
+  assert.match(f.replies[0], /run changed/);
+  assert.doesNotMatch(f.replies[0], /approve-ci/);
+});
+
+test("PPU retry leaves a newer matching run on the same head untouched", async () => {
+  const f = await retryFixture([502], current => {
+    current.runs.push({...current.run, id: 14, status: "in_progress", conclusion: null});
+  });
+  await f.post("/rerun-failed-ci");
+  assert.deepEqual(f.restarts, []);
+  assert.deepEqual(f.cancellations, []);
+  assert.match(f.replies[0], /No jobs were restarted/);
+});
+
+test("PPU retry never repeats a rerun request when GitHub returns an ambiguous 502", async () => {
+  const f = await retryFixture([]);
+  f.github.rest.actions.reRunWorkflowFailedJobs = ({run_id}) => {
+    f.restarts.push(["failed", run_id]);
+    throw Object.assign(new Error("Bad Gateway"), {status: 502});
+  };
+  await assert.rejects(f.post("/rerun-failed-ci ppu"), {status: 502});
+  assert.deepEqual(f.restarts, [["failed", f.run.id]]);
+  assert.deepEqual(f.waits, []);
+  assert.deepEqual(f.replies, []);
 });
 
 test("same-second edits cannot authorize the dispatcher", async () => {
