@@ -368,6 +368,82 @@ def test_hopper_combine_norm(num_tokens):
     torch.testing.assert_close(actual, expected, rtol=1 / 128, atol=1e-5)
 
 
+@pytest.mark.parametrize("num_tokens", [0, 1, 4, 64, 4096])
+def test_sail_combine_norm(num_tokens, monkeypatch):
+    from sglang.kernels.ops.layernorm import hc_combine_norm as hc_combine_norm_mod
+    from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.models import deepseek_v4_mhc as model_mhc
+    from sglang.srt.utils.device import get_device_sm, is_sail
+
+    if not (is_sail() and get_device_sm() >= 89):
+        pytest.skip("SAIL combine/norm dispatch")
+    torch.manual_seed(139 + num_tokens)
+    x = torch.randn(num_tokens, 4, 5120, device="cuda", dtype=torch.bfloat16)
+    pre = torch.rand(num_tokens, 4, device="cuda")
+    norm = RMSNorm(5120, eps=1e-6).cuda().bfloat16()
+    hc = model_mhc.HcSubLayer(
+        model_mhc.HcConfig(4, 20, 1e-6, 1e-6, 5120, True, False),
+        None,
+        None,
+        None,
+        norm,
+    )
+    calls = []
+    fused = hc_combine_norm_mod.hc_combine_norm
+
+    def spy(*args, **kwargs):
+        calls.append(args[0].shape[0])
+        return fused(*args, **kwargs)
+
+    monkeypatch.setattr(hc_combine_norm_mod, "hc_combine_norm", spy)
+    actual = model_mhc.combine(hc, model_mhc.HcState(x, pre))
+    if num_tokens == 0:
+        assert calls == []
+        assert actual.shape == (0, 5120)
+        assert actual.dtype == torch.bfloat16
+        return
+    assert calls == [num_tokens]
+    expected = norm(mhc.mhc_combine(x.flatten(1), pre, 4, x.dtype))
+    torch.testing.assert_close(actual, expected, rtol=1 / 128, atol=1e-5)
+
+
+@pytest.mark.parametrize("num_tokens", [0, 1, 4, 64, 4096])
+def test_sail_combine_norm_quantized_falls_back(num_tokens, monkeypatch):
+    from sglang.kernels.ops.layernorm import hc_combine_norm as hc_combine_norm_mod
+    from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.models import deepseek_v4_mhc as model_mhc
+    from sglang.srt.utils.device import get_device_sm, is_sail
+
+    if not (is_sail() and get_device_sm() >= 89):
+        pytest.skip("SAIL combine/norm dispatch")
+    torch.manual_seed(239 + num_tokens)
+    x = torch.randn(num_tokens, 4, 5120, device="cuda", dtype=torch.bfloat16)
+    pre = torch.rand(num_tokens, 4, device="cuda")
+    norm = RMSNorm(5120, eps=1e-6).cuda().bfloat16()
+    hc = model_mhc.HcSubLayer(
+        model_mhc.HcConfig(4, 20, 1e-6, 1e-6, 5120, True, False),
+        None,
+        None,
+        None,
+        norm,
+    )
+
+    def fail(*args, **kwargs):
+        raise AssertionError("quantized combine must replay the generic combine")
+
+    monkeypatch.setattr(hc_combine_norm_mod, "hc_combine_norm", fail)
+    monkeypatch.setattr(hc_combine_norm_mod, "hc_combine_norm_mxfp8", fail)
+    quantized = []
+    actual = model_mhc.combine(hc, model_mhc.HcState(x, pre), quantized)
+    assert quantized == []
+    if num_tokens == 0:
+        assert actual.shape == (0, 5120)
+        assert actual.dtype == torch.bfloat16
+        return
+    expected = norm(mhc.mhc_combine(x.flatten(1), pre, 4, x.dtype))
+    torch.testing.assert_close(actual, expected, rtol=1 / 128, atol=1e-5)
+
+
 @pytest.mark.parametrize("num_tokens", [1, 4, 16, 64])
 def test_hopper_mhc_stats_stream_graph(num_tokens):
     from sglang.srt.layers.layernorm import RMSNorm
