@@ -10001,6 +10001,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
 
     def test_nightly_workflow_declares_serial_multinode_slot_and_finish_gate(self):
         import yaml
+        from test_recipe_pd_workflow import caller_context, rendered
 
         workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
@@ -10010,7 +10011,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
         )
         gate_multi = workflow["jobs"]["pr-gate-multinode"]
         self.assertEqual(gate_multi["uses"], "./.github/workflows/ppu-approval.yml")
-        self.assertEqual(gate_multi["with"]["label"], "run-ci-ppu-multinode")
+        nightly = caller_context("run-ci-ppu-nightly", tier="model_sanity")
+        self.assertEqual(
+            rendered(gate_multi["with"]["label"], nightly), "run-ci-ppu-multinode"
+        )
         single = workflow["jobs"]["recipe-sanity"]
         single_810e = workflow["jobs"]["recipe-sanity-810e"]
         self.assertEqual(single["env"]["RECIPE_NNODES"], "1")
