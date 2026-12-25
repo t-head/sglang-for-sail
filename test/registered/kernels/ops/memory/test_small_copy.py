@@ -1,9 +1,11 @@
 import itertools
+import math
 import unittest
 from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.memory import small_copy as small_copy_module
 from sglang.kernels.ops.memory import small_field_copy as small_field_copy_module
 from sglang.kernels.ops.memory.small_copy import _small_copy_kernel, try_small_copy
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
@@ -33,6 +35,104 @@ def _as_bytes(tensor):
         .copy_(tensor)
         .view(torch.uint8)
     )
+
+
+class TestSmallCopyTupleEncoding(CustomTestCase):
+    @staticmethod
+    def _tensor(shape, strides, dtype, ptr):
+        return mock.Mock(
+            device=torch.device("cuda"),
+            dtype=dtype,
+            shape=shape,
+            ndim=len(shape),
+            requires_grad=False,
+            numel=lambda: math.prod(shape),
+            stride=lambda dim=None: strides if dim is None else strides[dim],
+            is_neg=lambda: False,
+            data_ptr=lambda: ptr,
+            element_size=lambda: 4 if dtype == torch.int32 else 8,
+        )
+
+    @mock.patch.object(small_copy_module, "_small_copy_kernel")
+    def test_launch_metadata_has_stable_int32_encoding(self, kernel):
+        """Changing metadata must not change Triton's integer specialization."""
+        for n, step in itertools.product(
+            (1, 2, 15, 16, 17, 32, 48, 256, 8192), (1, 2, 3)
+        ):
+            with self.subTest(n=n, step=step):
+                kernel.reset_mock()
+                c = min(n, 4096)
+                srcs = [
+                    self._tensor((n,), (step,), torch.int64, 0x100000),
+                    self._tensor((2, c), (c + 3, 0), torch.int32, 0x200000),
+                ]
+                dsts = [
+                    self._tensor((n,), (step,), torch.int32, 0x300000),
+                    self._tensor((2, c), (c + 5, 1), torch.int64, 0x400000),
+                ]
+                self.assertTrue(try_small_copy(dsts, srcs))
+                kernel.__getitem__.assert_called_once_with(
+                    (2, (max(n, 2 * c) + 255) // 256)
+                )
+                launch = kernel.__getitem__.return_value
+                launch.assert_called_once()
+                _, _, sizes, cols, src_strides, dst_strides, _ = launch.call_args.args
+                metadata = (sizes, cols, *src_strides, *dst_strides)
+                original = (
+                    (n, 2 * c),
+                    (n, c),
+                    (0, step),
+                    (c + 3, 0),
+                    (0, step),
+                    (c + 5, 1),
+                )
+                self.assertEqual(
+                    tuple(tuple(v >> 4 for v in row) for row in metadata), original
+                )
+                for v in itertools.chain.from_iterable(metadata):
+                    self.assertTrue(3 <= v < (1 << 31))
+                    self.assertEqual(v % 16, 3)
+
+    @mock.patch.object(small_copy_module, "_small_copy_kernel")
+    def test_invalid_strides_fall_back(self, kernel):
+        """Strides outside the nonnegative encoding range must not reach Triton."""
+        for shape, strides in (
+            ((1,), (-1,)),
+            ((1,), (1 << 27,)),
+            ((1, 1), (-1, 1)),
+            ((1, 1), (1 << 27, 1)),
+        ):
+            for source in (False, True):
+                with self.subTest(shape=shape, strides=strides, source=source):
+                    kernel.reset_mock()
+                    valid = (1,) * len(shape)
+                    srcs = [
+                        self._tensor(
+                            shape, strides if source else valid, torch.int64, 0x100000
+                        ),
+                        self._tensor((1,), (1,), torch.int32, 0x200000),
+                    ]
+                    dsts = [
+                        self._tensor(
+                            shape, valid if source else strides, torch.int32, 0x300000
+                        ),
+                        self._tensor((1,), (1,), torch.int64, 0x400000),
+                    ]
+                    self.assertFalse(try_small_copy(dsts, srcs))
+                    kernel.__getitem__.assert_not_called()
+
+    @mock.patch.object(small_copy_module, "_small_copy_kernel")
+    def test_zero_element_copy_is_noop_without_launch(self, kernel):
+        srcs = [
+            self._tensor((0,), (1,), torch.int64, 0x100000),
+            self._tensor((0,), (1,), torch.int32, 0x200000),
+        ]
+        dsts = [
+            self._tensor((0,), (1,), torch.int32, 0x300000),
+            self._tensor((0,), (1,), torch.int64, 0x400000),
+        ]
+        self.assertTrue(try_small_copy(dsts, srcs))
+        kernel.__getitem__.assert_not_called()
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -173,10 +273,11 @@ class TestSmallCopy(CustomTestCase):
             self.assertTrue(bool((matrix_backing[:, n:] == -7).all()))
             for offset in range(1, step):
                 self.assertTrue(bool((backing[offset::step] == -7).all()))
-            if n == 48:
+            if n == 1:
+                # The first launch may reuse the variant from test_cast_and_mrope_graph.
                 specialization_count = len(kernel_cache)
-                self.assertLessEqual(specialization_count - initial_count, 16)
-            elif n > 48:
+                self.assertLessEqual(specialization_count - initial_count, 1)
+            else:
                 self.assertEqual(len(kernel_cache), specialization_count)
 
 
