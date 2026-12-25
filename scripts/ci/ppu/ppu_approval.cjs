@@ -230,9 +230,15 @@ async function approvedPullRequest(github, context, label, ref) {
   }
   if ((labelTime > pushTime && await canWrite(github, context.repo, lastLabel.actor?.login)) ||
       await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushTime, canWrite)) {
-    if ((label === "run-ci-ppu" || label === "run-ci-ppu-e2e-perf") &&
+    if (["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-multinode"].includes(label) &&
         !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
       return deny("pr_metadata_mismatch");
+    }
+    if (label === "run-ci-ppu" && targetBranch === "release/v1.0.0") {
+      // A force-push can restore a previous SHA. Only this activity identifies
+      // the push for which the dispatcher may reuse a plan and build.
+      if (!Number.isSafeInteger(change.id) || change.id <= 0) return deny("head_activity_unavailable");
+      return {approved: true, sha: pr.head.sha, targetBranch, pushId: String(change.id)};
     }
     return {approved: true, sha: pr.head.sha, targetBranch};
   }

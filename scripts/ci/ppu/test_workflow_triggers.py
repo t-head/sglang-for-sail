@@ -401,6 +401,14 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         self.assertIn("target_branch", approval_workflow["jobs"]["approval"]["outputs"])
         self.assertIn("reason", approval_workflow["on"]["workflow_call"]["outputs"])
         self.assertIn("reason", approval_workflow["jobs"]["approval"]["outputs"])
+        self.assertEqual(
+            approval_workflow["on"]["workflow_call"]["outputs"]["push_id"]["value"],
+            "${{ jobs.approval.outputs.push_id }}",
+        )
+        self.assertEqual(
+            approval_workflow["jobs"]["approval"]["outputs"]["push_id"],
+            "${{ steps.policy.outputs.push_id }}",
+        )
         for name, workflow in self.workflows.items():
             jobs = workflow["jobs"]
             self.assertEqual(
@@ -417,9 +425,29 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 )
                 self.assertNotIn("github.base_ref", job_if)
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
+        jobs = self.workflows["pr"]["jobs"]
+        selection = jobs["plan-model-sanity"]["outputs"]
+        self.assertEqual(selection["push_id"], "${{ needs.pr-gate.outputs.push_id }}")
+        self.assertEqual(selection["attempt"], "${{ github.run_attempt }}")
+        notice = jobs["notify-multinode"]
+        self.assertEqual(notice["needs"], ["pr-gate", "plan-model-sanity"])
+        self.assertEqual(str(notice["continue-on-error"]).lower(), "true")
+        self.assertEqual(notice["permissions"]["pull-requests"], "write")
+        self.assertEqual(
+            jobs["plan-model-sanity"]["permissions"]["pull-requests"], "read"
+        )
+        self.assertEqual(notice["steps"][0]["with"]["ref"], "${{ job.workflow_sha }}")
+        self.assertNotIn("notify-multinode", jobs["release-v100"]["needs"])
+        self.assertNotIn("run-ci-ppu-multinode", str(jobs["plan-model-sanity"]))
         self.assertEqual(
             self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["needs"],
-            ["pr-gate", "plan-performance", "release-v0523", "release-v100"],
+            [
+                "pr-gate",
+                "plan-performance",
+                "plan-model-sanity",
+                "release-v0523",
+                "release-v100",
+            ],
         )
         for name, workflow in self.workflows.items():
             conc = workflow["concurrency"]["group"]
@@ -499,6 +527,11 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         attempt=1,
         plan="success",
         has_cases="true",
+        selection="success",
+        selection_sha="a" * 40,
+        selection_matrix="[]",
+        push_id="101",
+        selection_push="101",
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -510,6 +543,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             "gate": jobs["pr-gate"]["if"],
             "label": jobs["pr-gate"]["with"]["label"],
             "plan": jobs["plan-performance"]["if"],
+            "selection": jobs["plan-model-sanity"]["if"],
+            "matrix": jobs["release-v100"]["with"]["pr_model_matrix"],
             "v100": jobs["release-v100"]["if"],
             "sha": jobs["release-v100"]["with"]["ref"],
             "lane": jobs["release-v100"]["with"]["ppu_lane"],
@@ -555,7 +590,16 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                     "outputs": {
                         "approved": approved,
                         "sha": "a" * 40,
+                        "push_id": push_id,
                         "target_branch": branch,
+                    },
+                },
+                "plan-model-sanity": {
+                    "result": selection,
+                    "outputs": {
+                        "source": selection_sha,
+                        "matrix": selection_matrix,
+                        "push_id": selection_push,
                     },
                 },
                 "plan-performance": {
@@ -592,6 +636,9 @@ const gate = scope.needs['pr-gate'];
 if (gate?.result === null) gate.result = resolve(expressions.gate) ? 'success' : 'skipped';
 if (expressions.plan && !resolve(expressions.plan)) {
   scope.needs['plan-performance'] = {result: 'skipped', outputs: {}};
+}
+if (expressions.selection && !resolve(expressions.selection)) {
+  scope.needs['plan-model-sanity'] = {result: 'skipped', outputs: {}};
 }
 if (expressions.finish_lane) scope.env = {PPU_LANE: resolve(expressions.finish_lane)};
 console.log(JSON.stringify(Object.fromEntries(
@@ -1049,6 +1096,73 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertNotIn(
             "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
         )
+
+    def test_only_approved_v100_routine_prs_forward_a_current_matrix(self):
+        for matrix in ("[]", '[{"model":"deepseek-v4-flash-tp8"}]'):
+            result = self.routing(selection_matrix=matrix)
+            self.assertTrue(result["selection"])
+            self.assertEqual(result["matrix"], matrix)
+            self.assertTrue(result["v100"])
+        for change in (
+            {"selection": "failure"},
+            {"selection": "cancelled"},
+            {"selection": "skipped"},
+            {"selection_sha": "b" * 40},
+            {"selection_push": "102"},
+            {"push_id": "", "selection_push": ""},
+            {"selection_matrix": ""},
+            {"approved": "false"},
+        ):
+            self.assertFalse(self.routing(**change)["v100"], change)
+        for change in (
+            {"branch": "release/v0.5.23"},
+            {"label": "run-ci-ppu-e2e-perf"},
+            {"label": "run-ci-ppu-multinode"},
+            {"run_legacy_sanity": True},
+            {"event": "workflow_dispatch"},
+            {"event": "workflow_call", "legacy_call": True},
+            {"approved": "false"},
+        ):
+            result = self.routing(**change)
+            self.assertFalse(result["selection"], change)
+            self.assertEqual(result["matrix"], "", change)
+
+    def test_copilot_review_is_scoped_to_the_pr_even_for_identical_heads(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
+            Loader=WorkflowLoader,
+        )
+        script = workflow["jobs"]["request-review"]["steps"][0]["run"]
+        # Both PRs point to the same commit. Only PR 41 has a submitted review.
+        stub = r"""
+gh() {
+  case "$*" in
+    "api repos/org/repo/pulls/$PR --jq "*) echo "$PR_HEAD" ;;
+    *"repos/org/repo/pulls/41/reviews?"*)
+      jq -n --arg sha "$PR_HEAD" '[[{user: {id: 175728472, type: "Bot"},
+        commit_id: $sha, submitted_at: "now"}]]' ;;
+    *"repos/org/repo/pulls/42/reviews?"*) echo '[[]]' ;;
+    *"repos/org/repo/pulls/$PR/copilot-code-review") echo "requested $PR" >&2 ;;
+    *) echo "unexpected API call: $*" >&2; return 1 ;;
+  esac
+}
+"""
+        for pr, expected in (("41", ""), ("42", "requested 42")):
+            with self.subTest(pr=pr):
+                result = subprocess.run(
+                    ["bash", "-c", stub + script],
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "GITHUB_REPOSITORY": "org/repo",
+                        "PR_HEAD": "a" * 40,
+                        "PR": pr,
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=True,
+                )
+                self.assertEqual(result.stderr.strip(), expected)
 
     def test_manual_and_legacy_groups_and_finish_trust_are_preserved(self):
         for event in ("workflow_dispatch", "workflow_call"):

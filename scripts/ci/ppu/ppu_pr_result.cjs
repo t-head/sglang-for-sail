@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 const approval = require("./ppu_approval.cjs");
+const {requireModelSanity} = require("./pr_model_sanity.cjs");
 
 const JOBS_PER_PAGE = 50;
 
@@ -73,6 +74,7 @@ async function verifyCurrentApproval({github, context, pr, targetBranch, config}
       : "";
     throw new Error(`PR approval or target branch changed while ${config.model} was running.${detail}`);
   }
+  return current;
 }
 
 module.exports = async function requirePpuLane({github, context, needs, runAttempt, lane = "fast_sanity"}) {
@@ -113,7 +115,7 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
     throw new Error("The target branch's PPU workflow did not succeed.");
   }
 
-  // The version workflows do not export a workflow_call result. On a partial
+  // Fast Sanity and E2E do not export a workflow_call result. On a partial
   // rerun, successful upstream jobs may belong to an earlier attempt of this run.
   // Fetch per attempt to avoid GitHub 502s on filter=all with many rerun attempts.
   const jobs = await listRunJobs(github, context, runAttempt);
@@ -145,6 +147,10 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
     throw new Error(`Expected successful PPU execution for every ${config.model} model on this PR head.`);
   }
 
+  if (lane === "fast_sanity" && target === "release-v100") {
+    requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed});
+  }
+
   // Both callees upload an immutable wheel bundle named for the checkout SHA
   // and pass its artifact ID to the model jobs. The run's head_sha is event metadata.
   const name = `ppu-wheels-${context.runId}-${build.executedIn}-${pr.head.sha}`;
@@ -155,5 +161,8 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
     throw new Error(`The ${config.model} wheel bundle is missing for the approved PR head and build attempt.`);
   }
 
-  await verifyCurrentApproval({github, context, pr, targetBranch, config});
+  const current = await verifyCurrentApproval({github, context, pr, targetBranch, config});
+  if (lane === "fast_sanity" && target === "release-v100" && current.pushId !== gate.outputs.push_id) {
+    throw new Error("PPU results belong to a previous push. Run CI for the latest approved push.");
+  }
 };
