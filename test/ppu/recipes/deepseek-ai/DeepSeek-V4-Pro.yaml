@@ -40,48 +40,6 @@ variants:
     extra_env:
       DG_USE_MOE_DYNAMIC_TILE: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
-  w4a8_810e:
-    precision: w4a8_int8
-    hardware: zhenwu_810e
-    topology: {kind: single_node, nodes: 1, devices_per_node: 16}
-    assets: {model: deepseek-v4-pro-810e-w4a8, tokenizer: deepseek-v4-pro-810e-w4a8}
-    hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-W4A8
-    golden_model_key: deepseek_v4_pro_w4a8
-    served_name: deepseek-v4-pro-810e-w4a8
-    extra_args:
-      - --trust-remote-code
-      - --tp-size
-      - "16"
-      - --dist-timeout
-      - "60000"
-      - --watchdog-timeout
-      - "60000"
-      - --soft-watchdog-timeout
-      - "60000"
-      - --cuda-graph-max-bs-decode
-      - "64"
-      - --mem-fraction-static
-      - "0.8"
-      - --cuda-graph-backend-prefill
-      - disabled
-      - --fp8-gemm-backend
-      - triton
-      - --disable-shared-experts-fusion
-      - --disable-custom-all-reduce
-      - --tool-call-parser
-      - deepseekv4
-      - --reasoning-parser
-      - deepseek-v4
-      - --speculative-algorithm
-      - DSPARK
-      - --speculative-attention-mode
-      - decode
-      - --speculative-dspark-block-size
-      - "5"
-    extra_env:
-      SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "256"
-      SGLANG_DSV4_FP4_EXPERTS: "0"
-      SGLANG_OPT_USE_TOPK_V2: "0"
   w8a8_810e:
     precision: w8a8_int8
     hardware: zhenwu_810e
