@@ -82,6 +82,24 @@ function fixture(label = "run-ci-ppu") {
   return {github, context, label, pr, timeline, change, repo, branchActivity};
 }
 
+test("publishing a GitHub Release does not approve PPU performance CI", async t => {
+  const f = fixture("run-ci-ppu-e2e-perf");
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  Object.assign(f.context, {
+    eventName: "release", actor: "maintainer", ref: "refs/tags/v1.0.0", sha: head,
+    payload: {action: "published", release: {
+      id: 42, tag_name: "v1.0.0", draft: false,
+      published_at: "2026-12-11T10:00:00Z", author: {login: "maintainer"},
+    }},
+  });
+  assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""});
+});
+
 test("approval fails closed when a push or label change races the comment lookup", async () => {
   for (const mutate of [
     f => { f.pr.head.sha = other; },
@@ -265,7 +283,9 @@ test("default branch sail_ci_cd schedule can call yuhe/v1.0.0 and protected rele
   f.context.eventName = "schedule";
   process.env.GITHUB_REF_PROTECTED = "false";
   assert.equal(await approved({...f, ref: "yuhe/v1.0.0"}), true);
-  assert.equal(await approved({...f, ref: "release/v1.0.0"}), true);
+  for (const ref of ["release/v1.0.0", base]) {
+    assert.equal(await approved({...f, ref}), true, ref);
+  }
   assert.equal(await approved({...f, ref: "release/unprotected"}), false);
   assert.equal(await approved({...f, ref: "feature/untrusted"}), false);
 
@@ -299,10 +319,12 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
   const nestedGate = await approved.resolve({...f, ref: parentGate.sha});
   assert.deepEqual(nestedGate, {approved: true, sha: yuheSha});
 
-  const releaseGate = await approved.resolve({...f, ref: "release/v1.0.0"});
-  assert.deepEqual(releaseGate, {approved: true, sha: head});
-  const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
-  assert.deepEqual(nestedReleaseGate, {approved: true, sha: head});
+  for (const ref of ["release/v1.0.0", base]) {
+    const releaseGate = await approved.resolve({...f, ref});
+    assert.deepEqual(releaseGate, {approved: true, sha: head}, ref);
+    const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
+    assert.deepEqual(nestedReleaseGate, {approved: true, sha: head}, ref);
+  }
 
   // Unapproved 40-char SHA must fail closed.
   const unapprovedSha = "d".repeat(40);
@@ -360,6 +382,62 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
     approved: false,
     sha: "",
   });
+});
+
+test("manual E2E performance can pin only a full SHA from protected release history", async t => {
+  const f = fixture("run-ci-ppu-e2e-perf");
+  const branch = "release/v1.0.0";
+  const historySha = "d".repeat(40);
+  const denied = {approved: false, sha: ""};
+  const invalidTarget = /target_ref must be a full commit SHA from protected release/;
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  Object.assign(f.context, {
+    eventName: "workflow_dispatch", ref: `refs/heads/${branch}`, sha: head, actor: "maintainer",
+    payload: {inputs: {collection: "e2e_perf", target_ref: historySha}},
+  });
+  let comparison = {status: "behind", merge_base_commit: {sha: historySha}};
+  let compareCalls = 0;
+  f.github.rest.repos.compareCommitsWithBasehead = async args => {
+    assert.deepEqual(args, {...f.context.repo, basehead: `${head}...${historySha}`, per_page: 1});
+    compareCalls++;
+    if (comparison instanceof Error) throw comparison;
+    return {data: comparison};
+  };
+  const request = {...f, ref: historySha};
+  assert.deepEqual(await approved.resolve(request), {approved: true, sha: historySha});
+  comparison = {status: "diverged", merge_base_commit: {sha: other}};
+  await assert.rejects(approved.resolve(request), invalidTarget);
+  comparison = Object.assign(new Error("Not Found"), {status: 404});
+  await assert.rejects(approved.resolve(request), invalidTarget);
+  assert.equal(compareCalls, 3);
+
+  const withInput = (inputs, overrides = {}) => ({
+    ...f.context, ...overrides, payload: {inputs: {...f.context.payload.inputs, ...inputs}},
+  });
+  for (const ref of [historySha.slice(0, 8), "1.0.0+v0.1.0"]) {
+    await assert.rejects(approved.resolve({...request, ref, context: withInput({target_ref: ref})}), invalidTarget);
+  }
+  for (const context of [
+    withInput({collection: "ptg"}),
+    withInput({target_ref: other}),
+    withInput({}, {ref: "refs/heads/ci/perf"}),
+    withInput({}, {eventName: "schedule"}),
+    withInput({}, {actor: "contributor"}),
+  ]) {
+    assert.deepEqual(await approved.resolve({...request, context}), denied);
+  }
+  process.env.GITHUB_TRIGGERING_ACTOR = "contributor";
+  assert.deepEqual(await approved.resolve(request), denied);
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  f.github.rest.repos.getBranch = async () => ({data: {name: branch, protected: false, commit: {sha: head}}});
+  await assert.rejects(approved.resolve(request), invalidTarget);
+  assert.deepEqual(await approved.resolve({...f, ref: ""}), {approved: true, sha: head});
+  assert.equal(compareCalls, 3);
 });
 
 test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
