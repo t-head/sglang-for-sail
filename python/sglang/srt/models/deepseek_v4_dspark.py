@@ -378,6 +378,7 @@ class DSparkAttention(MqaAttentionBase):
                 is_decode=forward_batch.forward_mode.is_decode(),
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
                 fast_path=self.is_dsv41,
+                sail_draft_bmm=self.is_dsv41,
             )
         else:
             o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
