@@ -25,6 +25,7 @@ import torch
 
 from sglang.kernels.ops.layernorm.rmsnorm_per_token_quant import (
     fused_rmsnorm_per_token_quant_fp8,
+    fused_rmsnorm_per_token_quant_fp8_only,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
 from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
@@ -287,6 +288,120 @@ def test_apply_fp8_linear_prequantized_from_fused_producer():
     )
 
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("num_tokens", [1, 20, 160, 700])
+@pytest.mark.parametrize("hidden", [2048, 3584, 7168])
+def test_fused_rmsnorm_per_token_quant_fp8_only_matches_full(num_tokens, hidden):
+    x, weight = _make_input(num_tokens, hidden, seed=num_tokens + hidden)
+    y, q_full, s_full = fused_rmsnorm_per_token_quant_fp8(x, weight, EPS)
+    q_only, s_only = fused_rmsnorm_per_token_quant_fp8_only(x, weight, EPS)
+    assert not torch.isnan(y).any() and not torch.isinf(y).any()
+    assert torch.equal(q_only.view(torch.uint8), q_full.view(torch.uint8))
+    assert torch.equal(s_only, s_full)
+
+
+@pytest.mark.parametrize("hidden", [12288, 16384, 16400])
+def test_wide_hidden_small_batch_and_fallback_match_cpu_reference(hidden):
+    # Covers kMaxIters=4 (12288, 16384) and persistent fallback (16400 > 16384).
+    x, weight = _make_input(12, hidden, seed=hidden)
+    y_ref, q_ref, scale_ref = _cpu_reference(x, weight, EPS)
+    y, q, scale = fused_rmsnorm_per_token_quant_fp8(x, weight, EPS)
+    assert not torch.isnan(y).any() and not torch.isinf(y).any()
+    _assert_within_ulp(y.cpu(), y_ref)
+    _assert_scale_matches_row(y, scale, hidden)
+    torch.testing.assert_close(scale.cpu(), scale_ref, rtol=1e-6, atol=0)
+    _assert_fp8_matches_cpu(q.cpu(), q_ref)
+    q_only, s_only = fused_rmsnorm_per_token_quant_fp8_only(x, weight, EPS)
+    assert torch.equal(q_only.view(torch.uint8), q.view(torch.uint8))
+    assert torch.equal(s_only, scale)
+
+
+def test_cross_dispatch_threshold_matches_cpu_reference():
+    # Verify both sides of sm_count * 2 * 8 (CTA-per-row vs persistent) match
+    # CPU float64 reference cleanly on the same row content.
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    threshold = sm_count * 2 * 8
+    x_full, weight = _make_input(threshold, 3584, seed=31)
+    y_ref, q_ref, scale_ref = _cpu_reference(x_full, weight, EPS)
+
+    y_small, q_small, s_small = fused_rmsnorm_per_token_quant_fp8(
+        x_full[: threshold - 1], weight, EPS
+    )
+    y_large, q_large, s_large = fused_rmsnorm_per_token_quant_fp8(x_full, weight, EPS)
+
+    _assert_within_ulp(y_small.cpu(), y_ref[: threshold - 1])
+    _assert_fp8_matches_cpu(q_small.cpu(), q_ref[: threshold - 1])
+    _assert_within_ulp(y_large.cpu(), y_ref)
+    _assert_fp8_matches_cpu(q_large.cpu(), q_ref)
+    torch.testing.assert_close(
+        s_small.cpu(), scale_ref[: threshold - 1], rtol=1e-6, atol=0
+    )
+    torch.testing.assert_close(s_large.cpu(), scale_ref, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 64], ids=lambda n: f"m{n}")
+@pytest.mark.parametrize("hidden", [3584, 7168, 8208, 16384], ids=lambda h: f"h{h}")
+@pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
+def test_small_batch_wide_and_strided_matches_cpu_reference(
+    num_tokens, hidden, strided
+):
+    """Cover 256-thread small-batch variants (including 4-iter H>8192) and padded
+    decode row strides against the CPU float64 reference plus FP8-only parity."""
+    if strided:
+        fused_width = hidden + 512
+        x_backing, _ = _make_input(
+            num_tokens, fused_width, seed=num_tokens * 31 + hidden
+        )
+        x_backing[:, hidden:] = 1024.0
+        x = x_backing[:, :hidden]
+        _, weight = _make_input(1, hidden, seed=hidden + 7)
+    else:
+        x, weight = _make_input(num_tokens, hidden, seed=num_tokens * 31 + hidden)
+
+    y_ref, q_ref, scale_ref = _cpu_reference(x, weight, EPS)
+    y, q, scale = fused_rmsnorm_per_token_quant_fp8(x, weight, EPS)
+
+    assert not torch.isnan(y).any() and not torch.isinf(y).any()
+    _assert_within_ulp(y.cpu(), y_ref)
+    _assert_scale_matches_row(y, scale, hidden)
+    torch.testing.assert_close(scale.cpu(), scale_ref, rtol=1e-6, atol=0)
+    _assert_fp8_matches_cpu(q.cpu(), q_ref)
+
+    q_only, s_only = fused_rmsnorm_per_token_quant_fp8_only(x, weight, EPS)
+    assert torch.equal(q_only.view(torch.uint8), q.view(torch.uint8))
+    assert torch.equal(s_only, scale)
+
+
+def test_rejects_misaligned_row_stride():
+    base = torch.randn((2, 3585), dtype=torch.bfloat16, device="cuda")
+    x = base[:, :3584]
+    weight = torch.ones((3584,), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(Exception, match="16-byte aligned"):
+        fused_rmsnorm_per_token_quant_fp8(x, weight, EPS)
+    with pytest.raises(Exception, match="16-byte aligned"):
+        fused_rmsnorm_per_token_quant_fp8_only(x, weight, EPS)
+
+
+def test_large_batch_aiu_aligned_has_no_race():
+    # Regression test: persistent AIU path (H % 1024 == 0, M >= sm_count * 16)
+    # must wait for async copies before Pass-1 reads shared memory across
+    # repeated runs, for both full and FP8-only (kWriteY=false) launches.
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    num_tokens = max(700, sm_count * 2 * 8 + 32)
+    x, weight = _make_input(num_tokens, 7168, seed=17)
+    y_ref, q_ref, scale_ref = _cpu_reference(x, weight, EPS)
+    for _ in range(5):
+        y, q, s = fused_rmsnorm_per_token_quant_fp8(x, weight, EPS)
+        assert not torch.isnan(y).any() and not torch.isinf(y).any()
+        _assert_within_ulp(y.cpu(), y_ref)
+        _assert_scale_matches_row(y, s, 7168)
+        torch.testing.assert_close(s.cpu(), scale_ref, rtol=1e-6, atol=0)
+        _assert_fp8_matches_cpu(q.cpu(), q_ref)
+
+        q_only, s_only = fused_rmsnorm_per_token_quant_fp8_only(x, weight, EPS)
+        assert torch.equal(q_only.view(torch.uint8), q.view(torch.uint8))
+        assert torch.equal(s_only, s)
 
 
 if __name__ == "__main__":
