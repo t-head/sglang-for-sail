@@ -144,6 +144,7 @@ def grouped_gemm_nt_bf16bf16bf16_nopad_fake(
     C: torch.Tensor,
     m_indices: torch.Tensor,
     m_rows: torch.Tensor,
+    warmup_top_k: int = 1,
 ) -> None:
     return
 
@@ -157,8 +158,11 @@ def grouped_gemm_nt_bf16bf16bf16_nopad(
     C: torch.Tensor,
     m_indices: torch.Tensor,
     m_rows: torch.Tensor,
+    warmup_top_k: int = 1,
 ) -> None:
-    deep_gemm_wrapper.grouped_gemm_nt_bf16_nopad(A, B, C, m_indices, m_rows)
+    deep_gemm_wrapper.grouped_gemm_nt_bf16_nopad(
+        A, B, C, m_indices, m_rows, warmup_top_k=warmup_top_k
+    )
 
 
 def grouped_gemm_nt_f4f4bf16_nopad_fake(
@@ -1115,7 +1119,12 @@ def deep_moe_impl_fused(
         )
     else:
         grouped_gemm_nt_bf16bf16bf16_nopad(
-            a, w2, out3, expert_ids, num_recv_tokens_per_expert
+            a,
+            w2,
+            out3,
+            expert_ids,
+            num_recv_tokens_per_expert,
+            warmup_top_k=top_k if use_fused_path and block_align == 1 else 1,
         )
 
     if nvtx_pushed:
