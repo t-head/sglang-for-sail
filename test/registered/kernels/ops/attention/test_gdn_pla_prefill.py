@@ -162,6 +162,9 @@ class TestPLAPrefillNumerics(CustomTestCase):
                 pass
 
         backend = PrefillBackend()
+        backend.fuse_prefill_conv_gates = False
+        backend.fuse_prefill_kkt_wu = False
+        backend.fuse_prefill_chunk_output_norm = False
         backend.mis_metadata = None
 
         class PrefillDispatcher(GDNKernelDispatcher):
