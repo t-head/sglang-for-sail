@@ -120,6 +120,11 @@ class SchedulerActor:
 
     def get_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake."""
+        import torch
+
+        # Ray collects this reply before it schedules run_event_loop().
+        torch.cuda.set_device(get_device().gpu_id)
+        self.scheduler.prepare_event_loop()
         return self.scheduler.get_init_info()
 
     def run_event_loop(self) -> None:
