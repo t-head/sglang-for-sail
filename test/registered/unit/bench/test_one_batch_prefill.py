@@ -15,7 +15,7 @@ from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
 class TestOneBatchPrefill(CustomTestCase):
@@ -150,7 +150,7 @@ class TestOneBatchBenchmark(CustomTestCase):
         self.assertNotEqual(workers[0].exitcode, 0)
 
     def test_warmup_per_shape(self):
-        args = one_batch.BenchArgs(input_len=(4, 8, 8))
+        args = one_batch.BenchArgs(input_len=(4, 8, 8), output_len=(1,))
         for enabled, expected in [
             (False, [4, 4, 8, 8]),
             (True, [4, 4, 8, 8, 8]),

@@ -449,6 +449,7 @@ class TestLightPerf(unittest.TestCase):
                 self.assertTrue(check(*samples)[0])
                 self.assertFalse(check(120, 10, 89, *samples[3:])[0])
                 self.assertFalse(check(120, 0, 90, *samples[3:])[0])
+                self.assertFalse(check(120, None, 90, *samples[3:])[0])
 
     def test_steady_state_requires_complete_samples_and_reports_median(self):
         metric = "steady_state_output_throughput"
