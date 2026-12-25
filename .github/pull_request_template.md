@@ -32,7 +32,8 @@ The allowed types and the scope and hardware rules: https://docs.sglang.io/docs/
 > [!IMPORTANT]
 > **PPU CI in `t-head/sglang-for-sail`**:
 >
-> - **Trigger PPU CI** by asking a maintainer to apply `run-ci-ppu`. On `release/v1.0.0` this also runs the selected Model Sanity cases. Check **Select required Model Sanity cases** for reasons and hardware. If the plan needs multiple nodes, ask for `run-ci-ppu-multinode` on the same push within 20 minutes. Use `run-ci-ppu-nightly` separately for full Model Sanity. Avoid upstream GPU labels and commands.
+> - **Trigger PPU CI** by asking a maintainer to apply `run-ci-ppu`. On `release/v1.0.0` this covers all selected Model Sanity cases, including multi-node cases. The bot posts the multi-node allocation on the PR. Open **Select required Model Sanity cases** for the full plan and reasons.
+> - **Full Nightly** is a separate request. Use `run-ci-ppu-nightly` and add `run-ci-ppu-multinode` to include multi-node cases.
 > - **After each push**, ask a maintainer to remove and reapply the relevant PPU approval labels for the new head. A rerun cannot refresh a stale approval.
 > - **Check results** on the latest approved head under **PR Test (PPU) → `pr-test-ppu-finish`**. On `release/v1.0.0` every selected Model Sanity case must pass. Check separately requested full Nightly runs under **Nightly Test (PPU)**. See the [PPU CI guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/README.md#required-model-sanity-on-pull-requests).
 

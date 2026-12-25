@@ -417,6 +417,17 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 )
                 self.assertNotIn("github.base_ref", job_if)
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
+        jobs = self.workflows["pr"]["jobs"]
+        notice = jobs["notify-multinode"]
+        self.assertEqual(notice["needs"], ["pr-gate", "plan-model-sanity"])
+        self.assertEqual(str(notice["continue-on-error"]).lower(), "true")
+        self.assertEqual(notice["permissions"]["pull-requests"], "write")
+        self.assertEqual(
+            jobs["plan-model-sanity"]["permissions"]["pull-requests"], "read"
+        )
+        self.assertEqual(notice["steps"][0]["with"]["ref"], "${{ job.workflow_sha }}")
+        self.assertNotIn("notify-multinode", jobs["release-v100"]["needs"])
+        self.assertNotIn("run-ci-ppu-multinode", str(jobs["plan-model-sanity"]))
         self.assertEqual(
             self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["needs"],
             [

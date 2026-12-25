@@ -68,12 +68,17 @@ environment variable alone does not trigger every model.
 
 - A valid empty plan skips Model Sanity. The workflow never forwards an empty
   filter, which would select the entire catalog.
-- If a selected policy needs multiple nodes, a maintainer can add
-  `run-ci-ppu-multinode` before routine approval or during the planner’s
-  20-minute wait. If the wait expires, approve multi-node coverage and
-  restart the PR run. The executor and the finish check revalidate the
-  approval after permission lookup. Removing and reapplying the label
-  during that lookup invalidates the earlier approval.
+- A single `run-ci-ppu` approval covers every selected Model Sanity row on
+  that push, including multi-node jobs that use privileged host-network Pods.
+  The release executor and the finish check both verify this approval.
+- When the plan includes multi-node cases, GitHub Actions posts one PR
+  comment with the approved SHA, cases, hardware, selection sources and
+  a link to the detailed reasons. Later plans update the same comment,
+  including when multi-node coverage is no longer needed. The notification
+  runs independently of execution and cannot block the required check.
+- To request full Nightly coverage on a PR, use `run-ci-ppu-nightly` and
+  add `run-ci-ppu-multinode` to include multi-node cases. Scheduled runs
+  and manual workflow dispatch keep their existing behavior.
 - The **ppu-model-sanity** job reuses the exact PR wheel. The reusable
   workflow checks the three execution matrices against the frozen plan
   before scheduling. A case failure does not cancel its matrix siblings.

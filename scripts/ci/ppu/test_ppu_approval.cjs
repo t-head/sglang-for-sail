@@ -1664,21 +1664,57 @@ test("selected Model Sanity retries honor the most recent plan", async () => {
   await assert.rejects(requireFastSanity({...f, runAttempt: 2}), /Missing passing Model Sanity/);
 });
 
-test("multi-node approval must stay current through completion", async t => {
-  const {waitForMultinode} = require("./pr_model_sanity.cjs");
-  const policy = require("./ppu_approval.cjs");
+test("selected multi-node cases require current run-ci-ppu and checked evidence", async () => {
   const f = selectedFixture();
   f.rows[0].nnodes = 2;
   f.cases[0].name = f.cases[0].name.replace(")", ", 2x8)");
   f.needs["plan-model-sanity"].outputs.matrix = JSON.stringify(f.rows);
-  let granted = false;
-  t.mock.method(policy, "resolve", async ({label}) => ({
-    approved: label === "run-ci-ppu" || granted, sha: head, targetBranch: "release/v1.0.0",
-  }));
-  const args = {...f, core: {notice() {}}};
-  await waitForMultinode(args, async () => {granted = true;});
+  assert.deepEqual(f.pr.labels, [{name: "run-ci-ppu"}]);
   await requireFastSanity(f);
-  granted = false;
-  await assert.rejects(requireFastSanity(f), /Multi-node approval changed/);
-  await assert.rejects(waitForMultinode(args, async () => {}), /Missing run-ci-ppu-multinode/);
+  f.cases[0].conclusion = "failure";
+  await assert.rejects(requireFastSanity(f), /Missing passing Model Sanity evidence/);
+  f.cases[0].conclusion = "success";
+  f.pr.labels = [{name: "run-ci-ppu-multinode"}];
+  await assert.rejects(requireFastSanity(f), /PR approval or target branch changed/);
+});
+
+test("one bot notice tracks approved multi-node plans without copying PR markup", async () => {
+  const {notifyMultinode} = require("./pr_model_sanity.cjs");
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  Object.assign(f.context, {runId: 123, serverUrl: "https://github.com"});
+  const single = {model: "single", board: "ZW-M890P", nnodes: 1, ppu_count: 8};
+  const multi = {...single, model: "qwen3.8-2.4t-mxfp4", nnodes: 2};
+  const reasons = {[multi.model]: {source: "Rules", rule: "Communication changed. @user |\n[link](url)"}};
+  const notify = rows => notifyMultinode({...f, rows, reasons});
+  const marker = "<!-- ppu-pr-model-sanity-multinode -->";
+  f.comments.push({id: 1, user: {login: "author", type: "User"}, body: marker});
+  const writes = [];
+  f.github.rest.issues.createComment = async ({issue_number, body}) => {
+    assert.equal(issue_number, 268);
+    writes.push("create");
+    f.comments.push({id: 2, user: {login: "github-actions[bot]", type: "Bot"}, body});
+  };
+  f.github.rest.issues.updateComment = async ({comment_id, body}) => {
+    assert.equal(comment_id, 2);
+    writes.push("update");
+    f.comments[1].body = body;
+  };
+  await notify([]);
+  await notify([single]);
+  assert.deepEqual(writes, []);
+  await notify([single, multi]);
+  await notify([multi]);
+  assert.deepEqual(writes, ["create"]);
+  const body = f.comments[1].body;
+  assert.match(body, /qwen3\.8-2\.4t-mxfp4.*ZW-M890P.*2 × 8.*16.*Communication changed/);
+  assert.match(body, /actions\/runs\/123/);
+  assert.match(body, /No additional label/);
+  assert.doesNotMatch(body, /single|@user|\[link\]|run-ci-ppu-multinode/);
+  await notify([single]);
+  assert.match(f.comments[1].body, /no longer includes/);
+  f.pr.head.sha = other;
+  await notify([multi]);
+  assert.deepEqual(writes, ["create", "update"]);
+  assert.equal(f.comments[0].body, marker);
 });

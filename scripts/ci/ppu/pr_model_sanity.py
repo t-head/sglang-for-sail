@@ -198,7 +198,7 @@ def report(
         yield describe([review.get("body")], catalog)
 
 
-def dispatch_outputs(sha, matrix):
+def dispatch_outputs(sha, matrix, rules=None):
     """Keep review text out of job outputs, filters and runner configuration."""
     rows = [
         {key: row[key] for key in ("model", "board", "nnodes", "ppu_count")}
@@ -208,7 +208,19 @@ def dispatch_outputs(sha, matrix):
         "source": sha,
         "matrix": json.dumps(rows, separators=(",", ":")),
         "count": str(len(rows)),
-        "multinode": str(any(row["nnodes"] > 1 for row in rows)).lower(),
+        # The comment job gets rule descriptions, never raw Copilot text.
+        # The full review reason stays in the linked run summary.
+        "multinode_reasons": json.dumps(
+            {
+                row["model"]: {
+                    "source": row["source"],
+                    "rule": (rules or {}).get(row["model"], "")[:180],
+                }
+                for row in matrix["include"]
+                if row["nnodes"] > 1
+            },
+            separators=(",", ":"),
+        ),
     }
 
 
@@ -244,7 +256,7 @@ def main():
     )
     print("\n\n".join(summary))
     with args.output.open("a") as output:
-        for key, value in dispatch_outputs(args.sha, matrix).items():
+        for key, value in dispatch_outputs(args.sha, matrix, rules).items():
             print(f"{key}={value}", file=output)
 
 

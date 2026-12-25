@@ -293,7 +293,7 @@ class PRModelSanityTest(unittest.TestCase):
         empty = dispatch_outputs("head", {"include": []})
         self.assertEqual(empty["matrix"], "[]")
         self.assertEqual(empty["count"], "0")
-        self.assertEqual(empty["multinode"], "false")
+        self.assertEqual(empty["multinode_reasons"], "{}")
         plan = {"qwen3.8-2.4t-mxfp4": "Never include this review text in the dispatch"}
         matrix = select_matrix("head", [], [], set(plan), plan)
         outputs = dispatch_outputs("head", matrix)
@@ -309,8 +309,27 @@ class PRModelSanityTest(unittest.TestCase):
             ],
         )
         self.assertEqual(outputs["source"], "head")
-        self.assertEqual(outputs["multinode"], "true")
+        self.assertEqual(
+            json.loads(outputs["multinode_reasons"]),
+            {"qwen3.8-2.4t-mxfp4": {"source": "Rules", "rule": ""}},
+        )
         self.assertNotIn("review text", json.dumps(outputs))
+
+    def test_multi_node_notice_keeps_rules_separate_from_copilot_prose(self):
+        model = "qwen3.8-2.4t-mxfp4"
+        rules = {model: "Communication changed", "qwen3.8-flash-next": "Model change"}
+        comment = {
+            **self.comment,
+            "body": PLAN + json.dumps({model: "Private review text"}),
+        }
+        matrix = select_matrix("head", [self.review], [comment], set(rules), rules)
+        outputs = dispatch_outputs("head", matrix, rules)
+        self.assertEqual(
+            json.loads(outputs["multinode_reasons"]),
+            {model: {"source": "Rules + Copilot", "rule": "Communication changed"}},
+        )
+        self.assertNotIn("Private review text", json.dumps(outputs))
+        self.assertNotIn("Communication changed", outputs["matrix"])
 
 
 class ChangedFileRulesTest(unittest.TestCase):

@@ -165,7 +165,7 @@ jobs:
       !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
         github.event.label.name == 'run-ci-ppu-e2e-perf')
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
@@ -173,6 +173,7 @@ jobs:
       source: ${{ steps.plan.outputs.source }}
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
+      multinode_reasons: ${{ steps.plan.outputs.multinode_reasons }}
     env:
       PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
     steps:
@@ -255,19 +256,44 @@ jobs:
             echo '[]' > "$RUNNER_TEMP/reviews.json"
             echo '[]' > "$RUNNER_TEMP/comments.json"
           fi
-          # Commentary stays in the report. Only catalog keys and topology leave this job.
+          # Keep review text in the report and rule descriptions out of the execution matrix.
           PYTHONPATH="$GITHUB_WORKSPACE/release/scripts/ci/ppu" \
             python3 -B scripts/ci/ppu/pr_model_sanity.py "$PR_HEAD" \
             "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
             --changed-files "$RUNNER_TEMP/changed" --base-ref "$MERGE_BASE" \
             --output "$GITHUB_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
-      - name: Wait for revision-specific multi-node approval when selected
-        if: steps.plan.outputs.multinode == 'true'
-        uses: actions/github-script@v8
+
+  # Run independently of dispatch and the required check. Never check out PR
+  # code or give the read-only planner a token that can comment on a PR.
+  notify-multinode:
+    name: Update multi-node Model Sanity notice
+    needs: [pr-gate, plan-model-sanity]
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      needs.pr-gate.outputs.approved == 'true' &&
+      needs.plan-model-sanity.outputs.source == needs.pr-gate.outputs.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        env:
+          MATRIX: ${{ needs.plan-model-sanity.outputs.matrix }}
+          REASONS: ${{ needs.plan-model-sanity.outputs.multinode_reasons }}
         with:
           script: |
-            const {waitForMultinode} = require('./scripts/ci/ppu/pr_model_sanity.cjs');
-            await waitForMultinode({github, context, core});
+            const {notifyMultinode} = require('./scripts/ci/ppu/pr_model_sanity.cjs');
+            await notifyMultinode({github, context, rows: JSON.parse(process.env.MATRIX),
+              reasons: JSON.parse(process.env.REASONS)});
 
   plan-performance:
     needs: pr-gate

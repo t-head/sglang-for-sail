@@ -1,27 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 // Called only from the default branch's trusted checkout.
-const {setTimeout: sleep} = require("node:timers/promises");
 const approval = require("./ppu_approval.cjs");
 
-async function approved({github, context}, label) {
-  const ref = context.payload.pull_request.head.sha;
-  const result = await approval.resolve({github, context, label, ref});
-  return result.approved && result.sha === ref;
+const MARKER = "<!-- ppu-pr-model-sanity-multinode -->";
+
+async function notifyMultinode({github, context, rows, reasons}) {
+  const pr = context.payload.pull_request;
+  const sha = pr.head.sha;
+  const issue = {...context.repo, issue_number: pr.number};
+  const comments = await github.paginate(github.rest.issues.listComments, {...issue, per_page: 100});
+  const prior = comments.find(c => c.user?.login === "github-actions[bot]" &&
+    c.user.type === "Bot" && c.body?.startsWith(MARKER));
+  const multi = rows.filter(row => row.nnodes > 1);
+  if (!multi.length && !prior) return;
+
+  const run = `${context.serverUrl}/${issue.owner}/${issue.repo}/actions/runs/${context.runId}`;
+  const lines = [MARKER, `### PPU CI · Multi-node Model Sanity · \`${sha.slice(0, 10)}\``, ""];
+  if (multi.length) {
+    lines.push("The current `run-ci-ppu` approval covers these required cases. No additional label is needed.",
+      "", "| Case | Board | Nodes × PPUs per node | Total PPUs | Selection |", "|---|---|---:|---:|---|");
+    for (const row of multi) {
+      if (!validRow(row)) throw new Error("Invalid multi-node notification row.");
+      const {source, rule} = reasons[row.model];
+      // Recipe presets and environment names may contain PR-controlled text.
+      const detail = [source, rule].filter(Boolean).join(" — ").replace(/[^a-zA-Z0-9 .,:_()+—-]/g, " ");
+      lines.push(`| \`${row.model}\` | ${row.board} | ${row.nnodes} × ${row.ppu_count} | ${row.nnodes * row.ppu_count} | ${detail} |`);
+    }
+  } else {
+    lines.push("The latest approved plan no longer includes multi-node cases.");
+  }
+  lines.push("", `[Selection reasons and CI run](${run})`);
+  const body = lines.join("\n");
+  if (prior?.body === body) return;
+  const current = await approval.resolve({github, context, label: "run-ci-ppu", ref: sha});
+  if (!current.approved || current.sha !== sha || current.targetBranch !== "release/v1.0.0") return;
+  if (prior) {
+    await github.rest.issues.updateComment({...context.repo, comment_id: prior.id, body});
+  } else {
+    await github.rest.issues.createComment({...issue, body});
+  }
 }
 
-async function waitForMultinode(args, wait = sleep) {
-  const label = "run-ci-ppu-multinode";
-  args.core.notice(`Selected multi-node Model Sanity requires ${label} on this push. Waiting up to 20 minutes.`);
-  for (let minute = 0; minute <= 20; ++minute) {
-    if (!await approved(args, "run-ci-ppu")) throw new Error("PR head or PPU approval changed.");
-    if (await approved(args, label)) return;
-    if (minute < 20) await wait(60000);
-  }
-  throw new Error(`Missing ${label} approval. Approve this head and retry the PPU run.`);
+function validRow(row) {
+  return typeof row?.model === "string" && /^[a-z0-9][a-z0-9.-]*$/.test(row.model) &&
+    Number.isInteger(row.nnodes) && row.nnodes > 0 &&
+    Number.isInteger(row.ppu_count) && row.ppu_count > 0 &&
+    ["ZW-M890P", "OAM-810E"].includes(row.board);
 }
 
 // Use the same attempt-aware job list as the existing Fast Sanity gate.
-async function requireModelSanity({github, context, needs, target, latestByName, build, passed, stepPassed}) {
+function requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed}) {
   const selection = needs["plan-model-sanity"];
   const {source, matrix, count} = selection?.outputs || {};
   if (selection?.result !== "success" || source !== context.payload.pull_request.head.sha) {
@@ -29,9 +57,7 @@ async function requireModelSanity({github, context, needs, target, latestByName,
   }
   const rows = JSON.parse(matrix);
   if (!Array.isArray(rows) || count !== String(rows.length) ||
-      rows.some(r => typeof r?.model !== "string" || !/^[a-z0-9][a-z0-9.-]*$/.test(r.model) ||
-        !Number.isInteger(r.nnodes) || r.nnodes < 1 || !Number.isInteger(r.ppu_count) || r.ppu_count < 1 ||
-        !["ZW-M890P", "OAM-810E"].includes(r.board)) ||
+      !rows.every(validRow) ||
       new Set(rows.map(r => r.model)).size !== rows.length) {
     throw new Error("Invalid Model Sanity selection.");
   }
@@ -50,9 +76,6 @@ async function requireModelSanity({github, context, needs, target, latestByName,
       !stepPassed(plan, "Require the exact approved PR matrix and wheel")) {
     throw new Error("Missing successful Model Sanity execution for this build.");
   }
-  if (rows.some(r => r.nnodes > 1) && !await approved({github, context}, "run-ci-ppu-multinode")) {
-    throw new Error("Multi-node approval changed while Model Sanity was running.");
-  }
   const expected = new Set(rows.map(row => {
     const shape = row.nnodes === 1 ? "" : `, ${row.nnodes}x${row.ppu_count}`;
     return `${prefix} / Model Sanity (${row.model}${shape})`;
@@ -66,4 +89,4 @@ async function requireModelSanity({github, context, needs, target, latestByName,
   }
 }
 
-module.exports = {requireModelSanity, waitForMultinode};
+module.exports = {requireModelSanity, notifyMultinode};

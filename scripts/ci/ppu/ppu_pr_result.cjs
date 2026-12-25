@@ -147,7 +147,7 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
   }
 
   if (lane === "fast_sanity" && target === "release-v100") {
-    await requireModelSanity({github, context, needs, target, latestByName, build, passed, stepPassed});
+    requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed});
   }
 
   // Both callees upload an immutable wheel bundle named for the checkout SHA
