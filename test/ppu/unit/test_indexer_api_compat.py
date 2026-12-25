@@ -486,6 +486,23 @@ class TestIndexerAPI(unittest.TestCase):
             self.assertEqual(args[4].shape, (4, 2))
             self.assertEqual(kwargs["indices"].tolist(), expected)
 
+    def test_sparse_verify_reuses_full_batch_owners(self):
+        get_ids = load_symbol(
+            ATTENTION / "dsv4/v41_indexer/sparse_table.py",
+            "_get_request_ids",
+            {"torch": torch},
+        )
+        owners = torch.tensor([4, 4, 9, 9], dtype=torch.int32)
+        metadata = SimpleNamespace(request_indices=owners)
+        inputs = SimpleNamespace(is_verify=True, paged_metadata=metadata, req_rows=None)
+        self.assertIs(get_ids(None, inputs, 4, owners.device), owners)
+
+        metadata.request_indices = None
+        inputs.req_rows = torch.tensor([4, 4, 9, 9, 9], dtype=torch.int64)
+        ids = get_ids(None, inputs, 4, owners.device)
+        torch.testing.assert_close(ids, owners)
+        self.assertTrue(ids.is_contiguous())
+
     def test_paged_metadata_copy_keeps_request_buffer_address(self):
         from dataclasses import dataclass, field, fields
 
@@ -521,7 +538,16 @@ class TestIndexerAPI(unittest.TestCase):
         current = make([7, 7, 7, 12, 12])
         newer = make([7, 12, 12, 12, 12])
         pointer = current.request_indices.data_ptr()
+        get_ids = load_symbol(
+            ATTENTION / "dsv4/v41_indexer/sparse_table.py",
+            "_get_request_ids",
+            {"torch": torch},
+        )
+        inputs = SimpleNamespace(is_verify=True, paged_metadata=current)
+        sparse_ids = get_ids(None, inputs, 5, current.request_indices.device)
         current.copy_(newer)
+        self.assertEqual(sparse_ids.data_ptr(), pointer)
+        self.assertEqual(sparse_ids.tolist(), [7, 12, 12, 12, 12])
         self.assertEqual(current.request_indices.data_ptr(), pointer)
         self.assertEqual(current.request_indices.tolist(), [7, 12, 12, 12, 12])
         self.assertEqual(len(current.row_chunks()), 3)
