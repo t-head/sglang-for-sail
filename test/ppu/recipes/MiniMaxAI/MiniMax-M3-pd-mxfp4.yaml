@@ -5,7 +5,6 @@ ppu:
   external_env: [TORCHINDUCTOR_WORKER_START]
   assets: {model: minimax-m3-mxfp4-fp8, tokenizer: minimax-m3-mxfp4-fp8}
   hf_model_id: T-HEAD/MiniMax-M3-MXFP4-FP8
-  golden_model_key: minimax_m3_mxfp4_fp8
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
 model:
   model_id: MiniMaxAI/MiniMax-M3

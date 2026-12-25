@@ -1,5 +1,6 @@
 schema_version: ppu-test-policy/v1
 recipe: test/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml
+golden_model_key: qwen3.8_flash_next_w8a8
 variant: w8a8_prefill_810e
 accuracy_gate:
   method: golden_band
@@ -16,6 +17,7 @@ tiers:
       max_tokens: 16
       temperature: 0.0
   model_sanity:
+    ready_timeout_s: 5100
     preset: dp_ep_low_latency
     stages:
       - id: sanity

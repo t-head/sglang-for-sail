@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: deepseek-v4-flash-mxfp4, tokenizer: deepseek-v4-flash-mxfp4}
   hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
-  golden_model_key: deepseek_v4_mxfp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
   external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
 model:
@@ -15,7 +14,6 @@ variants:
   default:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
-    golden_model_key: deepseek_v4_mxfp4_tp4
     topology: {kind: single_node, nodes: 1, devices_per_node: 4}
     extra_args:
       - --trust-remote-code
@@ -69,7 +67,7 @@ variants:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 4}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -114,7 +112,7 @@ variants:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 4}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -174,9 +172,8 @@ variants:
     topology: {kind: single_node, nodes: 1, devices_per_node: 8}
     assets: {model: deepseek-v4-flash-810e-w8a8, tokenizer: deepseek-v4-flash-810e-w8a8}
     hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-Quant-W-INT8-PerChannel-A-INT8-PerToken
-    golden_model_key: deepseek_v4_flash_w8a8
     served_name: deepseek-v4-flash-810e-w8a8
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -216,9 +213,8 @@ variants:
     topology: {kind: single_node, nodes: 1, devices_per_node: 8}
     assets: {model: deepseek-v4-flash-810e-w8a8, tokenizer: deepseek-v4-flash-810e-w8a8}
     hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-Quant-W-INT8-PerChannel-A-INT8-PerToken
-    golden_model_key: deepseek_v4_flash_w8a8
     served_name: deepseek-v4-flash-810e-w8a8
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size

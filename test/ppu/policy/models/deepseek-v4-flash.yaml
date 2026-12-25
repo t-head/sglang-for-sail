@@ -1,5 +1,6 @@
 schema_version: ppu-test-policy/v1
 recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml
+golden_model_key: deepseek_v4_mxfp4_tp4
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -14,6 +15,7 @@ tiers:
       max_tokens: 16
       temperature: 0.0
   model_sanity:
+    ready_timeout_s: 6000
     stages:
       - id: sanity
         kind: sanity

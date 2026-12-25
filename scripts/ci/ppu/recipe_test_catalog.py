@@ -29,7 +29,6 @@ def _variant(width, precision="mxfp4", board="zhenwu_m890", *, name=None):
         variant.update(
             assets={"model": name, "tokenizer": name},
             hf_model_id=f"fixture/{name}",
-            golden_model_key=name.replace("-", "_"),
             served_name=name,
         )
     if precision == "w8a8_int8":
@@ -45,7 +44,6 @@ def _recipe(name, width, *, precision="mxfp4", model_id=None, checkpoint=None):
             "visibility": "public",
             "assets": {"model": name, "tokenizer": name},
             "hf_model_id": checkpoint or f"fixture/{name}",
-            "golden_model_key": name.replace("-", "_"),
             "served_name": name,
             "topology": {"kind": "single_node", "nodes": 1, "devices_per_node": width},
         },
@@ -117,6 +115,7 @@ def populate(root: Path):
         file,
         *,
         variant="default",
+        golden_model_key=None,
         fast=True,
         nightly=True,
         on_change=False,
@@ -125,6 +124,8 @@ def populate(root: Path):
     ):
         doc = copy.deepcopy(base)
         doc["recipe"] = f"test/ppu/recipes/{file}.yaml"
+        if golden_model_key:
+            doc["golden_model_key"] = golden_model_key
         if variant != "default":
             doc["variant"] = variant
         tiers = doc["tiers"]
@@ -144,7 +145,7 @@ def populate(root: Path):
     # Multi-variant serving, disaggregated roles, local assets and revision pins.
     light = _light_perf("tp")
     light["cases"][0]["preset"] = "prefill"
-    policy("glm-5.3", "zai-org/GLM-5.3", light=light)
+    policy("glm-5.3", "zai-org/GLM-5.3", golden_model_key="glm_5_3_mxfp4", light=light)
     flash = _recipe("glm-5.3-flash-mxfp4", 8)
     flash["variants"]["w8a8_810e"] = _variant(
         16, "w8a8_int8", "zhenwu_810e", name="flash-int8"
@@ -237,6 +238,7 @@ def populate(root: Path):
     policy(
         "fixture-server-810e-w8a8",
         "fixture/shared",
+        golden_model_key="shared_int8",
         variant="w8a8_810e",
         on_change=True,
         preset="dp_ep_low_latency",

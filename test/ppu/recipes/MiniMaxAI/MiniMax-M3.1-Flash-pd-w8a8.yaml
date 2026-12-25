@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: minimax-m3.1-flash-810e-w8a8, tokenizer: minimax-m3.1-flash-810e-w8a8}
   hf_model_id: T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
-  golden_model_key: minimax_m31_flash_w8a8
   served_name: minimax-m3.1-flash-810e-w8a8
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
   external_env: [DG_MEGAMOE_SCATTER_WAIT]

@@ -6,7 +6,6 @@ ppu:
     model: step-5-preview-mxfp4-fp8
     tokenizer: step-5-preview-mxfp4-fp8
   hf_model_id: T-HEAD/Step-5-Preview-MoE-Quant-W-MXFP4-A-MXFP4
-  golden_model_key: step_5_preview_mxfp4_fp8
   served_name: step-5-preview-mxfp4-fp8
   topology:
     kind: single_node
@@ -90,7 +89,6 @@ variants:
       model: step-5-preview-fp8-channel
       tokenizer: step-5-preview-fp8-channel
     hf_model_id: T-HEAD/Step-5-Preview-MoE-Quant-W-FP8-PerChannel-A-FP8-PerToken
-    golden_model_key: step_5_preview_fp8_channel
     served_name: step-5-preview-fp8-channel
     extra_args:
       - --quantization
@@ -107,7 +105,6 @@ variants:
       model: step-5-preview-810e-w8a8
       tokenizer: step-5-preview-810e-w8a8
     hf_model_id: T-HEAD/Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
-    golden_model_key: step_5_preview_w8a8_810e
     served_name: step-5-preview-810e-w8a8
     extra_args:
       - --tp-size

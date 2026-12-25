@@ -21,6 +21,11 @@ A model policy references the recipe by repository-relative path. It inherits th
 ID and the selected variant's hardware. Omit `variant` to select `default`. For a
 portable BF16 variant, an explicit hardware target can select the other board.
 
+Set the optional top-level `golden_model_key` in the policy to reuse an existing
+baseline. It defaults to the selected variant's model asset name. The recipe
+does not need a baseline or CI policy. Set `tiers.model_sanity.ready_timeout_s`
+to override the default 2400-second server startup timeout for a slow checkpoint.
+
 Set `tiers.model_sanity.preset` once for the shared server. Put the probe, evaluation
 and benchmark settings in `stages`. For a disaggregated deployment, define the node
 ranks, paired `pd_prefill` and `pd_decode` roles, router, network and timeouts under
@@ -148,7 +153,7 @@ hardware-specific quantized precisions:
   provided through `--assets-map`; static catalog expansion still resolves without a map.
 - A single model recipe YAML can host `bf16` and multiple quantized variants across both
   hardware families. For multi-variant recipes, every non-default variant must explicitly
-  declare distinct `assets`, `hf_model_id`, `golden_model_key`, and `served_name` matching
+  declare distinct `assets`, `hf_model_id`, and `served_name` matching
   effective runtime resolution (including `--assets-map`) without colliding with `default`,
   top-level `ppu`, or any sibling variant unless explicitly opted in via `allow_shared_fields`
   so each checkpoint resolves cleanly without duplicating recipe files.

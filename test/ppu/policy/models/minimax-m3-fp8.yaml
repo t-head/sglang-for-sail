@@ -1,5 +1,6 @@
 schema_version: ppu-test-policy/v1
 recipe: test/ppu/recipes/MiniMaxAI/MiniMax-M3-FP8.yaml
+golden_model_key: minimax_m3_fp8
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -16,6 +17,7 @@ tiers:
       top_p: 1.0
       top_k: -1
   model_sanity:
+    ready_timeout_s: 6600
     stages:
       - id: sanity
         kind: sanity

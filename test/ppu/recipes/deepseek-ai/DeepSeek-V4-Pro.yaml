@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: deepseek-v4-pro-mxfp4, tokenizer: deepseek-v4-pro-mxfp4}
   hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
-  golden_model_key: deepseek_v4_pro_mxfp4
   topology: {kind: multi_node, nodes: 2, devices_per_node: 8}
   external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD]
 model:
@@ -67,7 +66,7 @@ variants:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --log-level
@@ -122,7 +121,7 @@ variants:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -193,9 +192,8 @@ variants:
     topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
     assets: {model: deepseek-v4-pro-810e-w8a8, tokenizer: deepseek-v4-pro-810e-w8a8}
     hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
-    golden_model_key: deepseek_v4_pro_w8a8
     served_name: deepseek-v4-pro-810e-w8a8
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -237,9 +235,8 @@ variants:
     topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
     assets: {model: deepseek-v4-pro-810e-w8a8, tokenizer: deepseek-v4-pro-810e-w8a8}
     hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
-    golden_model_key: deepseek_v4_pro_w8a8
     served_name: deepseek-v4-pro-810e-w8a8
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size

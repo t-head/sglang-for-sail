@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: kimi-k3.1-pro-mxfp4, tokenizer: kimi-k3.1-pro-mxfp4}
   hf_model_id: moonshotai/Kimi-K3.1-Pro
-  golden_model_key: kimi_k31_pro_mxfp4
   served_name: kimi-k3.1-pro-mxfp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
 model:

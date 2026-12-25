@@ -46,7 +46,6 @@ POLICY_SCHEMA = "ppu-test-policy/v1"
 VARIANT_ISOLATED_FIELDS = (
     "assets",
     "hf_model_id",
-    "golden_model_key",
     "served_name",
 )
 _STRAY_SERVING_SCHEMA_RE = re.compile(
@@ -2441,14 +2440,10 @@ def _effective_variant_identity(
         or model_blk["model_id"]
     )
     served_name = var_blk.get("served_name") or ppu_blk.get("served_name") or asset_name
-    golden_model_key = (
-        var_blk.get("golden_model_key") or ppu_blk.get("golden_model_key") or asset_name
-    )
     return {
         "assets": eff_assets,
         "hf_model_id": hf_model_id,
         "served_name": served_name,
-        "golden_model_key": golden_model_key,
     }
 
 
@@ -2639,7 +2634,6 @@ def _resolve_server_from_doc(
     resolved_model = assets_map.get(asset_name, hf_model_id)
     resolved_tokenizer = assets_map.get(eff_assets["tokenizer"], resolved_model)
     effective_served_name = served_model_name or eff_identity["served_name"]
-    golden_model_key = eff_identity["golden_model_key"]
 
     flags_only = _render_entries(ordered)
     argv = server_argv(
@@ -2684,7 +2678,6 @@ def _resolve_server_from_doc(
         "assets": copy.deepcopy(eff_assets),
         "resolved_model": resolved_model,
         "resolved_tokenizer": resolved_tokenizer,
-        "golden_model_key": golden_model_key,
         "served_name": effective_served_name,
         "preset": eff_preset,
         "variant": eff_variant,
@@ -3288,7 +3281,6 @@ def validate_serving_recipe_structure(
             "upstream_schema",
             "assets",
             "hf_model_id",
-            "golden_model_key",
             "served_name",
             "topology",
             "default_features",
@@ -3415,7 +3407,6 @@ def validate_serving_recipe_structure(
                 "extra_env",
                 "assets",
                 "hf_model_id",
-                "golden_model_key",
                 "served_name",
                 "allow_shared_fields",
                 "requires_assets_map",
@@ -3470,13 +3461,12 @@ def validate_serving_recipe_structure(
             _validate_hf_model_id(
                 vcfg["hf_model_id"], context=f"{context}.variants.{v_label}.hf_model_id"
             )
-        for key in ("golden_model_key", "served_name"):
-            if key in vcfg and (
-                not isinstance(vcfg[key], str) or not vcfg[key].strip()
-            ):
-                raise ValidationError(
-                    f"{context}.variants.{v_label}.{key} must be non-empty string"
-                )
+        if "served_name" in vcfg and (
+            not isinstance(vcfg["served_name"], str) or not vcfg["served_name"].strip()
+        ):
+            raise ValidationError(
+                f"{context}.variants.{v_label}.served_name must be non-empty string"
+            )
         _validate_flag_list(
             vcfg.get("extra_args", []),
             context=f"{context}.variants.{v_label}.extra_args",
@@ -3528,7 +3518,7 @@ def validate_serving_recipe_structure(
                             "(set distinct assets or declare allow_shared_fields: [assets])"
                         )
 
-            for field in ("hf_model_id", "golden_model_key", "served_name"):
+            for field in ("hf_model_id", "served_name"):
                 if field in exempt:
                     continue
                 if field not in vcfg:
@@ -4626,10 +4616,8 @@ def golden_path_for(resolved: Mapping[str, Any]) -> tuple[str, str]:
         raise ValueError("missing golden_model_key")
     chip = {"zhenwu_810e": "810e", "zhenwu_m890": "890p"}[resolved["hardware"]]
     prefix = "performance" if resolved.get("tier") == "e2e_perf" else "accuracy"
-    if prefix == "performance" and not re.fullmatch(
-        r"[a-z0-9][a-z0-9_.-]*", golden_key
-    ):
-        raise ValidationError("unsafe performance golden_model_key")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", golden_key):
+        raise ValidationError("unsafe golden_model_key")
     profile = resolved.get("golden_profile") if prefix == "performance" else None
     if profile is not None and (
         not isinstance(profile, str)

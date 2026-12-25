@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: kimi-k3.1-pro-mxfp4, tokenizer: kimi-k3.1-pro-mxfp4}
   hf_model_id: moonshotai/Kimi-K3.1-Pro
-  golden_model_key: kimi_k31_pro_mxfp4
   served_name: kimi-k3.1-pro-mxfp4
   topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
 model:
@@ -72,7 +71,7 @@ variants:
     precision: mxfp4
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -127,7 +126,7 @@ variants:
     precision: mxfp4
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --tp-size
@@ -191,8 +190,7 @@ variants:
     precision: mxfp4_w4a16
     hardware: zhenwu_810e
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
-    golden_model_key: kimi_k31_pro_mxfp4_w4a16_810e
+    allow_shared_fields: [assets, hf_model_id, served_name]
     served_name: kimi-k3.1-pro-810e-w4a16
     extra_args:
       - --trust-remote-code
@@ -249,8 +247,7 @@ variants:
     precision: mxfp4_w4a16
     hardware: zhenwu_810e
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
-    golden_model_key: kimi_k31_pro_mxfp4_w4a16_810e
+    allow_shared_fields: [assets, hf_model_id, served_name]
     served_name: kimi-k3.1-pro-810e-w4a16
     extra_args:
       - --trust-remote-code
@@ -293,8 +290,7 @@ variants:
     precision: mxfp4_w4a16
     hardware: zhenwu_810e
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
-    golden_model_key: kimi_k31_pro_mxfp4_w4a16_810e
+    allow_shared_fields: [assets, hf_model_id, served_name]
     served_name: kimi-k3.1-pro-810e-w4a16
     extra_args:
       - --trust-remote-code

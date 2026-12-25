@@ -164,8 +164,6 @@ def _recipe_variant_metadata(
             raise ValueError("duplicate recipe variant field")
         fields[key] = _unquote_yaml_scalar(value)
 
-    top_golden: str | None = None
-    var_golden: str | None = None
     top_asset: str | None = None
     var_asset: str | None = None
     section: str | None = None
@@ -212,10 +210,6 @@ def _recipe_variant_metadata(
             in_ppu_assets = False
             if ppu_child_indent is None or indent <= ppu_child_indent:
                 ppu_child_indent = indent
-                gm = re.match(r"""^['"]?golden_model_key['"]?\s*:\s*(.+)$""", stripped)
-                if gm:
-                    top_golden = _unquote_yaml_scalar(gm.group(1)) or None
-                    continue
                 assets_m = re.match(r"""^['"]?assets['"]?\s*:\s*(.*)$""", stripped)
                 if assets_m:
                     rest = assets_m.group(1).strip()
@@ -249,11 +243,6 @@ def _recipe_variant_metadata(
                             rest[1:],
                         ):
                             add_field(key, value)
-                        inline = re.search(
-                            r"""['"]?golden_model_key['"]?\s*:\s*([^,}]+)""", rest
-                        )
-                        if inline:
-                            var_golden = _unquote_yaml_scalar(inline.group(1)) or None
                         inline_a = re.search(
                             r"""['"]?model['"]?\s*:\s*([^,}]+)""", rest
                         )
@@ -283,12 +272,6 @@ def _recipe_variant_metadata(
                     if field:
                         add_field(*field.groups())
                         continue
-                    gm = re.match(
-                        r"""^['"]?golden_model_key['"]?\s*:\s*(.+)$""", stripped
-                    )
-                    if gm:
-                        var_golden = _unquote_yaml_scalar(gm.group(1)) or None
-                        continue
                     assets_m = re.match(r"""^['"]?assets['"]?\s*:\s*(.*)$""", stripped)
                     if assets_m:
                         rest = assets_m.group(1).strip()
@@ -305,7 +288,7 @@ def _recipe_variant_metadata(
                             var_assets_indent = indent
     if not found_variant:
         raise ValueError("unknown recipe variant")
-    return var_golden or top_golden or var_asset or top_asset, fields
+    return var_asset or top_asset, fields
 
 
 def _read_recipe(policy_path: Path, recipe_rel: str) -> str:
@@ -335,9 +318,14 @@ def _policy_header(policy_path: Path, *, with_golden: bool = False) -> dict[str,
     golden_key = None
     # Legacy board-only checks can run with just the policy directory staged.
     if hardware is None or with_golden:
-        golden_key, fields = _recipe_variant_metadata(
+        asset, fields = _recipe_variant_metadata(
             _read_recipe(policy_path, recipe_rel), variant
         )
+        golden_key = scalars.get("golden_model_key", asset)
+        if golden_key is not None and not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]*", golden_key
+        ):
+            raise ValueError("invalid policy golden_model_key")
         board = fields.get("hardware")
         if board is None:
             # Mirror serving precision inference for hardware-neutral variants.
@@ -421,7 +409,9 @@ def _yaml_block(text, key):
     indent = min((len(line) - len(line.lstrip()) for line in lines), default=0)
     _extract_top_scalars("\n".join(line[indent:] for line in lines))
     keys = {" " * indent + name + ":" for name in (key, f'"{key}"', f"'{key}'")}
-    matches = [i for i, line in enumerate(lines) if line in keys]
+    matches = [
+        i for i, line in enumerate(lines) if line.partition(" #")[0].rstrip() in keys
+    ]
     if len(matches) != 1:
         raise ValueError("missing or ambiguous performance policy block")
     start = matches[0] + 1
@@ -462,6 +452,48 @@ def _performance_yaml_scalars(text, blocks=()):
     return fields
 
 
+def _performance_nodes(text):
+    """Read the node-to-integer-map subset on stdlib-only trusted hosts."""
+    nodes = {}
+    text = "\n".join(line.partition(" #")[0].rstrip() for line in text.splitlines())
+    for item in re.split(r"\n(?=\S)", text):
+        name, _, raw = item.partition(":")
+        key = re.fullmatch(r"""(['"]?)([a-z0-9][a-z0-9-]*)\1""", name.rstrip())
+        if (
+            not key
+            or key[2] in nodes
+            or len(nodes) >= MAX_PD_NODES
+            or (not key[1] and not raw.startswith((" ", "\n")))
+        ):
+            raise ValueError("invalid performance allocation node")
+        body = raw.strip()
+        if body.startswith("{") and body.endswith("}"):
+            fields = body[1:-1].strip().removesuffix(",").split(",")
+        elif raw.lstrip(" ").startswith("\n"):
+            fields = raw.splitlines()[1:]
+            if len({len(f) - len(f.lstrip(" ")) for f in fields}) != 1:
+                raise ValueError("invalid performance allocation indentation")
+        else:
+            raise ValueError("invalid performance allocation mapping")
+
+        node = {}
+        for field in fields:
+            field_key, _, value = field.strip().partition(":")
+            attr = re.fullmatch(r"""(['"]?)(rank|devices)\1""", field_key.rstrip())
+            if (
+                not attr
+                or attr[2] in node
+                or (not attr[1] and not value.startswith(" "))
+                or not re.fullmatch(r"0|[1-9][0-9]*", value.strip())
+            ):
+                raise ValueError("invalid performance allocation field")
+            node[attr[2]] = int(value)
+        if node.keys() != {"rank", "devices"}:
+            raise ValueError("incomplete performance allocation")
+        nodes[key[2]] = node
+    return nodes
+
+
 class _PerformanceContract(NamedTuple):
     deployment: str
     allocation: tuple[int, int]
@@ -499,24 +531,13 @@ def _performance_contract(policy_path) -> _PerformanceContract:
     recipe = _read_recipe(policy_path, _extract_top_scalars(policy_text)["recipe"])
     pd = _yaml_block(_yaml_block(recipe, "deployments"), deployment)
     cache = _extract_top_scalars(pd).get("cache", "enabled")
-    nodes = _yaml_block(pd, "nodes")
-    names, ranks, widths = set(), set(), []
-    for line in nodes.splitlines():
-        node = re.fullmatch(
-            r"([A-Za-z0-9][A-Za-z0-9_.-]*):\s*\{rank:\s*([0-9]+),\s*devices:\s*([0-9]+)\}",
-            line,
-        )
-        if node is None or node[1] in names or int(node[2]) in ranks:
-            raise ValueError("invalid performance allocation")
-        names.add(node[1])
-        ranks.add(int(node[2]))
-        widths.append(int(node[3]))
-    if (
-        not 1 <= len(widths) <= MAX_PD_NODES
-        or ranks != set(range(len(widths)))
-        or len(set(widths)) != 1
-        or not 1 <= widths[0] <= (16 if contract["chip"] == "810e" else 8)
-    ):
+    nodes = _performance_nodes(_yaml_block(pd, "nodes"))
+    ranks = {node["rank"] for node in nodes.values()}
+    widths = {node["devices"] for node in nodes.values()}
+    if ranks != set(range(len(nodes))) or len(widths) != 1:
+        raise ValueError("invalid performance allocation")
+    width = widths.pop()
+    if not 1 <= width <= (16 if contract["chip"] == "810e" else 8):
         raise ValueError("invalid performance allocation")
     stages = _yaml_block(tier, "stages")
     records = re.split(r"(?m)^- ", stages)
@@ -581,7 +602,7 @@ def _performance_contract(policy_path) -> _PerformanceContract:
             reference["metrics"], workloads[stage_id]["engine"]
         )
     return _PerformanceContract(
-        deployment, (len(widths), widths[0]), expected, golden, workloads
+        deployment, (len(nodes), width), expected, golden, workloads
     )
 
 

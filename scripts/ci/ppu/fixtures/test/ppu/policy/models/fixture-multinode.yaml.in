@@ -1,5 +1,6 @@
 schema_version: ppu-test-policy/v1
 recipe: test/ppu/recipes/fixture/multinode.yaml
+golden_model_key: fixture_multinode
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
