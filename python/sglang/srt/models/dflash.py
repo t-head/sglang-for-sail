@@ -789,6 +789,34 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
         get_attn_tp_context().clear_attn_inputs()
         return output
 
+    @property
+    def context_kv_latent_width(self) -> int:
+        return int(self.kv_lora_rank + self.qk_rope_head_dim)
+
+    def get_context_kv_a_weight(self) -> Optional[torch.Tensor]:
+        """Return the unquantized 2D ``[kv_lora_rank + qk_rope_head_dim, H]``
+        weight used for context KV projection, or ``None`` if quantized."""
+        proj = (
+            self.fused_qkv_a_proj_with_mqa
+            if self.q_lora_rank is not None
+            else self.kv_a_proj_with_mqa
+        )
+        quant_method = getattr(proj, "quant_method", None)
+        if quant_method is not None and not isinstance(
+            quant_method, UnquantizedLinearMethod
+        ):
+            return None
+        weight = getattr(proj, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.ndim != 2
+            or weight.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return None
+        if self.q_lora_rank is not None:
+            return weight[self.q_lora_rank :]
+        return weight
+
     def project_context_kv(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -815,9 +843,20 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
         swa_cache_loc: Optional[torch.Tensor] = None,
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
+        preprojected_kv: bool = False,
     ) -> None:
-        """With cache_loc_2d, writes only each request's first commit_lens rows."""
-        k_nope, k_pe = self.project_context_kv(positions, hidden_states)
+        """With cache_loc_2d, writes only each request's first commit_lens rows.
+
+        ``preprojected_kv=True`` expects ``hidden_states`` to already hold this
+        layer's ``[N, kv_lora_rank + qk_rope_head_dim]`` slice with
+        ``kv_a_layernorm`` already applied to ``k_nope``.
+        """
+        if preprojected_kv:
+            k_nope = hidden_states[..., : self.kv_lora_rank].contiguous().unsqueeze(1)
+            k_pe = hidden_states[..., self.kv_lora_rank :].contiguous().unsqueeze(1)
+            _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
+        else:
+            k_nope, k_pe = self.project_context_kv(positions, hidden_states)
         if cache_loc_2d is None:
             pool.set_mla_kv_buffer(
                 self.attn_mqa,
@@ -1270,6 +1309,7 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self._fused_mla_kv_a_weight: Optional[torch.Tensor] = None
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         if self.quantizable:
@@ -1355,6 +1395,104 @@ class DFlashDraftModel(nn.Module):
         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return ctx_hidden
+
+    @property
+    def supports_pre_gather_target_hidden_projection(self) -> bool:
+        """Whether ``project_target_hidden`` is purely token-local (no TP
+        collectives), so a target model with sequence-parallel residuals can
+        project each rank's token shard before a single ``1xH`` gather."""
+        if self.fc_tp_columns is not None:
+            return False
+        if (
+            not self.quantizable
+            and self.shards_context_fc
+            and _muse_gfx95_like
+            and get_parallel().tp_size > 1
+            and not get_parallel().attn_dp_enabled
+            and self.fc.out_features % get_parallel().tp_size == 0
+        ):
+            return False
+        return True
+
+    @property
+    def pre_gather_mla_kv_width(self) -> int:
+        return sum(
+            layer.self_attn.context_kv_latent_width
+            for layer in self.layers
+            if isinstance(layer.self_attn, DFlashMLAAttention)
+        )
+
+    @property
+    def supports_pre_gather_mla_kv_projection(self) -> bool:
+        """Whether all draft layers are MLA with identity pre-KV prep and
+        token-local ``fc`` + ``kv_a_proj`` whose combined KV latent width is
+        strictly narrower than ``hidden_size``."""
+        if not self.supports_pre_gather_target_hidden_projection:
+            return False
+        if (
+            type(self).prepare_context_hidden_for_kv
+            is not DFlashDraftModel.prepare_context_hidden_for_kv
+        ):
+            return False
+        if not self.layers or not all(
+            isinstance(layer.self_attn, DFlashMLAAttention) for layer in self.layers
+        ):
+            return False
+        kv_width = self.pre_gather_mla_kv_width
+        return 0 < kv_width < int(self.config.hidden_size)
+
+    def _get_fused_mla_kv_a_weight(self) -> Optional[torch.Tensor]:
+        cached = getattr(self, "_fused_mla_kv_a_weight", None)
+        if cached is not None:
+            return cached
+        weights = []
+        for layer in self.layers:
+            w = layer.self_attn.get_context_kv_a_weight()
+            if w is None:
+                return None
+            weights.append(w)
+        if not weights:
+            return None
+        first_dtype = weights[0].dtype
+        first_in = weights[0].shape[1]
+        if any(w.dtype != first_dtype or w.shape[1] != first_in for w in weights):
+            return None
+        stacked = torch.cat(weights, dim=0).contiguous()
+        self._fused_mla_kv_a_weight = stacked
+        return stacked
+
+    def project_target_hidden_to_mla_kv(
+        self, target_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        """Run ``fc`` + ``hidden_norm`` and every draft MLA layer's
+        ``kv_a_proj_with_mqa`` + ``kv_a_layernorm`` locally on each rank's
+        token shard before a single narrow ``[L * kv_dim]`` SP all-gather."""
+        ctx_hidden = self.project_target_hidden(target_hidden)
+        fused_w = self._get_fused_mla_kv_a_weight()
+        if fused_w is not None:
+            latents = F.linear(ctx_hidden, fused_w)
+            offset = 0
+            for layer in self.layers:
+                attn = layer.self_attn
+                width = attn.context_kv_latent_width
+                nope_slice = latents[..., offset : offset + attn.kv_lora_rank]
+                nope_slice.copy_(attn.kv_a_layernorm(nope_slice.contiguous()))
+                offset += width
+            return latents
+        parts = []
+        for layer in self.layers:
+            attn = layer.self_attn
+            if attn.q_lora_rank is None:
+                latent, _ = attn.kv_a_proj_with_mqa(ctx_hidden)
+            else:
+                latent = F.linear(
+                    ctx_hidden,
+                    attn.fused_qkv_a_proj_with_mqa.weight[attn.q_lora_rank :],
+                )
+            k_nope = attn.kv_a_layernorm(latent[..., : attn.kv_lora_rank])
+            k_pe = latent[..., attn.kv_lora_rank :]
+            parts.append(torch.cat((k_nope, k_pe), dim=-1))
+        return torch.cat(parts, dim=-1)
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
@@ -1611,6 +1749,7 @@ class DFlashDraftModel(nn.Module):
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
+        self._fused_mla_kv_a_weight = None
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()

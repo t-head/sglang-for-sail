@@ -12,7 +12,7 @@ from array import array
 from collections.abc import Iterable
 from functools import cached_property
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -58,6 +58,7 @@ from sglang.srt.layers.layer_boundary import (
     declare_attn,
     declare_ffn,
 )
+from sglang.srt.layers.layer_boundary import ops as layer_boundary_ops
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
@@ -116,6 +117,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -3565,6 +3567,11 @@ class KimiK3LinearModel(nn.Module):
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
+        self._target_hidden_projector: Optional[
+            Callable[[torch.Tensor], torch.Tensor]
+        ] = None
+        self._project_decode_target_hidden: bool = False
+        self._projected_aux_width: int = config.hidden_size
         self._dp_attention = is_dp_attention_enabled()
         # Whether K3's SP collective is enabled on this rank, which the layers'
         # stage declarations depend on: settled once, before any is built.
@@ -3720,9 +3727,29 @@ class KimiK3LinearModel(nn.Module):
             self.attn_bank.open(hidden_states, attn_res_block_num, inherited)
 
         packs_aux = self.packs_aux_hidden_states
+        project_aux = packs_aux and self._should_project_aux_hidden_states(
+            forward_batch
+        )
+        aux_local_rows: Optional[slice] = None
+        if project_aux and self.attn_bank is not None:
+            bank = self.attn_bank.require()
+            total_rows = bank.block_residual.shape[0]
+            parallel = get_parallel()
+            if (
+                total_rows > 0
+                and parallel.attn_tp_size > 1
+                and total_rows % parallel.attn_tp_size == 0
+            ):
+                shard_rows = total_rows // parallel.attn_tp_size
+                rank = parallel.attn_tp_rank
+                aux_local_rows = slice(rank * shard_rows, (rank + 1) * shard_rows)
         aux_hidden_states: AuxHiddenStateAccumulator = (
-            AuxHiddenStatePacker.for_batch(
-                forward_batch, len(self.dspark_layers_to_capture)
+            (
+                AuxHiddenStatePacker(len(self.dspark_layers_to_capture))
+                if project_aux
+                else AuxHiddenStatePacker.for_batch(
+                    forward_batch, len(self.dspark_layers_to_capture)
+                )
             )
             if packs_aux
             else AuxHiddenStateList()
@@ -3764,7 +3791,13 @@ class KimiK3LinearModel(nn.Module):
                 and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
             ):
                 aux_hidden_states.append(
-                    self._dspark_capture_stream(i, hidden_states, forward_batch)
+                    self._dspark_capture_stream(
+                        i,
+                        hidden_states,
+                        forward_batch,
+                        local_rows=aux_local_rows,
+                        defer_gather=project_aux,
+                    )
                 )
 
         if not self.pp_group.is_last_rank:
@@ -3798,7 +3831,14 @@ class KimiK3LinearModel(nn.Module):
             self.attn_bank.close()
 
         if packs_aux:
-            return hidden_states, aux_hidden_states.finalize()
+            aux = aux_hidden_states.finalize()
+            if project_aux:
+                aux = self._finalize_projected_aux_hidden_states(
+                    aux,
+                    forward_batch=forward_batch,
+                    gather=aux_local_rows is not None,
+                )
+            return hidden_states, aux
         if self.dspark_layers_to_capture is not None:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -3810,11 +3850,91 @@ class KimiK3LinearModel(nn.Module):
             self.dspark_layers_to_capture is not None and self.pp_group.world_size == 1
         )
 
+    def set_dspark_target_hidden_projector(
+        self,
+        projector: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        num_context_features: int,
+        project_decode: bool = False,
+        projected_width: Optional[int] = None,
+    ) -> bool:
+        width = (
+            self.config.hidden_size if projected_width is None else int(projected_width)
+        )
+        if (
+            not self.carries_bank_slices
+            or self.attn_bank is None
+            or not self.packs_aux_hidden_states
+            or _is_gfx95
+            or int(num_context_features) <= 0
+            or width <= 0
+            or len(self.dspark_layers_to_capture) != int(num_context_features)
+        ):
+            return False
+        self._target_hidden_projector = projector
+        self._project_decode_target_hidden = bool(project_decode)
+        self._projected_aux_width = width
+        return True
+
+    def should_project_dspark_target_hidden(
+        self,
+        *,
+        forward_mode: ForwardMode,
+        capture_hidden_mode: CaptureHiddenMode,
+    ) -> bool:
+        if self._target_hidden_projector is None or not capture_hidden_mode.is_full():
+            return False
+        return (
+            self._project_decode_target_hidden
+            or forward_mode.is_extend_or_draft_extend_or_mixed()
+        )
+
+    def _should_project_aux_hidden_states(self, forward_batch: ForwardBatch) -> bool:
+        if self._target_hidden_projector is None:
+            return False
+        return (
+            self._project_decode_target_hidden
+            or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        )
+
+    def _finalize_projected_aux_hidden_states(
+        self,
+        local_packed: torch.Tensor,
+        *,
+        forward_batch: ForwardBatch,
+        gather: bool,
+    ) -> torch.Tensor:
+        if local_packed.shape[0] == 0:
+            projected = local_packed.new_empty(
+                (0, getattr(self, "_projected_aux_width", self.config.hidden_size))
+            )
+        else:
+            projected = self._target_hidden_projector(local_packed)
+            if gather:
+                if projected.shape[-1] == self.config.hidden_size:
+                    projected = self._final_read._gather(projected)
+                else:
+                    projected = layer_boundary_ops.attn_tp_gather(projected, owned=True)
+        out = forward_batch.aux_hidden_states_buffer
+        if out is not None:
+            if out.shape != projected.shape or out.dtype != projected.dtype:
+                raise ValueError(
+                    f"aux hidden output buffer is {tuple(out.shape)} "
+                    f"{out.dtype}, projected captures need "
+                    f"{tuple(projected.shape)} {projected.dtype}"
+                )
+            out.copy_(projected)
+            return out
+        return projected
+
     def _dspark_capture_stream(
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        local_rows: Optional[slice] = None,
+        defer_gather: bool = False,
     ) -> torch.Tensor:
         """Stream value after `layer_idx` on the bank path: the pre-norm
         mixture its next consumer would compute (next layer's attention side;
@@ -3838,6 +3958,9 @@ class KimiK3LinearModel(nn.Module):
                 bank, hidden_states, nvb, score_proj, score_norm
             )
         rows = _bank_rows(bank, hidden_states)
+        if defer_gather and rows is None and local_rows is not None:
+            hidden_states = hidden_states[local_rows]
+            rows = local_rows
         block_residual = (
             bank.block_residual[rows] if rows is not None else bank.block_residual
         )
@@ -3848,7 +3971,7 @@ class KimiK3LinearModel(nn.Module):
             score_proj,
             score_norm,
         )
-        if rows is not None:
+        if rows is not None and not defer_gather:
             captured = self._final_read._gather(captured)
         return captured
 
@@ -3955,7 +4078,37 @@ class KimiK3LinearForCausalLM(nn.Module):
     def get_aux_hidden_states_width(self) -> int:
         if not self.model.packs_aux_hidden_states:
             return 0
+        if self.model._project_decode_target_hidden:
+            return self.model._projected_aux_width
         return len(self.model.dspark_layers_to_capture) * self.config.hidden_size
+
+    def set_dspark_target_hidden_projector(
+        self,
+        projector: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        num_context_features: int,
+        project_decode: bool = False,
+        projected_width: Optional[int] = None,
+    ) -> bool:
+        if self.logits_processor.expected_aux_hidden_states is not None:
+            return False
+        return self.model.set_dspark_target_hidden_projector(
+            projector,
+            num_context_features=num_context_features,
+            project_decode=project_decode,
+            projected_width=projected_width,
+        )
+
+    def should_project_dspark_target_hidden(
+        self,
+        *,
+        forward_mode: ForwardMode,
+        capture_hidden_mode: CaptureHiddenMode,
+    ) -> bool:
+        return self.model.should_project_dspark_target_hidden(
+            forward_mode=forward_mode,
+            capture_hidden_mode=capture_hidden_mode,
+        )
 
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
         if layer_ids is None:
@@ -4574,6 +4727,36 @@ class KimiK3ForConditionalGeneration(nn.Module):
         if self.language_model is None:
             return 0
         return self.language_model.get_aux_hidden_states_width()
+
+    def set_dspark_target_hidden_projector(
+        self,
+        projector: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        num_context_features: int,
+        project_decode: bool = False,
+        projected_width: Optional[int] = None,
+    ) -> bool:
+        if self.language_model is None:
+            return False
+        return self.language_model.set_dspark_target_hidden_projector(
+            projector,
+            num_context_features=num_context_features,
+            project_decode=project_decode,
+            projected_width=projected_width,
+        )
+
+    def should_project_dspark_target_hidden(
+        self,
+        *,
+        forward_mode: ForwardMode,
+        capture_hidden_mode: CaptureHiddenMode,
+    ) -> bool:
+        if self.language_model is None:
+            return False
+        return self.language_model.should_project_dspark_target_hidden(
+            forward_mode=forward_mode,
+            capture_hidden_mode=capture_hidden_mode,
+        )
 
     def preprocess_mm_for_encoder(
         self,
