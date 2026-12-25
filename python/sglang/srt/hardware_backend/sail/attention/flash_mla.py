@@ -23,6 +23,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa_nvtx import flashmla_kv_leaf_nvtx, in_sparse_range
+from sglang.srt.runtime_context import get_buffer
 
 try:
     import flash_mla as _flashmla
@@ -451,6 +452,91 @@ def validate_sail_flashmla_sparse_q8(
                 f"dsa_index_kpool=1 and dsa_index_topk<=2048; got kpool={dsa_index_kpool}, "
                 f"topk={dsa_index_topk}."
             )
+
+
+def _post_rope_placeholders(q):
+    # The fused signature requires positions and angles even though E4M3 Q
+    # bypasses both lookups. Never cache allocations from a graph-private pool.
+    rows = q.shape[0]
+    placeholders = get_buffer("sail.flashmla.q8_rope_placeholders", dict)
+    cached = placeholders.get(q.device)
+    if cached is None or cached[0].numel() < rows:
+        cached = (
+            torch.zeros(rows, dtype=torch.int32, device=q.device),
+            torch.zeros((1, 64), dtype=torch.float32, device=q.device),
+        )
+        if q.is_cuda and not torch.cuda.is_current_stream_capturing():
+            placeholders[q.device] = cached
+    return cached[0][:rows], cached[1]
+
+
+def forward_sail_q8_mega(q, kv, indices, sm_scale, topk_length, *, decode):
+    """Post-RoPE Q and unscaled E4M3 KV. Return head-major BF16 directly."""
+    mega = _load_mega()
+    positions, angles = _post_rope_placeholders(q)
+    kwargs = {
+        "q": q,
+        "sm_scale": sm_scale,
+        "token_positions": positions,
+        "cos_sin_cache": angles,
+        "enable_q_norm": False,
+        "rms_norm_eps": 1e-6,
+        "is_rope_neox_style": False,
+        "rope_dim": 64,
+        "n_wv_group": 8,
+        "num_per_channels": 0,
+        "use_tma_aligned_col_major_sf": False,
+        "round_sf": False,
+        "use_packed_ue8m0": False,
+        "topk_length": topk_length,
+        "use_fp8_compute": True,
+    }
+    # FlashMLA #169 keeps the statistics on both paths. Request BF16 with
+    # num_per_channels=0 and consume only the head-major output.
+    if decode:
+        out, scale, _ = mega.decode(
+            k_cache=kv.view(-1, 64, 1, 576), indices_in_kvcache=indices, **kwargs
+        )
+    else:
+        out, scale, _, _ = mega.prefill(
+            kv=kv.view(-1, 1, 576), indices=indices.unsqueeze(1), **kwargs
+        )
+    if (
+        scale is not None
+        or out.dtype != torch.bfloat16
+        or out.shape != (q.shape[0], 64, 512)
+        or not out.is_contiguous()
+    ):
+        raise RuntimeError(
+            "Q8 Mega requires FlashMLA #169 head-major BF16 output without scales"
+        )
+    return out
+
+
+def validate_sail_q8_mega(device, *, prefill: bool, decode: bool) -> None:
+    """Check the installed binary before serving. Older wheels expose the same API."""
+    q = torch.zeros((1, 64, 576), device=device, dtype=torch.float8_e4m3fn)
+    kv = q.new_zeros((64, 1, 576))
+    indices = torch.zeros((1, 2048), device=device, dtype=torch.int32)
+    lengths = indices.new_ones((1,))
+    for phase, enabled in (("prefill", prefill), ("decode", decode)):
+        if not enabled:
+            continue
+        try:
+            forward_sail_q8_mega(
+                q, kv, indices, 0.0625, lengths, decode=phase == "decode"
+            )
+        except (
+            ImportError,
+            AttributeError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            raise RuntimeError(
+                f"Q8 Mega {phase} startup check failed. Requires FlashMLA #169 "
+                f"with native D576 BF16 output: {exc}"
+            ) from exc
 
 
 def forward_sail_flashmla_sparse_q8_prefill(
