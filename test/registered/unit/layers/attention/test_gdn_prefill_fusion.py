@@ -151,7 +151,7 @@ def load_chunk_entry(context):
         _C=SimpleNamespace(_is_alias_of=lambda a, b: a is b),
         set_grad_enabled=Mock(),
     )
-    load_function(ATTN / "fla/chunk.py", "_has_packed_slots", context)
+    load_function(ATTN / "fla/utils.py", "has_packed_slots", context)
     forward = load_function(ATTN / "fla/chunk.py", "forward", context)
     context["ChunkGatedDeltaRuleFunction"] = SimpleNamespace(
         apply=lambda *args: forward(None, *args)
@@ -357,7 +357,7 @@ def test_public_checks_state_layout_once_before_apply(fusion):
     context = {}
     run = load_chunk_entry(context)
     packed = Mock(return_value=False)
-    context["_has_packed_slots"] = packed
+    context["has_packed_slots"] = packed
     x, gate = TensorMeta(), TensorMeta((1, 9, 2))
     state = TensorMeta((4, 2, 128, 128), packed=False)
     apply = Mock(return_value=(x, "h"))
