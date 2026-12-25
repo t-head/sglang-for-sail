@@ -176,7 +176,6 @@ class FullTopKIndexer:
                     metadata.max_compressed_seq_len,
                     indices=indices,
                 )
-                # TODO(dark): add bf16 topk
                 topk_transform_paged_from_metadata(
                     logits,
                     metadata,
@@ -185,6 +184,7 @@ class FullTopKIndexer:
                     topk_metadata=(
                         topk_plans[chunk_idx] if topk_plans is not None else None
                     ),
+                    use_dsv41_bf16_dispatch=True,
                 )
                 del logits  # release this chunk's logits before the next is scored
             return
@@ -199,9 +199,11 @@ class FullTopKIndexer:
             metadata.max_compressed_seq_len,
             indices=indices,
         )
-        # TODO(dark): add bf16 topk
         topk_transform_paged_from_metadata(
-            logits, metadata, inputs.out_page_indices, None
+            logits,
+            metadata,
+            inputs.out_page_indices,
+            use_dsv41_bf16_dispatch=True,
         )
 
     def _torch_decode(self, inputs: DecodeInputs) -> None:

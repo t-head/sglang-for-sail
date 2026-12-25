@@ -458,7 +458,7 @@ TOPK_KERNEL void topk_ragged_kpool_kernel(const __grid_constant__ TopKRaggedKpoo
 /// position l on rank `dcp_rank` is global position `l * dcp_size + dcp_rank`.
 /// With `page_bits` b > 0, pages of 2^b tokens interleave across ranks instead.
 struct TopKCandidateParams {
-  const float* __restrict__ scores;
+  const score_t* __restrict__ scores;
   const int32_t* __restrict__ seq_lens;
   const int32_t* __restrict__ blocks;  // [rows, blocks_stride] columns, -1 padded
   const int32_t* __restrict__ out_offsets;
@@ -2104,7 +2104,7 @@ struct TopKKernel {
 
     TensorMatcher({B, L})  // score
         .with_strides({S, 1})
-        .with_dtype<float>()
+        .with_dtype<score_t>()
         .with_device(device_)
         .verify(scores);
     TensorMatcher({B})  // seq_lens
@@ -2134,7 +2134,7 @@ struct TopKKernel {
     RuntimeCheck(C.unwrap() > K.unwrap(), "candidate block count must exceed top-k (newest block is forced)");
 
     const auto params = TopKCandidateParams{
-        .scores = static_cast<const float*>(scores.data_ptr()),
+        .scores = static_cast<const score_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .blocks = static_cast<const int32_t*>(blocks.data_ptr()),
         .out_offsets = static_cast<const int32_t*>(out_offsets.data_ptr()),
