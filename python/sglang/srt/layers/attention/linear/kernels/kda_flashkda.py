@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 _IS_SAIL = is_sail()
 _SAIL_FLASHKDA_LOGGED = False
 
-_pla_flashkda_fwd = _pla_fused_conv_forward = None
+_pla_flashkda_fwd = _pla_fused_conv_forward = _pla_fused_conv_packed = _pla_try_fused_conv_packed = None
 if _IS_SAIL:
     try:
         from pla.prefill.flashkdapro import flashkda_fwd as _pla_flashkda_fwd
@@ -26,6 +26,18 @@ if _IS_SAIL:
             _is_tc03_device,
             supports_fused_conv1d,
         )
+        try:
+            from pla.prefill.flashkdapro._tc03 import (
+                _forward_fused_conv1d_packed as _pla_fused_conv_packed,
+            )
+        except ImportError:
+            _pla_fused_conv_packed = None
+        try:
+            from pla.prefill.flashkdapro._tc03 import (
+                _try_forward_fused_conv1d_packed as _pla_try_fused_conv_packed,
+            )
+        except ImportError:
+            _pla_try_fused_conv_packed = None
     except ImportError:
         pass
 
