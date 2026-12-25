@@ -861,6 +861,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._target_logits_processor = self._defer_target_verify_gather()
         self._aux_graphs = {}
+        self._target_hidden_projection_enabled = False
+        self._target_hidden_kv_preprojected = False
         self._megakernel_aux_graphs = {}
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
@@ -1170,6 +1172,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tp_context(self.draft_parallel_layout),
         ):
             self._draft_worker.init_attention_backends()
+        self._target_hidden_projection_enabled = (
+            self._configure_target_hidden_projection()
+        )
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._need_mamba_verify_commit = mambaish_config(
@@ -1189,6 +1194,85 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"{type(target_attn_backend).__name__} does not support; use "
                 "SGLANG_RAGGED_VERIFY_MODE=cap-accept or static."
             )
+
+    def _configure_target_hidden_projection(self) -> bool:
+        self._target_hidden_kv_preprojected = False
+        draft_model = self.draft_model
+        if not getattr(
+            draft_model, "supports_pre_gather_target_hidden_projection", False
+        ):
+            return False
+        target_model = self.target_worker.model_runner.model
+        setter = getattr(target_model, "set_dspark_target_hidden_projector", None)
+        predicate = getattr(target_model, "should_project_dspark_target_hidden", None)
+        if setter is None or predicate is None:
+            return False
+        project_decode = self._megakernel_aux is None
+        use_mla_kv = (
+            getattr(self, "lilicorr", None) is None
+            and not (is_gfx95_supported() and self._mla_context_kv() is not None)
+            and getattr(draft_model, "supports_pre_gather_mla_kv_projection", False)
+        )
+        if use_mla_kv:
+            kv_width = int(draft_model.pre_gather_mla_kv_width)
+            try:
+                enabled = bool(
+                    setter(
+                        draft_model.project_target_hidden_to_mla_kv,
+                        num_context_features=int(draft_model.num_context_features),
+                        project_decode=project_decode,
+                        projected_width=kv_width,
+                    )
+                )
+            except TypeError:
+                enabled = False
+            if enabled:
+                self._target_hidden_kv_preprojected = True
+                if self._target_tp_rank == 0:
+                    logger.info(
+                        "DFLASH target-hidden + MLA KV projection runs before "
+                        "sequence-parallel gather (width=%d, project_decode=%s).",
+                        kv_width,
+                        project_decode,
+                    )
+                return True
+        try:
+            enabled = bool(
+                setter(
+                    draft_model.project_target_hidden,
+                    num_context_features=int(draft_model.num_context_features),
+                    project_decode=project_decode,
+                )
+            )
+        except TypeError:
+            enabled = bool(
+                setter(
+                    draft_model.project_target_hidden,
+                    num_context_features=int(draft_model.num_context_features),
+                )
+            )
+        if enabled and self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH target-hidden projection runs before sequence-parallel "
+                "gather (project_decode=%s).",
+                project_decode,
+            )
+        return enabled
+
+    def _is_target_hidden_projected(
+        self,
+        *,
+        forward_mode: ForwardMode,
+        capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.FULL,
+    ) -> bool:
+        if not self._target_hidden_projection_enabled:
+            return False
+        return bool(
+            self.target_worker.model_runner.model.should_project_dspark_target_hidden(
+                forward_mode=forward_mode,
+                capture_hidden_mode=capture_hidden_mode,
+            )
+        )
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -2492,6 +2576,33 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._mla_ctx = MlaContextKV.for_worker(self)
         return self._mla_ctx
 
+    def _write_preprojected_mla_kv(
+        self,
+        *,
+        preprojected_kv: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc: torch.Tensor,
+        swa_cache_loc: Optional[torch.Tensor] = None,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+    ) -> None:
+        pool = self.draft_model_runner.token_to_kv_pool
+        offset = 0
+        for layer in self.draft_model.layers:
+            attn = layer.self_attn
+            width = attn.context_kv_latent_width
+            attn.write_context_kv(
+                pool=pool,
+                positions=positions,
+                hidden_states=preprojected_kv[..., offset : offset + width],
+                cache_loc=cache_loc,
+                swa_cache_loc=swa_cache_loc,
+                cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                preprojected_kv=True,
+            )
+            offset += width
+
     def _append_target_hidden_to_draft_kv_by_loc(
         self,
         *,
@@ -2503,6 +2614,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         extend_lens: Optional[torch.Tensor] = None,
         swa_cache_loc: Optional[torch.Tensor] = None,
         projected: bool = False,
+        preprojected_kv: bool = False,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
 
@@ -2613,6 +2725,25 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
+            if preprojected_kv:
+                if cache_loc_2d is not None:
+                    bs = int(commit_lens.shape[0])
+                    if int(cache_loc_2d.shape[0]) != bs:
+                        raise ValueError(
+                            "DFLASH cache_loc_2d batch size mismatch: "
+                            f"cache_loc_2d={tuple(cache_loc_2d.shape)}, commit_lens={tuple(commit_lens.shape)}."
+                        )
+                    if bs == 0:
+                        return
+                self._write_preprojected_mla_kv(
+                    preprojected_kv=target_hidden,
+                    positions=positions,
+                    cache_loc=cache_loc,
+                    swa_cache_loc=swa_cache_loc,
+                    cache_loc_2d=cache_loc_2d,
+                    commit_lens=commit_lens,
+                )
+                return
             ctx_hidden = (
                 target_hidden
                 if projected
@@ -2738,6 +2869,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: torch.Tensor,
         commit_lens: torch.Tensor,
         swa_cache_loc: Optional[torch.Tensor] = None,
+        projected: bool = False,
+        preprojected_kv: bool = False,
     ) -> None:
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
         if not self._use_aux_graph or swa_cache_loc is not None:
@@ -2748,10 +2881,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
                 swa_cache_loc=swa_cache_loc,
+                projected=projected,
+                preprojected_kv=preprojected_kv,
             )
             return
         if (
-            self._megakernel_aux is not None
+            not projected
+            and not preprojected_kv
+            and self._megakernel_aux is not None
             and int(target_hidden.shape[0]) in self._megakernel_aux.draft_aux_rows
         ):
             self._append_target_hidden_megakernel(
@@ -2765,12 +2902,21 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # A TP-split fc all-reduces, so project on the main stream in program order;
         # the aux graph may replay on a side stream beside other collectives.
-        projected = self.draft_model.fc_tp_columns is not None
-        if projected:
+        if (
+            not projected
+            and not preprojected_kv
+            and self.draft_model.fc_tp_columns is not None
+        ):
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.draft_model.project_target_hidden(target_hidden)
+            projected = True
 
-        key = (tuple(target_hidden.shape), tuple(cache_loc_2d.shape))
+        key = (
+            tuple(target_hidden.shape),
+            tuple(cache_loc_2d.shape),
+            projected,
+            preprojected_kv,
+        )
         entry = self._aux_graphs.get(key)
         inputs = (target_hidden, cache_loc, positions, commit_lens)
         if entry is None:
@@ -2787,6 +2933,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     cache_loc_2d=loc_buf.view(cache_loc_2d.shape),
                     commit_lens=commit_buf,
                     projected=projected,
+                    preprojected_kv=preprojected_kv,
                 )
 
             stream = torch.cuda.Stream(device=target_hidden.device)
@@ -3816,6 +3963,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             else:
                 # The draft KV goes to the slots the target prefill just wrote.
                 draft_cache_loc = self._draft_write_ids(iteration_ids)
+            target_hidden_is_projected = self._is_target_hidden_projected(
+                forward_mode=batch.forward_mode,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+            )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=logits_output.hidden_states,
                 cache_loc=draft_cache_loc,
@@ -3828,6 +3979,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=target_hidden_is_projected,
+                preprojected_kv=(
+                    target_hidden_is_projected and self._target_hidden_kv_preprojected
+                ),
             )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
@@ -4541,6 +4696,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 if ring_block_locs is not None
                 else self._draft_write_ids(iteration_ids)
             )
+            target_hidden_is_projected = self._is_target_hidden_projected(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+            )
             self._append_target_hidden_decode(
                 target_hidden=hidden.reshape(-1, hidden.shape[-1]),
                 cache_loc=cache_loc,
@@ -4553,6 +4712,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     else self._draft_write_ids(
                         iteration_ids, IdSpaceKind.SLIDING_WINDOW
                     )
+                ),
+                projected=target_hidden_is_projected,
+                preprojected_kv=(
+                    target_hidden_is_projected and self._target_hidden_kv_preprojected
                 ),
             )
 

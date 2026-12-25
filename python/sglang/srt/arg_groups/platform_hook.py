@@ -78,7 +78,6 @@ def handle_ppu_backends(server_args: Any):
     for field in (
         envs.SGLANG_K3_AR_FUSION,
         envs.SGLANG_K3_SP_COLLECTIVE,
-        envs.SGLANG_K3_SP_ATTN_RES,
         envs.SGLANG_K3_FUSED_FRONT,
     ):
         field.set(False)
