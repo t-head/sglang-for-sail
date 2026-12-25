@@ -627,7 +627,7 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == 497f428746aa63fa29d2035c2f2063a7c64aad6a ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     if [[ "$mode" == e2e_perf ]]; then
@@ -818,6 +818,10 @@ PY
     fi
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
     export PPU_CI_WORKER_ARTIFACT_DIR
+    # Cluster Run mounts NAS roots read-only. Share just this job's writable
+    # output directory across ranks, using the worker's view of the same path.
+    [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
+    INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
 
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then

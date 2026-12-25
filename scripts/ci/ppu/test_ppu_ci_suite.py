@@ -572,7 +572,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         self.assertEqual(
             steps["cluster"]["uses"],
-            "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
+            "t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a",
         )
         self.assertEqual(
             steps["cluster"]["with"]["log_dir"],

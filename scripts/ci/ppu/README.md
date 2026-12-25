@@ -300,6 +300,10 @@ For pre-merge validation, dispatch `pr-test-ppu.yml` on a same-repository mainta
 
 The runner uses the pinned T-Head Cluster Run backend. Each single-node Recipe job requests one `ZW-M890P` (1, 2, 4, or 8 cards) or `OAM-810E` (1, 2, 4, 8, or 16 cards) Pod with the width resolved from its selected policy and Recipe. Multi-node Model Sanity uses 8 cards per M890 node or two 810E nodes with 16 cards each. The worker verifies that its visible card count and resolved Recipe match this allocation. Each existing single-device test job requests one card on its selected board. The CPU runner passes model and dataset paths privately to the worker from its service environment. A task-specific shared configuration can supply the same variables. The workflow pins the configuration digest and verifies access in a CPU-only job before scheduling PPU Pods. Provision the task configuration and output directory for the runner account before starting jobs. Keep the configuration files at mode 0600 and the private directories at mode 0700.
 
+For each multi-node job, Cluster Run selects one ICN rack on 890P (`rack_policy: same`) or one ICN segment on 810E (`segment_policy: same`). The workers must use distinct hosts in that group. If capacity is insufficient, the job waits until capacity is available or the queue times out. Single-node jobs, including single-host PD, have no placement constraint. PD workers still verify RoCE connectivity before startup.
+
+Cluster Run mounts the shared storage roots read-only. The launcher grants write access to the job's private output directory for logs, results and rank synchronization, alongside the existing JIT cache mount for Recipe jobs.
+
 | Setting | Purpose |
 | --- | --- |
 | `PPU_CI_HF_CACHE_ROOT` | Shared offline Hugging Face cache root containing `hub/` |

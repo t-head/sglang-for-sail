@@ -171,7 +171,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 497f428746aa63fa29d2035c2f2063a7c64aad6a
           path: .ppu-infra
           persist-credentials: false
       - id: check
@@ -747,7 +747,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 497f428746aa63fa29d2035c2f2063a7c64aad6a
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -799,7 +799,7 @@ jobs:
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -1008,7 +1008,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 497f428746aa63fa29d2035c2f2063a7c64aad6a
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -1058,7 +1058,7 @@ jobs:
       - name: Run PPU job via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -1261,7 +1261,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/ci-infra
-          ref: b8bccd58db59ba91b42fef8dd89749585afae94d
+          ref: 497f428746aa63fa29d2035c2f2063a7c64aad6a
           path: .ppu-infra
           persist-credentials: false
       - name: Fetch trusted cluster orchestrator
@@ -1296,7 +1296,7 @@ jobs:
       - name: Run multi-node PPU Pods via Cluster Run action
         id: cluster
         if: success() && steps.prepare.outputs.ready == 'true'
-        uses: t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d
+        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
         with:
           launch_mode: ${{ steps.prepare.outputs.launch_mode }}
           nnodes: ${{ steps.prepare.outputs.nnodes }}
@@ -1310,6 +1310,8 @@ jobs:
           extra_env: ${{ steps.prepare.outputs.extra_env }}
           source_dir: ${{ steps.prepare.outputs.source_dir }}
           node_selector: ${{ steps.prepare.outputs.node_selector }}
+          rack_policy: ${{ env.PPU_CI_BOARD == 'ZW-M890P' && 'same' || '' }}
+          segment_policy: ${{ env.PPU_CI_BOARD == 'OAM-810E' && 'same' || '' }}
           dmesg_policy: ${{ steps.prepare.outputs.dmesg_policy }}
           log_dir: ${{ steps.prepare.outputs.log_dir }}
           container_options: ${{ steps.prepare.outputs.container_options }}

@@ -1212,7 +1212,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
             git = root / "git"
             git.write_text(
                 '#!/bin/sh\nif [ "$1" = -C ]; then\n'
-                '  printf "%s\\n" b8bccd58db59ba91b42fef8dd89749585afae94d\n'
+                '  printf "%s\\n" 497f428746aa63fa29d2035c2f2063a7c64aad6a\n'
                 f'else\n  printf "%s\\n" {SHA}\nfi\n'
             )
             git.chmod(0o700)
@@ -1224,7 +1224,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "RUNNER_TEMP": str(root / "runner"),
                 "PPU_CI_SOURCE_SHA": SHA,
                 "PPU_CI_PRIVATE_RESULTS_ROOT": str(scratch),
-                "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(scratch),
+                "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(root / "worker-view"),
                 "PPU_CI_K8S_RUNTIME_DIGEST": f"registry.example/ppu@sha256:{'b' * 64}",
                 "PPU_CI_JIT_ROOT": str(root / "jit"),
                 "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
@@ -1309,6 +1309,11 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         continue
                     output = out.read_text()
                     self.assertIn("launch_mode=each-node\n", output)
+                    worker_dir = root / "worker-view" / raw.name
+                    self.assertIn(
+                        f"host_volumes={root}/jit:/recipe-jit,{raw}:{worker_dir}:rw\n",
+                        output,
+                    )
                     self.assertIn(f"nnodes={nodes if nodes > 1 else 0}\n", output)
                     self.assertIn(f"nproc_per_node={width}\n", output)
                     self.assertIn("ready=true\n", output)
@@ -1448,7 +1453,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
             cluster = step(job, "cluster")
             self.assertEqual(
                 cluster["uses"],
-                "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
+                "t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a",
             )
             self.assertEqual(
                 cluster["with"]["execution_timeout_minutes"],

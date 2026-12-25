@@ -95,7 +95,7 @@ def setUpModule():
     stack.enter_context(use_catalog())
 
 
-CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
+CI_INFRA_PIN = "497f428746aa63fa29d2035c2f2063a7c64aad6a"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
 
 
@@ -10660,11 +10660,8 @@ class MultiNodeRecipeTest(unittest.TestCase):
         self.assertNotIn("--topology", plan_run)
         self.assertIn("run-ci-ppu-multinode", plan_run)
         self.assertIn("prior_single_run", plan_run)
-        for job_obj in (
-            single,
-            single_810e,
-            workflow["jobs"]["recipe-sanity-multinode"],
-        ):
+        multi = workflow["jobs"]["recipe-sanity-multinode"]
+        for job_obj in (single, single_810e, multi):
             trusted_checkout = next(
                 s
                 for s in job_obj["steps"]
@@ -10676,9 +10673,21 @@ class MultiNodeRecipeTest(unittest.TestCase):
             self.assertEqual(trusted_checkout["with"]["ref"], "${{ job.workflow_sha }}")
             cluster_step = next(s for s in job_obj["steps"] if s.get("id") == "cluster")
             self.assertEqual(cluster_step["uses"], CI_INFRA_ACTION)
-            self.assertEqual(
-                cluster_step["with"]["log_dir"], "${{ steps.prepare.outputs.log_dir }}"
-            )
+            inputs = cluster_step["with"]
+            if job_obj is multi:
+                self.assertEqual(
+                    inputs["rack_policy"],
+                    "${{ env.PPU_CI_BOARD == 'ZW-M890P' && 'same' || '' }}",
+                )
+                self.assertEqual(
+                    inputs["segment_policy"],
+                    "${{ env.PPU_CI_BOARD == 'OAM-810E' && 'same' || '' }}",
+                )
+                self.assertNotIn("rack_count", inputs)
+            else:
+                self.assertNotIn("rack_policy", inputs)
+                self.assertNotIn("segment_policy", inputs)
+            self.assertEqual(inputs["log_dir"], "${{ steps.prepare.outputs.log_dir }}")
             prepare_run = next(
                 s["run"] for s in job_obj["steps"] if s.get("id") == "prepare"
             )
@@ -10702,7 +10711,6 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 '"$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/cleanup_recipe_cluster.sh"',
                 cleanup_run,
             )
-        multi = workflow["jobs"]["recipe-sanity-multinode"]
         self.assertEqual(multi["runs-on"], "k8s-runner-group-cpu-thead")
         self.assertEqual(str(multi["strategy"]["max-parallel"]), "1")
         self.assertIn("pr-gate-multinode", multi["needs"])
