@@ -3120,13 +3120,19 @@ def _validate_hf_model_id(value: Any, *, context: str) -> None:
         raise ValidationError(f"{context} must be non-empty string")
     if not _HF_REPO_ID_RE.fullmatch(value):
         raise ValidationError(
-            f"{context} must be a valid owner/name Hugging Face repo ID: {value!r}"
+            f"{context} must be a valid owner/name checkpoint ID: {value!r}"
         )
     owner, repo = value.split("/", 1)
-    if owner.endswith(("-", ".")) or repo.endswith(("-", ".")) or len(repo) > 96:
-        raise ValidationError(
-            f"{context} violates Hugging Face repo ID rules (max 96 chars for name): {value!r}"
-        )
+    # Long quantized checkpoint names can be local directory names. The
+    # worker restricts HF lookups to names within the Hub's shorter limit.
+    if (
+        max(len(owner), len(repo)) > 255
+        or owner.endswith(("-", "."))
+        or repo.endswith(("-", ".", ".git"))
+        or ".." in value
+        or "--" in value
+    ):
+        raise ValidationError(f"{context} invalid checkpoint ID: {value!r}")
 
 
 def _has_embedded_secret_key(obj: Any, *, in_watermark: bool = False) -> bool:

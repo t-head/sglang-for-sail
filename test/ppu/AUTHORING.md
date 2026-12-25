@@ -26,8 +26,10 @@ and benchmark settings in `stages`. For a disaggregated deployment, define the n
 ranks, paired `pd_prefill` and `pd_decode` roles, router, network and timeouts under
 `deployments` in the recipe. The [1017 policy](policy/models/deepseek-v4.1-flash-1017.yaml)
 selects `tiers.e2e_perf.pd: "2p1d"` from its [recipe](recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml).
-The [three-host policy](policy/models/deepseek-v4.1-flash-1017-1p1d.yaml) selects
-`1p1d` in the same recipe. Set `cache` on the deployment. Each role must own
+The same recipe includes a three-host `1p1d` deployment for manual use.
+Only deployments selected by a policy enter the E2E matrix.
+
+Set `cache` on the deployment. Each role must own
 distinct nodes that match its preset, with contiguous global ranks starting at zero.
 Declare the router on rank zero. The router policy can be `random` (MiniLB),
 `round_robin`, `default`, or `cache_aware` (prefill policy).

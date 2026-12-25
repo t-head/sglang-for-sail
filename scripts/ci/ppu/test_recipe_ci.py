@@ -2147,6 +2147,36 @@ class RecipeContractTest(unittest.TestCase):
                 cached_model_path(repo, None)
             download.assert_not_called()
 
+    def test_long_checkpoint_name_uses_only_local_weights(self):
+        with self._local_checkpoint() as (_, raw, ref, download):
+            name = "a" * 97
+            repo = f"fixture/{name}"
+            raw = raw.rename(raw.with_name(name))
+            ref.write_text("b" * 40)
+            with patch("recipe_runner._offline_hf_revision") as lookup:
+                path, version = cached_model_path(repo, None)
+                self.assertEqual(path, str(raw))
+                self.assertRegex(version, r"^local:[0-9a-f]{64}$")
+                with self.assertRaisesRegex(ValueError, "pinned HF revision"):
+                    cached_model_path(repo, "b" * 40)
+                with self.assertRaises(FileNotFoundError):
+                    cached_model_path(repo + "x", None)
+                (raw / "part.safetensors").unlink()
+                with self.assertRaisesRegex(ValueError, "missing shards"):
+                    cached_model_path(repo, None)
+                lookup.assert_not_called()
+            download.assert_not_called()
+
+    def test_checkpoint_name_boundaries(self):
+        with self._local_checkpoint() as (_, _, ref, download):
+            ref.write_text("invalid")
+            with self.assertRaisesRegex(ValueError, "pinned model snapshot"):
+                cached_model_path("fixture/" + "a" * 96, None)
+            for name in ("a" * 256, "../" + "a" * 97, "a" * 97 + ".git"):
+                with self.subTest(name=name), self.assertRaises(ValidationError):
+                    cached_model_path("fixture/" + name, None)
+            download.assert_not_called()
+
     def test_local_checkpoint_gang_revision(self):
         from recipe_runner import _resolve_gang_snapshot
 

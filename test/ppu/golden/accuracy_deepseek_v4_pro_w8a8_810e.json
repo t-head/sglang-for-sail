@@ -2,8 +2,8 @@
   "schema_version": 2,
   "model": "deepseek_v4_pro_w8a8",
   "chip": "810e",
-  "checkpoint": "T-HEAD/DeepSeek-V4-Pro-0813-W8A8",
-  "checkpoint_tail": "T-HEAD/DeepSeek-V4-Pro-0813-W8A8",
+  "checkpoint": "T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+  "checkpoint_tail": "T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken",
   "benchmark": "gsm8k",
   "evalscope_version": "1.13.0",
   "dataset": {
