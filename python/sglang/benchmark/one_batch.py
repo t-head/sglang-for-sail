@@ -57,6 +57,7 @@ import multiprocessing
 import os
 import time
 from array import array
+from multiprocessing.connection import wait as wait_for_sentinels
 from types import SimpleNamespace
 from typing import Optional, Tuple
 
@@ -65,7 +66,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed import bootstrap
@@ -113,6 +114,7 @@ from sglang.srt.utils import (
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
+from sglang.srt.utils.common import ceil_align
 
 
 def _init_process_global_configs() -> None:
@@ -438,7 +440,7 @@ def prepare_inputs_for_correctness_test(bench_args, tokenizer, custom_prompts):
 
         tmp_input_ids = input_ids[i][: bench_args.cut_len]
         req = Req(
-            rid=i,
+            rid=str(i),
             origin_input_text=prompts[i],
             origin_input_ids=array("q", tmp_input_ids),
             sampling_params=sampling_params,
@@ -482,7 +484,7 @@ def prepare_synthetic_inputs_for_latency_test(
     reqs = []
     for i in range(len(input_ids)):
         req = Req(
-            rid=i,
+            rid=str(i),
             origin_input_text="",
             origin_input_ids=array("q", input_ids[i]),
             sampling_params=sampling_params,
@@ -514,6 +516,20 @@ class TreeCacheNamespace(SimpleNamespace):
         pass
 
 
+def _prepare_prefill_batch(batch: ScheduleBatch, model_runner):
+    batch.prepare_for_extend()
+    _maybe_prepare_mlp_sync_batch(batch, model_runner)
+    # The benchmark bypasses the scheduler that transfers staged prefill IDs.
+    if (
+        batch.input_ids is None
+        and getattr(batch, "prefill_input_ids_cpu", None) is not None
+    ):
+        batch.input_ids = batch.prefill_input_ids_cpu.to(
+            batch.device, non_blocking=True
+        )
+        batch.prefill_input_ids_cpu = None
+
+
 @torch.no_grad
 def extend(reqs, model_runner):
     # Create dummy tree_cache for benchmarks (no prefix caching, just allocation)
@@ -533,16 +549,7 @@ def extend(reqs, model_runner):
         enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
-    batch.prepare_for_extend()
-    _maybe_prepare_mlp_sync_batch(batch, model_runner)
-    if (
-        batch.input_ids is None
-        and getattr(batch, "prefill_input_ids_cpu", None) is not None
-    ):
-        batch.input_ids = batch.prefill_input_ids_cpu.to(
-            batch.device, non_blocking=True
-        )
-        batch.prefill_input_ids_cpu = None
+    _prepare_prefill_batch(batch, model_runner)
 
     forward_batch = ForwardBatch.init_new(
         batch,
@@ -653,8 +660,7 @@ class _SpecBenchRunner:
             enable_overlap=False,
             spec_algorithm=self.spec_algorithm,
         )
-        batch.prepare_for_extend()
-        _maybe_prepare_mlp_sync_batch(batch, self._model_runner)
+        _prepare_prefill_batch(batch, self._model_runner)
         result = self.model_worker.forward_batch_generation(batch)
         return self._apply_result(batch, result, is_decode=False)
 
@@ -1222,6 +1228,51 @@ def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inp
     return result_list
 
 
+def _benchmark_graph_config(cfg, batch_sizes):
+    # Explicit JSON takes precedence over the per-phase convenience flags.
+    config = cfg.cuda_graph_config
+    merged = (
+        config.to_dict() if isinstance(config, CudaGraphConfig) else dict(config or {})
+    )
+    decode = dict(merged.get(Phase.DECODE) or {})
+    max_bs = max(batch_sizes)
+    if cfg.attn_cp_size > 1:
+        # CP filters out unaligned decode buckets. In particular, replacing
+        # a CP8 recipe's limit with a batch-one prefill leaves no buckets.
+        requested = decode.get("max_bs") or cfg.cuda_graph_max_bs_decode
+        max_bs = requested or ceil_align(max_bs, cfg.attn_cp_size)
+    decode["max_bs"] = max_bs
+    merged[Phase.DECODE] = decode
+    # Resolved arguments will not go through the JSON parser again.
+    if getattr(cfg, "_resolution_finished", False):
+        return CudaGraphConfig.from_dict(merged)
+    return merged
+
+
+def _wait_for_tp_workers(workers, local_rank_start):
+    # A failed rank can leave earlier ranks blocked in a collective. Observe
+    # exits in completion order instead of joining workers in rank order.
+    pending = {
+        proc.sentinel: (rank, proc)
+        for rank, proc in enumerate(workers, start=local_rank_start)
+    }
+    try:
+        while pending:
+            for sentinel in wait_for_sentinels(pending):
+                rank, proc = pending.pop(sentinel)
+                proc.join()
+                if proc.exitcode != 0:
+                    raise RuntimeError(
+                        f"one_batch TP rank {rank} exited with code {proc.exitcode}"
+                    )
+    finally:
+        for _, proc in pending.values():
+            if proc.is_alive():
+                proc.kill()
+        for _, proc in pending.values():
+            proc.join()
+
+
 def main(server_args, bench_args):
     # Ensure plugins are loaded in this process (and in spawned tp workers)
     # before the model runner's init_attention_backends() consumes the hooks.
@@ -1229,30 +1280,9 @@ def main(server_args, bench_args):
 
     load_plugins()
 
-    # The decode phase has to capture the batch sizes this run benchmarks, and
-    # the per-phase convenience knob loses to an explicit --cuda-graph-config
-    # JSON (resolution applies that last), so the size is merged into that JSON.
-    if getattr(server_args, "_resolution_finished", False):
-        # A record the caller already resolved: nothing will parse a raw dict
-        # again, so the declaration has to be the finished typed config.
-        merged = resolution_result(server_args, "cuda_graph_config")
-        merged = (
-            merged.to_dict()
-            if isinstance(merged, CudaGraphConfig)
-            else dict(merged or {})
-        )
-        decode = dict(merged.get(Phase.DECODE) or {})
-        decode["max_bs"] = max(bench_args.batch_size)
-        merged[Phase.DECODE] = decode
-        graph_config = CudaGraphConfig.from_dict(merged)
-    else:
-        explicit = server_args.cuda_graph_config
-        if isinstance(explicit, CudaGraphConfig):
-            explicit = explicit.to_dict()
-        graph_config = dict(explicit or {})
-        decode = dict(graph_config.get(Phase.DECODE) or {})
-        decode["max_bs"] = max(bench_args.batch_size)
-        graph_config[Phase.DECODE] = decode
+    graph_config = _benchmark_graph_config(
+        resolving_view(server_args), bench_args.batch_size
+    )
     declare_resolution(
         server_args, "benchmark.one_batch", cuda_graph_config=graph_config
     )
@@ -1298,10 +1328,7 @@ def main(server_args, bench_args):
                 proc.start()
                 workers.append(proc)
 
-        for proc in workers:
-            proc.join()
-
-        proc.terminate()
+        _wait_for_tp_workers(workers, local_rank_start)
 
 
 def cli_main():

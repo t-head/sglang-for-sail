@@ -1,7 +1,6 @@
 schema_version: ppu-test-policy/v1
-model_id: zai-org/GLM-5.3
 recipe: test/ppu/recipes/zai-org/GLM-5.3.yaml
-hardware: zhenwu_m890
+golden_model_key: glm_5_3_mxfp4
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -16,13 +15,12 @@ tiers:
       max_tokens: 16
       temperature: 0.0
   model_sanity:
+    ready_timeout_s: 6600
     stages:
       - id: sanity
         kind: sanity
         cache: enabled
         probe:
-          prompt: "Compute 6 * 7 and reply with the integer only."
-          expected_substring: "42"
           max_tokens: 128
           temperature: 0.0
           seed: 42
@@ -58,12 +56,10 @@ tiers:
           16: 8
   light_perf:
     engine: one_batch
-    hardware: zhenwu_m890
-    variant: default
     dummy_weights: true
     cases:
       - id: glm_5_3_mxfp4_fp8_tp_prefill
-        preset: light_perf
+        preset: prefill
         input: {batch_size: 1, input_len: [4096, 16384, 65536, 102400], output_len: 1}
         warmup_per_shape: true
         samples_per_shape: 3
@@ -76,6 +72,5 @@ tiers:
             65536: 6822.646812912965
             102400: 4896.134757263638
       - id: glm_5_3_mxfp4_fp8_tp_decode
-        preset: light_perf
         input: {batch_size: 16, input_len: [4096], output_len: 1536}
-        threshold: {metric: median_decode_throughput, min_tokens_per_s: 757.8118386960655, allowed_drop_ratio: 0.10}
+        threshold: {metric: steady_state_output_throughput, min_tokens_per_s: 1254.95, allowed_drop_ratio: 0.10}

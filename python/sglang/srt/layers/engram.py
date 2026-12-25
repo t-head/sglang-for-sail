@@ -1407,6 +1407,41 @@ class EngramEmbedding(nn.Module):
             return self.weight.data_ptr(), self.scale.data_ptr()
         return self._host_table_ptrs
 
+    def initialize_dummy_parameters(
+        self, *, low: float, high: float, seed: int
+    ) -> tuple[nn.Parameter, ...]:
+        """Initialize local host rows and return the parameters handled here."""
+        if self.host_table is None:
+            return ()
+
+        # Like checkpoint loading, each rank owns only its rows of the shared
+        # mapping. Other host layouts already hold just this rank's shard.
+        rows = (
+            slice(self.row_start, self.row_start + self.rows)
+            if self._shared
+            else slice(None)
+        )
+        if not self.mxfp4:
+            # FP8 has no uniform_ kernel. Reuse at most 8 MiB of FP16 scratch
+            # and cast directly into the destination, even for a 90+ GiB table.
+            weight = self.weight[rows].view(-1)
+            generator = torch.Generator(device="cpu").manual_seed(seed)
+            chunk_size = 4 * 1024 * 1024
+            scratch = torch.empty(
+                min(weight.numel(), chunk_size), dtype=torch.float16, device="cpu"
+            )
+            for start in range(0, weight.numel(), chunk_size):
+                dst = weight[start : start + chunk_size]
+                values = scratch[: dst.numel()].uniform_(low, high, generator=generator)
+                dst.copy_(values)
+
+        # E8M0 byte 127 encodes a neutral block scale of 1.
+        self.scale[rows].view(torch.uint8).fill_(127)
+        if self._shared:
+            # DummyModelLoader does not run the checkpoint finish_load barrier.
+            self.host_table.group.barrier()
+        return self.weight, self.scale
+
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         rows = slice(self.row_start, self.row_start + self.rows)
         dst = param.data[rows] if self._shared else param.data

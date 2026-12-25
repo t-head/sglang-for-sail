@@ -1,7 +1,6 @@
 schema_version: ppu-test-policy/v1
-model_id: zai-org/GLM-5.3
 recipe: test/ppu/recipes/zai-org/GLM-5.3-TP4.yaml
-hardware: zhenwu_m890
+golden_model_key: glm_5_3_mxfp4_tp4
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -16,13 +15,12 @@ tiers:
       max_tokens: 16
       temperature: 0.0
   model_sanity:
+    ready_timeout_s: 6600
     stages:
       - id: sanity
         kind: sanity
         cache: enabled
         probe:
-          prompt: "Compute 6 * 7 and reply with the integer only."
-          expected_substring: "42"
           max_tokens: 128
           temperature: 0.0
           seed: 42

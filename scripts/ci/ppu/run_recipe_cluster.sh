@@ -627,20 +627,23 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == 497f428746aa63fa29d2035c2f2063a7c64aad6a ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
-    RECIPE_NNODES=${RECIPE_NNODES:-1}
-    [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
+    if [[ "$mode" == e2e_perf ]]; then
+        # Bound the node count before Bash arithmetic or rank directory creation.
+        if [[ ! "${RECIPE_NNODES:-}" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]]; then
+            echo "PD node count must be provided in 1..64" >&2
+            exit 2
+        fi
+    else
+        RECIPE_NNODES=${RECIPE_NNODES:-1}
+        [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
+    fi
     INPUT_HOST_VOLUMES=""
     case "$mode" in
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
-            if [[ "$mode" == e2e_perf ]]; then
-                [[ "$RECIPE_NNODES" == 4 && "$PPU_CI_BOARD" == ZW-M890P &&
-                   "${RECIPE_PPU_COUNT:?}" == 8 &&
-                   "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" == true ]] || exit 2
-            fi
             if [[ "$mode" == unit_test ]]; then
                 case "$PPU_CI_BOARD:$MODEL_KEY" in
                     ZW-M890P:ppu-unit-[0-3]|OAM-810E:ppu-unit-810e-[0-3]) ;;
@@ -651,22 +654,46 @@ PY
             else
                 [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
                 case "$PPU_CI_BOARD" in
-                    ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
-                    OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
+                    ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8)$ ]] ;;
+                    OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8|16)$ ]] ;;
                     *) exit 2 ;;
                 esac
+            fi
+            needs_host_access=false
+            if (( RECIPE_NNODES > 1 )) || [[ "$mode" == e2e_perf ]]; then
+                needs_host_access=true
+                if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
+                    echo "host access is not authorized for this run" >&2
+                    exit 2
+                fi
+                # The host-network pool requires whole-host reservations; PD roles
+                # may use fewer cards. E2E PD has no authorized 810E pool.
+                case "$PPU_CI_BOARD:${RECIPE_PPU_COUNT:?}:$mode:$RECIPE_NNODES" in
+                    ZW-M890P:8:*:*|OAM-810E:16:model_sanity:2) ;;
+                    *)
+                        if [[ "$mode" == e2e_perf ]]; then
+                            echo "PD host access requires a whole ZW-M890P host (8 cards per node)" >&2
+                        fi
+                        exit 2
+                        ;;
+                esac
+            fi
+            if [[ "$mode" != unit_test ]]; then
+                board_check=(--check-board "$MODEL_KEY" "$PPU_CI_BOARD")
+                if [[ "$mode" == e2e_perf ]]; then
+                    # Verify the policy-selected deployment's allocation before enabling host access.
+                    board_check+=(--check-pd-allocation "$RECIPE_NNODES" "$RECIPE_PPU_COUNT")
+                fi
                 PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
-                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" "${board_check[@]}"
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
-            if (( RECIPE_NNODES > 1 )); then
-                if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
-                    echo "multi-node host access is not authorized for this run" >&2
-                    exit 2
+            if [[ "$needs_host_access" == true ]]; then
+                # Single-host PD uses the normal action, not a one-Pod gang.
+                if (( RECIPE_NNODES > 1 )); then
+                    INPUT_NNODES=$RECIPE_NNODES
                 fi
-                [[ "$PPU_CI_BOARD" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
-                INPUT_NNODES=$RECIPE_NNODES
                 mkdir -p "$raw/ranks/barrier"
                 for (( _rank = 1; _rank < RECIPE_NNODES; _rank++ )); do
                     mkdir -p "$raw/ranks/rank-$_rank/results"
@@ -687,7 +714,7 @@ PY
                 INPUT_TIMEOUT_MINUTES=330
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
-                    EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-75}
                 elif [[ "$mode" == model_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
@@ -722,7 +749,8 @@ PY
             if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
                 export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
             fi
-            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=130
+            # Allow cold prefill and decode server starts in the same allocation.
+            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=170
             [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=100
             INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
             resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
@@ -790,6 +818,10 @@ PY
     fi
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
     export PPU_CI_WORKER_ARTIFACT_DIR
+    # Cluster Run mounts NAS roots read-only. Share just this job's writable
+    # output directory across ranks, using the worker's view of the same path.
+    [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
+    INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
 
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
@@ -829,6 +861,8 @@ else:
     ]
     if os.environ.get("PPU_CI_SKIP_WHEEL_INSTALL") == "true":
         keys += ["PPU_CI_RECIPE_TREE_SHA256"]
+    if os.environ.get("PPU_CI_CHECKPOINT_PATH"):
+        keys += ["PPU_CI_CHECKPOINT_REPO", "PPU_CI_CHECKPOINT_PATH"]
     if os.environ["TIER"] == "model_sanity":
         keys += ["PPU_CI_GSM8K_PATH"]
     if os.environ["TIER"] == "unit_test":
@@ -863,6 +897,7 @@ for key, value in values.items():
         "PPU_CI_RECIPE_IMAGE_KEY",
         "PPU_CI_HF_MODEL_REVISION",
         "PPU_CI_HF_MODEL_REVISION_REPO",
+        "PPU_CI_CHECKPOINT_REPO",
         "PPU_CI_SKIP_WHEEL_INSTALL",
         "PPU_CI_RECIPE_TREE_SHA256",
         "PPU_CI_POD_STOP_GRACE_SECONDS",
@@ -900,6 +935,7 @@ PY
         "${PPU_CI_K8S_STAGE_ROOT:-}" \
         "$PPU_CI_WORKER_ARTIFACT_DIR" \
         "${PPU_CI_HF_CACHE_ROOT:-}" \
+        "${PPU_CI_CHECKPOINT_PATH:-}" \
         "${PPU_CI_GSM8K_PATH:-}" \
         "${PPU_CI_TARGET_MODEL_PATH:-}" \
         "${PPU_CI_EAGLE3_MODEL_PATH:-}" \

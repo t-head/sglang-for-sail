@@ -160,6 +160,24 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
     : DENIED;
 }
 
+async function approvedReleaseHistoryTarget(github, repo, branch, sha) {
+  if (!isSha(sha)) return DENIED;
+  const target = await approvedTargetBranch(github, repo, branch);
+  if (!target.approved) return DENIED;
+  if (target.sha === sha) return target;
+  try {
+    const {data} = await github.rest.repos.compareCommitsWithBasehead({
+      ...repo, basehead: `${target.sha}...${sha}`, per_page: 1,
+    });
+    return data.status === "behind" && data.merge_base_commit?.sha === sha
+      ? {approved: true, sha}
+      : DENIED;
+  } catch (error) {
+    if (error.status === 404) return DENIED;
+    throw error;
+  }
+}
+
 async function resolve({
   github, context, label, ref = "", workflowSha = "", allowedDispatchBots = "",
   allowReleaseTarget = false,
@@ -188,6 +206,16 @@ async function resolve({
       const rerunnerAuth = await canDispatch(github, context.repo, rerunner, allowedBots);
       if (!rerunnerAuth.allowed) return DENIED;
       rerunnerIsBot = rerunnerAuth.isBot;
+    }
+    if (branch === "release/v1.0.0" && label === "run-ci-ppu-e2e-perf" &&
+        context.payload.inputs?.collection === "e2e_perf" && context.payload.inputs.target_ref) {
+      if (ref !== context.payload.inputs.target_ref || actorAuth.isBot || rerunnerIsBot ||
+          BOT_LOGIN_RE.test(context.actor.toLowerCase()) || BOT_LOGIN_RE.test(rerunner.toLowerCase())) return DENIED;
+      const target = await approvedReleaseHistoryTarget(github, context.repo, branch, ref);
+      if (!target.approved) {
+        throw new Error("Manual E2E performance target_ref must be a full commit SHA from protected release/v1.0.0 history.");
+      }
+      return target;
     }
     if (ownRef) {
       if (!actorAuth.isBot && !rerunnerIsBot) {

@@ -6,7 +6,6 @@ ppu:
     model: step-5-preview-mxfp4-fp8
     tokenizer: step-5-preview-mxfp4-fp8
   hf_model_id: T-HEAD/Step-5-Preview-MoE-Quant-W-MXFP4-A-MXFP4
-  golden_model_key: step_5_preview_mxfp4_fp8
   served_name: step-5-preview-mxfp4-fp8
   topology:
     kind: single_node
@@ -90,7 +89,6 @@ variants:
       model: step-5-preview-fp8-channel
       tokenizer: step-5-preview-fp8-channel
     hf_model_id: T-HEAD/Step-5-Preview-MoE-Quant-W-FP8-PerChannel-A-FP8-PerToken
-    golden_model_key: step_5_preview_fp8_channel
     served_name: step-5-preview-fp8-channel
     extra_args:
       - --quantization
@@ -107,7 +105,6 @@ variants:
       model: step-5-preview-810e-w8a8
       tokenizer: step-5-preview-810e-w8a8
     hf_model_id: T-HEAD/Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
-    golden_model_key: step_5_preview_w8a8_810e
     served_name: step-5-preview-810e-w8a8
     extra_args:
       - --tp-size
@@ -142,16 +139,17 @@ presets:
     env: *disable_precompile
   decode:
     hardware: zhenwu_m890
-    tp: 8
-    select:
-      features:
-        spec_decoding: true
+    variants: [default]
+    # Doc 1.2.3.2. Only the MXFP4 throughput benchmark simulates acceptance.
+    env:
+      SGLANG_SIMULATE_ACC_LEN: "2.76"
+      SGLANG_SIMULATE_ACC_METHOD: match-expected
+      SGLANG_SIMULATE_ACC_TOKEN_MODE: real-draft-token
 notes: >-
   Zhenwu M890 single-node serving with MXFP4-FP8 or FP8-Channelwise weights.
   The runner controls cache selection for accuracy and performance runs.
   M890 decode uses TP8 + EP8 with multi-layer EAGLE. Zhenwu 810E uses
   the W8A8-INT8 baseline with TP16 + EP16 and multi-layer EAGLE for
-  both prefill and decode. For MXFP4 throughput
-  simulation, set SGLANG_SIMULATE_ACC_LEN=2.76,
-  SGLANG_SIMULATE_ACC_METHOD=match-expected, and
-  SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token in the launch environment.
+  both prefill and decode. Select the decode preset only for the M890
+  MXFP4 throughput benchmark. For accuracy and normal decoding use the
+  baseline with SGLANG_SIMULATE_ACC_* unset in the launch environment.

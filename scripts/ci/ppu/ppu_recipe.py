@@ -9,7 +9,6 @@ import argparse
 import contextlib
 import copy
 import difflib
-import hashlib
 import importlib
 import json
 import math
@@ -20,11 +19,17 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import yaml
+
+if __name__ == "__main__":
+    # Isolated CLI invocations (-I) still need the sibling policy module.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.modules["ppu_recipe"] = sys.modules[__name__]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _RECIPES_REL = Path("test") / "ppu" / "recipes"
@@ -41,7 +46,6 @@ POLICY_SCHEMA = "ppu-test-policy/v1"
 VARIANT_ISOLATED_FIELDS = (
     "assets",
     "hf_model_id",
-    "golden_model_key",
     "served_name",
 )
 _STRAY_SERVING_SCHEMA_RE = re.compile(
@@ -76,7 +80,9 @@ SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
 )
-_810E_PRECISION_RE = re.compile(r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?)$")
+_810E_PRECISION_RE = re.compile(
+    r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?|mxfp4_w4a16|int4_w4a16)$"
+)
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
         "--dist-init-addr",
@@ -211,7 +217,16 @@ _CREDENTIAL_ENV_RE = re.compile(
     re.I,
 )
 EXTERNAL_ENV_PREFIXES = ("DG_", "HGGC_")
-EXTERNAL_ENV_EXACT = frozenset({"SGLANG_NSA_DUAL_STREAM"})
+EXTERNAL_ENV_EXACT = frozenset(
+    {
+        "DEEPEP_COMBINE_TOKEN_BALANCED",
+        "DEEPEP_NUM_MAX_ICN_PEERS",
+        "SAIL_SGL_DEEPEP_ICN",
+        "SGLANG_NSA_DUAL_STREAM",
+        "TORCHINDUCTOR_WORKER_START",
+        "TRITON_PRINT_AUTOTUNING",
+    }
+)
 JSON_FLAGS = frozenset(
     {
         "--attention-config",
@@ -271,6 +286,7 @@ CANONICAL_PRESET_TOPOLOGY_KIND: dict[str, str] = {
     "pd_prefill": "pd_disagg",
     "pd_decode": "pd_disagg",
 }
+_PD_PRESET_RE = re.compile(r"pd_(?:prefill|decode)(_[a-z0-9]+(?:[_-][a-z0-9]+)*)?")
 TOPOLOGY_PLACEHOLDERS: dict[str, tuple[str, Any]] = {
     "master_addr": ("127.0.0.1", "127.0.0.1"),
     "master_port": ("29500", 29500),
@@ -289,11 +305,6 @@ _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _ADJACENT_NUMERIC_PLACEHOLDER_RE = re.compile(
     r"\d\{(?:node_rank|master_port|kv_port)\}|\{(?:node_rank|master_port|kv_port)\}\d"
 )
-ALLOWED_CACHE_MODES = frozenset({"sanity_throughput_guard", "prefix_reuse_bench"})
-LIGHT_PERF_METRICS = {
-    "one_batch": {"prefill_throughput", "median_decode_throughput"},
-    "one_batch_server": {"input_throughput", "output_throughput"},
-}
 
 _PROHIBITED_TOKEN_A = "".join(chr(c) for c in (98, 116, 118))
 _PROHIBITED_TOKEN_B = "".join(chr(c) for c in (102, 108, 121, 116, 105, 103, 101, 114))
@@ -713,9 +724,25 @@ def _validate_hardware_precision(
     elif hardware == "zhenwu_810e":
         if not _810E_PRECISION_RE.fullmatch(prec):
             raise ValidationError(
-                f"{context}: hardware 'zhenwu_810e' only allows bf16 or int8 precision "
-                f"variants (e.g. w8a8_int8, w4a8_int8), got {prec!r}"
+                f"{context}: hardware 'zhenwu_810e' only allows bf16 or quantized int8, "
+                f"mxfp4_w4a16, and int4_w4a16 variants, got {prec!r}"
             )
+
+
+def pd_preset_pair(preset: Any) -> tuple[str, str] | None:
+    """Return the matching (prefill, decode) preset names for a PD preset."""
+    match = _PD_PRESET_RE.fullmatch(preset) if isinstance(preset, str) else None
+    if match is None:
+        return None
+    suffix = match[1] or ""
+    return f"pd_prefill{suffix}", f"pd_decode{suffix}"
+
+
+def _pd_preset_role(preset: str | None) -> str | None:
+    pair = pd_preset_pair(preset)
+    if pair is None:
+        return None
+    return "prefill" if preset == pair[0] else "decode"
 
 
 def _iter_variant_preset_targets(
@@ -732,8 +759,9 @@ def _iter_variant_preset_targets(
         baseline_hws = [default_hw] + [
             hw for hw in sorted(compat_hw) if hw != default_hw
         ]
-        for hw in baseline_hws:
-            targets.append((vname, None, hw))
+        if not vcfg.get("pd_only"):
+            for hw in baseline_hws:
+                targets.append((vname, None, hw))
         for pname, pcfg in presets_blk.items():
             if pcfg.get("variants") is not None and vname not in pcfg["variants"]:
                 continue
@@ -745,6 +773,12 @@ def _iter_variant_preset_targets(
             else:
                 for hw in baseline_hws:
                     targets.append((vname, pname, hw))
+        if vcfg.get("pd_only"):
+            slots = {pname for name, pname, _ in targets if name == vname}
+            if not slots or any(pd_preset_pair(slot) is None for slot in slots):
+                raise ValidationError(
+                    f"{vctx}: pd_only requires only paired PD presets"
+                )
     return targets
 
 
@@ -777,9 +811,9 @@ def _validate_topology_block(
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
         )
-    if kind == "multi_node" and (nodes < 2 or devices != 8):
+    if kind == "multi_node" and (nodes < 2 or devices not in {8, 16}):
         raise ValidationError(
-            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node == 8"
+            f"{context}: multi_node topology requires nodes >= 2 and devices_per_node in (8, 16)"
         )
     if kind == "multi_node_ep" and nodes < 2:
         raise ValidationError(
@@ -1178,6 +1212,8 @@ _VERIFIED_MLA_CHECKPOINT_PREFIXES: tuple[str, ...] = (
     "t-head/deepseek-r1",
     "moonshotai/kimi-k2",
     "t-head/kimi-k2",
+    "moonshotai/kimi-k3",
+    "t-head/kimi-k3",
     "moonshotai/kimi-linear",
     "t-head/kimi-linear",
     "moonshotai/kimi-vl",
@@ -1828,19 +1864,20 @@ def _validate_resolved_topology_and_placeholders(
     topo_capacity = topo_nodes * topo_devices_per_node
     preset_name = resolved.get("preset")
 
+    expected_role = _pd_preset_role(preset_name)
     expected_topo_kind = (
-        CANONICAL_PRESET_TOPOLOGY_KIND.get(str(preset_name))
-        if preset_name is not None
-        else None
+        "pd_disagg"
+        if expected_role
+        else CANONICAL_PRESET_TOPOLOGY_KIND.get(preset_name)
     )
     if expected_topo_kind is not None and topo_kind != expected_topo_kind:
         raise ValidationError(
             f"{context}: preset {preset_name!r} requires topology.kind={expected_topo_kind!r}, "
             f"got {topo_kind!r}"
         )
-    if topo_kind == "pd_disagg" and preset_name not in {"pd_prefill", "pd_decode"}:
+    if topo_kind == "pd_disagg" and expected_role is None:
         raise ValidationError(
-            f"{context}: pd_disagg topology must use paired 'pd_prefill' and 'pd_decode' preset slots"
+            f"{context}: pd_disagg topology must use paired PD preset slots"
         )
 
     entries = _parse_flag_entries(flags)
@@ -2100,12 +2137,7 @@ def _validate_resolved_topology_and_placeholders(
                     f"{context}: SGLang pd_disagg does not read {dead_vllm_env}; "
                     f"wire {{kv_ip}} via SGLANG_HOST_IP and {{kv_port}} via --disaggregation-bootstrap-port"
                 )
-        role = topo.get("role")
-        if role is None:
-            if preset_name == "pd_prefill":
-                role = "prefill"
-            elif preset_name == "pd_decode":
-                role = "decode"
+        role = topo.get("role", expected_role)
         disagg_mode = _flag_value(entries, "--disaggregation-mode")
         if disagg_mode is None or disagg_mode == "null":
             raise ValidationError(
@@ -2136,7 +2168,12 @@ def _validate_resolved_topology_and_placeholders(
                 f"{context}: SGLang pd_decode requires effective --attn-cp-size 1 "
                 f"(and must not set --enable-prefill-cp), got {geom['attn_cp_size']}"
             )
-        if geom["is_dsa"] and geom["dcp_size"] > 1:
+        dsa_family = any(
+            isinstance(candidate, str)
+            and candidate.strip().lower().startswith(_DSA_MODEL_PREFIXES)
+            for candidate in (resolved.get("model_id"), resolved.get("hf_model_id"))
+        )
+        if dsa_family and geom["dcp_size"] > 1:
             raise ValidationError(
                 f"{context}: --dcp-size > 1 ({geom['dcp_size']}) is not supported with "
                 f"PD disaggregation on DeepSeek/GLM DSA models"
@@ -2403,111 +2440,64 @@ def _effective_variant_identity(
         or model_blk["model_id"]
     )
     served_name = var_blk.get("served_name") or ppu_blk.get("served_name") or asset_name
-    golden_model_key = (
-        var_blk.get("golden_model_key") or ppu_blk.get("golden_model_key") or asset_name
-    )
     return {
         "assets": eff_assets,
         "hf_model_id": hf_model_id,
         "served_name": served_name,
-        "golden_model_key": golden_model_key,
     }
 
 
-def _resolve_recipe_from_doc(
+def model_argv(module: str, model: str, tokenizer: str) -> list[str]:
+    return [
+        "python3",
+        "-I",
+        "-B",
+        "-m",
+        module,
+        "--model-path",
+        model,
+        "--tokenizer-path",
+        tokenizer,
+    ]
+
+
+def server_argv(
+    model: str, tokenizer: str, served_name: str, host: str, port: int, flags: list[str]
+) -> list[str]:
+    return [
+        *model_argv("sglang.launch_server", model, tokenizer),
+        "--served-model-name",
+        served_name,
+        "--host",
+        host,
+        "--port",
+        str(port),
+        *flags,
+    ]
+
+
+def _resolve_server_from_doc(
     recipe: Mapping[str, Any],
     *,
     recipe_label: str,
-    policy: Mapping[str, Any] | None = None,
-    policy_label: str = "",
-    tier: str | None = None,
     variant: str | None = None,
     hardware: str | None = None,
     preset: str | None = None,
-    case_id: str | None = None,
-    cache: str | None = None,
-    dummy_weights: bool = False,
-    layer_override: Any = _UNSET,
-    assets_map_path: Path | None = None,
-    cache_revision: str | None = None,
+    assets_map: Mapping[str, str] | None = None,
     host: str = "127.0.0.1",
     port: int = 9985,
     served_model_name: str | None = None,
-    include_runner_flags: bool = True,
+    runtime: bool = True,
 ) -> dict[str, Any]:
-    """Resolve an already structurally validated recipe dict (+ optional policy dict)."""
+    """Expand a serving target without CI defaults or test inputs."""
     ppu_blk = recipe["ppu"]
     if ppu_blk["framework"] != "sglang":
         raise ValidationError(
             f"{recipe_label}: executor only resolves framework='sglang', got {ppu_blk['framework']!r}"
         )
 
-    if policy is None and tier == "light_perf":
-        raise ValidationError("light_perf requires a policy")
-
-    if case_id is not None and tier != "light_perf":
-        raise ValidationError("--case-id is only supported for light_perf")
-
-    eff_cache = cache
-    eff_dummy = dummy_weights
-    eff_layers: int | str | None = None if layer_override is _UNSET else layer_override
+    eff_variant = variant if variant is not None else "default"
     eff_preset = preset
-    eff_variant = (
-        variant
-        if variant is not None
-        else (policy.get("variant") if policy is not None else None) or "default"
-    )
-    benchmark_engine = None
-
-    if policy is not None:
-        if tier is None:
-            raise ValidationError("--tier is required when --policy is supplied")
-        policy_model_id = policy.get("model_id")
-        recipe_model_id = recipe["model"]["model_id"]
-        if policy_model_id != recipe_model_id:
-            raise ValidationError(
-                f"{policy_label or recipe_label}: policy model_id {policy_model_id!r} "
-                f"does not match recipe model.model_id {recipe_model_id!r}"
-            )
-        tiers = policy.get("tiers", {})
-        if tier not in tiers:
-            raise ValidationError(f"{policy_label}: tier {tier!r} not found")
-        tier_cfg = tiers[tier]
-        if tier == "fast_sanity":
-            if eff_cache is None:
-                eff_cache = tier_cfg.get("cache", "enabled")
-            if not dummy_weights:
-                eff_dummy = bool(tier_cfg.get("dummy_weights", True))
-            if layer_override is _UNSET and "layer_override" in tier_cfg:
-                eff_layers = tier_cfg["layer_override"]
-            if eff_preset is None:
-                eff_preset = tier_cfg.get("preset")
-        elif tier == "model_sanity":
-            stages = tier_cfg.get("stages", [])
-            if eff_cache is None and stages:
-                eff_cache = stages[0].get("cache", "enabled")
-            for st in stages:
-                if eff_preset is None and st.get("preset"):
-                    eff_preset = st["preset"]
-                    break
-        elif tier == "light_perf":
-            hardware = tier_cfg["hardware"]
-            eff_variant = tier_cfg["variant"]
-            eff_dummy = tier_cfg["dummy_weights"]
-            case = next(
-                (case for case in tier_cfg["cases"] if case["id"] == case_id), None
-            )
-            if case is None:
-                raise ValidationError("light_perf requires a case ID from the policy")
-            if preset is not None:
-                raise ValidationError(
-                    "light_perf selects the serving preset from the case"
-                )
-            eff_preset = case.get("preset")
-            benchmark_engine = case.get("engine", tier_cfg["engine"])
-            if eff_cache is None:
-                eff_cache = case.get("cache")
-
     variants_blk = recipe.get("variants", {})
     if eff_variant not in variants_blk:
         raise ValidationError(f"{recipe_label}: unknown variant {eff_variant!r}")
@@ -2529,19 +2519,7 @@ def _resolve_recipe_from_doc(
         var_blk, context=f"{recipe_label}.variants.{eff_variant}"
     )
     preset_hw = preset_blk.get("hardware")
-    policy_hw = policy.get("hardware") if policy is not None else None
-    if hardware is not None:
-        eff_hardware = hardware
-        if policy_hw is not None and policy_hw != eff_hardware:
-            raise ValidationError(
-                f"{recipe_label}: requested hardware {eff_hardware!r} conflicts with policy hardware {policy_hw!r}"
-            )
-    elif policy_hw is not None:
-        eff_hardware = str(policy_hw)
-    elif preset_hw is not None:
-        eff_hardware = str(preset_hw)
-    else:
-        eff_hardware = var_hw
+    eff_hardware = hardware if hardware is not None else (preset_hw or var_hw)
 
     if var_blk.get("hardware") is not None and var_blk["hardware"] != eff_hardware:
         raise ValidationError(
@@ -2610,54 +2588,26 @@ def _resolve_recipe_from_doc(
             ordered = _merge_json_flag(ordered, json_flag, json_patch)
         ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
         server_env.update(preset_blk.get("env", {}))
+        for env_key in preset_blk.get("remove_env", []):
+            server_env.pop(env_key, None)
 
     eff_topology = copy.deepcopy(
         preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
     )
-    if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
-        if eff_preset == "pd_prefill":
-            eff_topology["role"] = "prefill"
-        elif eff_preset == "pd_decode":
-            eff_topology["role"] = "decode"
+    pd_role = _pd_preset_role(eff_preset)
+    if eff_topology["kind"] == "pd_disagg" and pd_role is not None:
+        eff_topology.setdefault("role", pd_role)
 
-    # 6. policy switches (prefix cache, dummy load format, layer override)
-    if eff_cache == "enabled":
-        ordered = _remove_flag_entries(ordered, ["--disable-radix-cache"])
-    elif eff_cache == "disabled":
-        ordered = _apply_flag_entries(ordered, ["--disable-radix-cache"])
-    elif eff_cache is not None:
-        raise ValidationError(f"unsupported cache value: {eff_cache!r}")
-
-    if tier == "light_perf" and eff_layers is not None:
-        raise ValidationError("light_perf requires the full model")
-    if include_runner_flags and tier != "light_perf":
-        ordered = _apply_flag_entries(ordered, ["--enable-metrics"])
-    if eff_dummy:
-        ordered = _apply_flag_entries(ordered, ["--load-format", "dummy"])
-    if eff_layers is not None:
-        if type(eff_layers) is not int or eff_layers < 1:
-            raise ValidationError(
-                f"layer_override must be a positive int or None, got {eff_layers!r}"
-            )
-        ordered = _merge_json_flag(
-            ordered,
-            "--json-model-override-args",
-            {"num_hidden_layers": eff_layers},
-        )
-
-    if (
-        any(
-            flag == "--json-model-override-args"
-            and "num_hidden_layers" in json.loads(value)
-            for flag, value, _ in ordered
-            if value is not None
-        )
-        and eff_layers is None
+    if any(
+        flag == "--json-model-override-args"
+        and "num_hidden_layers" in json.loads(value)
+        for flag, value, _ in ordered
+        if value is not None
     ):
         raise ValidationError("layer override must come from the test policy")
 
-    # 7. assets-map + runtime endpoint injection
-    assets_map = _load_assets_map(assets_map_path)
+    # 6. Resolve deployment assets and the runtime endpoint.
+    assets_map = assets_map or {}
     _validate_assets_map_variant_isolation(
         ppu_blk,
         model_blk,
@@ -2667,48 +2617,33 @@ def _resolve_recipe_from_doc(
     )
     eff_identity = _effective_variant_identity(ppu_blk, model_blk, var_blk)
     eff_assets = eff_identity["assets"]
-    if (
-        tier == "light_perf"
-        and assets_map_path is not None
-        and not set(eff_assets.values()) <= assets_map.keys()
-    ):
+    if var_blk.get("pd_only") and pd_role is None:
         raise ValidationError(
-            f"{recipe_label}: light_perf requires model and tokenizer asset mappings"
+            f"{recipe_label}: select pd_prefill or pd_decode (optionally suffixed)"
         )
+    if var_blk.get("requires_assets_map") and runtime:
+        missing_assets = sorted(set(eff_assets.values()) - assets_map.keys())
+        if missing_assets:
+            raise ValidationError(
+                f"{recipe_label}: variant {eff_variant!r} requires local asset mapping for "
+                f"{', '.join(missing_assets)}; provide --assets-map with a quantized checkpoint"
+            )
     asset_name = eff_assets["model"]
     bound_hf_model_id = var_blk.get("hf_model_id") or ppu_blk.get("hf_model_id")
     hf_model_id = eff_identity["hf_model_id"]
     resolved_model = assets_map.get(asset_name, hf_model_id)
     resolved_tokenizer = assets_map.get(eff_assets["tokenizer"], resolved_model)
     effective_served_name = served_model_name or eff_identity["served_name"]
-    golden_model_key = eff_identity["golden_model_key"]
 
     flags_only = _render_entries(ordered)
-    argv = [
-        "python3",
-        "-I",
-        "-B",
-        "-m",
-        f"sglang.benchmark.{benchmark_engine}"
-        if benchmark_engine
-        else "sglang.launch_server",
-        "--model-path",
+    argv = server_argv(
         resolved_model,
-        "--tokenizer-path",
         resolved_tokenizer,
-    ]
-    if tier != "light_perf":
-        argv.extend(
-            [
-                "--served-model-name",
-                effective_served_name,
-                "--host",
-                host,
-                "--port",
-                str(port),
-            ]
-        )
-    argv.extend(flags_only)
+        effective_served_name,
+        host,
+        port,
+        flags_only,
+    )
 
     ppu_count, dp_val, tp_val, pp_val, attn_dp_val, _ = _compute_sglang_parallelism(
         ordered,
@@ -2724,35 +2659,6 @@ def _resolve_recipe_from_doc(
         topo_nodes=int(eff_topology["nodes"]),
         context=recipe_label,
     )
-
-    digest_payload: dict[str, Any] = {
-        "framework": ppu_blk["framework"],
-        "model_id": model_blk["model_id"],
-        "hf_model_id": hf_model_id,
-        "variant": eff_variant,
-        "hardware": eff_hardware,
-        "preset": eff_preset,
-        "tier": tier,
-        "cache": eff_cache,
-        "dummy_weights": eff_dummy,
-        "layer_override": eff_layers,
-        "flags": _canonical_flags(ordered),
-        "server_env": dict(sorted(server_env.items())),
-    }
-    if eff_assets != ppu_blk["assets"]:
-        digest_payload["assets"] = dict(sorted(eff_assets.items()))
-    if resolved_tokenizer != resolved_model:
-        digest_payload["distinct_tokenizer"] = resolved_tokenizer
-    if cache_revision is not None:
-        digest_payload["cache_revision"] = cache_revision
-    if benchmark_engine is not None:
-        digest_payload["benchmark_engine"] = benchmark_engine
-        digest_payload["case_id"] = case_id
-    config_digest = hashlib.sha256(
-        json.dumps(digest_payload, separators=(",", ":"), sort_keys=True).encode(
-            "utf-8"
-        )
-    ).hexdigest()
 
     result = {
         "argv": argv,
@@ -2772,10 +2678,7 @@ def _resolve_recipe_from_doc(
         "assets": copy.deepcopy(eff_assets),
         "resolved_model": resolved_model,
         "resolved_tokenizer": resolved_tokenizer,
-        "golden_model_key": golden_model_key,
         "served_name": effective_served_name,
-        "config_digest": config_digest,
-        "tier": tier,
         "preset": eff_preset,
         "variant": eff_variant,
         "precision": _normalize_precision(
@@ -2784,21 +2687,20 @@ def _resolve_recipe_from_doc(
         "hardware": eff_hardware,
         "topology": eff_topology,
         "enabled_features": active_features,
-        "layer_override": eff_layers,
-        "dummy_weights": eff_dummy,
-        **(
-            {
-                "benchmark_engine": benchmark_engine,
-                "case_id": case_id,
-            }
-            if benchmark_engine
-            else {}
-        ),
     }
     _validate_resolved_topology_and_placeholders(
         result, context=f"{recipe_label}:{eff_variant}:{eff_preset or 'baseline'}"
     )
     return result
+
+
+def _resolve_recipe_from_doc(
+    recipe: Mapping[str, Any], **options: Any
+) -> dict[str, Any]:
+    """Compatibility entry point for the CLI, matrix and historical comparisons."""
+    from recipe_policy import resolve_test_from_doc
+
+    return resolve_test_from_doc(recipe, **options)
 
 
 def _effective_pd_page_size(
@@ -2993,11 +2895,6 @@ def _validate_pd_disagg_pair(
                     f"logical model.model_id and attention-backend flags cannot stand "
                     f"alone as MLA evidence"
                 )
-            if p_geom["attn_cp_size"] > 1:
-                raise ValidationError(
-                    f"{context}: pd_decode --dcp-size > 1 ({d_dcp}) is incompatible "
-                    f"with pd_prefill --attn-cp-size > 1 ({p_geom['attn_cp_size']})"
-                )
             if p_geom["enable_kv_cache_sharding"]:
                 raise ValidationError(
                     f"{context}: pd_decode --dcp-size > 1 ({d_dcp}) is incompatible "
@@ -3039,13 +2936,16 @@ def _validate_pd_disagg_pair(
                     f"local GPU IDs {overlap}"
                 )
 
-    p_kv_dtype = (_flag_value(p_entries, "--kv-cache-dtype") or "auto").strip().lower()
-    d_kv_dtype = (_flag_value(d_entries, "--kv-cache-dtype") or "auto").strip().lower()
-    if p_kv_dtype != d_kv_dtype:
-        raise ValidationError(
-            f"{context}: pd_prefill and pd_decode --kv-cache-dtype mismatch "
-            f"({p_kv_dtype!r} vs {d_kv_dtype!r})"
-        )
+    p_kv_dtype_raw = _flag_value(p_entries, "--kv-cache-dtype")
+    d_kv_dtype_raw = _flag_value(d_entries, "--kv-cache-dtype")
+    if p_kv_dtype_raw is not None and d_kv_dtype_raw is not None:
+        p_kv_dtype = p_kv_dtype_raw.strip().lower()
+        d_kv_dtype = d_kv_dtype_raw.strip().lower()
+        if p_kv_dtype != d_kv_dtype:
+            raise ValidationError(
+                f"{context}: pd_prefill and pd_decode --kv-cache-dtype mismatch "
+                f"({p_kv_dtype!r} vs {d_kv_dtype!r})"
+            )
 
     p_dsv4_attn = (
         (_flag_value(p_entries, "--dsv4-attn-backend") or "auto").strip().lower()
@@ -3068,146 +2968,70 @@ def _validate_pd_disagg_pair(
         )
 
 
-def resolve_recipe(
+def _validate_expanded_pd_pairs(
+    expansions: Iterable[Mapping[str, Any]], *, context: str
+) -> None:
+    by_target = {
+        (res["variant"], res["hardware"], res["preset"]): res
+        for res in expansions
+        if pd_preset_pair(res["preset"]) is not None
+    }
+    for (variant, hardware, preset), prefill in sorted(by_target.items()):
+        pair = pd_preset_pair(preset)
+        if pair is not None and preset == pair[0]:
+            _validate_pd_disagg_pair(
+                prefill,
+                by_target[(variant, hardware, pair[1])],
+                context=f"{context}:{variant}:{hardware}:pd_pair:{preset}",
+            )
+
+
+def resolve_server(
     recipe_path: Path,
     *,
-    policy_path: Path | None = None,
-    tier: str | None = None,
     variant: str | None = None,
     hardware: str | None = None,
     preset: str | None = None,
-    case_id: str | None = None,
-    cache: str | None = None,
-    dummy_weights: bool = False,
-    layer_override: Any = _UNSET,
     assets_map_path: Path | None = None,
-    cache_revision: str | None = None,
     host: str = "127.0.0.1",
     port: int = 9985,
     served_model_name: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve recipe + optional policy tier into effective SGLang argv, env, and digest."""
-    if case_id is not None and tier != "light_perf":
-        raise ValidationError("--case-id is only supported for light_perf")
-    if tier == "e2e_perf":
-        if policy_path is None:
-            raise ValidationError(
-                "e2e_perf requires a policy with a configured performance Golden"
-            )
-        policy = _load_yaml(policy_path)
-        perf = validate_policy_structure(
-            policy, context=str(policy_path), base_dir=REPO_ROOT, tier=tier
-        )
-        if recipe_path.resolve() != (REPO_ROOT / policy["recipe"]).resolve():
-            raise ValidationError(
-                "e2e_perf recipe must match the validated policy reference"
-            )
-        if (
-            preset is not None
-            or cache not in (None, "enabled")
-            or dummy_weights
-            or (layer_override is not _UNSET and layer_override is not None)
-        ):
-            raise ValidationError(
-                "e2e_perf requires full weights, enabled cache, and policy role presets"
-            )
-        if hardware is not None and hardware != policy["hardware"]:
-            raise ValidationError("e2e_perf hardware conflicts with policy")
-        if variant is not None and variant != policy.get("variant", "default"):
-            raise ValidationError("e2e_perf variant conflicts with policy")
-        assert perf is not None
-        for role in perf["pd_config"]["roles"].values():
-            role["resolved"] = resolve_recipe(
-                recipe_path,
-                preset=role["preset"],
-                variant=policy.get("variant", "default"),
-                hardware=policy["hardware"],
-                cache="enabled",
-                assets_map_path=assets_map_path,
-                cache_revision=cache_revision,
-                host="0.0.0.0",
-                port=role["port"],
-                served_model_name=served_model_name,
-            )
-        resolved = copy.deepcopy(
-            next(iter(perf["pd_config"]["roles"].values()))["resolved"]
-        )
-        nodes = len(perf["pd_config"]["nodes"])
-        resolved.update(
-            perf,
-            tier=tier,
-            preset=None,
-            nodes=nodes,
-            devices_per_node=8,
-            ppu_count=nodes * 8,
-            topology={"kind": "pd_disagg", "nodes": nodes, "devices_per_node": 8},
-        )
-        resolved.pop("config_digest")
-        resolved["config_digest"] = hashlib.sha256(
-            json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        return resolved
-
+    """Build a production launch command using only the serving recipe."""
     recipe = _load_yaml(recipe_path)
     validate_serving_recipe_structure(
         recipe, context=str(recipe_path), validate_expansions=False
     )
-    policy: dict[str, Any] | None = None
-    if policy_path is not None:
-        policy = _load_yaml(policy_path)
-        validate_policy_structure(
-            policy, context=str(policy_path), base_dir=REPO_ROOT, tier=tier
-        )
+    assets = _load_assets_map(assets_map_path)
 
-    resolved = _resolve_recipe_from_doc(
-        recipe,
-        recipe_label=str(recipe_path),
-        policy=policy,
-        policy_label=str(policy_path) if policy_path is not None else "",
-        tier=tier,
-        variant=variant,
-        hardware=hardware,
-        preset=preset,
-        case_id=case_id,
-        cache=cache,
-        dummy_weights=dummy_weights,
-        layer_override=layer_override,
-        assets_map_path=assets_map_path,
-        cache_revision=cache_revision,
-        host=host,
-        port=port,
-        served_model_name=served_model_name,
-    )
-    if tier != "light_perf" and resolved["preset"] in {"pd_prefill", "pd_decode"}:
-        peer_preset = (
-            "pd_decode" if resolved["preset"] == "pd_prefill" else "pd_prefill"
-        )
-        peer_resolved = _resolve_recipe_from_doc(
+    def expand(target: str | None, target_hw: str | None) -> dict[str, Any]:
+        return _resolve_server_from_doc(
             recipe,
             recipe_label=str(recipe_path),
-            variant=resolved["variant"],
-            hardware=resolved["hardware"],
-            preset=peer_preset,
-            cache=cache,
-            dummy_weights=dummy_weights,
-            layer_override=layer_override,
-            assets_map_path=assets_map_path,
-            cache_revision=cache_revision,
+            variant=variant,
+            hardware=target_hw,
+            preset=target,
+            assets_map=assets,
             host=host,
             port=port,
             served_model_name=served_model_name,
         )
-        prefill_res, decode_res = (
-            (resolved, peer_resolved)
-            if resolved["preset"] == "pd_prefill"
-            else (peer_resolved, resolved)
+
+    resolved = expand(preset, hardware)
+    if (pair := pd_preset_pair(preset)) is not None:
+        prefill, decode = (
+            resolved if target == preset else expand(target, resolved["hardware"])
+            for target in pair
         )
-        _validate_pd_disagg_pair(
-            prefill_res,
-            decode_res,
-            context=f"{recipe_path}:{resolved['variant']}:{resolved['hardware']}:pd_pair",
-        )
+        _validate_pd_disagg_pair(prefill, decode, context=f"{recipe_path}:pd_pair")
     return resolved
+
+
+def resolve_recipe(recipe_path: Path | None = None, **options: Any) -> dict[str, Any]:
+    """Preserve the CLI and existing callers of the combined resolver."""
+    from recipe_policy import resolve_config
+
+    return resolve_config(recipe_path, **options)
 
 
 def _scan_text(text: str, *, context: str, allow_loopback: bool = False) -> list[str]:
@@ -3292,7 +3116,7 @@ def _validate_env_block(
             raise ValidationError(
                 f"{context}: runtime-mode env {name!r} must not be set in recipe"
             )
-        if not name.startswith(ALLOWED_ENV_PREFIXES):
+        if name not in EXTERNAL_ENV_EXACT and not name.startswith(ALLOWED_ENV_PREFIXES):
             raise ValidationError(
                 f"{context}: env {name!r} does not match allowed prefixes"
             )
@@ -3320,13 +3144,19 @@ def _validate_hf_model_id(value: Any, *, context: str) -> None:
         raise ValidationError(f"{context} must be non-empty string")
     if not _HF_REPO_ID_RE.fullmatch(value):
         raise ValidationError(
-            f"{context} must be a valid owner/name Hugging Face repo ID: {value!r}"
+            f"{context} must be a valid owner/name checkpoint ID: {value!r}"
         )
     owner, repo = value.split("/", 1)
-    if owner.endswith(("-", ".")) or repo.endswith(("-", ".")) or len(repo) > 96:
-        raise ValidationError(
-            f"{context} violates Hugging Face repo ID rules (max 96 chars for name): {value!r}"
-        )
+    # Long quantized checkpoint names can be local directory names. The
+    # worker restricts HF lookups to names within the Hub's shorter limit.
+    if (
+        max(len(owner), len(repo)) > 255
+        or owner.endswith(("-", "."))
+        or repo.endswith(("-", ".", ".git"))
+        or ".." in value
+        or "--" in value
+    ):
+        raise ValidationError(f"{context} invalid checkpoint ID: {value!r}")
 
 
 def _has_embedded_secret_key(obj: Any, *, in_watermark: bool = False) -> bool:
@@ -3434,6 +3264,7 @@ def validate_serving_recipe_structure(
             "variants",
             "hardware_overrides",
             "presets",
+            "deployments",
             "notes",
         },
         required={"schema_version", "ppu", "model"},
@@ -3450,7 +3281,6 @@ def validate_serving_recipe_structure(
             "upstream_schema",
             "assets",
             "hf_model_id",
-            "golden_model_key",
             "served_name",
             "topology",
             "default_features",
@@ -3577,13 +3407,19 @@ def validate_serving_recipe_structure(
                 "extra_env",
                 "assets",
                 "hf_model_id",
-                "golden_model_key",
                 "served_name",
                 "allow_shared_fields",
+                "requires_assets_map",
+                "pd_only",
             },
             required={"precision"},
             context=f"{context}.variants.{v_label}",
         )
+        for field in ("requires_assets_map", "pd_only"):
+            if field in vcfg and type(vcfg[field]) is not bool:
+                raise ValidationError(
+                    f"{context}.variants.{v_label}.{field} must be a boolean"
+                )
         if "allow_shared_fields" in vcfg:
             shared = _check_str_list(
                 vcfg["allow_shared_fields"],
@@ -3625,13 +3461,12 @@ def validate_serving_recipe_structure(
             _validate_hf_model_id(
                 vcfg["hf_model_id"], context=f"{context}.variants.{v_label}.hf_model_id"
             )
-        for key in ("golden_model_key", "served_name"):
-            if key in vcfg and (
-                not isinstance(vcfg[key], str) or not vcfg[key].strip()
-            ):
-                raise ValidationError(
-                    f"{context}.variants.{v_label}.{key} must be non-empty string"
-                )
+        if "served_name" in vcfg and (
+            not isinstance(vcfg["served_name"], str) or not vcfg["served_name"].strip()
+        ):
+            raise ValidationError(
+                f"{context}.variants.{v_label}.served_name must be non-empty string"
+            )
         _validate_flag_list(
             vcfg.get("extra_args", []),
             context=f"{context}.variants.{v_label}.extra_args",
@@ -3683,7 +3518,7 @@ def validate_serving_recipe_structure(
                             "(set distinct assets or declare allow_shared_fields: [assets])"
                         )
 
-            for field in ("hf_model_id", "golden_model_key", "served_name"):
+            for field in ("hf_model_id", "served_name"):
                 if field in exempt:
                     continue
                 if field not in vcfg:
@@ -3737,16 +3572,22 @@ def validate_serving_recipe_structure(
     presets_blk = recipe.get("presets", {})
     if not isinstance(presets_blk, dict):
         raise ValidationError(f"{context}.presets must be mapping")
-    if ("pd_prefill" in presets_blk) != ("pd_decode" in presets_blk):
-        raise ValidationError(
-            f"{context}.presets: pd_prefill and pd_decode must be declared as a pair"
-        )
     effective_preset_slots = (
         ALLOWED_PRESET_SLOTS if allowed_preset_slots is None else allowed_preset_slots
     )
+    pd_pairs: set[tuple[str, str]] = set()
     for pname, pcfg in presets_blk.items():
-        if pname not in effective_preset_slots:
+        expected_role = _pd_preset_role(pname)
+        if pname not in effective_preset_slots and (
+            expected_role is None or f"pd_{expected_role}" not in effective_preset_slots
+        ):
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
+        if (pair := pd_preset_pair(pname)) is not None:
+            if not set(pair) <= presets_blk.keys():
+                raise ValidationError(
+                    f"{context}.presets: {pair[0]} and {pair[1]} must be declared as a pair"
+                )
+            pd_pairs.add(pair)
         _check_keys(
             pcfg,
             allowed={
@@ -3758,6 +3599,7 @@ def validate_serving_recipe_structure(
                 "args",
                 "env",
                 "remove_args",
+                "remove_env",
                 "json_args",
             },
             context=f"{context}.presets.{pname}",
@@ -3787,12 +3629,9 @@ def validate_serving_recipe_structure(
                         f"{context}.presets.{pname}: variant {vname!r} compatible hardware "
                         f"{sorted(variant_compat_hw_map[vname])} conflicts with preset hardware {pcfg['hardware']!r}"
                     )
-        expected_role = (
-            "prefill"
-            if pname == "pd_prefill"
-            else ("decode" if pname == "pd_decode" else None)
+        expected_topo_kind = (
+            "pd_disagg" if expected_role else CANONICAL_PRESET_TOPOLOGY_KIND.get(pname)
         )
-        expected_topo_kind = CANONICAL_PRESET_TOPOLOGY_KIND.get(pname)
         if "topology" in pcfg:
             ptopo = _validate_topology_block(
                 pcfg["topology"],
@@ -3805,13 +3644,9 @@ def validate_serving_recipe_structure(
                     f"{context}.presets.{pname}.topology.kind must be {expected_topo_kind!r}, "
                     f"got {ptopo['kind']!r}"
                 )
-            if ptopo["kind"] == "pd_disagg" and pname not in {
-                "pd_prefill",
-                "pd_decode",
-            }:
+            if ptopo["kind"] == "pd_disagg" and expected_role is None:
                 raise ValidationError(
-                    f"{context}.presets.{pname}: pd_disagg topology must use "
-                    f"paired 'pd_prefill' and 'pd_decode' preset slots"
+                    f"{context}.presets.{pname}: pd_disagg topology must use paired PD preset slots"
                 )
         elif expected_topo_kind is not None:
             candidate_topos = [
@@ -3845,6 +3680,10 @@ def validate_serving_recipe_structure(
         _check_str_list(
             pcfg.get("remove_args", []),
             context=f"{context}.presets.{pname}.remove_args",
+        )
+        _check_str_list(
+            pcfg.get("remove_env", []),
+            context=f"{context}.presets.{pname}.remove_env",
         )
         for jflag, jval in pcfg.get("json_args", {}).items():
             if jflag not in JSON_FLAGS or not isinstance(jval, dict):
@@ -3887,46 +3726,68 @@ def validate_serving_recipe_structure(
         if findings:
             raise ValidationError("; ".join(findings))
 
-    if "pd_prefill" in presets_blk and "pd_decode" in presets_blk and variants_blk:
-        all_targets = _iter_variant_preset_targets(recipe, context=context)
-        prefill_targets = {
-            (vname, hw) for vname, pname, hw in all_targets if pname == "pd_prefill"
-        }
-        decode_targets = {
-            (vname, hw) for vname, pname, hw in all_targets if pname == "pd_decode"
-        }
-        if not prefill_targets or prefill_targets != decode_targets:
+    check_expansions = validate_expansions and ppu["framework"] == "sglang"
+    all_targets = (
+        _iter_variant_preset_targets(recipe, context=context)
+        if pd_pairs or check_expansions
+        else []
+    )
+    targets_by_preset: dict[str, set[tuple[str, str]]] = {}
+    for vname, pname, hw in all_targets:
+        if pname is not None:
+            targets_by_preset.setdefault(pname, set()).add((vname, hw))
+    for prefill, decode in sorted(pd_pairs):
+        prefill_targets = targets_by_preset.get(prefill, set())
+        decode_targets = targets_by_preset.get(decode, set())
+        if variants_blk and (not prefill_targets or prefill_targets != decode_targets):
             raise ValidationError(
-                f"{context}.presets: pd_prefill and pd_decode must resolve to identical "
-                f"(variant, hardware) targets, got pd_prefill={sorted(prefill_targets)} "
-                f"vs pd_decode={sorted(decode_targets)}"
+                f"{context}.presets: {prefill} and {decode} must resolve to identical "
+                f"(variant, hardware) targets, got {prefill}={sorted(prefill_targets)} "
+                f"vs {decode}={sorted(decode_targets)}"
             )
 
-    if validate_expansions and ppu["framework"] == "sglang":
-        pd_prefill_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        pd_decode_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-        for vname, pname, target_hw in _iter_variant_preset_targets(
-            recipe, context=context
-        ):
-            resolved_exp = _resolve_recipe_from_doc(
-                recipe,
-                recipe_label=context,
-                variant=vname,
-                hardware=target_hw,
-                preset=pname,
-                cache=None,
-                include_runner_flags=False,
+    deployments = recipe.get("deployments", {})
+    if not isinstance(deployments, dict):
+        raise ValidationError(f"{context}.deployments must be a mapping")
+    for name, deployment in deployments.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+            raise ValidationError(
+                f"{context}.deployments has an invalid deployment name"
             )
-            if pname == "pd_prefill":
-                pd_prefill_by_key[(vname, target_hw)] = resolved_exp
-            elif pname == "pd_decode":
-                pd_decode_by_key[(vname, target_hw)] = resolved_exp
-        for pair_key in sorted(set(pd_prefill_by_key) | set(pd_decode_by_key)):
-            _validate_pd_disagg_pair(
-                pd_prefill_by_key[pair_key],
-                pd_decode_by_key[pair_key],
-                context=f"{context}:{pair_key[0]}:{pair_key[1]}:pd_pair",
+        dctx = f"{context}.deployments.{name}"
+        roles = deployment.get("roles") if isinstance(deployment, dict) else None
+        first_role = (
+            next(iter(roles.values()), None) if isinstance(roles, dict) else None
+        )
+        pair = (
+            pd_preset_pair(first_role.get("preset"))
+            if isinstance(first_role, dict)
+            else None
+        )
+        if pair is None or pair not in pd_pairs or not targets_by_preset.get(pair[0]):
+            raise ValidationError(
+                f"{dctx}: deployment requires compatible paired PD presets"
             )
+        for vname, hw in sorted(targets_by_preset[pair[0]]):
+            resolve_pd_deployment(
+                deployment, recipe=recipe, variant=vname, hardware=hw, context=dctx
+            )
+
+    if check_expansions:
+        _validate_expanded_pd_pairs(
+            (
+                _resolve_server_from_doc(
+                    recipe,
+                    recipe_label=context,
+                    variant=vname,
+                    hardware=hw,
+                    preset=pname,
+                    runtime=False,
+                )
+                for vname, pname, hw in all_targets
+            ),
+            context=context,
+        )
 
 
 def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None:
@@ -3963,123 +3824,15 @@ def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None
             raise ValidationError("; ".join(findings))
 
 
-def _validate_stage_cache_rules(
-    stage: dict[str, Any],
+def resolve_pd_deployment(
+    deployment: Any,
     *,
-    resolved_flags: list[str],
-    context: str,
-) -> None:
-    kind = stage.get("kind")
-    cache = stage.get("cache")
-    cache_mode = stage.get("cache_mode")
-    if kind in {"sanity", "evalscope"}:
-        if cache != "enabled":
-            raise ValidationError(f"{context}: kind={kind!r} requires cache='enabled'")
-        if any(
-            f in resolved_flags for f in ("--disable-cuda-graph", "--enforce-eager")
-        ):
-            raise ValidationError(
-                f"{context}: kind={kind!r} cannot run with --disable-cuda-graph or --enforce-eager"
-            )
-    elif kind == "bench":
-        if cache == "enabled" and cache_mode not in ALLOWED_CACHE_MODES:
-            raise ValidationError(
-                f"{context}: bench with cache='enabled' requires cache_mode in {sorted(ALLOWED_CACHE_MODES)}"
-            )
-        if cache not in {"enabled", "disabled"}:
-            raise ValidationError(f"{context}: invalid bench cache={cache!r}")
-        bench_input = stage.get("input")
-        if isinstance(bench_input, dict) and "range_ratio" in bench_input:
-            ratio = bench_input["range_ratio"]
-            if (
-                isinstance(ratio, bool)
-                or not isinstance(ratio, int | float)
-                or not (0.0 <= float(ratio) <= 1.0)
-            ):
-                raise ValidationError(
-                    f"{context}: input.range_ratio must be in [0.0, 1.0], got {ratio!r}"
-                )
-
-
-PERFORMANCE_WORKLOAD_FIELDS = {
-    "engine",
-    "input",
-    "concurrencies",
-    "request_count",
-    "warmup_count",
-    "seed",
-    "ignore_eos",
-    "cache",
-}
-
-
-def _validate_performance_workload(workload: Any, *, context: str) -> None:
-    _check_keys(
-        workload,
-        allowed=PERFORMANCE_WORKLOAD_FIELDS,
-        required=PERFORMANCE_WORKLOAD_FIELDS,
-        context=context,
-    )
-    input_fields = {"input_length", "output_length", "range_ratio", "prefix_length"}
-    inp = _check_keys(
-        workload["input"], allowed=input_fields, required=input_fields, context=context
-    )
-    for key in input_fields - {"range_ratio"}:
-        if type(inp[key]) is not int or not 1 <= inp[key] <= 1048576:
-            raise ValidationError(
-                f"{context}: {key} must be an integer in [1, 1048576]"
-            )
-    if inp["prefix_length"] > inp["input_length"]:
-        raise ValidationError(f"{context}: prefix_length must not exceed input_length")
-    if (
-        workload["engine"] != "sglang_bench"
-        or workload["cache"] != "enabled"
-        or workload["ignore_eos"] is not True
-        or type(inp["range_ratio"]) not in {int, float}
-        or inp["range_ratio"] != 1.0
-    ):
-        raise ValidationError(
-            f"{context}: runner requires sglang_bench, enabled cache, ignore_eos=true "
-            "and fixed lengths (range_ratio=1.0)"
-        )
-    concurrencies = workload["concurrencies"]
-    if (
-        type(concurrencies) is not list
-        or not concurrencies
-        or any(type(c) is not int or not 1 <= c <= 4096 for c in concurrencies)
-        or len(set(concurrencies)) != len(concurrencies)
-    ):
-        raise ValidationError(
-            f"{context}: concurrencies must be unique integers in [1, 4096]"
-        )
-    for key, lower, upper in (
-        ("request_count", 1, 100000),
-        ("warmup_count", 1, 100000),
-        ("seed", 0, 4294967295),
-    ):
-        if type(workload[key]) is not int or not lower <= workload[key] <= upper:
-            raise ValidationError(
-                f"{context}: {key} must be an integer in [{lower}, {upper}]"
-            )
-    if workload["request_count"] < max(concurrencies):
-        raise ValidationError(
-            f"{context}: request_count must be at least every concurrency"
-        )
-
-
-def _validate_e2e_perf(
-    cfg: Any,
-    *,
-    recipe_path: Path,
+    recipe: Mapping[str, Any],
     variant: str,
     hardware: str,
     context: str,
-    base_dir: Path,
 ) -> dict[str, Any]:
-    """Validate the standard PD allocation, benchmark, and required Golden once."""
-    cfg = _check_keys(
-        cfg, allowed={"pd", "stages"}, required={"pd", "stages"}, context=context
-    )
+    """Check the declared placements against the actual serving role presets."""
     pd_keys = {
         "nodes",
         "roles",
@@ -4090,21 +3843,30 @@ def _validate_e2e_perf(
     }
     pd = copy.deepcopy(
         _check_keys(
-            cfg["pd"], allowed=pd_keys, required=pd_keys, context=f"{context}.pd"
+            deployment,
+            allowed=pd_keys | {"cache"},
+            required=pd_keys,
+            context=f"{context}.pd",
         )
     )
+    # Older explicit deployments predate the cache field and used prefix reuse.
+    pd.setdefault("cache", "enabled")
+    if pd["cache"] not in ("enabled", "disabled"):
+        raise ValidationError(f"{context}: invalid PD cache setting")
     nodes = pd["nodes"]
+    from recipe_performance import MAX_PD_NODES
+
     if (
         not isinstance(nodes, dict)
-        or not nodes
+        or not 1 <= len(nodes) <= MAX_PD_NODES
         or any(
             not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
             for name in nodes
         )
     ):
-        raise ValidationError(f"{context}: invalid PD node names")
+        raise ValidationError(f"{context}: invalid PD nodes")
     ranks = []
-    for node in pd["nodes"].values():
+    for node in nodes.values():
         _check_keys(
             node,
             allowed={"rank", "devices"},
@@ -4114,10 +3876,10 @@ def _validate_e2e_perf(
         if (
             type(node["rank"]) is not int
             or type(node["devices"]) is not int
-            or node["devices"] != 8
+            or not 1 <= node["devices"] <= (16 if hardware == "zhenwu_810e" else 8)
         ):
             raise ValidationError(
-                f"{context}: PD nodes require integer ranks and eight devices"
+                f"{context}: PD nodes require integer ranks and valid device counts"
             )
         ranks.append(node["rank"])
     if sorted(ranks) != list(range(len(nodes))):
@@ -4126,28 +3888,43 @@ def _validate_e2e_perf(
         )
     if not isinstance(pd["roles"], dict) or not pd["roles"]:
         raise ValidationError(f"{context}: PD roles must be a nonempty mapping")
-    covered: set[str] = set()
+    covered: dict[str, set[int]] = {node: set() for node in nodes}
     occupied: set[tuple[str, int]] = set()
+    deployment_pair = None
     for name, role in pd["roles"].items():
         if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
             raise ValidationError(f"{context}: invalid PD role name")
         required = {"preset", "placements", "port", "nccl_port", "bootstrap_port"}
         _check_keys(
             role,
-            allowed=required | {"dist_port"},
+            allowed=required | {"dist_port", "cache"},
             required=required,
             context=f"{context}.{name}",
         )
-        if not isinstance(role["preset"], str) or role["preset"] not in {
-            "pd_prefill",
-            "pd_decode",
-        }:
+        pair = pd_preset_pair(role["preset"])
+        if pair is None or (deployment_pair is not None and pair != deployment_pair):
             raise ValidationError(
-                f"{context}: roles require standard paired PD presets"
+                f"{context}: roles require a matching pair of PD presets"
             )
-        role["kind"] = "prefill" if role["preset"] == "pd_prefill" else "decode"
+        deployment_pair = pair
+        role["kind"] = "prefill" if role["preset"] == pair[0] else "decode"
+        cache = role.get("cache", pd["cache"])
+        if cache not in ("enabled", "disabled"):
+            raise ValidationError(f"{context}: invalid PD role cache setting")
+        if cache == "enabled" and pd["cache"] == "disabled":
+            raise ValidationError(
+                f"{context}: PD role cannot enable cache on a disabled deployment"
+            )
+        if (
+            cache == "disabled"
+            and pd["cache"] == "enabled"
+            and role["kind"] != "decode"
+        ):
+            raise ValidationError(f"{context}: only decode may disable cache")
         if not isinstance(role["placements"], list) or not role["placements"]:
             raise ValidationError(f"{context}: role placements must be a nonempty list")
+        placement_nodes = set()
+        role_width = None
         for placement in role["placements"]:
             _check_keys(
                 placement,
@@ -4156,19 +3933,31 @@ def _validate_e2e_perf(
                 context=context,
             )
             node, devices = placement["node"], placement["devices"]
-            if not isinstance(node, str) or node not in nodes or node in covered:
+            if (
+                not isinstance(node, str)
+                or node not in nodes
+                or node in placement_nodes
+            ):
                 raise ValidationError(
-                    f"{context}: placements must cover distinct declared nodes"
+                    f"{context}: role placements must use distinct declared nodes"
                 )
             if (
                 not isinstance(devices, list)
-                or any(type(d) is not int for d in devices)
-                or sorted(devices) != list(range(8))
+                or not devices
+                or (role_width is not None and len(devices) != role_width)
+                or any(
+                    type(d) is not int or not 0 <= d < nodes[node]["devices"]
+                    for d in devices
+                )
+                or len(set(devices)) != len(devices)
+                or covered[node].intersection(devices)
             ):
                 raise ValidationError(
-                    f"{context}: each placement must use all eight local devices exactly once"
+                    f"{context}: PD placement device count or overlap is invalid"
                 )
-            covered.add(node)
+            role_width = len(devices)
+            placement_nodes.add(node)
+            covered[node].update(devices)
             for key in ("port", "nccl_port", "bootstrap_port", "dist_port"):
                 if key not in role:
                     continue
@@ -4179,22 +3968,23 @@ def _validate_e2e_perf(
                 if (node, value) in occupied:
                     raise ValidationError(f"{context}: port collision on a PD node")
                 occupied.add((node, value))
-        res = resolve_recipe(
-            recipe_path,
-            preset=role["preset"],
+        res = _resolve_server_from_doc(
+            recipe,
+            recipe_label=context,
             variant=variant,
             hardware=hardware,
-            cache="enabled",
+            preset=role["preset"],
             port=role["port"],
+            runtime=False,
         )
         topo = res["topology"]
         if (
             topo["kind"] != "pd_disagg"
             or topo.get("role") != role["kind"]
             or topo["nodes"] != len(role["placements"])
-            or topo["devices_per_node"] != 8
-            or res["ppu_count"] != len(role["placements"]) * 8
-            or resolve_launched_gpu_ids(res, context=context) != list(range(8))
+            or topo["devices_per_node"] != role_width
+            or res["ppu_count"] != len(role["placements"]) * role_width
+            or resolve_launched_gpu_ids(res, context=context) != list(range(role_width))
         ):
             raise ValidationError(
                 f"{context}: role placement topology must match its standard preset"
@@ -4202,35 +3992,43 @@ def _validate_e2e_perf(
         if (len(role["placements"]) > 1) != ("dist_port" in role):
             raise ValidationError(f"{context}: only multi-node roles require dist_port")
         role["resolved"] = res
-    kinds = [role["kind"] for role in pd["roles"].values()]
-    if (
-        covered != set(nodes)
-        or len(nodes) != 4
-        or kinds.count("prefill") != 2
-        or kinds.count("decode") != 1
-    ):
+    kinds = {role["kind"] for role in pd["roles"].values()}
+    if kinds != {"prefill", "decode"} or not all(covered.values()):
         raise ValidationError(
-            f"{context}: 2P1D must cover four nodes with two prefill roles and one decode role"
+            f"{context}: PD requires both roles and placements on all nodes"
         )
     router = _check_keys(
         pd["router"],
-        allowed={"node", "port", "policy"},
+        allowed={"node", "port", "policy", "metrics_port", "worker_startup_timeout_s"},
         required={"node", "port", "policy"},
         context=f"{context}.router",
     )
+    router.setdefault("metrics_port", 8010)
     if (
         not isinstance(router["node"], str)
         or router["node"] not in nodes
         or pd["nodes"][router["node"]]["rank"] != 0
-        or router["policy"] != "round_robin"
-        or type(router["port"]) is not int
+        or router["policy"] not in ("round_robin", "random", "default", "cache_aware")
+        or (
+            "worker_startup_timeout_s" in router
+            and (
+                router["policy"] != "cache_aware"
+                or type(router["worker_startup_timeout_s"]) is not int
+                or router["worker_startup_timeout_s"] <= 0
+            )
+        )
     ):
         raise ValidationError(
-            f"{context}: round_robin router must run on global rank zero"
+            f"{context}: invalid router settings or router not on global rank zero"
         )
-    _validate_port_value(str(router["port"]), context=context)
-    if (router["node"], router["port"]) in occupied:
-        raise ValidationError(f"{context}: router port collides with a role")
+    for key in ("port", "metrics_port"):
+        port = router[key]
+        if type(port) is not int:
+            raise ValidationError(f"{context}: router ports must be integers")
+        _validate_port_value(str(port), context=context)
+        if (router["node"], port) in occupied:
+            raise ValidationError(f"{context}: router or metrics port collision")
+        occupied.add((router["node"], port))
     network = _check_keys(
         pd["network"],
         allowed={"host_network", "rdma"},
@@ -4244,532 +4042,16 @@ def _validate_e2e_perf(
     for key in ("ready_timeout_s", "request_timeout_s"):
         if type(pd[key]) is not int or pd[key] <= 0:
             raise ValidationError(f"{context}: {key} must be a positive integer")
-    stages = cfg["stages"]
-    if type(stages) is not list or not stages:
-        raise ValidationError(f"{context}: e2e_perf requires benchmark stages")
-    stage_keys = PERFORMANCE_WORKLOAD_FIELDS | {"id", "kind", "timeout_s", "repeats"}
-    workloads = {}
-    sample_count = 0
-    for stage in stages:
-        _check_keys(stage, allowed=stage_keys, required=stage_keys, context=context)
-        if (
-            type(stage["id"]) is not str
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", stage["id"])
-            or stage["id"] in workloads
-            or stage["kind"] != "bench"
-        ):
-            raise ValidationError(
-                f"{context}: benchmark stages require unique IDs and kind=bench"
-            )
-        workload = {key: stage[key] for key in PERFORMANCE_WORKLOAD_FIELDS}
-        _validate_performance_workload(workload, context=context)
-        if type(stage["timeout_s"]) is not int or stage["timeout_s"] <= 0:
-            raise ValidationError(f"{context}: timeout_s must be a positive integer")
-        if type(stage["repeats"]) is not int or not 1 <= stage["repeats"] <= 10:
-            raise ValidationError(f"{context}: repeats must be an integer in [1, 10]")
-        sample_count += len(stage["concurrencies"]) * stage["repeats"]
-        workloads[stage["id"]] = workload
-    if sample_count > 32:
-        raise ValidationError(
-            f"{context}: configured performance samples must not exceed 32"
-        )
-    ids = set(workloads)
-    identity = next(iter(pd["roles"].values()))["resolved"]
-    golden_rel, chip = golden_path_for({**identity, "tier": "e2e_perf"})
-    golden_path = base_dir / golden_rel
-    if not golden_path.resolve().is_relative_to(
-        (base_dir / "test/ppu/golden").resolve()
-    ):
-        raise ValidationError(f"{context}: unsafe performance Golden path")
-    try:
-        golden = json.loads(golden_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise ValidationError(
-            f"{context}: configured performance Golden is missing or invalid"
-        ) from exc
-    gkeys = {"schema_version", "model", "chip", "performance"}
-    _check_keys(golden, allowed=gkeys, required=gkeys, context=context)
-    if (
-        type(golden["schema_version"]) is not int
-        or golden["schema_version"] != 2
-        or golden["model"] != identity["golden_model_key"]
-        or golden["chip"] != chip
-    ):
-        raise ValidationError(f"{context}: performance Golden identity mismatch")
-    _check_keys(golden["performance"], allowed=ids, required=ids, context=context)
-    metrics = {
-        "output_throughput": ("higher", "tok/s"),
-        "output_throughput_per_ppu": ("higher", "tok/s/PPU"),
-        "ttft_mean_ms": ("lower", "ms"),
-        "tpot_mean_ms": ("lower", "ms"),
-    }
-    for stage_id, baseline in golden["performance"].items():
-        _check_keys(
-            baseline,
-            allowed={"workload", "metrics"},
-            required={"workload", "metrics"},
-            context=context,
-        )
-        _validate_performance_workload(baseline["workload"], context=context)
-        if baseline["workload"] != workloads[stage_id]:
-            raise ValidationError(
-                f"{context}: performance Golden workload mismatch for {stage_id}"
-            )
-        _check_keys(
-            baseline["metrics"],
-            allowed=set(metrics),
-            required=set(metrics),
-            context=context,
-        )
-        for key, (direction, unit) in metrics.items():
-            metric = baseline["metrics"][key]
-            mkeys = {"value", "direction", "unit", "tolerance_pct"}
-            _check_keys(metric, allowed=mkeys, required=mkeys, context=context)
-            for field in ("value", "tolerance_pct"):
-                if (
-                    type(metric[field]) not in {int, float}
-                    or not math.isfinite(metric[field])
-                    or metric[field] < 0
-                ):
-                    raise ValidationError(
-                        f"{context}: Golden metrics must be finite nonnegative numbers"
-                    )
-            if (
-                metric["value"] <= 0
-                or metric["tolerance_pct"] >= 100
-                or metric["direction"] != direction
-                or metric["unit"] != unit
-            ):
-                raise ValidationError(
-                    f"{context}: invalid performance Golden metric contract"
-                )
-    return {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
-
-
-def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> None:
-    keys = {"engine", "hardware", "variant", "dummy_weights", "cases"}
-    _check_keys(
-        tier,
-        allowed=keys,
-        required=keys,
-        context=context,
-    )
-    if tier["engine"] not in tuple(LIGHT_PERF_METRICS) or tier["hardware"] not in (
-        "zhenwu_810e",
-        "zhenwu_m890",
-    ):
-        raise ValidationError(f"{context}: invalid engine or hardware")
-    if type(tier["dummy_weights"]) is not bool:
-        raise ValidationError(f"{context}: dummy_weights must be a boolean")
-    if recipe_path is None:
-        raise ValidationError(f"{context}: requires a recipe")
-    recipe = _load_yaml(recipe_path)
-    if not isinstance(tier["variant"], str) or tier["variant"] not in recipe.get(
-        "variants", {}
-    ):
-        raise ValidationError(f"{context}: unknown recipe variant")
-    cases = tier["cases"]
-    if not isinstance(cases, list) or not cases:
-        raise ValidationError(f"{context}: cases must be a nonempty list")
-    seen = set()
-    for index, case in enumerate(cases):
-        location = f"{context}.cases[{index}]"
-        keys = {"id", "input", "threshold"}
-        _check_keys(
-            case,
-            allowed=keys
-            | {"engine", "cache", "preset", "warmup_per_shape", "samples_per_shape"},
-            required=keys,
-            context=location,
-        )
-        engine = case.get("engine", tier["engine"])
-        if engine not in tuple(LIGHT_PERF_METRICS) or case.get("cache") not in (
-            None,
-            "enabled",
-            "disabled",
-        ):
-            raise ValidationError(f"{location}: invalid benchmark engine or cache")
-        case_id = case["id"]
-        if (
-            not isinstance(case_id, str)
-            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", case_id)
-            or case_id in seen
-        ):
-            raise ValidationError(f"{location}: expected a unique case ID")
-        seen.add(case_id)
-        if "preset" in case:
-            preset = case["preset"]
-            if not isinstance(preset, str) or preset not in recipe.get("presets", {}):
-                raise ValidationError(f"{location}: unknown recipe preset")
-        keys = {"batch_size", "input_len", "output_len"}
-        shape = _check_keys(
-            case["input"], allowed=keys, required=keys, context=location
-        )
-        lengths = shape["input_len"]
-        if (
-            not isinstance(lengths, list)
-            or not lengths
-            or any(type(n) is not int or n <= 0 for n in lengths)
-            or len(set(lengths)) != len(lengths)
-            or any(
-                type(shape[key]) is not int or shape[key] <= 0
-                for key in ("batch_size", "output_len")
-            )
-        ):
-            raise ValidationError(f"{location}: expected positive, distinct shapes")
-        if "warmup_per_shape" in case or "samples_per_shape" in case:
-            if engine != "one_batch" or shape["output_len"] != 1:
-                raise ValidationError(
-                    f"{location}: warmup_per_shape and samples_per_shape require one_batch prefill"
-                )
-            if type(case.get("warmup_per_shape", False)) is not bool:
-                raise ValidationError(f"{location}: warmup_per_shape must be a boolean")
-            samples = case.get("samples_per_shape", 1)
-            if type(samples) is not int or samples not in (1, 3):
-                raise ValidationError(f"{location}: samples_per_shape must be 1 or 3")
-        keys = {"metric", "min_tokens_per_s"}
-        threshold = _check_keys(
-            case["threshold"],
-            allowed=keys | {"allowed_drop_ratio"},
-            required=keys,
-            context=location,
-        )
-        metric = threshold["metric"]
-        floor = threshold["min_tokens_per_s"]
-        allowed_drop = threshold.get("allowed_drop_ratio", 0)
-        if isinstance(floor, dict):
-            if any(type(length) is not int for length in floor) or set(floor) != set(
-                lengths
-            ):
-                raise ValidationError(
-                    f"{location}: throughput thresholds must cover every input length"
-                )
-            floors = floor.values()
-        else:
-            floors = (floor,)
-        if (
-            not isinstance(metric, str)
-            or metric not in LIGHT_PERF_METRICS[engine]
-            or (
-                metric in ("median_decode_throughput", "output_throughput")
-                and shape["output_len"] <= 1
-            )
-            or type(allowed_drop) not in (int, float)
-            or not 0 <= allowed_drop < 1
-            or any(
-                type(value) not in (int, float) or not 0 < value < math.inf
-                for value in floors
-            )
-        ):
-            raise ValidationError(f"{location}: invalid throughput threshold")
+    return pd
 
 
 def validate_policy_structure(
-    policy: dict[str, Any],
-    *,
-    context: str,
-    base_dir: Path = REPO_ROOT,
-    tier: str | None = None,
+    policy: dict[str, Any], **options: Any
 ) -> dict[str, Any] | None:
-    """Validate structure, cache guardrails, and redaction for ``ppu-test-policy/v1``."""
-    _check_keys(
-        policy,
-        allowed={
-            "schema_version",
-            "model_id",
-            "recipe",
-            "variant",
-            "hardware",
-            "frameworks",
-            "measurement",
-            "accuracy_gate",
-            "eval_defaults",
-            "replaces_legacy_cases",
-            "stages",
-            "tiers",
-        },
-        required={"schema_version", "model_id", "hardware"},
-        context=context,
-    )
-    if policy["schema_version"] != POLICY_SCHEMA:
-        raise ValidationError(f"{context}: schema_version must be {POLICY_SCHEMA!r}")
-    if (
-        not isinstance(policy["hardware"], str)
-        or policy["hardware"] not in SUPPORTED_HARDWARE
-    ):
-        raise ValidationError(
-            f"{context}.hardware invalid: {policy['hardware']!r}; "
-            f"expected one of {sorted(SUPPORTED_HARDWARE)}"
-        )
-    if "tiers" not in policy and "stages" not in policy:
-        raise ValidationError(f"{context}: policy must define 'tiers' or 'stages'")
-    if not isinstance(policy["model_id"], str) or not policy["model_id"].strip():
-        raise ValidationError(f"{context}.model_id must be non-empty string")
-    if "variant" in policy and (
-        not isinstance(policy["variant"], str) or not policy["variant"].strip()
-    ):
-        raise ValidationError(f"{context}.variant must be non-empty string")
-    policy_variant = policy.get("variant", "default")
+    """Compatibility entry point for CLI validation."""
+    from recipe_policy import validate_policy_structure as validate
 
-    recipe_path: Path | None = None
-    recipes_root = (base_dir / "test" / "ppu" / "recipes").resolve()
-    if "recipe" in policy:
-        if not isinstance(policy["recipe"], str) or not policy["recipe"].strip():
-            raise ValidationError(f"{context}.recipe must be a nonempty path string")
-        rel = Path(policy["recipe"])
-        recipe_path = rel if rel.is_absolute() else (base_dir / rel)
-        if (
-            not recipe_path.resolve().is_relative_to(recipes_root)
-            or not recipe_path.is_file()
-        ):
-            raise ValidationError(
-                f"{context}: referenced recipe not found: {policy['recipe']}"
-            )
-        rec_doc = _load_yaml(recipe_path)
-        recipe_model_blk = rec_doc.get("model")
-        recipe_model_id = (
-            recipe_model_blk.get("model_id")
-            if isinstance(recipe_model_blk, Mapping)
-            else None
-        )
-        if not isinstance(recipe_model_id, str) or not recipe_model_id.strip():
-            raise ValidationError(
-                f"{context}: referenced recipe {policy['recipe']} is missing model.model_id"
-            )
-        if policy["model_id"] != recipe_model_id:
-            raise ValidationError(
-                f"{context}: policy model_id {policy['model_id']!r} does not match "
-                f"recipe {policy['recipe']} model.model_id {recipe_model_id!r}"
-            )
-        variants_blk = rec_doc.get("variants", {})
-        if policy_variant not in variants_blk:
-            raise ValidationError(
-                f"{context}: unknown variant {policy_variant!r} in {policy['recipe']}"
-            )
-        var_cfg = variants_blk[policy_variant]
-        if not isinstance(var_cfg, Mapping):
-            raise ValidationError(
-                f"{context}: selected recipe variant must be a mapping"
-            )
-        _validate_hardware_precision(
-            hardware=policy["hardware"],
-            precision=var_cfg.get("precision"),
-            context=f"{context} ({policy['recipe']}#{policy_variant})",
-        )
-        var_explicit_hw = var_cfg.get("hardware")
-        if var_explicit_hw is not None and var_explicit_hw != policy["hardware"]:
-            raise ValidationError(
-                f"{context}: variant {policy_variant!r} in {policy['recipe']} targets hardware "
-                f"{var_explicit_hw!r}, incompatible with policy hardware {policy['hardware']!r}"
-            )
-
-    tiers = policy.get("tiers", {})
-    if tier is not None:
-        if not isinstance(tiers, dict) or tier not in tiers:
-            raise ValidationError(f"{context}: selected tier not found")
-        tiers = {tier: tiers[tier]}
-    if tiers:
-        _check_keys(
-            tiers,
-            allowed=POLICY_TIERS,
-            context=f"{context}.tiers",
-        )
-    perf = None
-    if "e2e_perf" in tiers:
-        if recipe_path is None:
-            raise ValidationError(f"{context}: e2e_perf requires a standard recipe")
-        perf = _validate_e2e_perf(
-            tiers["e2e_perf"],
-            recipe_path=recipe_path,
-            variant=policy_variant,
-            hardware=policy["hardware"],
-            context=f"{context}.tiers.e2e_perf",
-            base_dir=base_dir,
-        )
-    if "replaces_legacy_cases" in policy and tier is None:
-        cases = policy["replaces_legacy_cases"]
-        if (
-            not isinstance(cases, list)
-            or not cases
-            or any(not isinstance(case, str) or not case.strip() for case in cases)
-            or len(set(cases)) != len(cases)
-        ):
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases must be a nonempty list of unique case IDs"
-            )
-        if "model_sanity" not in tiers:
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases requires tiers.model_sanity"
-            )
-    if tiers:
-        if "light_perf" in tiers:
-            _validate_light_perf(
-                tiers["light_perf"], recipe_path, context=f"{context}.tiers.light_perf"
-            )
-        if "fast_sanity" in tiers:
-            fs = _check_keys(
-                tiers["fast_sanity"],
-                allowed={
-                    "dummy_weights",
-                    "layer_override",
-                    "fallback_full_layers",
-                    "cache",
-                    "preset",
-                    "probe",
-                    "pr_default",
-                },
-                required={"dummy_weights", "cache", "probe"},
-                context=f"{context}.tiers.fast_sanity",
-            )
-            lo = fs.get("layer_override")
-            if (
-                fs["dummy_weights"] is not True
-                or (
-                    "layer_override" in fs
-                    and lo is not None
-                    and (type(lo) is not int or lo <= 0)
-                )
-                or (
-                    "fallback_full_layers" in fs
-                    and type(fs["fallback_full_layers"]) is not bool
-                )
-            ):
-                raise ValidationError(
-                    f"{context}: invalid fast sanity weight or layer policy"
-                )
-            if "pr_default" in fs and type(fs["pr_default"]) is not bool:
-                raise ValidationError(
-                    f"{context}: tiers.fast_sanity.pr_default must be a bool"
-                )
-            if fs["cache"] not in ("enabled", "disabled"):
-                raise ValidationError(
-                    f"{context}.tiers.fast_sanity.cache must be 'enabled' or 'disabled'"
-                )
-            if recipe_path is not None:
-                resolve_recipe(
-                    recipe_path,
-                    variant=policy_variant,
-                    hardware=policy["hardware"],
-                    preset=fs.get("preset"),
-                    cache=fs.get("cache"),
-                    tier="fast_sanity",
-                )
-        if "model_sanity" in tiers:
-            ms = _check_keys(
-                tiers["model_sanity"],
-                allowed={"stages"},
-                required={"stages"},
-                context=f"{context}.tiers.model_sanity",
-            )
-            if not isinstance(ms["stages"], list):
-                raise ValidationError(
-                    f"{context}.tiers.model_sanity.stages must be a list"
-                )
-            seen_kinds: set[str] = set()
-            for idx, stage in enumerate(ms["stages"]):
-                _check_keys(
-                    stage,
-                    allowed={
-                        "id",
-                        "kind",
-                        "cache",
-                        "cache_mode",
-                        "preset",
-                        "dataset",
-                        "limit",
-                        "seed",
-                        "eval_batch_size",
-                        "generation",
-                        "probe",
-                        "engine",
-                        "input",
-                        "concurrencies",
-                        "request_count_by_concurrency",
-                        "warmup_count_by_concurrency",
-                    },
-                    required={"id", "kind", "cache"},
-                    context=f"{context}.tiers.model_sanity.stages[{idx}]",
-                )
-                stage_kind = stage["kind"]
-                if stage_kind not in {"sanity", "evalscope", "bench"}:
-                    raise ValidationError(
-                        f"{context}.tiers.model_sanity.stages[{idx}]: invalid kind {stage_kind!r}"
-                    )
-                if stage_kind in seen_kinds:
-                    raise ValidationError(
-                        f"{context}.tiers.model_sanity: duplicate stage kind {stage_kind!r}"
-                    )
-                seen_kinds.add(stage_kind)
-                flags: list[str] = []
-                if recipe_path is not None:
-                    resolved = resolve_recipe(
-                        recipe_path,
-                        variant=policy_variant,
-                        hardware=policy["hardware"],
-                        preset=stage.get("preset"),
-                        cache=stage.get("cache"),
-                        tier="model_sanity",
-                    )
-                    flags = resolved["flags"]
-                _validate_stage_cache_rules(
-                    stage,
-                    resolved_flags=flags,
-                    context=f"{context}.tiers.model_sanity.stages[{idx}]",
-                )
-                if stage.get("cache") != "enabled":
-                    raise ValidationError(
-                        f"{context}.tiers.model_sanity.stages[{idx}]: requires cache='enabled' for shared model_sanity server"
-                    )
-                dataset_ref = stage.get("dataset")
-                if dataset_ref is not None:
-                    if not isinstance(dataset_ref, str) or "@" not in dataset_ref:
-                        raise ValidationError(
-                            f"{context}.tiers.model_sanity.stages[{idx}].dataset must be <id>@<version>"
-                        )
-                    ds_id, ds_ver = dataset_ref.split("@", 1)
-                    ds_path = (
-                        base_dir
-                        / "test"
-                        / "ppu"
-                        / "policy"
-                        / "datasets"
-                        / f"{ds_id}.yaml"
-                    )
-                    if not ds_path.is_file():
-                        raise ValidationError(
-                            f"{context}: referenced dataset definition not found: {dataset_ref}"
-                        )
-                    ds_doc = _load_yaml(ds_path)
-                    if (
-                        ds_doc.get("id") != ds_id
-                        or str(ds_doc.get("version")) != ds_ver
-                    ):
-                        raise ValidationError(
-                            f"{context}: dataset {dataset_ref} version mismatch in {ds_path}"
-                        )
-            missing_kinds = sorted({"sanity", "evalscope", "bench"} - seen_kinds)
-            if missing_kinds:
-                raise ValidationError(
-                    f"{context}.tiers.model_sanity: missing required stage kind(s): {', '.join(missing_kinds)}"
-                )
-            stage_presets = {stage.get("preset") for stage in ms["stages"]}
-            if len(stage_presets) > 1:
-                raise ValidationError(
-                    f"{context}.tiers.model_sanity: all shared-server stages must agree on preset, "
-                    f"got {sorted(str(p) for p in stage_presets)}"
-                )
-
-    for idx, stage in enumerate(policy.get("stages", []) if tier is None else []):
-        _validate_stage_cache_rules(
-            stage, resolved_flags=[], context=f"{context}.stages[{idx}]"
-        )
-
-    public_policy = policy if tier is None else {**policy, "tiers": tiers, "stages": []}
-    for loc, s in _walk_strings(public_policy, context):
-        findings = _scan_text(s, context=loc, allow_loopback=False)
-        if findings:
-            raise ValidationError("; ".join(findings))
-    return perf
+    return validate(policy, **options)
 
 
 def _build_sglang_serve_parser() -> argparse.ArgumentParser:
@@ -4821,7 +4103,7 @@ def iter_recipe_catalog_entries(
     allow_internal_visibility: bool = False,
     allowed_preset_slots: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Expand every compatible ``variant x preset`` entry (including each variant baseline)."""
+    """Expand compatible presets and standalone variants."""
     rdoc = recipe if recipe is not None else _load_yaml(recipe_path)
     validate_serving_recipe_structure(
         rdoc,
@@ -4831,8 +4113,6 @@ def iter_recipe_catalog_entries(
         allowed_preset_slots=allowed_preset_slots,
     )
     entries: list[dict[str, Any]] = []
-    pd_prefill_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    pd_decode_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for vname, pname, target_hw in _iter_variant_preset_targets(
         rdoc, context=str(recipe_path)
     ):
@@ -4845,10 +4125,6 @@ def iter_recipe_catalog_entries(
             cache=None,
             include_runner_flags=False,
         )
-        if pname == "pd_prefill":
-            pd_prefill_by_key[(vname, target_hw)] = resolved
-        elif pname == "pd_decode":
-            pd_decode_by_key[(vname, target_hw)] = resolved
         entries.append(
             {
                 "recipe_path": recipe_path,
@@ -4858,12 +4134,9 @@ def iter_recipe_catalog_entries(
                 "resolved": resolved,
             }
         )
-    for pair_key in sorted(set(pd_prefill_by_key) | set(pd_decode_by_key)):
-        _validate_pd_disagg_pair(
-            pd_prefill_by_key[pair_key],
-            pd_decode_by_key[pair_key],
-            context=f"{recipe_path}:{pair_key[0]}:{pair_key[1]}:pd_pair",
-        )
+    _validate_expanded_pd_pairs(
+        (entry["resolved"] for entry in entries), context=str(recipe_path)
+    )
     return entries
 
 
@@ -4905,6 +4178,7 @@ def _collect_all_recipe_flag_sets(
                 cache="enabled",
                 dummy_weights=True,
                 layer_override=2,
+                include_runner_flags=False,
             )
             fs_flags, _ = _validate_resolved_topology_and_placeholders(
                 fs_res, context=f"{recipe_path.name}:{hw}:fast_sanity_2l"
@@ -5165,7 +4439,6 @@ def validate_paths(
                     expanded_flag_sets.append((f"{path}:{case['id']}", config["flags"]))
             if (
                 policy_tier in (None, "fast_sanity")
-                and doc.get("hardware") == "zhenwu_810e"
                 and "fast_sanity" in doc.get("tiers", {})
                 and doc["tiers"]["fast_sanity"].get("pr_default", True)
                 and "recipe" in doc
@@ -5177,10 +4450,11 @@ def validate_paths(
                 )
                 topo = resolved_fast["topology"]
                 if (
-                    topo["kind"] == "single_node"
+                    resolved_fast["hardware"] == "zhenwu_810e"
+                    and topo["kind"] == "single_node"
                     and topo["nodes"] == 1
                     and topo["devices_per_node"] == resolved_fast["ppu_count"]
-                    and resolved_fast["ppu_count"] in {1, 4, 8, 16}
+                    and resolved_fast["ppu_count"] in {1, 2, 4, 8, 16}
                 ):
                     default_810e_fast_policies.append(path.stem)
         else:
@@ -5260,14 +4534,6 @@ def _md_code(value: str) -> str:
         fence = "`" * (longest + 1)
         return f"{fence} {value} {fence}"
     return f"`{value}`"
-
-
-def _md_link(label: str, repo_relative_path: str, *, base_dir: Path) -> str:
-    rel = os.path.relpath(
-        (REPO_ROOT / repo_relative_path).resolve(), base_dir.resolve()
-    )
-    posix_rel = Path(rel).as_posix()
-    return f"[{_md_code(label)}]({posix_rel})"
 
 
 def _format_preset(resolved: dict[str, Any]) -> str:
@@ -5350,20 +4616,27 @@ def golden_path_for(resolved: Mapping[str, Any]) -> tuple[str, str]:
         raise ValueError("missing golden_model_key")
     chip = {"zhenwu_810e": "810e", "zhenwu_m890": "890p"}[resolved["hardware"]]
     prefix = "performance" if resolved.get("tier") == "e2e_perf" else "accuracy"
-    if prefix == "performance" and not re.fullmatch(
-        r"[a-z0-9][a-z0-9_.-]*", golden_key
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", golden_key):
+        raise ValidationError("unsafe golden_model_key")
+    profile = resolved.get("golden_profile") if prefix == "performance" else None
+    if profile is not None and (
+        not isinstance(profile, str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile)
     ):
-        raise ValidationError("unsafe performance golden_model_key")
-    return f"test/ppu/golden/{prefix}_{golden_key}_{chip}.json", chip
+        raise ValidationError("invalid performance Golden profile")
+    suffix = f"_{profile}" if profile else ""
+    return f"test/ppu/golden/{prefix}_{golden_key}_{chip}{suffix}.json", chip
 
 
-def _format_golden(resolved: dict[str, Any], *, base_dir: Path) -> tuple[str, bool]:
+def _format_golden(
+    resolved: dict[str, Any], *, link: Callable[[str, str], str]
+) -> tuple[str, bool]:
     golden_key = resolved.get("golden_model_key")
     if not golden_key:
         return _md_code("none"), False
     rel_path, chip = golden_path_for(resolved)
     if (REPO_ROOT / rel_path).is_file():
-        return _md_link(golden_key, rel_path, base_dir=base_dir), True
+        return link(golden_key, rel_path), True
     if chip == "810e":
         return f"{_md_code(golden_key)} (baseline pending)", False
     return _md_code(golden_key), False
@@ -5390,14 +4663,7 @@ def _format_topology_summary(resolved: Mapping[str, Any]) -> str:
             f"({topo['nodes']}x{topo['devices_per_node']})"
         )
     if kind == "pd_disagg":
-        role = topo.get("role")
-        if not role:
-            preset = resolved.get("preset")
-            role = (
-                "prefill"
-                if preset == "pd_prefill"
-                else ("decode" if preset == "pd_decode" else "disagg")
-            )
+        role = topo.get("role") or _pd_preset_role(resolved.get("preset")) or "disagg"
         return f"{hw} / {cards} / {_md_code(kind)} ({role})"
     return f"{hw} / {cards} / {_md_code(kind)}"
 
@@ -5475,24 +4741,40 @@ def _render_ci_coverage_summary(
     )
 
 
-def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
+def render_ci_matrix_markdown(
+    *, base_dir: Path | None = None, github_source: str | None = None
+) -> str:
     """Render the PR, Nightly, and Catalog PPU CI recipe matrix Markdown document."""
     ci_dir = str(Path(__file__).resolve().parent)
     if ci_dir not in sys.path:
         sys.path.insert(0, ci_dir)
     selector = importlib.import_module("recipe_select")
-    doc_dir = (
-        base_dir
-        if base_dir is not None
-        else (REPO_ROOT / "test" / "ppu" / "README.md").parent
-    )
-    authoring_rel = Path(
-        os.path.relpath(
-            (REPO_ROOT / "test" / "ppu" / "AUTHORING.md").resolve(),
-            doc_dir.resolve(),
-        )
-    ).as_posix()
+    doc_dir = base_dir or REPO_ROOT / "test" / "ppu"
+    source = []
+    if github_source is not None:
+        if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*@[0-9a-f]{40}",
+            github_source,
+        ):
+            raise ValidationError("expected GitHub OWNER/REPO@full-commit-sha")
+        repo, sha = github_source.split("@")
+        source = [
+            f"Source [`{repo}@{sha[:12]}`](https://github.com/{repo}/commit/{sha})",
+            "",
+        ]
 
+    def url(path: str) -> str:
+        target = (REPO_ROOT / path).resolve()
+        if github_source is None:
+            return Path(os.path.relpath(target, doc_dir.resolve())).as_posix()
+        kind = "tree" if target.is_dir() else "blob"
+        rel = quote(target.relative_to(REPO_ROOT).as_posix())
+        return f"https://github.com/{repo}/{kind}/{sha}/{rel}"
+
+    def link(label: str, path: str) -> str:
+        return f"[{_md_code(label)}]({url(path)})"
+
+    authoring_rel = url("test/ppu/AUTHORING.md")
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
 
     default_fast_keys = {
@@ -5523,8 +4805,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             hw_cards = f"{hw_cards} ({pr_mode})"
         fast_rows.append(
             [
-                _md_link(model_key, policy_rel, base_dir=doc_dir),
-                _md_link(Path(recipe_rel).name, recipe_rel, base_dir=doc_dir),
+                link(model_key, policy_rel),
+                link(Path(recipe_rel).name, recipe_rel),
                 hw_cards,
                 _format_preset(resolved),
                 _format_features(resolved),
@@ -5551,15 +4833,15 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        golden, has_golden = _format_golden(resolved, base_dir=doc_dir)
+        golden, has_golden = _format_golden(resolved, link=link)
         gates = gate_tiers_by_key.setdefault(gate_key, set())
         gates.add("model_sanity")
         if has_golden:
             gates.add("nightly_golden")
         nightly_rows.append(
             [
-                _md_link(model_key, policy_rel, base_dir=doc_dir),
-                _md_link(Path(recipe_rel).name, recipe_rel, base_dir=doc_dir),
+                link(model_key, policy_rel),
+                link(Path(recipe_rel).name, recipe_rel),
                 f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']}",
                 _format_preset(resolved),
                 _format_features(resolved),
@@ -5612,7 +4894,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 )
                 catalog_rows.append(
                     [
-                        _md_link(rec_path.name, rec_rel, base_dir=doc_dir),
+                        link(rec_path.name, rec_rel),
                         f"{_md_code(item['variant'])} ({_md_code(resolved['precision'])})",
                         preset_cell,
                         _format_topology_summary(resolved),
@@ -5626,15 +4908,14 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     fast_only = [key for key in fast_keys if key not in set(nightly_keys)]
 
     lines = [
-        "<!-- Generated by `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md`. Do not edit manually. -->",
-        "",
         "# SGLang PPU Recipe CI Matrix",
         "",
+        *source,
         "This document is generated from `test/ppu/recipes/` and `test/ppu/policy/models/`",
         "using the same selector logic (`scripts/ci/ppu/recipe_select.py`) as GitHub Actions",
-        f"({_md_link('.github/workflows/pr-test-ppu.yml', '.github/workflows/pr-test-ppu.yml', base_dir=doc_dir)}).",
+        f"({link('.github/workflows/pr-test-ppu.yml', '.github/workflows/pr-test-ppu.yml')}).",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
-        f"For runner orchestration, cluster provisioning, and CI labels, see {_md_link('scripts/ci/ppu/README.md', 'scripts/ci/ppu/README.md', base_dir=doc_dir)}.",
+        f"For runner orchestration, cluster provisioning, and CI labels, see {link('scripts/ci/ppu/README.md', 'scripts/ci/ppu/README.md')}.",
         "",
         "## CI Coverage Summary",
         "",
@@ -5654,36 +4935,32 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             ["Path", "Schema / Kind", "Purpose"],
             [
                 [
-                    _md_link("AUTHORING.md", "test/ppu/AUTHORING.md", base_dir=doc_dir),
+                    link("AUTHORING.md", "test/ppu/AUTHORING.md"),
                     "Authoring Guide",
                     "Recipe boundaries, hardware-precision bindings, canonical preset slots (`prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`), topology placeholders, and 3-tier CI admission rules.",
                 ],
                 [
-                    _md_link("recipes/", "test/ppu/recipes", base_dir=doc_dir),
+                    link("recipes/", "test/ppu/recipes"),
                     "`ppu-serving/v1` YAML",
-                    "Declarative serve config per model (`base_args`, `base_env`, `features`, `variants`, `hardware_overrides`, `presets`, topology, and HF checkpoint id).",
+                    "Declarative serve config per model (`base_args`, `base_env`, `features`, `variants`, `hardware_overrides`, `presets`, `deployments`, topology, and HF checkpoint id).",
                 ],
                 [
-                    _md_link(
-                        "policy/models/", "test/ppu/policy/models", base_dir=doc_dir
-                    ),
+                    link("policy/models/", "test/ppu/policy/models"),
                     "`ppu-test-policy/v1` YAML",
-                    "Per-model CI policy (`hardware`, `variant`, `accuracy_gate`, and `fast_sanity` / `model_sanity` tiers).",
+                    "CI workloads, thresholds and references to serving variants, presets and deployments.",
                 ],
                 [
-                    _md_link(
-                        "policy/datasets/", "test/ppu/policy/datasets", base_dir=doc_dir
-                    ),
+                    link("policy/datasets/", "test/ppu/policy/datasets"),
                     "`ppu-dataset/v1` YAML",
                     "Eval dataset definitions referenced as `<id>@<version>`.",
                 ],
                 [
-                    _md_link("golden/", "test/ppu/golden", base_dir=doc_dir),
+                    link("golden/", "test/ppu/golden"),
                     "`schema_version: 2` JSON",
                     "Reference GSM8K score and tolerance band per `golden_model_key` (`accuracy_<key>_<chip>.json`).",
                 ],
                 [
-                    f"{_md_link('e2e/', 'test/ppu/e2e', base_dir=doc_dir)}, {_md_link('unit/', 'test/ppu/unit', base_dir=doc_dir)}, {_md_link('module/', 'test/ppu/module', base_dir=doc_dir)}",
+                    f"{link('e2e/', 'test/ppu/e2e')}, {link('unit/', 'test/ppu/unit')}, {link('module/', 'test/ppu/module')}",
                     "pytest / `unittest`",
                     "Device-facing regression suites (independent of the recipe/policy resolver; skip when no PPU device is present).",
                 ],
@@ -5692,15 +4969,14 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "## Configuration Resolution Rules",
         "",
-        "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
+        "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `remove_env`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, or `tp8`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",
-        "- **2-machine `OAM-810E` PR gate**: General code PRs run only the `pr_default: true` `OAM-810E` core subset (<=3 policies covering W8A8 MoE, W4A8, and BF16); PRs modifying a model's recipe/policy/golden also run that model's `OAM-810E` `fast_sanity`.",
-        "- **Regenerate / verify**:",
+        "- **`OAM-810E` PR gate** runs the `pr_default: true` core subset. Changes to a recipe, policy or golden also select the affected `OAM-810E` Fast Sanity policies.",
+        "- **Preview and verify locally**",
         "  ```bash",
-        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md",
-        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check",
+        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix",
         "  python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip",
         "  python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'",
         "  ```",
@@ -5765,6 +5041,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             "in PPU container runtime checks with topology placeholders substituted). Policy- and",
             "runner-injected switches such as `--disable-radix-cache`, `--load-format dummy`, and",
             "`--enable-metrics` are intentionally omitted from serving recipes.",
+            "A baseline row shows the serving configuration without a named preset. Light Perf benchmark cases and throughput thresholds live in the model policies.",
             "",
         ]
     )
@@ -5791,8 +5068,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             "## Adding or Changing a Model",
             "",
             f"1. Follow [AUTHORING.md]({authoring_rel}) to add or edit the serving recipe under `test/ppu/recipes/` (`ppu-serving/v1`).",
-            "2. Add or edit the policy under `test/ppu/policy/models/` (`ppu-test-policy/v1`) and, for `model_sanity`, add `test/ppu/golden/accuracy_<golden_model_key>_<chip>.json` once baseline scores are collected.",
-            "3. Regenerate this document with `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md`.",
+            "2. To schedule a CI workload, add or edit its policy under `test/ppu/policy/models/`. For `model_sanity`, add `test/ppu/golden/accuracy_<golden_model_key>_<chip>.json` once baseline scores are collected.",
+            "3. CI renders this document automatically and uploads it as the `ppu-recipe-matrix` artifact.",
             "4. Verify with `python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip`, `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check`, and `python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'`.",
         ]
     )
@@ -6224,8 +5501,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Resolve and validate ppu-serving/v1")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    res = sub.add_parser("resolve", help="Resolve a recipe (+ optional policy/tier)")
-    res.add_argument("--recipe", type=Path, required=True)
+    res = sub.add_parser("resolve", help="Resolve a recipe or a CI policy and tier")
+    res.add_argument("--recipe", type=Path, help="Inferred from --policy when omitted")
     res.add_argument("--policy", type=Path, default=None)
     res.add_argument("--tier", choices=sorted(POLICY_TIERS), default=None)
     res.add_argument("--variant", default=None)
@@ -6261,12 +5538,22 @@ def main(argv: list[str] | None = None) -> int:
         "--output",
         type=Path,
         default=None,
-        help="Write rendered Markdown to this path (default: stdout, or test/ppu/README.md with --check)",
+        help="Write the full matrix to this path (default: stdout)",
+    )
+    mat.add_argument(
+        "--github-source",
+        metavar="OWNER/REPO@SHA",
+        help="Link to files and directories at this exact GitHub commit",
+    )
+    mat.add_argument(
+        "--summary",
+        type=Path,
+        help="Append the coverage summary to a Markdown file",
     )
     mat.add_argument(
         "--check",
         action="store_true",
-        help="Exit non-zero if the target Markdown doc is missing or out of date",
+        help="Validate rendering without writing. With --output, also check for drift.",
     )
 
     diff_cmd = sub.add_parser(
@@ -6323,27 +5610,21 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "render-matrix":
             target = args.output
-            expected = render_ci_matrix_markdown()
+            expected = render_ci_matrix_markdown(github_source=args.github_source)
             if args.check:
-                check_path = target if target is not None else DEFAULT_MATRIX_DOC
-                if not check_path.is_file():
-                    print(
-                        f"matrix doc missing: {check_path}. Regenerate with:\n"
-                        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix "
-                        "--output test/ppu/README.md",
-                        file=sys.stderr,
-                    )
+                # Older base-branch workflows still run the bare render check.
+                if target is None:
+                    return 0
+                if not target.is_file():
+                    print(f"matrix doc missing: {target}", file=sys.stderr)
                     return 1
-                actual = check_path.read_text(encoding="utf-8")
-                if actual != expected:
-                    print(
-                        f"matrix doc out of date: {check_path}. Regenerate with:\n"
-                        "  python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix "
-                        "--output test/ppu/README.md",
-                        file=sys.stderr,
-                    )
+                if target.read_text(encoding="utf-8") != expected:
+                    print(f"matrix doc out of date: {target}", file=sys.stderr)
                     return 1
                 return 0
+            if args.summary:
+                with args.summary.open("a", encoding="utf-8") as summary:
+                    summary.write(expected.partition("## Directory Layout\n")[0])
             if target is None:
                 print(expected, end="")
             else:

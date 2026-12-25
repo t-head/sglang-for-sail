@@ -1,7 +1,6 @@
 schema_version: ppu-test-policy/v1
-model_id: MiniMaxAI/MiniMax-M3.1-Flash
 recipe: test/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml
-hardware: zhenwu_m890
+golden_model_key: minimax-m3.1-flash-fp8
 tiers:
   fast_sanity:
     dummy_weights: true
