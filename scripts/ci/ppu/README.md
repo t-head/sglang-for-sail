@@ -14,13 +14,15 @@ PPU approval and retries require write access or higher. Put the command on the 
 
 | Action | PR comment | Manual alternative |
 | --- | --- | --- |
-| Start Fast Sanity, unit tests and Light Perf | `/tag-and-rerun-ci ppu` | Add `run-ci-ppu` |
+| Start Fast Sanity, unit tests, Light Perf and any selected Model Sanity cases | `/tag-and-rerun-ci ppu` | Add `run-ci-ppu` |
 | Approve a new push or restart the full suite | `/approve-ci` | Remove and reapply `run-ci-ppu` |
 | Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Select **Re-run failed jobs** on the PPU run |
 
 Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. PR authors can use `/rerun-failed-ci` for eligible non-PPU failures such as lint. PPU retries still require write access and an approved push. Do not add `run-ci` for PPU tests.
 
-A separate full Model Sanity run requires `run-ci-ppu-nightly`. Multi-node models (`nnodes >= 2`) require privileged host-network Pods and the additional `run-ci-ppu-multinode` label. Without it, routine Fast Sanity and unfiltered Model Sanity skip multi-node models. Explicit multi-node Model Sanity filters fail in `plan` without that approval. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+On a routine PR, `run-ci-ppu` approves the exact Model Sanity selection, including multi-node cases. Multi-node jobs use privileged host-network Pods. Review the current push with that access in mind.
+
+For a separate full Nightly run on a PR, use `run-ci-ppu-nightly` and add `run-ci-ppu-multinode` to include multi-node models. Without that second approval, unfiltered Nightly skips multi-node cases and explicit multi-node filters fail in `plan`. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
 
 For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests and Light Perf. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
 
@@ -45,8 +47,10 @@ PR jobs unchanged. A nonempty value is a JSON array of exact allocations.
 
 The executor uses the approved PR head and the same wheel as Fast Sanity.
 It validates the filter and checks the resolved single-node and multi-node
-groups before any selected case starts. Multi-node runs also require
-`run-ci-ppu-multinode` approval for this revision. A failed or missing
+groups before any selected case starts. For this matrix only, the
+multi-node gate verifies `run-ci-ppu` on the same SHA. The default branch
+posts an informational PR comment when the matrix includes multi-node
+cases. Execution does not wait for a comment or another label. A failed or missing
 required group cannot produce a successful `model-sanity-result` output.
 The caller owns case selection, the empty-plan decision and the required
 merge check. Manual dispatch and full Nightly keep their existing inputs.
@@ -222,7 +226,7 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 | Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the CPU and single-device PPU unit suites (PR Fast has no `model_filter` and stays single-node) |
 | Re-run PR CI after push / force-push | Post `/approve-ci` with `run-ci-ppu` present or reapply the label. Refresh nightly and multi-node labels separately. | Approve the new revision for each selected workload |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
-| Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
+| Multi-node coverage for a separate Nightly PR run | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
 | Multi-node flagship dummy smoke (Fast Sanity) | Dispatch `pr-test-ppu.yml` or `nightly-test-ppu.yml` (`tier=fast_sanity`) with `model_filter=qwen3.8-2.4t-mxfp4` | Dummy-weight 2x8 Fast Sanity on the explicitly requested multi-node flagship |
 | Branch / framework upgrade smoke (no PR) | Dispatch `pr-test-ppu.yml` with `run_model_sanity=true` and `model_filter` | Real-weight GSM8K + microbench on 1–2 sampled `model_sanity` models |
 | On-demand Nightly spot check | Dispatch `nightly-test-ppu.yml` with `model_filter` | Real-weight GSM8K + microbench on selected `model_sanity` models (optional wheel reuse) |

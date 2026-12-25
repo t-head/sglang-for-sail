@@ -10,6 +10,10 @@ from pathlib import Path
 
 from ppu_recipe import REPO_ROOT
 
+PR_CALLER = (
+    "t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/sail_ci_cd"
+)
+
 
 class RequiredDispatchTest(unittest.TestCase):
     @classmethod
@@ -47,6 +51,26 @@ class RequiredDispatchTest(unittest.TestCase):
         )
         self.assertNotIn("ppu-model-sanity", self.pr["pr-test-ppu-finish"]["needs"])
 
+    def test_only_routine_pr_matrix_reuses_ordinary_approval_for_multi_node(self):
+        from test_recipe_pd_workflow import caller_context, rendered
+
+        gate = self.nightly["pr-gate-multinode"]
+        for event, tier, matrix, caller in (
+            ("pull_request_target", "model_sanity", "", PR_CALLER),
+            ("pull_request_target", "model_sanity", "[{}]", "other.yml"),
+            ("pull_request_target", "fast_sanity", "[{}]", PR_CALLER),
+            ("workflow_dispatch", "model_sanity", "[{}]", PR_CALLER),
+            ("schedule", "model_sanity", "", "nightly.yml"),
+        ):
+            ctx = caller_context(
+                "run-ci-ppu", event=event, tier=tier, pr_model_matrix=matrix
+            )
+            ctx["github"]["workflow_ref"] = caller
+            with self.subTest(context=ctx):
+                self.assertEqual(
+                    rendered(gate["with"]["label"], ctx), "run-ci-ppu-multinode"
+                )
+
     def run_plan(self, chosen, **change):
         from test_recipe_pd_workflow import step
 
@@ -70,7 +94,7 @@ class RequiredDispatchTest(unittest.TestCase):
             WHEEL_RUN="",
             WHEEL_ID="99",
             GITHUB_RUN_ID="101",
-            WORKFLOW_REF="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/sail_ci_cd",
+            WORKFLOW_REF=PR_CALLER,
             IMAGE_TAG="",
             IMAGE_DIGEST="",
         )
@@ -111,6 +135,66 @@ class RequiredDispatchTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_one_label_reaches_multi_node_worker_but_cannot_start_full_nightly(self):
+        from recipe_select import select
+        from test_recipe_pd_workflow import caller_context, job_enabled, rendered
+
+        row = next(
+            r for r in select("model_sanity")["include"] if r.get("nnodes", 1) > 1
+        )
+        chosen = json.dumps([{"board": "ZW-M890P", **row}])
+        ctx = caller_context("run-ci-ppu", tier="model_sanity", pr_model_matrix=chosen)
+        ctx["github"]["workflow_ref"] = PR_CALLER
+        needs = {}
+        for name in ("pr-gate", "pr-gate-multinode"):
+            job = self.nightly[name]
+            self.assertTrue(job_enabled(job, ctx, {}))
+            label = rendered(job["with"]["label"], ctx)
+            self.assertEqual(label, "run-ci-ppu")
+            needs[name] = {
+                "result": "success",
+                "outputs": {"approved": "true", "sha": self.sha},
+            }
+        self.assertTrue(job_enabled(self.nightly["plan"], ctx, needs))
+        result, outputs = self.run_plan(chosen)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_guard(chosen, outputs).returncode, 0)
+        self.assertEqual(outputs["has_multi_node"], "true")
+        self.assertEqual(outputs["has_single_node"], "false")
+        needs.update(
+            {
+                "plan": {
+                    "result": "success",
+                    "outputs": {
+                        "source-sha": outputs["source"],
+                        "tier": outputs["tier"],
+                        "has-multi-node": outputs["has_multi_node"],
+                        "input-artifact-id": outputs["artifact"],
+                    },
+                },
+                "ppu-build": {"result": "skipped"},
+                "recipe-sanity": {"result": "skipped"},
+                "evalscope-wheels": {"result": "success"},
+            }
+        )
+        worker = self.nightly["recipe-sanity-multinode"]
+        self.assertTrue(job_enabled(worker, ctx, needs))
+        needs["pr-gate-multinode"]["outputs"]["sha"] = "b" * 40
+        self.assertFalse(job_enabled(worker, ctx, needs))
+        result, _ = self.run_plan(chosen, MULTINODE_APPROVED="false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("current run-ci-ppu approval", result.stderr)
+        result, _ = self.run_plan(
+            "",
+            TRIGGER_LABEL="run-ci-ppu-nightly",
+            MODEL_FILTER=row["model"],
+            WORKFLOW_REF=PR_CALLER.replace("pr-test-ppu", "nightly-test-ppu"),
+            MULTINODE_APPROVED="false",
+            MULTINODE_APPROVED_SHA="",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run-ci-ppu-multinode approval", result.stderr)
 
     def test_real_selector_and_workflow_preserve_every_case_and_wheel(self):
         from recipe_select import select
