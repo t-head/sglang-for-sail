@@ -3756,6 +3756,8 @@ class MQALayer(MqaAttentionBase):
                     isinstance(self.wo_a.quant_method, CompressedTensorsLinearMethod)
                     and isinstance(self.wo_a.scheme, CompressedTensorsW8A8Fp8)
                 ):
+                    from sglang.srt.layers import deep_gemm_wrapper
+
                     wo_a_weight_3d, wo_a_scale, wo_a_recipe = (
                         self._get_wo_a_channel_einsum_args(G, R, D)
                     )
@@ -3763,7 +3765,12 @@ class MQALayer(MqaAttentionBase):
                         o.reshape(T * G, D).contiguous()
                     )
                     output = torch.empty(T, G, R, device=o.device, dtype=torch.bfloat16)
-                    deep_gemm.fp8_einsum(
+                    einsum = (
+                        deep_gemm_wrapper.fp8_einsum
+                        if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                        else deep_gemm.fp8_einsum
+                    )
+                    einsum(
                         "bhr,hdr->bhd",
                         (o_fp8.view(T, G, D), o_s.view(T, G, -1)),
                         (wo_a_weight_3d, wo_a_scale),
