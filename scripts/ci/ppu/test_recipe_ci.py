@@ -1434,6 +1434,21 @@ class RecipeContractTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             select("model_sanity", model)
 
+    def test_deepseek_v41_810e_fast_uses_engram_all_reduce(self):
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-810e-w8a8.yaml"
+        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
+        fast = resolve_recipe(recipe, policy_path=policy, tier="fast_sanity")
+        nightly = resolve_recipe(recipe, policy_path=policy, tier="model_sanity")
+
+        flags = fast["flags"]
+        self.assertTrue(fast["dummy_weights"])
+        self.assertEqual(flags.count("--engram-config"), 1)
+        self.assertEqual(
+            json.loads(flags[flags.index("--engram-config") + 1]),
+            {"lookup": "all_reduce"},
+        )
+        self.assertNotIn("--engram-config", nightly["flags"])
+
     def test_deepseek_v41_1017_uses_engram_snapshot_for_both_tiers(self):
         policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
         policy = _load_yaml(policy_path)
