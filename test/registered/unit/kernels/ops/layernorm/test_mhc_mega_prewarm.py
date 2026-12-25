@@ -481,5 +481,173 @@ def test_model_prewarm_order(
     assert events == expected.split()
 
 
+def test_post_quant_transition_warms_newly_unlocked_modes_once(
+    adapter, prewarm_args, monkeypatch
+):
+    for flag in (PREFILL, DECODE, TOKEN_FP8, MEGA_GATE, PRECOMPILE, TILELANG):
+        monkeypatch.setenv(flag, "1")
+    events = []
+
+    def dispatch(
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        *args,
+        y_fp8=None,
+        y_gemm_sf=None,
+        y_token_sf=None,
+        y_fp4=None,
+        y_fp4_sf=None,
+    ):
+        has_fp8 = y_token_sf is not None
+        has_fp4 = y_fp4 is not None
+        mode = (
+            "token_fp8+mxfp4"
+            if (has_fp8 and has_fp4)
+            else "token_fp8"
+            if has_fp8
+            else "mxfp4"
+            if has_fp4
+            else "bf16"
+        )
+        events.append((x.shape[0], mode))
+        return object()
+
+    adapter["try_mhc_mega_boundary"] = dispatch
+
+    class Layer(SimpleNamespace):
+        pass
+
+    state = {"post_quant_ready": False}
+    weight = SimpleNamespace(
+        dtype=torch.bfloat16,
+        device=torch.device("meta"),
+        expand=lambda *shape: SimpleNamespace(
+            shape=(1, 4, 5120),
+            ndim=3,
+            device=torch.device("meta"),
+            dtype=torch.bfloat16,
+            is_cuda=True,
+        ),
+    )
+    weight.data = weight
+    layer = Layer(
+        hc_mult=4,
+        hidden_size=5120,
+        hc_attn_fn=torch.empty((24, 4 * 5120), device="meta"),
+        hc_attn_scale=object(),
+        hc_attn_base=object(),
+        rms_norm_eps=1e-6,
+        hc_eps=1e-5,
+        hc_sinkhorn_iters=20,
+        input_layernorm=SimpleNamespace(weight=weight, variance_epsilon=1e-6),
+        self_attn=SimpleNamespace(
+            accepts_deepgemm_mxfp8_input=lambda: False,
+            # W8A8 weight transpose only completes during process_weights_after_loading.
+            accepts_ppu_mhc_token_fp8_input=lambda: state["post_quant_ready"],
+        ),
+        mlp=SimpleNamespace(mega_shared_l1_weights=None, experts=object()),
+    )
+    model = SimpleNamespace(
+        _mhc_prewarmed_at_load=False,
+        model=SimpleNamespace(layers=[layer]),
+    )
+
+    schedule = SimpleNamespace(chunked_prefill_size=4, max_prefill_tokens=4)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        SimpleNamespace(get_schedule=lambda: schedule),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        ADAPTER,
+        SimpleNamespace(prewarm_mhc_mega=adapter["prewarm_mhc_mega"]),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.kernels.ops.layernorm.mhc",
+        SimpleNamespace(
+            prewarm_mhc_pre=lambda **kw: events.append("tilelang_pre"),
+            mhc_post=lambda **kw: events.append("tilelang_post"),
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.moe.mega_moe",
+        SimpleNamespace(
+            # W4A4 MegaMoE experts are only ready after process_weights_after_loading.
+            is_mega_moe_experts_ready=lambda experts: state["post_quant_ready"],
+            mega_moe_mma_type=lambda experts: "mxf4xmxf4",
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.moe.utils",
+        SimpleNamespace(
+            get_moe_a2a_backend=lambda: SimpleNamespace(is_megamoe=lambda: True)
+        ),
+    )
+    scope = dict(
+        torch=SimpleNamespace(
+            zeros=torch.zeros,
+            bfloat16=torch.bfloat16,
+            float32=torch.float32,
+            cuda=SimpleNamespace(
+                synchronize=lambda: events.append("sync"),
+                empty_cache=lambda: events.append("cache"),
+            ),
+        ),
+        time=time,
+        logger=logging.getLogger(__name__),
+        envs=envs,
+        get_parallel=lambda: SimpleNamespace(tp_group=None, attn_tp_size=1),
+        DeepseekV4DecoderLayer=Layer,
+        deepgemm_pair_takes_flashinfer=lambda: False,
+        MHC_POST_MULT_VALUE=2.0,
+        _is_npu=False,
+        _is_xpu=False,
+    )
+    _load_functions(
+        SRC / "srt/models/deepseek_v4.py",
+        scope,
+        "_prewarm_mhc_kernels",
+        class_name="DeepseekV4ForCausalLM",
+    )
+
+    # Pass 1: load_weights exit (before quantization post-processing).
+    scope["_prewarm_mhc_kernels"](model)
+    assert events == [
+        "tilelang_pre",
+        "tilelang_post",
+        (1, "bf16"),
+        (4, "bf16"),
+        "sync",
+        "cache",
+    ]
+
+    # Pass 2: postprocess_weights / precompile_kernels_after_loading after quant post-proc.
+    events.clear()
+    state["post_quant_ready"] = True
+    scope["_prewarm_mhc_kernels"](model)
+    assert events == [
+        (1, "token_fp8"),
+        (1, "mxfp4"),
+        (1, "token_fp8+mxfp4"),
+        (4, "token_fp8"),
+        (4, "mxfp4"),
+        (4, "token_fp8+mxfp4"),
+        "sync",
+        "cache",
+    ]
+
+    # Pass 3: subsequent precompile_kernels_after_loading / repeat call is a 0-cost no-op.
+    events.clear()
+    scope["_prewarm_mhc_kernels"](model)
+    assert events == []
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

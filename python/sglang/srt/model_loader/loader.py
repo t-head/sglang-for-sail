@@ -1136,6 +1136,10 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
+        if not getattr(model, "is_nextn", False):
+            prewarm = getattr(model, "_prewarm_mhc_kernels", None)
+            if callable(prewarm):
+                prewarm()
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):

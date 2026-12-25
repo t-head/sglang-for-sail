@@ -166,6 +166,7 @@ def prewarm_mhc_mega(
     flashinfer_mxfp8: bool = False,
     include_token_fp8: bool = False,
     include_mxfp4: bool = False,
+    warmed_modes: set[str] | None = None,
 ) -> int:
     """Populate the MegaMHC JIT cache and initialize the calling stream."""
     include_prefill = bool(envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get())
@@ -187,6 +188,29 @@ def prewarm_mhc_mega(
     ):
         return 0
 
+    has_token_fp8, has_mxfp4 = (
+        mega_mhc_capabilities()
+        if (include_token_fp8 or include_mxfp4)
+        else (False, False)
+    )
+    token_fp8_env = getattr(envs, "SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8", None)
+    warm_token_fp8 = bool(
+        include_token_fp8
+        and has_token_fp8
+        and (token_fp8_env is None or token_fp8_env.get())
+    )
+    warm_mxfp4 = bool(include_mxfp4 and has_mxfp4)
+
+    skip = warmed_modes if warmed_modes is not None else frozenset()
+    want_bf16 = "bf16" not in skip
+    mxfp8_mode = f"mxfp8:{bool(flashinfer_mxfp8)}"
+    want_mxfp8 = bool(include_mxfp8) and mxfp8_mode not in skip
+    want_token_fp8 = warm_token_fp8 and "token_fp8" not in skip
+    want_mxfp4 = warm_mxfp4 and "mxfp4" not in skip
+    want_combined = warm_token_fp8 and warm_mxfp4 and "token_fp8+mxfp4" not in skip
+    if not (want_bf16 or want_mxfp8 or want_token_fp8 or want_mxfp4 or want_combined):
+        return 0
+
     if max_num_tokens is None:
         from sglang.srt.runtime_context import get_schedule
 
@@ -200,24 +224,15 @@ def prewarm_mhc_mega(
     if not buckets:
         return 0
 
-    if include_mxfp8:
+    if want_mxfp8:
         from sglang.srt.models.deepseek_v4_mhc import empty_deepgemm_mxfp8_pair
-
-    has_token_fp8, has_mxfp4 = (
-        mega_mhc_capabilities()
-        if (include_token_fp8 or include_mxfp4)
-        else (False, False)
-    )
-    warm_token_fp8 = bool(
-        include_token_fp8
-        and has_token_fp8
-        and envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()
-    )
-    warm_mxfp4 = bool(include_mxfp4 and has_mxfp4)
 
     device = residual_template.device
     max_rows = buckets[-1]
     count = 0
+    launched_modes: set[str] = set()
+    need_fp8_bufs = want_token_fp8 or want_combined
+    need_fp4_bufs = want_mxfp4 or want_combined
     with torch.inference_mode():
         x_buf = torch.zeros((max_rows, hidden), device=device, dtype=torch.bfloat16)
         res_buf = torch.zeros(
@@ -230,22 +245,22 @@ def prewarm_mhc_mega(
         )
         token_fp8_buf = (
             torch.empty((max_rows, hidden), device=device, dtype=torch.float8_e4m3fn)
-            if warm_token_fp8
+            if need_fp8_bufs
             else None
         )
         token_sf_buf = (
             torch.empty((max_rows, 1), device=device, dtype=torch.float32)
-            if warm_token_fp8
+            if need_fp8_bufs
             else None
         )
         fp4_buf = (
             torch.empty((max_rows, hidden // 2), device=device, dtype=torch.uint8)
-            if warm_mxfp4
+            if need_fp4_bufs
             else None
         )
         fp4_sf_buf = (
             torch.empty((max_rows, hidden // 64), device=device, dtype=torch.uint16)
-            if warm_mxfp4
+            if need_fp4_bufs
             else None
         )
         for rows in buckets:
@@ -264,45 +279,54 @@ def prewarm_mhc_mega(
                 norm_eps,
                 sinkhorn_iters,
             )
-            if try_mhc_mega_boundary(*args) is not None:
+            if want_bf16 and try_mhc_mega_boundary(*args) is not None:
                 count += 1
-            if include_mxfp8:
+                launched_modes.add("bf16")
+            if want_mxfp8:
                 y_fp8, y_sf = empty_deepgemm_mxfp8_pair(
                     rows, hidden, device, flashinfer=flashinfer_mxfp8
                 )
-                count += (
+                if (
                     try_mhc_mega_boundary(*args, y_fp8=y_fp8, y_gemm_sf=y_sf)
                     is not None
+                ):
+                    count += 1
+                    launched_modes.add(mxfp8_mode)
+            if want_token_fp8 and (
+                try_mhc_mega_boundary(
+                    *args,
+                    y_fp8=token_fp8_buf[:rows],
+                    y_token_sf=token_sf_buf[:rows],
                 )
-            if warm_token_fp8:
-                count += (
-                    try_mhc_mega_boundary(
-                        *args,
-                        y_fp8=token_fp8_buf[:rows],
-                        y_token_sf=token_sf_buf[:rows],
-                    )
-                    is not None
+                is not None
+            ):
+                count += 1
+                launched_modes.add("token_fp8")
+            if want_mxfp4 and (
+                try_mhc_mega_boundary(
+                    *args,
+                    y_fp4=fp4_buf[:rows],
+                    y_fp4_sf=fp4_sf_buf[:rows],
                 )
-            if warm_mxfp4:
-                count += (
-                    try_mhc_mega_boundary(
-                        *args,
-                        y_fp4=fp4_buf[:rows],
-                        y_fp4_sf=fp4_sf_buf[:rows],
-                    )
-                    is not None
+                is not None
+            ):
+                count += 1
+                launched_modes.add("mxfp4")
+            if want_combined and (
+                try_mhc_mega_boundary(
+                    *args,
+                    y_fp8=token_fp8_buf[:rows],
+                    y_token_sf=token_sf_buf[:rows],
+                    y_fp4=fp4_buf[:rows],
+                    y_fp4_sf=fp4_sf_buf[:rows],
                 )
-                if warm_token_fp8:
-                    count += (
-                        try_mhc_mega_boundary(
-                            *args,
-                            y_fp8=token_fp8_buf[:rows],
-                            y_token_sf=token_sf_buf[:rows],
-                            y_fp4=fp4_buf[:rows],
-                            y_fp4_sf=fp4_sf_buf[:rows],
-                        )
-                        is not None
-                    )
+                is not None
+            ):
+                count += 1
+                launched_modes.add("token_fp8+mxfp4")
+
+    if warmed_modes is not None:
+        warmed_modes.update(launched_modes)
 
     logger.info(
         "MegaMHC prewarm: %d dispatches across %d token buckets "
