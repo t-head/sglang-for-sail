@@ -11,6 +11,7 @@ send is waiting for, and both GPUs hang. Model the worst case, where every send
 must rendezvous with the peer's recv at the head of its stream.
 """
 
+import os
 import unittest
 from collections import deque
 from contextlib import nullcontext
@@ -75,7 +76,10 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
         return_logprob=True,
     )
     with published_topology(
-        role="scheduler", ranks={"world_rank": pp_rank}, pp_size=2, **server_args
+        role="scheduler",
+        ranks={"world_rank": pp_rank},
+        pp_size=server_args.pop("pp_size", 2),
+        **server_args,
     ):
         scheduler._pp_send_recv_and_preprocess_output_tensors(
             0, 1, [None, target], [None, None], deque(), None
@@ -86,7 +90,10 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
 class TestPPOutputExchangeOrder(CustomTestCase):
     def test_two_in_flight_output_exchange_does_not_cross_deadlock(self):
         for spec_relay in (False, True):
-            with self.subTest(spec_relay=spec_relay):
+            with (
+                self.subTest(spec_relay=spec_relay),
+                envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(False),
+            ):
                 # Rank 1 (last) returns output A to rank 0 while rank 0 relays
                 # output B (received last iteration) on to rank 1.
                 streams = [
@@ -104,6 +111,34 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     )
                     streams[0].popleft()
                     streams[1].popleft()
+
+    def test_sail_ipc_defaults_to_waiting_only_before_the_first_stage_recv(self):
+        flag = envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD
+        send, recv = ("send", "relay"), ("recv", "output")
+        for sail, ipc in ((True, True), (True, False), (False, True)):
+            with (
+                self.subTest(sail=sail, ipc=ipc),
+                mock.patch.dict(os.environ),
+                mock.patch("sglang.srt.environ._default_sail", return_value=sail),
+                envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(ipc),
+            ):
+                flag.clear()
+                for size in (2, 4):
+                    ops = _posted_output_ops(0, False, "relay", "output", pp_size=size)
+                    expected = (
+                        [send, ("wait", "own-forward"), recv]
+                        if sail and ipc
+                        else [send, recv]
+                    )
+                    self.assertEqual(ops, expected)
+                    self.assertEqual(
+                        _posted_output_ops(1, False, "relay", "output", pp_size=size),
+                        [recv, send],
+                    )
+                with flag.override(False):
+                    self.assertEqual(
+                        _posted_output_ops(0, False, "relay", "output"), [send, recv]
+                    )
 
     def test_only_first_rank_fences_output_recv_on_its_forward(self):
         """With the fence on, rank 0 must not post its output recv before its own

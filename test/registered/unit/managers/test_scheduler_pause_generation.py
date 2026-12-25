@@ -1019,7 +1019,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         )
         pp_view = MagicMock(
             pp_size=2,
-            tp_size=1,
             pp_async_batch_depth=0,
             pp_rank=0,
             attn_tp_rank=0,

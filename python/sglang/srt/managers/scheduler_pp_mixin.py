@@ -61,6 +61,10 @@ if TYPE_CHECKING:
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
 
 
+def _pp_uses_sail_ipc() -> bool:
+    return is_sail() and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
+
+
 def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
     """Check if output send/recv can be skipped for this batch."""
     return (
@@ -167,15 +171,6 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
-        sail_ipc_output_stream = None
-        if (
-            is_sail()
-            and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
-            and get_parallel().pp_size == 2
-            and get_parallel().tp_size > 1
-            and self.spec_algorithm.is_none()
-        ):
-            sail_ipc_output_stream = self.pp_comm_stream or self.schedule_stream
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -236,14 +231,6 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
-                    # Both stages exchange outputs. Keep the relay and its TP
-                    # gather from racing this slot's graph collectives.
-                    if (
-                        sail_ipc_output_stream is not None
-                        and not exchange_outputs_before_forward
-                        and result.can_run_cuda_graph
-                    ):
-                        sail_ipc_output_stream.wait_event(self.launch_event)
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -1111,15 +1098,19 @@ class SchedulerPPMixin:
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
                     tensor_dict=tensor_dict,
-                    # Send last-stage outputs in full to stage 0 to avoid an
-                    # AllGather on the model group during graph replay.
-                    # The forward direction stays sharded for proxy messages.
+                    # SAIL IPC needs the model TP group free during forward.
+                    # Send outputs in full on every hop, including relays.
                     all_gather_group=(
                         None
-                        if _is_npu
-                        and get_parallel().pp_size == 2
-                        and self.pp_group.is_last_rank
-                        and msg_type == "output"
+                        if msg_type == "output"
+                        and (
+                            _pp_uses_sail_ipc()
+                            or (
+                                _is_npu
+                                and get_parallel().pp_size == 2
+                                and self.pp_group.is_last_rank
+                            )
+                        )
                         else self.attn_tp_group
                     ),
                     async_send=async_send,
@@ -1155,6 +1146,13 @@ class SchedulerPPMixin:
             if inbox_queue:
                 return inbox_queue.popleft()
 
+        # A relay can arrive while we expect a proxy or vice versa. Match
+        # the sender's sharding using the wire tag before posting the irecv.
+        if _pp_uses_sail_ipc() and not self.pp_group.is_first_rank:
+            all_gather_group = {
+                "output": None,
+                "default": self.attn_tp_group,
+            }
         while True:
             with self.pp_comm_stream_ctx:
                 tensor_dict = self.pp_group.recv_tensor_dict(
@@ -1194,9 +1192,12 @@ class SchedulerPPMixin:
             expected_kind="output",
             all_gather_group=(
                 None
-                if _is_npu
-                and get_parallel().pp_size == 2
-                and self.pp_group.is_first_rank
+                if _pp_uses_sail_ipc()
+                or (
+                    _is_npu
+                    and get_parallel().pp_size == 2
+                    and self.pp_group.is_first_rank
+                )
                 else self.attn_tp_group
             ),
         )
@@ -1794,8 +1795,8 @@ class SchedulerPPMixin:
                 )
                 return
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
-                # An early recv spins on an SM and can stall or hang kernels that need every SM
-                # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
+                # Early irecv polling can starve SAIL IPC or other forward
+                # kernels of SMs. Leave sends and downstream receives free.
                 if (
                     envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
                     and get_parallel().pp_async_batch_depth == 0

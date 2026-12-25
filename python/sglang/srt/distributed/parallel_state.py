@@ -1912,19 +1912,17 @@ class GroupCoordinator:
     def recv_tensor_dict(
         self,
         src: Optional[int] = None,
-        all_gather_group: Optional["GroupCoordinator"] = None,
+        all_gather_group: Optional[
+            Union["GroupCoordinator", Dict[str, Optional["GroupCoordinator"]]]
+        ] = None,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Recv the input tensor dictionary.
+        A group mapping selects sharding by the received message type.
         NOTE: `src` is the local rank of the source rank.
         """
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return None
-
-        all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
-        all_gather_rank = (
-            0 if all_gather_group is None else all_gather_group.rank_in_group
-        )
 
         group = self.device_group
         metadata_group = self.cpu_group
@@ -1934,6 +1932,16 @@ class GroupCoordinator:
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         recv_metadata_list = self.recv_object(src=src)
+        if isinstance(all_gather_group, dict):
+            msg_type = dict(recv_metadata_list).get("__msg_type__", "default")
+            all_gather_group = all_gather_group.get(
+                msg_type, all_gather_group["default"]
+            )
+        all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
+        all_gather_rank = (
+            0 if all_gather_group is None else all_gather_group.rank_in_group
+        )
+
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
@@ -1961,7 +1969,18 @@ class GroupCoordinator:
                 work.wait()
 
                 if use_all_gather:
-                    tensor = all_gather_group.all_gather(tensor, dim=0)
+                    # A PP proxy gather runs on the communication stream. Do
+                    # not open a second IPC workspace alongside the forward.
+                    if _is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get():
+                        from sglang.srt.hardware_backend.sail.sail_ipc_collectives import (
+                            suppress_sail_ipc_collectives,
+                        )
+
+                        ipc_scope = suppress_sail_ipc_collectives()
+                    else:
+                        ipc_scope = nullcontext()
+                    with ipc_scope:
+                        tensor = all_gather_group.all_gather(tensor, dim=0)
                     tensor = tensor.reshape(orig_shape)
 
                 tensor_dict[key] = tensor
