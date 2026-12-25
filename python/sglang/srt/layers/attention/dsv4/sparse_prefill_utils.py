@@ -143,9 +143,8 @@ class SparsePrefillChunkCache:
     """Cache prefill-chunk metadata shared across layers.
 
     Gather layouts depend on request/token mappings and compressed page tables.
-    Shared-source dequantization keys live only for this forward; per-layer
-    top-k combinations are recomputed into reused
-    buffers.
+    Shared-source dequantization keys and combined top-k indices live only
+    for this forward.
     """
 
     # Geometry computed once per chunk.
@@ -181,9 +180,12 @@ class SparsePrefillChunkCache:
     compressed: Dict[int, CompressedGather] = field(default_factory=dict)
     # C128 is chunk-invariant; reuse fixed-width H16 indices across its layers.
     c128_padded_combined_indices: Optional[torch.Tensor] = None
-    # Per-layer scratch only: combine overwrites all entries before attention.
+    # Equal-width ratios share scratch. Only the last writer can be reused.
     # c0/c128 are cached across layers and must retain separate storage.
     low_ratio_combined: dict = field(default_factory=dict)
+    _last_low_ratio: Optional[tuple] = field(
+        default=None, init=False, repr=False, compare=False
+    )
     swa_indices: Optional[torch.Tensor] = None
     swa_lengths: Optional[torch.Tensor] = None
     # Host lengths avoid a device synchronization when sizing ragged gathers.
@@ -293,16 +295,25 @@ class SparsePrefillChunkCache:
         swa_base = (self.num_reqs * c_max + self.swa_offsets[:-1]).to(torch.int32)
         return compressed_base, swa_base
 
+    def invalidate_low_ratio_inputs(self) -> None:
+        self._last_low_ratio = None
+
     def layer_inputs(
         self,
         compress_ratio: int,
         core_attn_metadata,
         c_page_size: int,
+        *,
+        layer_id: Optional[int] = None,
+        index_sources: frozenset[int] = frozenset(),
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(flat_token_ids, combined_indices, combined_lens)`` for one compressed
         layer. c128 gathers every block and combines once per chunk; a top-k ratio
         gathers from the page table once and combines per layer from the indexer's
-        raw top-k."""
+        raw top-k. Adjacent consumers of the same index source may skip
+        the combine when explicitly enabled by the eager backend."""
+        previous = self._last_low_ratio
+        self.invalidate_low_ratio_inputs()
         if compress_ratio == 128:
             page_indices = core_attn_metadata.sparse_page_indices(128)
             assert page_indices is not None
@@ -316,9 +327,31 @@ class SparsePrefillChunkCache:
         gather = self.ensure_compressed(
             compress_ratio, core_attn_metadata.page_table, c_page_size
         )
-        combined_indices, combined_lens = self.combine_compressed(
-            compress_ratio, raw_indices[: self.num_qo_tokens]
-        )
+        track = layer_id is not None and bool(index_sources) and compress_ratio in (1, 2)
+        # Source layers can overwrite raw indices in place, so tensor
+        # identity alone cannot authorize a hit.
+        if (
+            track
+            and previous is not None
+            and layer_id not in index_sources
+            and previous[:3] == (layer_id - 1, compress_ratio, c_page_size)
+            and previous[3] is raw_indices
+            and previous[4] is gather
+        ):
+            combined_indices = gather.combined_indices
+            combined_lens = gather.combined_lens
+        else:
+            combined_indices, combined_lens = self.combine_compressed(
+                compress_ratio, raw_indices[: self.num_qo_tokens]
+            )
+        if track:
+            self._last_low_ratio = (
+                layer_id,
+                compress_ratio,
+                c_page_size,
+                raw_indices,
+                gather,
+            )
         return gather.flat_token_ids, combined_indices, combined_lens
 
     def ensure_c128(self, c128_page_indices: torch.Tensor) -> CompressedGather:
@@ -478,6 +511,7 @@ class SparsePrefillChunkCache:
         positions, already the workspace coordinate ``combine_topk_swa_indices``
         expects, so no remap is needed.
         """
+        self.invalidate_low_ratio_inputs()
         gather = self.compressed[compress_ratio]
         topk = sparse_raw_indices.shape[-1]
         width = combined_topk_width(topk, self.swa_window_size)
