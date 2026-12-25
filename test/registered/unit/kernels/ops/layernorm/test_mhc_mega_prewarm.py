@@ -649,5 +649,111 @@ def test_post_quant_transition_warms_newly_unlocked_modes_once(
     assert events == []
 
 
+def test_draft_models_nextn_and_dspark_skip_mhc_prewarm_cleanly(monkeypatch):
+    events = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.layers.moe.mega_moe",
+        SimpleNamespace(
+            build_mega_moe_shared_weights=lambda shared: ("l1", "l2"),
+            should_fuse_mega_moe_shared_experts=lambda mod: False,
+        ),
+    )
+
+    model_scope = dict(
+        torch=torch,
+        time=time,
+        logger=logging.getLogger(__name__),
+        envs=envs,
+        get_platform=lambda: SimpleNamespace(is_blackwell=False),
+        get_parallel=lambda: SimpleNamespace(tp_size=1, tp_group=None, attn_tp_size=1),
+        mhc=SimpleNamespace(fused_mhc_tp_ok=lambda tp: False),
+        deepseek_v2=SimpleNamespace(DeepseekV2MoE=type("DeepseekV2MoE", (), {})),
+        DeepseekV4DecoderLayer=type("DeepseekV4DecoderLayer", (), {}),
+        deepgemm_pair_takes_flashinfer=lambda: False,
+        MHC_POST_MULT_VALUE=2.0,
+        _is_npu=False,
+        _is_xpu=False,
+    )
+    _load_functions(
+        SRC / "srt/models/deepseek_v4.py",
+        model_scope,
+        "precompile_kernels_after_loading",
+        "_prewarm_mhc_kernels",
+        class_name="DeepseekV4ForCausalLM",
+    )
+
+    loader_scope = dict(
+        QuantizedRLModelLoader=SimpleNamespace(is_reload_scenario=lambda model: False),
+        QuantizeMethodBase=type("QuantizeMethodBase", (), {}),
+        _modules_with_quant_method=lambda model: (),
+        device_loading_context=None,
+        finalize_gfx115_weight_padding=lambda model: events.append(
+            ("finalize_padding", type(model).__name__)
+        ),
+    )
+    _load_functions(
+        SRC / "srt/model_loader/loader.py",
+        loader_scope,
+        "postprocess_weights",
+        class_name="DefaultModelLoader",
+    )
+
+    class NextNDraftLike:
+        # Inherits DeepseekV4ForCausalLM methods without initializing _mhc_prewarmed_at_load
+        # or setting an instance is_nextn attribute.
+        _prewarm_mhc_kernels = model_scope["_prewarm_mhc_kernels"]
+        precompile_kernels_after_loading = model_scope[
+            "precompile_kernels_after_loading"
+        ]
+
+        def modules(self):
+            return ()
+
+    class DSparkDraftLike:
+        # Aliases precompile_kernels_after_loading from DeepseekV4ForCausalLM without
+        # defining _prewarm_mhc_kernels or _mhc_prewarmed_at_load.
+        precompile_kernels_after_loading = model_scope[
+            "precompile_kernels_after_loading"
+        ]
+
+        def modules(self):
+            return ()
+
+    class TargetModelLike:
+        def __init__(self):
+            self._mhc_prewarmed_at_load = False
+
+        def modules(self):
+            return ()
+
+        def _prewarm_mhc_kernels(self):
+            events.append("target_prewarm")
+
+    nextn = NextNDraftLike()
+    dspark = DSparkDraftLike()
+    target = TargetModelLike()
+
+    loader_scope["postprocess_weights"](nextn, "cuda")
+    nextn.precompile_kernels_after_loading()
+    nextn._prewarm_mhc_kernels()
+    assert not hasattr(nextn, "_mhc_prewarmed_at_load")
+
+    loader_scope["postprocess_weights"](dspark, "cuda")
+    dspark.precompile_kernels_after_loading()
+    assert not hasattr(dspark, "_mhc_prewarmed_at_load")
+
+    loader_scope["postprocess_weights"](target, "cuda")
+    model_scope["precompile_kernels_after_loading"](target)
+
+    assert events == [
+        ("finalize_padding", "NextNDraftLike"),
+        ("finalize_padding", "DSparkDraftLike"),
+        ("finalize_padding", "TargetModelLike"),
+        "target_prewarm",
+        "target_prewarm",
+    ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

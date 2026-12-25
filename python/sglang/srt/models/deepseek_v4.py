@@ -6204,8 +6204,12 @@ class DeepseekV4ForCausalLM(
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
 
-        if not getattr(self, "is_nextn", False):
-            self._prewarm_mhc_kernels()
+        if hasattr(self, "_mhc_prewarmed_at_load") and not getattr(
+            self, "is_nextn", False
+        ):
+            prewarm = getattr(self, "_prewarm_mhc_kernels", None)
+            if callable(prewarm):
+                prewarm()
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
@@ -6305,13 +6309,13 @@ class DeepseekV4ForCausalLM(
         newly unlocked MegaMHC output modes are warmed. The early returns
         below must stay rank-uniform.
         """
+        if not hasattr(self, "_mhc_prewarmed_at_load") or getattr(
+            self, "is_nextn", False
+        ):
+            return
         tilelang_done = getattr(self, "_mhc_tilelang_prewarmed", False)
         attempted_mega = getattr(self, "_mhc_mega_attempted_requests", None)
-        if (
-            self._mhc_prewarmed_at_load
-            and attempted_mega is None
-            and not tilelang_done
-        ):
+        if self._mhc_prewarmed_at_load and attempted_mega is None and not tilelang_done:
             return
         if _is_npu or _is_xpu:
             self._mhc_prewarmed_at_load = True
@@ -6351,9 +6355,7 @@ class DeepseekV4ForCausalLM(
                 )()
                 for m in decoder_layers
             )
-            token_fp8_env = getattr(
-                envs, "SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8", None
-            )
+            token_fp8_env = getattr(envs, "SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8", None)
             if token_fp8_env is None or bool(token_fp8_env.get()):
                 include_token_fp8 = any(
                     getattr(
@@ -6361,9 +6363,7 @@ class DeepseekV4ForCausalLM(
                         "accepts_ppu_mhc_token_fp8_input",
                         lambda: False,
                     )()
-                    or getattr(
-                        getattr(m, "self_attn", None), "_v41f_qkv_weights", None
-                    )
+                    or getattr(getattr(m, "self_attn", None), "_v41f_qkv_weights", None)
                     is not None
                     for m in decoder_layers
                 )
