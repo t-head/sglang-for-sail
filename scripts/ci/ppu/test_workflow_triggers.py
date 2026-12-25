@@ -401,6 +401,21 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         self.assertIn("target_branch", approval_workflow["jobs"]["approval"]["outputs"])
         self.assertIn("reason", approval_workflow["on"]["workflow_call"]["outputs"])
         self.assertIn("reason", approval_workflow["jobs"]["approval"]["outputs"])
+        self.assertEqual(
+            approval_workflow["on"]["workflow_call"]["outputs"]["finish_mode"]["value"],
+            "${{ jobs.approval.outputs.finish_mode }}",
+        )
+        self.assertEqual(
+            approval_workflow["jobs"]["approval"]["outputs"]["finish_mode"],
+            "${{ steps.policy.outputs.finish_mode }}",
+        )
+        self.assertEqual(
+            approval_workflow["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "read"},
+        )
+        self.assertEqual(
+            self.workflows["pr"]["permissions"], approval_workflow["permissions"]
+        )
         for name, workflow in self.workflows.items():
             jobs = workflow["jobs"]
             self.assertEqual(
@@ -499,6 +514,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         attempt=1,
         plan="success",
         has_cases="true",
+        finish_mode="",
+        finish_result="success",
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -522,6 +539,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             ),
             "v0523": jobs["release-v0523"]["if"],
             "finish_if": jobs["pr-test-ppu-finish"]["if"],
+            "revoke": jobs["pr-test-ppu-revoke"]["name"],
+            "revoke_if": jobs["pr-test-ppu-revoke"]["if"],
         }
         scope = {
             "inputs": {
@@ -556,12 +575,14 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                         "approved": approved,
                         "sha": "a" * 40,
                         "target_branch": branch,
+                        "finish_mode": finish_mode,
                     },
                 },
                 "plan-performance": {
                     "result": plan,
                     "outputs": {"has_cases": has_cases},
                 },
+                "pr-test-ppu-finish": {"result": finish_result},
             },
         }
         return self.evaluate_workflow(expressions, scope)
@@ -843,6 +864,80 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     self.assertTrue(route["docs_if"])
                     self.assertEqual(route["finish"], "pr-test-ppu-finish")
 
+    def test_only_unapproved_fast_sanity_routes_to_awaiting_approval(self):
+        for mode in ("", "enforce_failure", "docs_skip", "awaiting_approval"):
+            with self.subTest(mode=mode):
+                route = self.routing(
+                    action="opened",
+                    approved="false",
+                    finish_mode=mode,
+                    finish_result=(
+                        "success" if mode == "awaiting_approval" else "failure"
+                    ),
+                )
+                self.assertTrue(route["finish_if"])
+                self.assertEqual(route["finish_lane"], "fast_sanity")
+                self.assertEqual(
+                    route["finish"],
+                    "pr-test-ppu-awaiting-approval"
+                    if mode == "awaiting_approval"
+                    else "pr-test-ppu-finish",
+                )
+                self.assertFalse(route["revoke_if"])
+                self.assertEqual(route["revoke"], "ignored-ppu-revoke-finish")
+        for action in ("labeled", "unlabeled"):
+            with self.subTest(action=action):
+                route = self.routing(
+                    "run-ci-ppu-e2e-perf",
+                    action=action,
+                    approved="false",
+                    finish_mode="awaiting_approval",
+                    finish_result="failure",
+                )
+                self.assertEqual(route["finish"], "pr-test-ppu-e2e-perf-finish")
+                self.assertFalse(route["revoke_if"])
+                self.assertEqual(route["revoke"], "ignored-ppu-revoke-finish")
+        for approved, gate in (
+            ("true", "success"),
+            ("false", "failure"),
+            ("false", "cancelled"),
+        ):
+            with self.subTest(approved=approved, gate=gate):
+                route = self.routing(
+                    approved=approved,
+                    gate=gate,
+                    finish_mode="awaiting_approval",
+                    finish_result="failure",
+                )
+                self.assertEqual(route["finish"], "pr-test-ppu-finish")
+                self.assertFalse(route["revoke_if"])
+                self.assertEqual(route["revoke"], "ignored-ppu-revoke-finish")
+
+    def test_failed_awaiting_approval_job_fails_the_required_check_closed(self):
+        for result in ("failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                route = self.routing(
+                    action="opened",
+                    approved="false",
+                    finish_mode="awaiting_approval",
+                    finish_result=result,
+                )
+                self.assertEqual(route["finish"], "pr-test-ppu-awaiting-approval")
+                self.assertTrue(route["revoke_if"])
+                self.assertEqual(route["revoke"], "pr-test-ppu-finish")
+
+        revoke = self.workflows["pr"]["jobs"]["pr-test-ppu-revoke"]
+        self.assertEqual(revoke["needs"], ["pr-gate", "pr-test-ppu-finish"])
+        self.assertIn("always()", revoke["if"])
+        self.assertEqual(revoke["runs-on"], "ubuntu-latest")
+        self.assertEqual(revoke["permissions"], {})
+        (step,) = revoke["steps"]
+        result = subprocess.run(
+            ["bash", "-ec", step["run"]], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("failing pr-test-ppu-finish closed", result.stdout)
+
     def test_approve_ci_rerun_of_synchronize_delegates_in_fast_sanity_group(self):
         route = self.routing(action="synchronize", cancellation="failure", attempt=2)
         self.assertEqual(route["run_name"], "PPU CI for PR #589")
@@ -1079,6 +1174,8 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         )
         self.assertIn("lane: process.env.PPU_LANE", script)
         self.assertIn("runAttempt: Number(process.env.PPU_RUN_ATTEMPT)", script)
+        self.assertIn("core.notice(result.message)", script)
+        self.assertIn("### AWAITING APPROVAL — ${result.message}", script)
 
     def test_documentation_skip_only_applies_to_fast_sanity(self):
         self.assertTrue(self.routing("run-ci-ppu", approved="false")["docs_if"])

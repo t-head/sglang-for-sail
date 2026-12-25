@@ -7,6 +7,13 @@ const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
 const TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
 const ALLOWED_LABELS = new Set(["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]);
+const DOCS_SKIP_REASONS = ["missing_label", "missing_label_has_run_ci", "draft_pr"];
+const AWAITING_APPROVAL_REASONS = new Set([
+  "missing_label", "missing_label_has_run_ci", "draft_pr", "stale_label", "label_actor_not_authorized",
+]);
+const NON_REQUIRED_FINISH_JOBS = new Set([
+  "pr-test-ppu-awaiting-approval", "ignored-ppu-dispatch-finish", "pr-test-ppu-e2e-perf-finish",
+]);
 
 function deny(reason) {
   return Object.freeze({approved: false, sha: "", reason});
@@ -139,29 +146,127 @@ function runGit(...args) {
 async function canSkipPpu({github, context, needs}, git = runGit) {
   const gate = needs["pr-gate"];
   if (gate.result !== "success" || gate.outputs.approved !== "false" ||
-      !["missing_label", "missing_label_has_run_ci", "draft_pr"].includes(gate.outputs.reason) ||
+      (gate.outputs.finish_mode && gate.outputs.finish_mode !== "docs_skip") ||
+      !DOCS_SKIP_REASONS.includes(gate.outputs.reason) ||
       needs["release-v0523"].result !== "skipped" || needs["release-v100"].result !== "skipped") {
     return false;
   }
+  const headSha = context.payload?.pull_request?.head?.sha;
+  if (context.payload?.action === "unlabeled" || !isSha(headSha)) return false;
+  if (await classifyDocsSkip({github, context}, git) !== "docs_skip") return false;
 
-  // Re-read the PR even on a rerun of just the finish job.
-  const {pr, targetBranch} = await currentPullRequest(github, context);
-  if (!pr || !Array.isArray(pr.labels) || hasLabel(pr.labels, "run-ci-ppu")) return false;
+  // Recheck same-head history after the fetch and live PR recheck, including on reruns.
+  return !(await hasPriorFinishJob({github, context, headSha}));
+}
 
-  // Include changes inherited from parent PRs in a stack.
-  let base = pr.base.sha;
-  if (pr.stack != null) {
-    const {data} = await github.rest.repos.getBranch({...context.repo, branch: targetBranch});
-    base = data.commit?.sha;
+async function hasUniqueOpenPrHead(github, repo, pr) {
+  // The required check is SHA-scoped. List across all forks, refs and bases,
+  // including PRs with no visible run or commit-to-PR association.
+  const seen = new Set();
+  for await (const {data} of github.paginate.iterator(github.rest.pulls.list, {
+    ...repo, state: "open", per_page: 100,
+  })) {
+    if (!Array.isArray(data) || !data.length) return false;
+    for (const item of data) {
+      const number = item?.number;
+      const sha = item?.head?.sha;
+      if (!Number.isSafeInteger(number) || number < 1 || seen.has(number) ||
+          item.state !== "open" || !isSha(sha)) return false;
+      if (number === pr.number) {
+        // Compare the direct base ref; stacked PRs can target a different release root.
+        if (sha !== pr.head.sha || item.base?.ref !== pr.base.ref) return false;
+      } else if (sha === pr.head.sha) {
+        return false;
+      }
+      seen.add(number);
+    }
   }
-  if (!isSha(base)) throw new Error("Missing or invalid PPU base SHA");
-  git("fetch", "--unshallow", "--no-tags", "--filter=blob:none", "origin", base, pr.head.sha);
-  if (!isDocumentationOnly(git, base, pr.head.sha)) return false;
+  return seen.has(pr.number);
+}
 
-  // Fetching history can take minutes. Do not waive a request made meanwhile.
-  const live = await currentPullRequest(github, context);
-  return live.targetBranch === targetBranch && Array.isArray(live.pr?.labels) &&
-    !hasLabel(live.pr.labels, "run-ci-ppu");
+async function classifyDocsSkip({github, context}, git) {
+  try {
+    // Re-read the PR even on a rerun of just the finish job.
+    const {pr, targetBranch} = await currentPullRequest(github, context);
+    if (!pr || !Array.isArray(pr.labels) || !Number.isSafeInteger(pr.number) || pr.number < 1 ||
+        pr.number !== context.payload.pull_request.number ||
+        typeof pr.base.ref !== "string" || !pr.base.ref.trim()) return "enforce_failure";
+    if (hasLabel(pr.labels, "run-ci-ppu")) return "awaiting_approval";
+
+    // Include changes inherited from parent PRs in a stack.
+    let base = pr.base.sha;
+    if (pr.stack != null) {
+      const {data} = await github.rest.repos.getBranch({...context.repo, branch: targetBranch});
+      base = data.commit?.sha;
+    }
+    if (!isSha(base)) return "enforce_failure";
+    git("fetch", "--unshallow", "--no-tags", "--filter=blob:none", "origin", base, pr.head.sha);
+    if (!isDocumentationOnly(git, base, pr.head.sha)) return "awaiting_approval";
+    if (!(await hasUniqueOpenPrHead(github, context.repo, pr))) return "enforce_failure";
+
+    // Do not waive a request made while fetching history or listing PRs.
+    const live = await currentPullRequest(github, context);
+    if (live.targetBranch !== targetBranch || live.pr?.number !== pr.number ||
+        !Array.isArray(live.pr.labels)) return "enforce_failure";
+    return hasLabel(live.pr.labels, "run-ci-ppu") ? "awaiting_approval" : "docs_skip";
+  } catch {
+    return "enforce_failure";
+  }
+}
+
+async function hasPriorFinishJob({github, context, headSha, finishJobName = "pr-test-ppu-finish"}) {
+  if (!isSha(headSha)) return true;
+  try {
+    const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+      ...context.repo, head_sha: headSha, per_page: 100,
+    });
+    const attempt = Number(process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || 1);
+    if (!Number.isSafeInteger(attempt) || attempt < 1) return true;
+    const hasFinish = jobs => jobs.some(job => job.name === finishJobName);
+
+    // Only earlier attempts count for this run. Check them even if the
+    // current run isn't visible in the SHA-filtered listing yet.
+    for (let attempt_number = 1; attempt_number < attempt; attempt_number++) {
+      const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+        ...context.repo, run_id: context.runId, attempt_number, per_page: 100,
+      });
+      if (hasFinish(jobs)) return true;
+    }
+
+    for (const run of runs) {
+      if (run.id === context.runId ||
+          (run.path && run.path.split("@", 1)[0] !== ".github/workflows/pr-test-ppu.yml")) continue;
+      const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+        ...context.repo, run_id: run.id, filter: "all", per_page: 100,
+      });
+      if (hasFinish(jobs)) return true;
+      // A terminal job from an earlier attempt does not resolve this one.
+      // An unsuccessful awaiting-approval job can still trigger revocation.
+      if (run.status && run.status !== "completed" && !jobs.some(job =>
+        NON_REQUIRED_FINISH_JOBS.has(job.name) && job.run_attempt === run.run_attempt &&
+        job.status === "completed" &&
+        (job.name !== "pr-test-ppu-awaiting-approval" || job.conclusion === "success")
+      )) return true;
+    }
+    return false;
+  } catch {
+    // Treat unknown history as a prior finish, not as evidence of its absence.
+    return true;
+  }
+}
+
+function isAwaitingApprovalReason(reason) {
+  return AWAITING_APPROVAL_REASONS.has(reason);
+}
+
+async function classifyUnapprovedFastSanity({github, context, reason}, git = runGit) {
+  if (!isAwaitingApprovalReason(reason)) return "enforce_failure";
+  if (context.payload?.action === "unlabeled") return "enforce_failure";
+  const headSha = context.payload?.pull_request?.head?.sha || "";
+  if (await hasPriorFinishJob({github, context, headSha})) return "enforce_failure";
+  return DOCS_SKIP_REASONS.includes(reason)
+    ? classifyDocsSkip({github, context}, git)
+    : "awaiting_approval";
 }
 
 function isDocumentationOnly(git, base, head) {
@@ -345,5 +450,8 @@ ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
 ppuApproved.canWrite = canWrite;
 ppuApproved.canSkipPpu = canSkipPpu;
+ppuApproved.hasPriorFinishJob = hasPriorFinishJob;
+ppuApproved.classifyUnapprovedFastSanity = classifyUnapprovedFastSanity;
+ppuApproved.isAwaitingApprovalReason = isAwaitingApprovalReason;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;
