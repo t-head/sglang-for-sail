@@ -19,6 +19,10 @@ from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import (
     BaseContextParallelMetadata,
     ContextParallelStrategy,
@@ -30,6 +34,8 @@ from sglang.srt.layers.cp.base import (
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     InterleaveCPStrategy,
+    all_gather_fp8_rank_major,
+    cp_rank_major_kda_enabled,
 )
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.layers.cp.zigzag import (
@@ -37,8 +43,10 @@ from sglang.srt.layers.cp.zigzag import (
     ZigzagContextParallelMetadata,
     ZigzagCPStrategy,
 )
+from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.runtime_context import get_parallel, get_schedule, uses_mla_backend
+from sglang.srt.utils.device import is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -340,6 +348,39 @@ def cp_gather_full_sequence_states(sharded_states, forward_batch, stream=None):
     return strategy.gather_hidden_states(sharded_states, forward_batch, stream)
 
 
+def cp_gather_full_sequence_states_fp8(
+    sharded_states, forward_batch, stream=None, *, return_bf16: bool = False
+):
+    """Gather CP-sharded states and fuse interleave reorder + FP8 E4M3 quantization."""
+    assert is_cp_active(forward_batch)
+    strategy = get_cp_strategy()
+    assert strategy is not None
+    assert sharded_states is not None
+    assert getattr(forward_batch, "attn_cp_metadata", None) is not None
+    fn = getattr(strategy, "gather_hidden_states_fp8", None)
+    if fn is not None:
+        return fn(sharded_states, forward_batch, stream, return_bf16=return_bf16)
+    from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
+    gathered = strategy.gather_hidden_states(sharded_states, forward_batch, stream)
+    fp8_pair = sglang_per_token_quant_fp8(gathered.contiguous())
+    if return_bf16:
+        return fp8_pair, gathered
+    return fp8_pair
+
+
+def cp_gather_rank_major_states_fp8(sharded_states, forward_batch, stream=None):
+    """Gather CP-sharded states as contiguous `(x_q, x_scale)` in rank-major CP order."""
+    assert is_cp_active(forward_batch)
+    strategy = get_cp_strategy()
+    assert strategy is not None
+    assert sharded_states is not None
+    assert getattr(forward_batch, "attn_cp_metadata", None) is not None
+    return strategy.gather_hidden_states_fp8_rank_major(
+        sharded_states, forward_batch, stream
+    )
+
+
 def cp_shard_position_ids(complete_position_ids: Any, forward_batch):
     assert is_cp_active(forward_batch)
     strategy = get_cp_strategy()
@@ -397,9 +438,207 @@ def cp_interleave_input_ids(input_ids: Any, forward_batch):
     return padded_input_ids.view(-1, get_parallel().attn_cp_size).T.flatten()
 
 
-def cp_gather_after_forward(x: Any, forward_batch, stream: Optional[Any] = None):
-    """Gather CP hidden states at the model boundary when this batch is active."""
+def cp_gather_last_tokens_enabled() -> bool:
+    """Whether last-token-only CP gather is enabled at the model boundary."""
+    return is_sail() and envs.SGLANG_SAIL_CP_GATHER_LAST_TOKENS.get()
+
+
+def can_cp_gather_last_tokens(
+    forward_batch,
+    *,
+    capture_aux_hidden_states: bool = False,
+) -> bool:
+    """Strictly verify whether only each request's last token is needed after CP forward."""
+    if capture_aux_hidden_states:
+        return False
+    if bool(getattr(forward_batch, "return_logprob", False)):
+        return False
+    if getattr(forward_batch, "token_indices_to_pool", None) is not None:
+        return False
+    if getattr(forward_batch, "multi_item_delimiter_indices", None) is not None:
+        return False
+
+    forward_mode = getattr(forward_batch, "forward_mode", None)
+    if forward_mode is None or not forward_mode.is_extend():
+        return False
+    if (
+        forward_mode.is_target_verify()
+        or (
+            callable(getattr(forward_mode, "is_draft_extend", None))
+            and forward_mode.is_draft_extend()
+        )
+        or forward_mode.is_draft_extend_v2()
+        or (
+            callable(getattr(forward_mode, "is_dllm_extend", None))
+            and forward_mode.is_dllm_extend()
+        )
+    ):
+        return False
+
+    capture_hidden_mode = getattr(forward_batch, "capture_hidden_mode", None)
+    if capture_hidden_mode is not None and capture_hidden_mode.is_full():
+        return False
+
+    metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    if not isinstance(metadata, InterleaveContextParallelMetadata):
+        return False
+    if metadata.gather_index is not None:
+        return False
+
+    extend_seq_lens_cpu = _to_int_list(
+        getattr(forward_batch, "extend_seq_lens_cpu", None)
+    )
+    if not extend_seq_lens_cpu or any(n <= 0 for n in extend_seq_lens_cpu):
+        return False
+    if sum(extend_seq_lens_cpu) > int(metadata.total_seq_lens):
+        return False
+    return True
+
+
+def _compute_last_token_global_indices(forward_batch) -> list[int]:
+    extend_seq_lens_cpu = _to_int_list(
+        getattr(forward_batch, "extend_seq_lens_cpu", None)
+    )
+    if not extend_seq_lens_cpu:
+        raise RuntimeError(
+            "cp_gather_last_tokens requires non-empty extend_seq_lens_cpu."
+        )
+    indices: list[int] = []
+    running = 0
+    for seq_len in extend_seq_lens_cpu:
+        running += seq_len
+        indices.append(running - 1)
+    return indices
+
+
+def cp_gather_last_tokens(
+    x: Any,
+    forward_batch,
+    stream: Optional[Any] = None,
+    *,
+    cp_group: Optional[Any] = None,
+    cp_rank: Optional[int] = None,
+    cp_size: Optional[int] = None,
+):
+    """Gather ONLY each request's last token (`[bs, *x.shape[1:]]`) in interleave CP layout.
+
+    Each request's last token at global logical index `g` is owned by CP rank
+    `g % cp_size` at local row `g // cp_size`. Only the owner rank populates row
+    `i` of a zero-initialized `[bs, H]` buffer and a single small AllReduce
+    replicates those `bs` rows across all CP ranks (e.g. 14 KB instead of
+    AllGathering + interleaving the full sequence).
+    """
+    if isinstance(x, tuple):
+        gathered = tuple(
+            (
+                cp_gather_last_tokens(
+                    item,
+                    forward_batch,
+                    stream,
+                    cp_group=cp_group,
+                    cp_rank=cp_rank,
+                    cp_size=cp_size,
+                )
+                if item is not None
+                else None
+            )
+            for item in x
+        )
+        if len(gathered) == 2 and gathered[1] is None:
+            return gathered[0]
+        return gathered
+
+    if cp_group is None:
+        cp_group = get_parallel().attn_cp_group
+    if cp_rank is None:
+        cp_rank = int(cp_group.rank_in_group)
+    if cp_size is None:
+        cp_size = int(cp_group.world_size)
+
+    last_global_indices = _compute_last_token_global_indices(forward_batch)
+    bs = len(last_global_indices)
+
+    with use_symmetric_memory(cp_group, disabled=not is_allocation_symmetric()):
+        out = x.new_zeros((bs, *x.shape[1:]))
+
+    local_dst: list[int] = []
+    local_src: list[int] = []
+    for req_idx, g_idx in enumerate(last_global_indices):
+        if (g_idx % cp_size) == cp_rank:
+            local_row = g_idx // cp_size
+            if local_row < 0 or local_row >= x.shape[0]:
+                raise RuntimeError(
+                    "cp_gather_last_tokens local row out of bounds: "
+                    f"rank={cp_rank}, local_row={local_row}, x_rows={x.shape[0]}"
+                )
+            local_dst.append(req_idx)
+            local_src.append(local_row)
+
+    if len(local_dst) == 1:
+        out[local_dst[0]].copy_(x[local_src[0]])
+    elif len(local_dst) > 1:
+        dst_t = torch.tensor(local_dst, dtype=torch.long, device=x.device)
+        src_t = torch.tensor(local_src, dtype=torch.long, device=x.device)
+        out.index_copy_(0, dst_t, x.index_select(0, src_t))
+
+    if cp_size > 1:
+        out = cp_group.all_reduce(out)
+    return out
+
+
+def cp_gather_after_forward(
+    x: Any,
+    forward_batch,
+    stream: Optional[Any] = None,
+    *,
+    last_tokens_only: bool = False,
+    compact: bool = False,
+    capture_aux_hidden_states: bool = False,
+):
+    """Gather CP hidden states at the model boundary when this batch is active.
+
+    When `last_tokens_only=True` and `can_cp_gather_last_tokens(...)` holds,
+    communicates ONLY the `bs` per-request last tokens instead of the full
+    sequence. If `compact=True`, returns the `[bs, H]` tensor directly; if
+    `compact=False` (default drop-in), places those `bs` rows at their global
+    last-token offsets in an uninitialized `[total_tokens, H]` buffer so
+    `LogitsProcessor._get_pruned_states` indexes them with zero extra HBM
+    traffic on non-last tokens.
+    """
     assert is_cp_active(forward_batch)
+
+    if (
+        last_tokens_only
+        and cp_gather_last_tokens_enabled()
+        and can_cp_gather_last_tokens(
+            forward_batch, capture_aux_hidden_states=capture_aux_hidden_states
+        )
+    ):
+        last_states = cp_gather_last_tokens(x, forward_batch, stream)
+        if compact:
+            return last_states
+
+        total_tokens = int(forward_batch.attn_cp_metadata.total_seq_lens)
+        last_global_indices = _compute_last_token_global_indices(forward_batch)
+
+        def _place_last_rows(last_t: torch.Tensor) -> torch.Tensor:
+            full = last_t.new_empty((total_tokens, *last_t.shape[1:]))
+            if len(last_global_indices) == 1:
+                full[last_global_indices[0]].copy_(last_t[0])
+            else:
+                idx_t = torch.tensor(
+                    last_global_indices, dtype=torch.long, device=last_t.device
+                )
+                full.index_copy_(0, idx_t, last_t)
+            return full
+
+        if isinstance(last_states, tuple):
+            return tuple(
+                _place_last_rows(item) if item is not None else None
+                for item in last_states
+            )
+        return _place_last_rows(last_states)
+
     strategy = get_cp_strategy()
     assert strategy is not None
 
@@ -504,7 +743,15 @@ __all__ = [
     "is_cp_active",
     "is_mla_cp_enabled",
     "is_mla_cp_active",
+    "all_gather_fp8_rank_major",
+    "can_cp_gather_last_tokens",
     "cp_gather_after_forward",
+    "cp_gather_full_sequence_states",
+    "cp_gather_full_sequence_states_fp8",
+    "cp_gather_last_tokens",
+    "cp_gather_last_tokens_enabled",
+    "cp_gather_rank_major_states_fp8",
+    "cp_rank_major_kda_enabled",
     "cp_materialize_global_token_order",
     "cp_interleave_input_ids",
     "cp_shard_hidden_states",

@@ -246,7 +246,17 @@ class MambaCheckpointPool:
     def store_from_active(self, active_mamba_pool, active_slots, ckpt_slots) -> None:
         """Quantize temporal + copy conv from the active pool into checkpoint slots
         (the radix donate / cache-store)."""
+        from sglang.srt.mem_cache.memory_pool import _has_pending_kda_lazy_or_events
+
         cache = active_mamba_pool.mamba_cache
+        if _has_pending_kda_lazy_or_events():
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
+
+            wait_pending_kda_commit(
+                cache.temporal.device, temporal=cache.temporal, slots=active_slots
+            )
         self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
         for i, c in enumerate(self.conv):
             c[:, ckpt_slots] = cache.conv[i][:, active_slots]
@@ -254,7 +264,17 @@ class MambaCheckpointPool:
     def load_to_active(self, active_mamba_pool, ckpt_slots, active_slots) -> None:
         """Dequantize temporal + copy conv from checkpoint slots into the active pool
         (the cache-hit copy-on-write)."""
+        from sglang.srt.mem_cache.memory_pool import _has_pending_kda_lazy_or_events
+
         cache = active_mamba_pool.mamba_cache
+        if _has_pending_kda_lazy_or_events():
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
+
+            wait_pending_kda_commit(
+                cache.temporal.device, temporal=cache.temporal, slots=active_slots
+            )
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
         for i, c in enumerate(self.conv):
             cache.conv[i][:, active_slots] = c[:, ckpt_slots].to(cache.conv[i].dtype)

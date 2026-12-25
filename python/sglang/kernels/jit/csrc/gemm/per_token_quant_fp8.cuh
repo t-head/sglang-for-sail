@@ -9,8 +9,11 @@
 #include <sgl_kernel/warp.cuh>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
 
 #ifndef USE_ROCM
 #include <cuda_pipeline.h>
@@ -26,6 +29,13 @@ namespace sglang {
 
 constexpr uint32_t kPerTokenQuantWarpSize = 32;
 constexpr uint32_t kPerTokenQuantTokensPerCTA = 8;
+
+inline bool ptq_ranges_overlap(const void* p1, size_t b1, const void* p2, size_t b2) {
+  if (b1 == 0 || b2 == 0) return false;
+  const uintptr_t a0 = reinterpret_cast<uintptr_t>(p1);
+  const uintptr_t b0 = reinterpret_cast<uintptr_t>(p2);
+  return (a0 < b0) ? ((b0 - a0) < b1) : ((a0 - b0) < b2);
+}
 
 #ifndef USE_ROCM
 // Match AOT's 16/8/4-element chunks using at most 128-bit memory transactions.
@@ -93,6 +103,138 @@ per_token_quant_store_fp32(const PerTokenQuantVector<T, kVecSize>& input_vec, fl
   }
 }
 #endif
+
+// Exact 0-ULP IEEE-754 RN helpers avoiding FP32 division slow-path libcalls on PPU.
+// Proof: neither x / 448 (448 = 7 * 64) nor 1 / s (for any 24-bit significand) can
+// land on an FP32 half-way midpoint, so FP64 multiplication/reciprocal rounds identically
+// to IEEE-754 fdiv.rn.f32 for all 2^32 float32 inputs (including subnormals, Inf, NaN).
+__device__ __forceinline__ float ptq_exact_div_e4m3_max(float x) {
+#if defined(SGL_PER_TOKEN_QUANT_SAIL)
+  return static_cast<float>(static_cast<double>(x) * (1.0 / static_cast<double>(device::math::FP8_E4M3_MAX)));
+#else
+  return x / device::math::FP8_E4M3_MAX;
+#endif
+}
+
+__device__ __forceinline__ float ptq_exact_rcp_f32(float s) {
+#if defined(SGL_PER_TOKEN_QUANT_SAIL)
+  return static_cast<float>(1.0 / static_cast<double>(s));
+#else
+  return 1.0f / s;
+#endif
+}
+
+__device__ __forceinline__ uint4 ptq_ld_u4_cs(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr)
+               : "memory");
+  return v;
+#else
+  return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ void ptq_st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+#else
+  *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ptq_bf16x2_abs_max_update(uint32_t max_bits, uint32_t v) {
+#if (defined(SGL_PER_TOKEN_QUANT_SAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890) || \
+    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900)
+  uint32_t abs_bits;
+  asm("abs.bf16x2 %0, %1;\n" : "=r"(abs_bits) : "r"(v));
+  asm("max.bf16x2 %0, %1, %2;\n" : "=r"(max_bits) : "r"(max_bits), "r"(abs_bits));
+  return max_bits;
+#else
+  const __nv_bfloat162 cur = *reinterpret_cast<const __nv_bfloat162*>(&max_bits);
+  const __nv_bfloat162 val = *reinterpret_cast<const __nv_bfloat162*>(&v);
+  const __nv_bfloat162 res = __floats2bfloat162_rn(
+      fmaxf(__bfloat162float(cur.x), fabsf(__bfloat162float(val.x))),
+      fmaxf(__bfloat162float(cur.y), fabsf(__bfloat162float(val.y))));
+  return *reinterpret_cast<const uint32_t*>(&res);
+#endif
+}
+
+__device__ __forceinline__ uint32_t ptq_bf16x2_max(uint32_t a, uint32_t b) {
+#if (defined(SGL_PER_TOKEN_QUANT_SAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890) || \
+    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900)
+  uint32_t out;
+  asm("max.bf16x2 %0, %1, %2;\n" : "=r"(out) : "r"(a), "r"(b));
+  return out;
+#else
+  const __nv_bfloat162 ca = *reinterpret_cast<const __nv_bfloat162*>(&a);
+  const __nv_bfloat162 cb = *reinterpret_cast<const __nv_bfloat162*>(&b);
+  const __nv_bfloat162 res = __floats2bfloat162_rn(
+      fmaxf(__bfloat162float(ca.x), __bfloat162float(cb.x)), fmaxf(__bfloat162float(ca.y), __bfloat162float(cb.y)));
+  return *reinterpret_cast<const uint32_t*>(&res);
+#endif
+}
+
+inline uint32_t ptq_div_ceil_u32(uint32_t n, uint32_t d) {
+  return static_cast<uint32_t>((static_cast<uint64_t>(n) + static_cast<uint64_t>(d) - 1ULL) / static_cast<uint64_t>(d));
+}
+
+struct ScopedCudaDevice {
+  int prev_device = -1;
+  bool switched = false;
+  explicit ScopedCudaDevice(int target_device) {
+    CHECK_CUDA(cudaGetDevice(&prev_device));
+    if (prev_device != target_device) {
+      CHECK_CUDA(cudaSetDevice(target_device));
+      switched = true;
+    }
+  }
+  ~ScopedCudaDevice() {
+    if (switched) {
+      (void)cudaSetDevice(prev_device);
+    }
+  }
+  ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+  ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+
+__device__ __forceinline__ uint16_t ptq_cvt_f32x2_to_e4m3x2(float val_a, float val_b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t packed;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(packed) : "f"(val_b), "f"(val_a));
+  return packed;
+#else
+  if (!isnan(val_a)) {
+    val_a = fmaxf(fminf(val_a, device::math::FP8_E4M3_MAX), -device::math::FP8_E4M3_MAX);
+  }
+  if (!isnan(val_b)) {
+    val_b = fmaxf(fminf(val_b, device::math::FP8_E4M3_MAX), -device::math::FP8_E4M3_MAX);
+  }
+  fp8_e4m3_t fa = static_cast<fp8_e4m3_t>(val_a);
+  fp8_e4m3_t fb = static_cast<fp8_e4m3_t>(val_b);
+  const uint8_t ba = *reinterpret_cast<const uint8_t*>(&fa);
+  const uint8_t bb = *reinterpret_cast<const uint8_t*>(&fb);
+  return static_cast<uint16_t>(ba) | (static_cast<uint16_t>(bb) << 8);
+#endif
+}
+
+__device__ __forceinline__ uint4 ptq_quant_bf16x16_to_e4m3_u4(uint4 v0, uint4 v1, float scale_inv) {
+  auto cvt2 = [scale_inv](uint32_t bits) -> uint16_t {
+    const __nv_bfloat162 p = *reinterpret_cast<const __nv_bfloat162*>(&bits);
+    return ptq_cvt_f32x2_to_e4m3x2(__bfloat162float(p.x) * scale_inv, __bfloat162float(p.y) * scale_inv);
+  };
+  uint4 out;
+  out.x = static_cast<uint32_t>(cvt2(v0.x)) | (static_cast<uint32_t>(cvt2(v0.y)) << 16);
+  out.y = static_cast<uint32_t>(cvt2(v0.z)) | (static_cast<uint32_t>(cvt2(v0.w)) << 16);
+  out.z = static_cast<uint32_t>(cvt2(v1.x)) | (static_cast<uint32_t>(cvt2(v1.y)) << 16);
+  out.w = static_cast<uint32_t>(cvt2(v1.z)) | (static_cast<uint32_t>(cvt2(v1.w)) << 16);
+  return out;
+}
 
 template <typename T, typename DST_DTYPE, int kVecSize>
 SGL_DEVICE void per_token_quant_store(
@@ -557,6 +699,131 @@ __global__ void per_token_quant_fp8_small_batch_kernel(
 
 // AOT's selection policy: maximise active warps/SM, prefer larger CTAs on ties.
 // Deliberately do not gate on runtime capability >= sm89: PPU reports sm80.
+
+template <int kMaxPairs>
+__global__ __launch_bounds__(256) void per_token_quant_fp8_bf16_warp_reg_kernel(
+    const __nv_bfloat16* __restrict__ input,
+    fp8_e4m3_t* __restrict__ output_q,
+    float* __restrict__ output_s,
+    const int64_t hidden_dim,
+    const int64_t num_tokens) {
+  constexpr int kWarpsPerCTA = 8;
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerCTA + warp_id;
+  if (row >= num_tokens) return;
+
+  const int64_t num_u4_fp8 = hidden_dim >> 4;
+  const __nv_bfloat16* src = input + row * hidden_dim;
+  uint8_t* dst = reinterpret_cast<uint8_t*>(output_q) + row * hidden_dim;
+
+  uint4 va[kMaxPairs];
+  uint4 vb[kMaxPairs];
+  uint32_t max_bits = 0u;
+#pragma unroll
+  for (int p = 0; p < kMaxPairs; ++p) {
+    const int64_t idx = static_cast<int64_t>(p) * 32 + lane;
+    if (idx < num_u4_fp8) {
+      va[p] = ptq_ld_u4_cs(src + idx * 16);
+      vb[p] = ptq_ld_u4_cs(src + idx * 16 + 8);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].x);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].y);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].z);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].w);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].x);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].y);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].z);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].w);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    max_bits = ptq_bf16x2_max(max_bits, __shfl_xor_sync(0xffffffffu, max_bits, off));
+  }
+  const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&max_bits);
+  const float amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
+  const float scale = ptq_exact_div_e4m3_max(amax);
+  if (lane == 0) output_s[row] = scale;
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.0f;
+
+#pragma unroll
+  for (int p = 0; p < kMaxPairs; ++p) {
+    const int64_t idx = static_cast<int64_t>(p) * 32 + lane;
+    if (idx < num_u4_fp8) {
+      ptq_st_u4_cs(dst + idx * 16, ptq_quant_bf16x16_to_e4m3_u4(va[p], vb[p], scale_inv));
+    }
+  }
+}
+
+template <int kThreads, int kMaxPairs>
+__global__ __launch_bounds__(kThreads) void per_token_quant_fp8_bf16_cta_reg_kernel(
+    const __nv_bfloat16* __restrict__ input,
+    fp8_e4m3_t* __restrict__ output_q,
+    float* __restrict__ output_s,
+    const int64_t hidden_dim,
+    const int64_t num_tokens) {
+  constexpr int kWarps = kThreads / 32;
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= num_tokens) return;
+
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int64_t num_u4_fp8 = hidden_dim >> 4;
+  const __nv_bfloat16* src = input + row * hidden_dim;
+  uint8_t* dst = reinterpret_cast<uint8_t*>(output_q) + row * hidden_dim;
+
+  uint4 va[kMaxPairs];
+  uint4 vb[kMaxPairs];
+  uint32_t max_bits = 0u;
+#pragma unroll
+  for (int p = 0; p < kMaxPairs; ++p) {
+    const int64_t idx = static_cast<int64_t>(p) * kThreads + tid;
+    if (idx < num_u4_fp8) {
+      va[p] = ptq_ld_u4_cs(src + idx * 16);
+      vb[p] = ptq_ld_u4_cs(src + idx * 16 + 8);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].x);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].y);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].z);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].w);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].x);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].y);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].z);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].w);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    max_bits = ptq_bf16x2_max(max_bits, __shfl_xor_sync(0xffffffffu, max_bits, off));
+  }
+  __shared__ uint32_t sm_max[kWarps];
+  if (lane == 0) sm_max[warp_id] = max_bits;
+  __syncthreads();
+  uint32_t row_max = sm_max[0];
+#pragma unroll
+  for (int w = 1; w < kWarps; ++w)
+    row_max = ptq_bf16x2_max(row_max, sm_max[w]);
+  const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&row_max);
+  const float amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
+  const float scale = ptq_exact_div_e4m3_max(amax);
+  if (tid == 0) output_s[row] = scale;
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.0f;
+
+#pragma unroll
+  for (int p = 0; p < kMaxPairs; ++p) {
+    const int64_t idx = static_cast<int64_t>(p) * kThreads + tid;
+    if (idx < num_u4_fp8) {
+      ptq_st_u4_cs(dst + idx * 16, ptq_quant_bf16x16_to_e4m3_u4(va[p], vb[p], scale_inv));
+    }
+  }
+}
+
+// AOT's selection policy: maximise active warps/SM, prefer larger CTAs on ties.
+// Deliberately do not gate on runtime capability >= sm89: PPU reports sm80.
+// Config & MaxDynamicSharedMemorySize are cached per (device_id, hidden_dim)
+// with a monotonic per-(device_id, cta) high-water mark so warmed-up calls and
+// CUDA Graph captures do not invoke cudaFuncSetAttribute / cudaDeviceGetAttribute.
+// Uncached calls occurring during stream capture fall back safely to the 0-SMEM kernel.
 template <typename T, bool kUseAIU>
 bool launch_per_token_quant_fp8_persistent(
     DLDevice device,
@@ -566,33 +833,70 @@ bool launch_per_token_quant_fp8_persistent(
     uint32_t hidden_dim,
     uint32_t num_tokens,
     uint32_t sm_count) {
-  const size_t stride = (static_cast<size_t>(hidden_dim) * sizeof(T) + 127) / 128 * 128;
-  int max_smem = 0;
-  CHECK_CUDA(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device.device_id));
-  int best_cta = 0, best_score = 0, best_blocks = 0;
-  size_t best_smem = 0;
-  auto consider = [&](auto kernel, int cta) {
-    const size_t smem = stride * cta;
-    if (smem > static_cast<size_t>(max_smem)) return;
-    if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
-        cudaSuccess) {
-      (void)cudaGetLastError();
-      return;
-    }
-    const int blocks = host::runtime::get_blocks_per_sm(kernel, cta * kPerTokenQuantWarpSize, smem);
-    const int score = blocks * cta;
-    if (score > best_score || (score == best_score && cta > best_cta)) {
-      best_cta = cta;
-      best_score = score;
-      best_blocks = blocks;
-      best_smem = smem;
-    }
+  struct CachedPersistCfg {
+    int best_cta = 0;
+    int best_score = 0;
+    int best_blocks = 0;
+    size_t best_smem = 0;
   };
-  consider(per_token_quant_fp8_persistent_kernel<T, fp8_e4m3_t, 2, 16, kUseAIU>, 2);
-  consider(per_token_quant_fp8_persistent_kernel<T, fp8_e4m3_t, 4, 16, kUseAIU>, 4);
-  consider(per_token_quant_fp8_persistent_kernel<T, fp8_e4m3_t, 8, 16, kUseAIU>, 8);
+  static std::mutex cfg_mu;
+  static std::unordered_map<uint64_t, CachedPersistCfg> cfg_cache;
+  static std::unordered_map<uint64_t, size_t> smem_hwm_cache;
+  const uint64_t cache_key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 32) | static_cast<uint64_t>(hidden_dim);
+  CachedPersistCfg cfg{};
+  {
+    std::lock_guard<std::mutex> lock(cfg_mu);
+    auto it = cfg_cache.find(cache_key);
+    if (it != cfg_cache.end()) {
+      cfg = it->second;
+    } else {
+      cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(host::LaunchKernel::resolve_device(device), &capture_status) == cudaSuccess &&
+          capture_status != cudaStreamCaptureStatusNone) {
+        return false;
+      }
+      ScopedCudaDevice dev_guard(device.device_id);
+      const size_t stride = (static_cast<size_t>(hidden_dim) * sizeof(T) + 127) / 128 * 128;
+      int max_smem = 0;
+      CHECK_CUDA(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device.device_id));
+      auto consider = [&](auto kernel, int cta) {
+        const size_t smem = stride * cta;
+        if (smem > static_cast<size_t>(max_smem)) return;
+        const uint64_t hwm_key =
+            (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 8) | static_cast<uint64_t>(cta);
+        auto hwm_it = smem_hwm_cache.find(hwm_key);
+        const size_t cur_hwm = (hwm_it != smem_hwm_cache.end()) ? hwm_it->second : 0;
+        if (smem > cur_hwm) {
+          if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
+              cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+          }
+          smem_hwm_cache[hwm_key] = smem;
+        }
+        const int blocks = host::runtime::get_blocks_per_sm(kernel, cta * kPerTokenQuantWarpSize, smem);
+        const int score = blocks * cta;
+        if (score > cfg.best_score || (score == cfg.best_score && cta > cfg.best_cta)) {
+          cfg.best_cta = cta;
+          cfg.best_score = score;
+          cfg.best_blocks = blocks;
+          cfg.best_smem = smem;
+        }
+      };
+      consider(per_token_quant_fp8_persistent_kernel<T, fp8_e4m3_t, 2, 16, kUseAIU>, 2);
+      consider(per_token_quant_fp8_persistent_kernel<T, fp8_e4m3_t, 4, 16, kUseAIU>, 4);
+      consider(per_token_quant_fp8_persistent_kernel<T, fp8_e4m3_t, 8, 16, kUseAIU>, 8);
+      cfg_cache.emplace(cache_key, cfg);
+    }
+  }
+  const int best_cta = cfg.best_cta;
+  const int best_score = cfg.best_score;
+  const int best_blocks = cfg.best_blocks;
+  const size_t best_smem = cfg.best_smem;
   if (best_score == 0) return false;
-  const uint32_t grid = std::min(sm_count * best_blocks, host::div_ceil(num_tokens, static_cast<uint32_t>(best_cta)));
+  const uint32_t grid = std::min(
+      sm_count * static_cast<uint32_t>(best_blocks), ptq_div_ceil_u32(num_tokens, static_cast<uint32_t>(best_cta)));
   // Use the selected typed kernel with the JIT stream and launch error checking.
   auto launch = [&](auto kernel) {
     host::LaunchKernel(grid, best_cta * kPerTokenQuantWarpSize, device, best_smem)(
@@ -617,6 +921,117 @@ void launch_per_token_quant_fp8(
     DLDevice device, const T* input, fp8_e4m3_t* output_q, float* output_s, uint32_t hidden_dim, uint32_t num_tokens) {
   constexpr uint32_t kBlockSize = 256;
   const uint32_t sm_count = host::runtime::get_sm_count(device.device_id);
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_REG) && SGL_CUDA_ARCH >= 890
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && kVecSize == 16) {
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(input) % 16u) == 0u) && ((reinterpret_cast<uintptr_t>(output_q) % 16u) == 0u);
+    if (aligned16 && hidden_dim <= 8192u && num_tokens <= static_cast<uint32_t>(INT32_MAX)) {
+      if (hidden_dim <= 1024u) {
+        if (num_tokens < sm_count * 4u) {
+          host::LaunchKernel(num_tokens, 64, device)(
+              per_token_quant_fp8_bf16_cta_reg_kernel<64, 1>,
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
+        } else {
+          const uint32_t grid = ptq_div_ceil_u32(num_tokens, kPerTokenQuantTokensPerCTA);
+          if (hidden_dim <= 512u) {
+            host::LaunchKernel(grid, 256, device)(
+                per_token_quant_fp8_bf16_warp_reg_kernel<1>,
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
+          } else {
+            host::LaunchKernel(grid, 256, device)(
+                per_token_quant_fp8_bf16_warp_reg_kernel<2>,
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
+          }
+        }
+        return;
+      }
+      if (hidden_dim <= 2048u) {
+        if (num_tokens >= sm_count * 16u) {
+          const uint32_t grid = ptq_div_ceil_u32(num_tokens, kPerTokenQuantTokensPerCTA);
+          if (hidden_dim <= 1536u) {
+            host::LaunchKernel(grid, 256, device)(
+                per_token_quant_fp8_bf16_warp_reg_kernel<3>,
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
+          } else {
+            host::LaunchKernel(grid, 256, device)(
+                per_token_quant_fp8_bf16_warp_reg_kernel<4>,
+                input,
+                output_q,
+                output_s,
+                static_cast<int64_t>(hidden_dim),
+                static_cast<int64_t>(num_tokens));
+          }
+        } else {
+          host::LaunchKernel(num_tokens, 128, device)(
+              per_token_quant_fp8_bf16_cta_reg_kernel<128, 1>,
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
+        }
+        return;
+      }
+      // Wave-aligned CTA occupancy selection: 128t fits up to 16 CTAs/SM in 1 wave
+      // when num_tokens falls in the 1-to-2 wave cliff of 256t (sm_count*8 < M <= sm_count*16).
+      const bool use_128t = (num_tokens > sm_count * 8u) && (num_tokens <= sm_count * 16u);
+      if (hidden_dim <= 4096u) {
+        if (use_128t) {
+          host::LaunchKernel(num_tokens, 128, device)(
+              per_token_quant_fp8_bf16_cta_reg_kernel<128, 2>,
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
+        } else {
+          host::LaunchKernel(num_tokens, 256, device)(
+              per_token_quant_fp8_bf16_cta_reg_kernel<256, 1>,
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
+        }
+      } else {
+        if (use_128t) {
+          host::LaunchKernel(num_tokens, 128, device)(
+              per_token_quant_fp8_bf16_cta_reg_kernel<128, 4>,
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
+        } else {
+          host::LaunchKernel(num_tokens, 256, device)(
+              per_token_quant_fp8_bf16_cta_reg_kernel<256, 2>,
+              input,
+              output_q,
+              output_s,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(num_tokens));
+        }
+      }
+      return;
+    }
+  }
+#endif
   const bool use_large_batch = num_tokens >= sm_count * 2 * kPerTokenQuantTokensPerCTA;
   if (use_large_batch) {
 #if SGL_CUDA_ARCH >= 800
@@ -632,7 +1047,7 @@ void launch_per_token_quant_fp8(
       }
     }
 #endif
-    const uint32_t grid = host::div_ceil(num_tokens, kPerTokenQuantTokensPerCTA);
+    const uint32_t grid = ptq_div_ceil_u32(num_tokens, kPerTokenQuantTokensPerCTA);
     // Preserve AOT's fallback smem policy (including its legacy byte threshold).
     const size_t smem = ((static_cast<size_t>(hidden_dim) * sizeof(T) + 31) / 32 * 32) * kPerTokenQuantTokensPerCTA;
     if (hidden_dim < 2048 && smem < 48) {
@@ -1082,12 +1497,36 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
 
   const uint32_t num_tokens = static_cast<uint32_t>(M.unwrap());
   const uint32_t hidden_dim = static_cast<uint32_t>(K.unwrap());
+  const void* in_ptr = input.data_ptr();
+  void* oq_ptr = output_q.data_ptr();
+  void* os_ptr = output_s.data_ptr();
+  CHECK_HOST(in_ptr != nullptr && oq_ptr != nullptr && os_ptr != nullptr)
+      << "per_token_quant_fp8: null tensor data pointer";
+  constexpr size_t kMinInAlign = 4u * sizeof(T);
+  CHECK_HOST(
+      (reinterpret_cast<uintptr_t>(in_ptr) % kMinInAlign) == 0u &&
+      (reinterpret_cast<uintptr_t>(os_ptr) % alignof(float)) == 0u)
+      << "per_token_quant_fp8: misaligned input or output_s pointer";
+  const uint64_t elems = static_cast<uint64_t>(num_tokens) * static_cast<uint64_t>(hidden_dim);
+  CHECK_HOST(elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T))) << "per_token_quant_fp8: byte span overflow";
+  const size_t in_bytes = static_cast<size_t>(elems) * sizeof(T);
+  const size_t oq_bytes = static_cast<size_t>(elems) * sizeof(fp8_e4m3_t);
+  const size_t os_bytes = static_cast<size_t>(num_tokens) * sizeof(float);
+  CHECK_HOST(
+      !ptq_ranges_overlap(oq_ptr, oq_bytes, in_ptr, in_bytes) &&
+      !ptq_ranges_overlap(os_ptr, os_bytes, in_ptr, in_bytes) &&
+      !ptq_ranges_overlap(oq_ptr, oq_bytes, os_ptr, os_bytes))
+      << "per_token_quant_fp8: input/output_q/output_s must not alias";
 #ifndef USE_ROCM
   constexpr uint32_t kMaxVecSize = 16;
+  const bool in_aligned16 = (reinterpret_cast<uintptr_t>(in_ptr) % 16u) == 0u;
+  const bool oq_aligned16 = (reinterpret_cast<uintptr_t>(oq_ptr) % 16u) == 0u;
 #else
   constexpr uint32_t kMaxVecSize = 16 / sizeof(T);
+  const bool in_aligned16 = true;
+  const bool oq_aligned16 = true;
 #endif
-  if (hidden_dim % kMaxVecSize == 0) {
+  if (hidden_dim % kMaxVecSize == 0 && in_aligned16 && oq_aligned16) {
     launch_per_token_quant_fp8<T, kMaxVecSize>(
         device.unwrap(),
         static_cast<const T*>(input.data_ptr()),
@@ -1096,7 +1535,7 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
         hidden_dim,
         num_tokens);
 #ifndef USE_ROCM
-  } else if (hidden_dim % 8 == 0) {
+  } else if (hidden_dim % 8 == 0 && in_aligned16) {
     launch_per_token_quant_fp8<T, 8>(
         device.unwrap(),
         static_cast<const T*>(input.data_ptr()),
@@ -1196,5 +1635,692 @@ void rmsnorm_per_token_quant_int8(
 }
 
 #endif  // !USE_ROCM (fused RMSNorm quantization)
+
+#ifndef USE_ROCM
+// ---------------------------------------------------------------------------
+// 5. Fused CP interleave_rows + dynamic per-token FP8 E4M3 quantization
+// ---------------------------------------------------------------------------
+template <
+    typename T,
+    typename DST_DTYPE,
+    int kTokensPerCTA,
+    int kVecSize,
+    bool useAIU,
+    bool kToRankMajor,
+    bool kWriteRaw>
+__global__ void per_token_quant_fp8_interleave_persistent_kernel(
+    const T* __restrict__ input,
+    DST_DTYPE* __restrict__ output_q,
+    float* __restrict__ output_s,
+    T* __restrict__ output_raw,
+    const int64_t hidden_dim,
+    const int64_t input_rows,
+    const int64_t output_rows,
+    const int64_t cp_size,
+    const int64_t rank_rows) {
+  const int warp_id = threadIdx.x / kPerTokenQuantWarpSize;
+  const int lane_id = threadIdx.x & (kPerTokenQuantWarpSize - 1);
+  const int64_t first_token = static_cast<int64_t>(blockIdx.x) * kTokensPerCTA + warp_id;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * kTokensPerCTA;
+
+  extern __shared__ __align__(16) char smem_buffer[];
+  const int warp_smem_stride = (hidden_dim * static_cast<int>(sizeof(T)) + 127) / 128 * 128;
+  T* smem_buf = reinterpret_cast<T*>(smem_buffer + warp_id * warp_smem_stride);
+
+  constexpr int kCopiesPerVec = kVecSize * static_cast<int>(sizeof(T)) / 16;
+  using vec_t = PerTokenQuantVector<T, kVecSize>;
+  const int32_t num_vec_elems = hidden_dim / kVecSize;
+
+  for (int64_t token_id = first_token; token_id < output_rows; token_id += stride) {
+    const int64_t src_row = kToRankMajor ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
+                                         : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
+    DST_DTYPE* token_output = output_q + token_id * hidden_dim;
+    if (src_row >= input_rows) {
+      if (lane_id == 0) output_s[token_id] = 0.0f;
+      const uint4 zero_u4 = make_uint4(0, 0, 0, 0);
+      for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
+        if constexpr (kVecSize == 16) {
+          *reinterpret_cast<uint4*>(token_output + i * kVecSize) = zero_u4;
+        } else {
+          for (int k = 0; k < kVecSize; ++k) {
+            token_output[i * kVecSize + k] = static_cast<DST_DTYPE>(0.0f);
+          }
+        }
+        if constexpr (kWriteRaw) {
+          T* raw_dst = output_raw + token_id * hidden_dim + i * kVecSize;
+#pragma unroll
+          for (int j = 0; j < kCopiesPerVec; ++j) {
+            *reinterpret_cast<uint4*>(reinterpret_cast<char*>(raw_dst) + j * 16) = zero_u4;
+          }
+        }
+      }
+      continue;
+    }
+
+    const T* src = input + src_row * hidden_dim;
+#if defined(SGL_PER_TOKEN_QUANT_SAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    if constexpr (sizeof(T) == 2 and useAIU) {
+      constexpr int AIU_CHUNK_SLISE_4 = 16 * 64;
+      for (int aiu_cp_offset = 0; aiu_cp_offset < hidden_dim; aiu_cp_offset += AIU_CHUNK_SLISE_4) {
+        load_128b_aiu<T, false>(smem_buf + aiu_cp_offset, src + aiu_cp_offset, 64, 16, 64, 16, 0, 0);
+      }
+    } else
+#endif
+    {
+      for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
+#pragma unroll
+        for (int j = 0; j < kCopiesPerVec; ++j) {
+          __pipeline_memcpy_async(
+              reinterpret_cast<char*>(smem_buf + i * kVecSize) + j * 16,
+              reinterpret_cast<const char*>(src + i * kVecSize) + j * 16,
+              16);
+        }
+      }
+    }
+    __pipeline_commit();
+    __pipeline_wait_prior(0);
+    __syncwarp();
+
+    float warp_max_result;
+    if constexpr (std::is_same_v<T, __nv_half>) {
+      __half2 max_h2 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
+      for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
+        const __half2* chunk = reinterpret_cast<const __half2*>(smem_buf + i * kVecSize);
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize / 2; ++j) {
+          max_h2 = __hmax2(max_h2, __habs2(chunk[j]));
+        }
+      }
+#pragma unroll
+      for (int offset = kPerTokenQuantWarpSize / 2; offset > 0; offset >>= 1) {
+        max_h2 = __hmax2(max_h2, __shfl_xor_sync(0xffffffff, max_h2, offset));
+      }
+      float2 max_f2 = __half22float2(max_h2);
+      warp_max_result = fmaxf(max_f2.x, max_f2.y);
+#if (defined(SGL_PER_TOKEN_QUANT_SAIL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890) || \
+    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900)
+    } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      uint32_t max_bits = 0;
+      for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
+        const uint32_t* chunk = reinterpret_cast<const uint32_t*>(smem_buf + i * kVecSize);
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize / 2; ++j) {
+          uint32_t abs_bits;
+          asm("abs.bf16x2 %0, %1;\n" : "=r"(abs_bits) : "r"(chunk[j]));
+          asm("max.bf16x2 %0, %1, %2;\n" : "=r"(max_bits) : "r"(max_bits), "r"(abs_bits));
+        }
+      }
+#pragma unroll
+      for (int offset = kPerTokenQuantWarpSize / 2; offset > 0; offset >>= 1) {
+        uint32_t tmp = __shfl_xor_sync(0xffffffff, max_bits, offset);
+        asm("max.bf16x2 %0, %1, %2;\n" : "=r"(max_bits) : "r"(max_bits), "r"(tmp));
+      }
+      __nv_bfloat162 max_bf2 = *reinterpret_cast<__nv_bfloat162*>(&max_bits);
+      warp_max_result = fmaxf(__bfloat162float(max_bf2.x), __bfloat162float(max_bf2.y));
+#endif
+    } else {
+      float max_value = 0.f;
+      for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
+#pragma unroll
+        for (uint32_t j = 0; j < kVecSize; ++j) {
+          max_value = fmaxf(max_value, fabsf(static_cast<float>(smem_buf[i * kVecSize + j])));
+        }
+      }
+      warp_max_result = device::warp::reduce_max(max_value);
+    }
+
+    const float scale = ptq_exact_div_e4m3_max(warp_max_result);
+    if (lane_id == 0) output_s[token_id] = scale;
+    const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.f;
+
+    for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
+      vec_t input_vec;
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        input_vec[j] = smem_buf[i * kVecSize + j];
+      }
+      per_token_quant_store(input_vec, scale_inv, token_output, i);
+      if constexpr (kWriteRaw) {
+        T* raw_dst = output_raw + token_id * hidden_dim + i * kVecSize;
+#pragma unroll
+        for (int j = 0; j < kCopiesPerVec; ++j) {
+          *reinterpret_cast<uint4*>(reinterpret_cast<char*>(raw_dst) + j * 16) =
+              *reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(input_vec.values) + j * 16);
+        }
+      }
+    }
+    __syncwarp();
+  }
+}
+
+template <typename T, typename DST_DTYPE, int kVecSize, bool kToRankMajor, bool kWriteRaw>
+__global__ void per_token_quant_fp8_interleave_small_kernel(
+    const T* __restrict__ input,
+    DST_DTYPE* __restrict__ output_q,
+    float* __restrict__ output_s,
+    T* __restrict__ output_raw,
+    const int64_t hidden_dim,
+    const int64_t input_rows,
+    const int64_t output_rows,
+    const int64_t cp_size,
+    const int64_t rank_rows) {
+  const int64_t token_id = blockIdx.x;
+  if (token_id >= output_rows) return;
+  const int tid = threadIdx.x;
+  const int block_dim = blockDim.x;
+  const int64_t src_row = kToRankMajor ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
+                                       : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
+  DST_DTYPE* token_output = output_q + token_id * hidden_dim;
+  const int32_t num_vec_elems = hidden_dim / kVecSize;
+  using vec_t = PerTokenQuantVector<T, kVecSize>;
+
+  if (src_row >= input_rows) {
+    if (tid == 0) output_s[token_id] = 0.0f;
+    for (int32_t i = tid; i < num_vec_elems; i += block_dim) {
+      for (int k = 0; k < kVecSize; ++k) {
+        token_output[i * kVecSize + k] = static_cast<DST_DTYPE>(0.0f);
+        if constexpr (kWriteRaw) {
+          output_raw[token_id * hidden_dim + i * kVecSize + k] = static_cast<T>(0.0f);
+        }
+      }
+    }
+    return;
+  }
+
+  const T* token_input = input + src_row * hidden_dim;
+  float max_value = 0.f;
+  for (int32_t i = tid; i < num_vec_elems; i += block_dim) {
+    vec_t input_vec;
+    input_vec.cast_load(token_input + i * kVecSize);
+#pragma unroll
+    for (uint32_t j = 0; j < kVecSize; ++j) {
+      max_value = fmaxf(max_value, fabsf(static_cast<float>(input_vec[j])));
+    }
+  }
+  __shared__ float block_max_shared;
+  float block_max = per_token_quant_block_max(max_value);
+  if (tid == 0) {
+    block_max_shared = ptq_exact_div_e4m3_max(block_max);
+    output_s[token_id] = block_max_shared;
+  }
+  __syncthreads();
+  const float scale = block_max_shared;
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.f;
+
+  for (int32_t i = tid; i < num_vec_elems; i += block_dim) {
+    vec_t input_vec;
+    input_vec.cast_load(token_input + i * kVecSize);
+    per_token_quant_store(input_vec, scale_inv, token_output, i);
+    if constexpr (kWriteRaw) {
+      for (int k = 0; k < kVecSize; ++k) {
+        output_raw[token_id * hidden_dim + i * kVecSize + k] = input_vec[k];
+      }
+    }
+  }
+}
+
+template <typename T, bool kUseAIU, bool kToRankMajor, bool kWriteRaw>
+bool launch_per_token_quant_fp8_interleave_persistent(
+    DLDevice device,
+    const T* input,
+    fp8_e4m3_t* output_q,
+    float* output_s,
+    T* output_raw,
+    uint32_t hidden_dim,
+    uint32_t input_rows,
+    uint32_t output_rows,
+    int64_t cp_size,
+    int64_t rank_rows,
+    uint32_t sm_count) {
+  if (hidden_dim <= 0 || static_cast<uint64_t>(hidden_dim) > 0xFFFFFFFFULL) return false;
+  struct CachedInterleaveCfg {
+    int best_cta = 0;
+    int best_score = 0;
+    int best_blocks = 0;
+    size_t best_smem = 0;
+  };
+  static std::mutex cfg_mu;
+  static std::unordered_map<uint64_t, CachedInterleaveCfg> cfg_cache;
+  // Monotonic per-(device_id, cta) high-water mark for MaxDynamicSharedMemorySize
+  // so misses on smaller hidden_dim never clobber a larger cached hidden_dim downward.
+  static std::unordered_map<uint64_t, size_t> smem_hwm_cache;
+  const uint64_t cache_key = (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(hidden_dim));
+  CachedInterleaveCfg cfg{};
+  {
+    std::lock_guard<std::mutex> lock(cfg_mu);
+    auto it = cfg_cache.find(cache_key);
+    if (it != cfg_cache.end()) {
+      cfg = it->second;
+    } else {
+      cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(host::LaunchKernel::resolve_device(device), &capture_status) == cudaSuccess &&
+          capture_status != cudaStreamCaptureStatusNone) {
+        return false;
+      }
+      ScopedCudaDevice dev_guard(device.device_id);
+      const size_t stride = (static_cast<size_t>(hidden_dim) * sizeof(T) + 127) / 128 * 128;
+      int max_smem = 0;
+      CHECK_CUDA(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device.device_id));
+      auto consider = [&](auto kernel, int cta) {
+        const size_t smem = stride * cta;
+        if (smem > static_cast<size_t>(max_smem)) return;
+        const uint64_t hwm_key =
+            (static_cast<uint64_t>(static_cast<uint32_t>(device.device_id)) << 8) | static_cast<uint64_t>(cta);
+        auto hwm_it = smem_hwm_cache.find(hwm_key);
+        const size_t cur_hwm = (hwm_it != smem_hwm_cache.end()) ? hwm_it->second : 0;
+        if (smem > cur_hwm) {
+          if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)) !=
+              cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+          }
+          smem_hwm_cache[hwm_key] = smem;
+        }
+        const int blocks = host::runtime::get_blocks_per_sm(kernel, cta * kPerTokenQuantWarpSize, smem);
+        const int score = blocks * cta;
+        if (score > cfg.best_score || (score == cfg.best_score && cta > cfg.best_cta)) {
+          cfg.best_cta = cta;
+          cfg.best_score = score;
+          cfg.best_blocks = blocks;
+          cfg.best_smem = smem;
+        }
+      };
+      consider(
+          per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 2, 16, kUseAIU, kToRankMajor, kWriteRaw>, 2);
+      consider(
+          per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 4, 16, kUseAIU, kToRankMajor, kWriteRaw>, 4);
+      consider(
+          per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 8, 16, kUseAIU, kToRankMajor, kWriteRaw>, 8);
+      cfg_cache.emplace(cache_key, cfg);
+    }
+  }
+  const int best_cta = cfg.best_cta;
+  const int best_score = cfg.best_score;
+  const int best_blocks = cfg.best_blocks;
+  const size_t best_smem = cfg.best_smem;
+  if (best_score == 0) return false;
+  const uint32_t grid = std::min(
+      sm_count * static_cast<uint32_t>(best_blocks), ptq_div_ceil_u32(output_rows, static_cast<uint32_t>(best_cta)));
+  auto launch = [&](auto kernel) {
+    host::LaunchKernel(grid, best_cta * kPerTokenQuantWarpSize, device, best_smem)(
+        kernel,
+        input,
+        output_q,
+        output_s,
+        output_raw,
+        static_cast<int64_t>(hidden_dim),
+        static_cast<int64_t>(input_rows),
+        static_cast<int64_t>(output_rows),
+        cp_size,
+        rank_rows);
+  };
+  switch (best_cta) {
+    case 2:
+      launch(per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 2, 16, kUseAIU, kToRankMajor, kWriteRaw>);
+      break;
+    case 4:
+      launch(per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 4, 16, kUseAIU, kToRankMajor, kWriteRaw>);
+      break;
+    case 8:
+      launch(per_token_quant_fp8_interleave_persistent_kernel<T, fp8_e4m3_t, 8, 16, kUseAIU, kToRankMajor, kWriteRaw>);
+      break;
+  }
+  return true;
+}
+
+template <int kThreads, int kMaxPairs, bool kToRankMajor, bool kWriteRaw>
+__global__ __launch_bounds__(kThreads) void per_token_quant_fp8_interleave_bf16_reg_kernel(
+    const __nv_bfloat16* __restrict__ input,
+    fp8_e4m3_t* __restrict__ output_q,
+    float* __restrict__ output_s,
+    __nv_bfloat16* __restrict__ output_raw,
+    const int64_t hidden_dim,
+    const int64_t input_rows,
+    const int64_t output_rows,
+    const int64_t cp_size,
+    const int64_t rank_rows) {
+  constexpr int kWarps = kThreads / 32;
+  const int64_t token_id = static_cast<int64_t>(blockIdx.x);
+  if (token_id >= output_rows) return;
+
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int64_t num_u4_fp8 = hidden_dim >> 4;
+  const int64_t src_row = kToRankMajor ? ((token_id % rank_rows) * cp_size + (token_id / rank_rows))
+                                       : ((token_id % cp_size) * rank_rows + (token_id / cp_size));
+  uint8_t* dst = reinterpret_cast<uint8_t*>(output_q) + token_id * hidden_dim;
+
+  if (src_row >= input_rows) {
+    if (tid == 0) output_s[token_id] = 0.0f;
+    const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+    for (int p = 0; p < kMaxPairs; ++p) {
+      const int64_t idx = static_cast<int64_t>(p) * kThreads + tid;
+      if (idx < num_u4_fp8) {
+        ptq_st_u4_cs(dst + idx * 16, zero_u4);
+        if constexpr (kWriteRaw) {
+          __nv_bfloat16* raw_dst = output_raw + token_id * hidden_dim + idx * 16;
+          ptq_st_u4_cs(raw_dst, zero_u4);
+          ptq_st_u4_cs(raw_dst + 8, zero_u4);
+        }
+      }
+    }
+    return;
+  }
+
+  const __nv_bfloat16* src = input + src_row * hidden_dim;
+  uint4 va[kMaxPairs];
+  uint4 vb[kMaxPairs];
+  uint32_t max_bits = 0u;
+#pragma unroll
+  for (int p = 0; p < kMaxPairs; ++p) {
+    const int64_t idx = static_cast<int64_t>(p) * kThreads + tid;
+    if (idx < num_u4_fp8) {
+      va[p] = ptq_ld_u4_cs(src + idx * 16);
+      vb[p] = ptq_ld_u4_cs(src + idx * 16 + 8);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].x);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].y);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].z);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, va[p].w);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].x);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].y);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].z);
+      max_bits = ptq_bf16x2_abs_max_update(max_bits, vb[p].w);
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    max_bits = ptq_bf16x2_max(max_bits, __shfl_xor_sync(0xffffffffu, max_bits, off));
+  }
+  __shared__ uint32_t sm_max[kWarps];
+  if (lane == 0) sm_max[warp_id] = max_bits;
+  __syncthreads();
+  uint32_t row_max = sm_max[0];
+#pragma unroll
+  for (int w = 1; w < kWarps; ++w)
+    row_max = ptq_bf16x2_max(row_max, sm_max[w]);
+  const __nv_bfloat162 mb = *reinterpret_cast<const __nv_bfloat162*>(&row_max);
+  const float amax = fmaxf(__bfloat162float(mb.x), __bfloat162float(mb.y));
+  const float scale = ptq_exact_div_e4m3_max(amax);
+  if (tid == 0) output_s[token_id] = scale;
+  const float scale_inv = (scale >= 1.17549435e-38f) ? ptq_exact_rcp_f32(scale) : 0.0f;
+
+#pragma unroll
+  for (int p = 0; p < kMaxPairs; ++p) {
+    const int64_t idx = static_cast<int64_t>(p) * kThreads + tid;
+    if (idx < num_u4_fp8) {
+      ptq_st_u4_cs(dst + idx * 16, ptq_quant_bf16x16_to_e4m3_u4(va[p], vb[p], scale_inv));
+      if constexpr (kWriteRaw) {
+        __nv_bfloat16* raw_dst = output_raw + token_id * hidden_dim + idx * 16;
+        ptq_st_u4_cs(raw_dst, va[p]);
+        ptq_st_u4_cs(raw_dst + 8, vb[p]);
+      }
+    }
+  }
+}
+
+template <typename T, int kVecSize, bool kToRankMajor, bool kWriteRaw>
+void launch_per_token_quant_fp8_interleave(
+    DLDevice device,
+    const T* input,
+    fp8_e4m3_t* output_q,
+    float* output_s,
+    T* output_raw,
+    uint32_t hidden_dim,
+    uint32_t input_rows,
+    uint32_t output_rows,
+    int64_t cp_size,
+    int64_t rank_rows) {
+  const uint32_t sm_count = host::runtime::get_sm_count(device.device_id);
+#if defined(SGL_PER_TOKEN_QUANT_SAIL_REG) && SGL_CUDA_ARCH >= 890
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && kVecSize == 16) {
+    const bool aligned16 = (input_rows == 0u || (reinterpret_cast<uintptr_t>(input) % 16u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(output_q) % 16u) == 0u) &&
+                           (!kWriteRaw || ((reinterpret_cast<uintptr_t>(output_raw) % 16u) == 0u));
+    if (aligned16 && hidden_dim > 1024u && hidden_dim <= 8192u && output_rows <= static_cast<uint32_t>(INT32_MAX)) {
+      const bool use_128t = (output_rows > sm_count * 8u) && (output_rows <= sm_count * 16u);
+      if (hidden_dim <= 4096u) {
+        if (use_128t) {
+          host::LaunchKernel(output_rows, 128, device)(
+              per_token_quant_fp8_interleave_bf16_reg_kernel<128, 2, kToRankMajor, kWriteRaw>,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
+        } else {
+          host::LaunchKernel(output_rows, 256, device)(
+              per_token_quant_fp8_interleave_bf16_reg_kernel<256, 1, kToRankMajor, kWriteRaw>,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
+        }
+      } else {
+        if (use_128t) {
+          host::LaunchKernel(output_rows, 128, device)(
+              per_token_quant_fp8_interleave_bf16_reg_kernel<128, 4, kToRankMajor, kWriteRaw>,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
+        } else {
+          host::LaunchKernel(output_rows, 256, device)(
+              per_token_quant_fp8_interleave_bf16_reg_kernel<256, 2, kToRankMajor, kWriteRaw>,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              static_cast<int64_t>(hidden_dim),
+              static_cast<int64_t>(input_rows),
+              static_cast<int64_t>(output_rows),
+              cp_size,
+              rank_rows);
+        }
+      }
+      return;
+    }
+  }
+#endif
+  const bool use_large_batch = output_rows >= sm_count * 2 * kPerTokenQuantTokensPerCTA;
+#if SGL_CUDA_ARCH >= 800
+  if (use_large_batch && kVecSize == 16) {
+    if (hidden_dim % 1024 == 0) {
+      if (launch_per_token_quant_fp8_interleave_persistent<T, true, kToRankMajor, kWriteRaw>(
+              device,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              hidden_dim,
+              input_rows,
+              output_rows,
+              cp_size,
+              rank_rows,
+              sm_count))
+        return;
+    } else {
+      if (launch_per_token_quant_fp8_interleave_persistent<T, false, kToRankMajor, kWriteRaw>(
+              device,
+              input,
+              output_q,
+              output_s,
+              output_raw,
+              hidden_dim,
+              input_rows,
+              output_rows,
+              cp_size,
+              rank_rows,
+              sm_count))
+        return;
+    }
+  }
+#endif
+  host::LaunchKernel(output_rows, 256, device)(
+      per_token_quant_fp8_interleave_small_kernel<T, fp8_e4m3_t, kVecSize, kToRankMajor, kWriteRaw>,
+      input,
+      output_q,
+      output_s,
+      output_raw,
+      static_cast<int64_t>(hidden_dim),
+      static_cast<int64_t>(input_rows),
+      static_cast<int64_t>(output_rows),
+      cp_size,
+      rank_rows);
+}
+
+template <typename T, bool kWriteRaw>
+void per_token_quant_fp8_interleave_impl(
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView output_q,
+    tvm::ffi::TensorView output_s,
+    const tvm::ffi::TensorView* output_raw_view,
+    int64_t cp_size,
+    int64_t rank_rows,
+    bool to_rank_major) {
+  using namespace host;
+  auto MIn = SymbolicSize{"input_rows"};
+  auto MOut = SymbolicSize{"output_rows"};
+  auto K = SymbolicSize{"hidden_dim"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLCUDA>();
+
+  TensorMatcher({MIn, K}).with_dtype<T>().with_device(device).verify(input);
+  TensorMatcher({MOut, K}).with_dtype<fp8_e4m3_t>().with_device(device).verify(output_q);
+  TensorMatcher({MOut, 1}).with_dtype<float>().with_device(device).verify(output_s);
+  T* output_raw_ptr = nullptr;
+  if constexpr (kWriteRaw) {
+    CHECK_HOST(output_raw_view != nullptr) << "per_token_quant_fp8_interleave_dual: missing output_raw";
+    TensorMatcher({MOut, K}).with_dtype<T>().with_device(device).verify(*output_raw_view);
+    output_raw_ptr = static_cast<T*>(output_raw_view->data_ptr());
+  }
+
+  CHECK_HOST(K.unwrap() > 0 && K.unwrap() % 4 == 0)
+      << "per_token_quant_fp8_interleave: hidden_dim must be positive and divisible by 4";
+  CHECK_HOST(cp_size > 0 && rank_rows > 0 && rank_rows <= INT64_MAX / cp_size)
+      << "per_token_quant_fp8_interleave: invalid cp_size/rank_rows";
+  CHECK_HOST(
+      MIn.unwrap() >= 0 && MOut.unwrap() >= 0 && MOut.unwrap() <= cp_size * rank_rows && MIn.unwrap() <= INT32_MAX &&
+      MOut.unwrap() <= INT32_MAX && K.unwrap() <= INT32_MAX)
+      << "per_token_quant_fp8_interleave: dimensions exceed valid CP/int32 limits";
+  if (MOut.unwrap() == 0) return;
+
+  const uint32_t input_rows = static_cast<uint32_t>(MIn.unwrap());
+  const uint32_t output_rows = static_cast<uint32_t>(MOut.unwrap());
+  const uint32_t hidden_dim = static_cast<uint32_t>(K.unwrap());
+  const void* in_ptr = input.data_ptr();
+  void* oq_ptr = output_q.data_ptr();
+  void* os_ptr = output_s.data_ptr();
+  CHECK_HOST(
+      (input_rows == 0 || in_ptr != nullptr) && oq_ptr != nullptr && os_ptr != nullptr &&
+      (!kWriteRaw || output_raw_ptr != nullptr))
+      << "per_token_quant_fp8_interleave: null tensor data pointer";
+  constexpr size_t kMinInAlign = 4u * sizeof(T);
+  CHECK_HOST(
+      (input_rows == 0 || (reinterpret_cast<uintptr_t>(in_ptr) % kMinInAlign) == 0u) &&
+      (reinterpret_cast<uintptr_t>(os_ptr) % alignof(float)) == 0u &&
+      (!kWriteRaw || (reinterpret_cast<uintptr_t>(output_raw_ptr) % alignof(T)) == 0u))
+      << "per_token_quant_fp8_interleave: misaligned tensor pointer";
+  const uint64_t in_elems = static_cast<uint64_t>(input_rows) * static_cast<uint64_t>(hidden_dim);
+  const uint64_t out_elems = static_cast<uint64_t>(output_rows) * static_cast<uint64_t>(hidden_dim);
+  CHECK_HOST(
+      in_elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T)) &&
+      out_elems <= (static_cast<uint64_t>(UINTPTR_MAX) / sizeof(T)))
+      << "per_token_quant_fp8_interleave: byte span overflow";
+  const size_t in_bytes = static_cast<size_t>(in_elems) * sizeof(T);
+  const size_t oq_bytes = static_cast<size_t>(out_elems) * sizeof(fp8_e4m3_t);
+  const size_t os_bytes = static_cast<size_t>(output_rows) * sizeof(float);
+  const size_t raw_bytes = kWriteRaw ? (static_cast<size_t>(out_elems) * sizeof(T)) : 0;
+  CHECK_HOST(
+      !ptq_ranges_overlap(oq_ptr, oq_bytes, in_ptr, in_bytes) &&
+      !ptq_ranges_overlap(os_ptr, os_bytes, in_ptr, in_bytes) &&
+      !ptq_ranges_overlap(oq_ptr, oq_bytes, os_ptr, os_bytes) &&
+      (!kWriteRaw || (!ptq_ranges_overlap(output_raw_ptr, raw_bytes, in_ptr, in_bytes) &&
+                      !ptq_ranges_overlap(output_raw_ptr, raw_bytes, oq_ptr, oq_bytes) &&
+                      !ptq_ranges_overlap(output_raw_ptr, raw_bytes, os_ptr, os_bytes))))
+      << "per_token_quant_fp8_interleave: buffers must not alias";
+
+#define DISPATCH_INTERLEAVE_VEC(VEC)                                   \
+  do {                                                                 \
+    if (to_rank_major) {                                               \
+      launch_per_token_quant_fp8_interleave<T, VEC, true, kWriteRaw>(  \
+          device.unwrap(),                                             \
+          static_cast<const T*>(input.data_ptr()),                     \
+          static_cast<fp8_e4m3_t*>(output_q.data_ptr()),               \
+          static_cast<float*>(output_s.data_ptr()),                    \
+          output_raw_ptr,                                              \
+          hidden_dim,                                                  \
+          input_rows,                                                  \
+          output_rows,                                                 \
+          cp_size,                                                     \
+          rank_rows);                                                  \
+    } else {                                                           \
+      launch_per_token_quant_fp8_interleave<T, VEC, false, kWriteRaw>( \
+          device.unwrap(),                                             \
+          static_cast<const T*>(input.data_ptr()),                     \
+          static_cast<fp8_e4m3_t*>(output_q.data_ptr()),               \
+          static_cast<float*>(output_s.data_ptr()),                    \
+          output_raw_ptr,                                              \
+          hidden_dim,                                                  \
+          input_rows,                                                  \
+          output_rows,                                                 \
+          cp_size,                                                     \
+          rank_rows);                                                  \
+    }                                                                  \
+  } while (0)
+
+  const bool in_aligned16 = (input_rows == 0u) || ((reinterpret_cast<uintptr_t>(in_ptr) % 16u) == 0u);
+  const bool oq_aligned16 = (reinterpret_cast<uintptr_t>(oq_ptr) % 16u) == 0u;
+  const bool raw_aligned16 = !kWriteRaw || ((reinterpret_cast<uintptr_t>(output_raw_ptr) % 16u) == 0u);
+  if (hidden_dim % 16 == 0 && in_aligned16 && oq_aligned16 && raw_aligned16) {
+    DISPATCH_INTERLEAVE_VEC(16);
+  } else if (hidden_dim % 8 == 0 && in_aligned16) {
+    DISPATCH_INTERLEAVE_VEC(8);
+  } else {
+    DISPATCH_INTERLEAVE_VEC(4);
+  }
+#undef DISPATCH_INTERLEAVE_VEC
+}
+
+template <typename T>
+void per_token_quant_fp8_interleave(
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView output_q,
+    tvm::ffi::TensorView output_s,
+    int64_t cp_size,
+    int64_t rank_rows,
+    bool to_rank_major) {
+  per_token_quant_fp8_interleave_impl<T, false>(input, output_q, output_s, nullptr, cp_size, rank_rows, to_rank_major);
+}
+
+template <typename T>
+void per_token_quant_fp8_interleave_dual(
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView output_q,
+    tvm::ffi::TensorView output_s,
+    tvm::ffi::TensorView output_raw,
+    int64_t cp_size,
+    int64_t rank_rows,
+    bool to_rank_major) {
+  per_token_quant_fp8_interleave_impl<T, true>(
+      input, output_q, output_s, &output_raw, cp_size, rank_rows, to_rank_major);
+}
+#endif
 
 }  // namespace sglang

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import partial
 from typing import Optional
 
@@ -14,6 +15,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
@@ -65,6 +67,8 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        inplace_logits: bool = False,
+        use_borrow_pool: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling(
             candidates=candidates,
@@ -76,6 +80,8 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            inplace_logits=inplace_logits,
+            use_borrow_pool=use_borrow_pool,
         )
 
     @classmethod
@@ -91,6 +97,8 @@ class AcceptSampling:
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         block_verification: bool = False,
+        inplace_logits: bool = False,
+        use_borrow_pool: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling_triton(
             candidates=candidates,
@@ -102,6 +110,8 @@ class AcceptSampling:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            inplace_logits=inplace_logits,
+            use_borrow_pool=use_borrow_pool,
         )
 
 
@@ -116,6 +126,8 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
+    inplace_logits: bool = False,
+    use_borrow_pool: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -165,21 +177,6 @@ def _accept_sampling_core(
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
         return correct_len, cap_trim_lens, accept_index, predicts
-    if plain:
-        target_probs = SoftmaxTemp.execute(
-            logits=target_logits,
-            temperatures=sampling_info.temperatures,
-            rows_per_request=verify_num_draft_tokens,
-        ).view(bs, verify_num_draft_tokens, -1)
-    else:
-        target_probs = build_speculative_verify_target_probs(
-            next_token_logits=target_logits,
-            sampling_info=sampling_info,
-            draft_token_num=verify_num_draft_tokens,
-            bs=bs,
-            max_top_k=draft_input.max_top_k,
-            uniform_top_k_value=draft_input.uniform_top_k_value,
-        )
     (
         retrieve_index,
         retrieve_next_token,
@@ -195,30 +192,53 @@ def _accept_sampling_core(
     # The NPU implementation uses the candidate width as its row stride.  The
     # last value is intentionally unused because candidate slot 0 is the root.
     uniform_width = candidates.shape[1] if _is_npu else gamma
-    uniform_samples = torch.rand(
-        (bs, uniform_width), dtype=torch.float32, device=device
+    pool_ctx = (
+        borrow_graph_pool(user="DFLASH selector verify")
+        if use_borrow_pool
+        else nullcontext()
     )
-    uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
-    sampling_fn = chain_speculative_sampling_triton
-    if block_verification:
-        # Startup validation rejects NPU, whose sampler has no block mode.
-        sampling_fn = partial(sampling_fn, block_verification=True)
-    sampling_fn(
-        predicts=predicts,
-        accept_index=accept_index,
-        accept_token_num=accept_token_num,
-        candidates=candidates,
-        retrive_index=retrieve_index,
-        retrive_next_token=retrieve_next_token,
-        retrive_next_sibling=retrieve_next_sibling,
-        uniform_samples=uniform_samples,
-        uniform_samples_for_final_sampling=uniform_samples_final,
-        target_probs=target_probs,
-        draft_probs=draft_probs,
-        threshold_single=1.0,
-        threshold_acc=1.0,
-        deterministic=True,
-    )
+    with pool_ctx:
+        if plain:
+            target_probs = SoftmaxTemp.execute(
+                logits=target_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=verify_num_draft_tokens,
+            ).view(bs, verify_num_draft_tokens, -1)
+        else:
+            target_probs = build_speculative_verify_target_probs(
+                next_token_logits=target_logits,
+                sampling_info=sampling_info,
+                draft_token_num=verify_num_draft_tokens,
+                bs=bs,
+                max_top_k=draft_input.max_top_k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+                inplace_logits=inplace_logits,
+            )
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
+        )
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+        sampling_fn = chain_speculative_sampling_triton
+        if block_verification:
+            # Startup validation rejects NPU, whose sampler has no block mode.
+            sampling_fn = partial(sampling_fn, block_verification=True)
+        sampling_fn(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrive_index=retrieve_index,
+            retrive_next_token=retrieve_next_token,
+            retrive_next_sibling=retrieve_next_sibling,
+            uniform_samples=uniform_samples,
+            uniform_samples_for_final_sampling=uniform_samples_final,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            deterministic=True,
+        )
+        del target_probs, uniform_samples, uniform_samples_final
     correct_len = accept_token_num
     if cutoff_verify_lens is not None:
         correct_len, cap_trim_lens = CapCorrectLen.execute(
@@ -240,6 +260,8 @@ def accept_sampling(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    inplace_logits: bool = False,
+    use_borrow_pool: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -253,11 +275,91 @@ def accept_sampling(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        inplace_logits=inplace_logits,
+        use_borrow_pool=use_borrow_pool,
     )
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
     bonus = predicts[accept_pos].to(torch.int64)
     return correct_len, bonus, cap_trim_lens
+
+
+def accept_sampling_sparse_q(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    q_rows: torch.Tensor,
+    sampling_info,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    inplace_logits: bool = False,
+    use_borrow_pool: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tier-1B Sparse-q selector verify: eliminates dense draft_probs & scatter_."""
+    from sglang.kernels.ops.speculative.ppu_dflash_sampling import (
+        sparse_q_spec_sample,
+    )
+
+    bs = candidates.shape[0]
+    device = candidates.device
+    accept_len = torch.empty((bs,), dtype=torch.int32, device=device)
+    bonus = torch.empty((bs,), dtype=torch.int64, device=device)
+
+    pool_ctx = (
+        borrow_graph_pool(user="DFLASH selector verify")
+        if use_borrow_pool
+        else nullcontext()
+    )
+    with pool_ctx:
+        if (
+            not sampling_info.need_top_k_sampling
+            and not sampling_info.need_top_p_sampling
+        ):
+            target_probs = SoftmaxTemp.execute(
+                logits=target_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=verify_num_draft_tokens,
+            ).view(bs, verify_num_draft_tokens, -1)
+        else:
+            target_probs = build_speculative_verify_target_probs(
+                next_token_logits=target_logits,
+                sampling_info=sampling_info,
+                draft_token_num=verify_num_draft_tokens,
+                bs=bs,
+                max_top_k=draft_input.max_top_k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+                inplace_logits=inplace_logits,
+            )
+        uniform_samples = torch.rand((bs, gamma), dtype=torch.float32, device=device)
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+        sparse_q_spec_sample(
+            candidates=candidates,
+            target_probs=target_probs,
+            candidate_ids=candidate_ids,
+            q_rows=q_rows,
+            uniform_samples=uniform_samples,
+            uniform_samples_final=uniform_samples_final,
+            accept_len_out=accept_len,
+            bonus_out=bonus,
+        )
+        del target_probs, uniform_samples, uniform_samples_final
+
+    if cutoff_verify_lens is not None:
+        accept_len, cap_trim_lens = CapCorrectLen.execute(
+            correct_len=accept_len, verify_lens=cutoff_verify_lens
+        )
+        row_ids = torch.arange(bs, dtype=torch.long, device=device)
+        trimmed_bonus = candidates[
+            row_ids,
+            (accept_len.to(torch.long) + 1).clamp(max=candidates.shape[1] - 1),
+        ].to(torch.int64)
+        bonus = torch.where(cap_trim_lens > 0, trimmed_bonus, bonus)
+    else:
+        cap_trim_lens = torch.zeros_like(accept_len)
+    return accept_len, bonus, cap_trim_lens
 
 
 @triton.jit
@@ -310,6 +412,8 @@ def accept_sampling_triton(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    inplace_logits: bool = False,
+    use_borrow_pool: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
@@ -321,6 +425,8 @@ def accept_sampling_triton(
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
         block_verification=block_verification,
+        inplace_logits=inplace_logits,
+        use_borrow_pool=use_borrow_pool,
     )
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len

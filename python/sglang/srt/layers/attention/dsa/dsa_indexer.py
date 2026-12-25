@@ -407,6 +407,48 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
+def _ppu_dsa_logits_stride_pad(max_seq_len: int, elem_bytes: int = 2) -> int:
+    """Optional L2 anti-aliasing token padding added to SAIL paged MQA width.
+
+    Controlled by ``SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD`` (default ``0``):
+      - ``0``: disabled.
+      - ``"auto"``: adds 16384 tokens when ``max_seq_len >= 262144`` and the
+        512-aligned row byte stride aliases a 2 MiB L2 set boundary (<= 4 KiB).
+      - Positive integer: explicit token padding (aligned up to 512) for
+        ``max_seq_len >= 262144``.
+    """
+    if not is_sail() or max_seq_len < 262144:
+        return 0
+    if not envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get():
+        return 0
+    try:
+        if get_parallel().attn_dcp_size > 1:
+            return 0
+    except (RuntimeError, ValueError, AttributeError) as exc:
+        logger.debug(
+            "Parallel context unavailable during DSA stride pad check: %s", exc
+        )
+    raw = str(envs.SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD.get()).strip().lower()
+    if raw == "auto":
+        aligned_stride_bytes = ((max_seq_len + 511) // 512) * 512 * elem_bytes
+        rem = aligned_stride_bytes % (2 * 1024 * 1024)
+        if rem <= 4096 or (2 * 1024 * 1024 - rem) <= 4096:
+            return 16384
+        return 0
+    try:
+        pad = int(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid SGLANG_SAIL_DSA_LOGITS_STRIDE_PAD=%r "
+            "(expected '0', 'auto', or positive integer)",
+            raw,
+        )
+        return 0
+    if pad <= 0:
+        return 0
+    return ((pad + 511) // 512) * 512
+
+
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     _MQA_LOGITS_STATIC_SKIP_ELEMS = MQA_LOGITS_STATIC_SKIP_ELEMS
@@ -1957,6 +1999,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_q == 0:
             return logical_topk
         if logits.dtype == torch.bfloat16:
+            if (
+                is_sail()
+                and envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get()
+                and 0 < topk <= 2048
+                and logits.stride(1) == 1
+                and (num_q <= 1 or logits.stride(0) % 8 == 0)
+                and logits.data_ptr() % 16 == 0
+            ):
+                from sglang.kernels.ops.attention.dsv4.topk import (
+                    topk_transform_paged_v2_bf16,
+                )
+
+                topk_transform_paged_v2_bf16(
+                    logits,
+                    local_lengths.to(torch.int32).contiguous(),
+                    None,
+                    logical_topk,
+                    page_size,
+                )
+                return logical_topk
             from sglang.kernels.ops.attention import dsv4 as dsv4_topk
 
             row_starts = torch.zeros(num_q, dtype=torch.int32, device=logits.device)
@@ -1995,6 +2057,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         full_query_rows: Optional[int] = None,
         max_seq_len: int,
         page_size: int = 64,
+        mqa_max_seq_len: Optional[int] = None,
     ) -> torch.Tensor:
         """Request-sharded FP4 SAIL VERIFY indexer; return full-batch physical slots.
 
@@ -2026,6 +2089,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         q_for_call = (row_q[0].unsqueeze(1), row_q[1].unsqueeze(1))
         local_lengths = shard.ctx_lens_2d.reshape(-1)
         local_page_table = block_tables[start:end]
+        eff_max_seq_len = max_seq_len if mqa_max_seq_len is None else mqa_max_seq_len
         logits = self._get_paged_mqa_logits_dispatch(
             q_for_call,
             kv_cache_fp8,
@@ -2033,10 +2097,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             shard.ctx_lens_2d.reshape(-1, 1),
             local_page_table,
             shard.schedule_metadata,
-            max_seq_len,
+            eff_max_seq_len,
             clean_logits=False,
             indices=shard.request_indices,
         )
+        # Preserve padded row stride (L2 anti-aliasing) while keeping logical width.
+        if logits.shape[1] > max_seq_len:
+            logits = logits[:, :max_seq_len]
         self._mask_init_and_local_tokens(logits, local_lengths)
         local_logical_topk = self._select_local_logical_topk(
             logits, local_lengths, local_page_table, self.index_topk, page_size
@@ -2100,6 +2167,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             block_tables = metadata.get_page_table_64()
 
         max_seq_len = block_tables.shape[1] * page_size
+        logits_elem_bytes = (
+            2 if (is_sail() and not self.bf16_indexer) or self.use_fp4 else 4
+        )
+        mqa_max_seq_len = max_seq_len + _ppu_dsa_logits_stride_pad(
+            max_seq_len, logits_elem_bytes
+        )
         kv_cache_fp8 = self._get_index_k_read_buffer(get_token_to_kv_pool(), layer_id)
 
         # FP4 path packs Q as (q_packed_uint8, q_sf_int32). For shape/dim probes
@@ -2261,6 +2334,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 full_query_rows=full_query_rows,
                 max_seq_len=max_seq_len,
                 page_size=page_size,
+                mqa_max_seq_len=mqa_max_seq_len,
             )
         assert full_query_rows is None, "local Q projections require a request shard"
 
@@ -2403,7 +2477,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 seqlens_32_2d[:q_offset],
                 block_tables[:q_offset],
                 schedule_metadata if self.use_fp4 else None,
-                max_seq_len,
+                mqa_max_seq_len,
                 clean_logits=False,
                 indices=request_indices,
             )
@@ -2497,6 +2571,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     q_offset=q_offset,
                 )
 
+        # Preserve padded row stride (L2 anti-aliasing) while keeping logical width.
+        if logits.shape[1] > max_seq_len:
+            logits = logits[:, :max_seq_len]
         if dcp_size > 1:
             # attention reads local KV slots and their counts
             topk_result = dcp_local_topk(
