@@ -1158,6 +1158,60 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             return latent
         return self.routed_expert_norm(latent)
 
+    def _reduce_latent(self, latent: torch.Tensor) -> torch.Tensor:
+        """Unfused-front latent tail: TP-partial routed sums must be reduced
+        in latent space BEFORE the RMSNorm (sum(norm(x_i)) != norm(sum(x_i)))."""
+        if not self._routed_needs_reduce:
+            return latent
+        return tensor_model_parallel_all_reduce(latent)
+
+    def _latent_norm_up_proj(self, latent: torch.Tensor) -> torch.Tensor:
+        """Apply latent RMSNorm + routed_expert_up_proj, fusing RMSNorm+FP8 quant
+        when routed_expert_up_proj uses online channel-wise FP8.
+
+        Bypasses ``ReplicatedLinear.forward`` on the fused path and assumes no
+        extra forward hooks or adapters (e.g., LoRA) are attached to
+        ``routed_expert_up_proj``."""
+        if (
+            self.routed_expert_norm is not None
+            and latent.shape[0] > 0
+            and latent.dtype == torch.bfloat16
+            and latent.shape[-1] % 16 == 0
+            and getattr(
+                getattr(self.routed_expert_up_proj, "quant_method", None),
+                "is_online_channelwise_fp8",
+                False,
+            )
+        ):
+            from sglang.kernels.ops.layernorm.rmsnorm_per_token_quant import (
+                fused_rmsnorm_per_token_quant_fp8_only,
+            )
+
+            flat = latent.reshape(-1, latent.shape[-1])
+            if (
+                flat.stride(-1) != 1
+                or (flat.stride(0) * flat.element_size()) % 16 != 0
+                or flat.data_ptr() % 16 != 0
+            ):
+                flat = flat.contiguous()
+            q, scale = fused_rmsnorm_per_token_quant_fp8_only(
+                flat,
+                self.routed_expert_norm.weight,
+                self.routed_expert_norm.variance_epsilon,
+            )
+            out_shape = (*latent.shape[:-1], self.routed_expert_up_proj.weight.shape[0])
+            bias = (
+                self.routed_expert_up_proj.bias
+                if not getattr(self.routed_expert_up_proj, "skip_bias_add", False)
+                else None
+            )
+            return self.routed_expert_up_proj.quant_method.apply_prequantized(
+                self.routed_expert_up_proj, q, scale, out_shape, bias
+            )
+        latent = self._latent_norm(latent)
+        out, _ = self.routed_expert_up_proj(latent)
+        return out
+
     @cached_property
     def _routing_contract_ok(self) -> bool:
         """Whether a kernel may emit (weights, ids) itself and bypass
@@ -1605,9 +1659,9 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                         shared_output, hidden_states
                     )
                     shared_event = self.alt_stream.record_event()
-            latent = self._reduce_latent(expert_output)
+            expert_output = self._reduce_latent(expert_output)
             # up_proj is replicated, so the routed output is now fully reduced.
-            out, _ = self.routed_expert_up_proj(latent)
+            out = self._latent_norm_up_proj(expert_output)
         wait_and_finalize_shared_experts()
         if shared_output is not None:
             # tp1 shared experts (SP-MoE) are complete per-rank; TP-sharded
@@ -1910,9 +1964,10 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
 
         latent = buf[:latent_numel].view(num_tokens, self.moe_hidden_size)
         shared_output = buf[latent_numel:].view(num_tokens, hidden_size)
-        if not fused_norm:
-            latent = self._latent_norm(latent)
-        out, _ = self.routed_expert_up_proj(latent)
+        if fused_norm:
+            out, _ = self.routed_expert_up_proj(latent)
+        else:
+            out = self._latent_norm_up_proj(latent)
 
         # prefetch_bc: b and c complete before the norm / up_proj chain
         # starts; only `a`'s producer can still be in flight at PDL entry.
@@ -1945,7 +2000,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         shared_rows = shared_output.new_empty((rows, hidden_size))
         group.reduce_scatter_tensor(latent_rows, latent)
         group.reduce_scatter_tensor(shared_rows, shared_output)
-        out_rows, _ = self.routed_expert_up_proj(self._latent_norm(latent_rows))
+        out_rows = self._latent_norm_up_proj(latent_rows)
         return out_rows + shared_rows
 
     def forward(

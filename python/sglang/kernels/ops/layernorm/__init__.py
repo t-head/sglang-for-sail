@@ -145,8 +145,10 @@ register_kernel(
 
 for _fn in (
     "rmsnorm_per_token_quant_fp8",
+    "rmsnorm_per_token_quant_fp8_only",
     "rmsnorm_per_token_quant_int8",
     "fused_rmsnorm_per_token_quant_fp8",
+    "fused_rmsnorm_per_token_quant_fp8_only",
     "fused_rmsnorm_per_token_quant_int8",
 ):
     register_kernel(

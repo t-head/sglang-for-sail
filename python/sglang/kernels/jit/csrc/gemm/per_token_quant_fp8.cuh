@@ -64,6 +64,18 @@ SGL_DEVICE float per_token_quant_block_max(float value) {
   return value;
 }
 
+SGL_DEVICE float per_token_quant_block_sum(float value) {
+  __shared__ float warp_sums[kPerTokenQuantWarpSize];
+  const int lane = threadIdx.x % kPerTokenQuantWarpSize;
+  const int warp = threadIdx.x / kPerTokenQuantWarpSize;
+  value = device::warp::reduce_sum(value);
+  if (lane == 0) warp_sums[warp] = value;
+  __syncthreads();
+  value = threadIdx.x < blockDim.x / kPerTokenQuantWarpSize ? warp_sums[lane] : 0.0f;
+  if (warp == 0) value = device::warp::reduce_sum(value);
+  return value;
+}
+
 #if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 template <typename T, typename DST_DTYPE, int kVecSize>
 SGL_DEVICE void
@@ -836,7 +848,8 @@ template <
     int kTokensPerCTA = 8,
     int kVecSize = 16,
     bool useAIU = false,
-    bool kInt8 = false>
+    bool kInt8 = false,
+    bool kWriteY = true>
 __global__ void rmsnorm_per_token_quant_persistent_kernel(
     const T* __restrict__ input,
     const T* __restrict__ weight,
@@ -882,9 +895,9 @@ __global__ void rmsnorm_per_token_quant_persistent_kernel(
               16);
         }
       }
-      __pipeline_commit();
-      __pipeline_wait_prior(0);
     }
+    __pipeline_commit();
+    __pipeline_wait_prior(0);
     __syncwarp();
 
     // Pass-1: E[x^2] over the row.
@@ -904,7 +917,7 @@ __global__ void rmsnorm_per_token_quant_persistent_kernel(
     // that row (the quantize scale is derived from it, not from fp32 values).
     constexpr int kStoreChunk = 16 / static_cast<int>(sizeof(T));
     float row_max = 0.0f;
-    T* dst_y = output_y + token_id * hidden_dim;
+    T* dst_y = kWriteY ? (output_y + token_id * hidden_dim) : nullptr;
     for (int32_t i = lane_id; i < num_vec_elems; i += kPerTokenQuantWarpSize) {
       vec_t x_vec, w_vec, out_vec;
       x_vec.cast_load(smem_buf + i * kVecSize);
@@ -916,15 +929,17 @@ __global__ void rmsnorm_per_token_quant_persistent_kernel(
         out_vec[j] = rounded;
         row_max = fmaxf(row_max, fabsf(static_cast<float>(rounded)));
       }
-      T* dst = dst_y + static_cast<int64_t>(i) * kVecSize;
+      if constexpr (kWriteY) {
+        T* dst = dst_y + static_cast<int64_t>(i) * kVecSize;
 #pragma unroll
-      for (int j = 0; j < kVecSize; j += kStoreChunk) {
-        device::AlignedVector<T, kStoreChunk> chunk;
+        for (int j = 0; j < kVecSize; j += kStoreChunk) {
+          device::AlignedVector<T, kStoreChunk> chunk;
 #pragma unroll
-        for (int t = 0; t < kStoreChunk; ++t) {
-          chunk[t] = out_vec[j + t];
+          for (int t = 0; t < kStoreChunk; ++t) {
+            chunk[t] = out_vec[j + t];
+          }
+          chunk.store(dst + j);
         }
-        chunk.store(dst + j);
       }
       // Keep the rounded row for the quantize pass.
       T* smem_dst = smem_buf + i * kVecSize;
@@ -967,9 +982,158 @@ __global__ void rmsnorm_per_token_quant_persistent_kernel(
   }
 }
 
+// Register-resident 1-token-per-CTA kernel for small/decode batches.
+// Keeps the loaded row in per-thread vector registers across variance,
+// normalization, and quantization so each row reads input and weight once
+// from global memory without dynamic shared memory.
+template <typename T, typename DST_DTYPE, int kBlockSize, int kVecSize, int kMaxIters, bool kInt8, bool kWriteY>
+__global__ void rmsnorm_per_token_quant_small_batch_kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ weight,
+    T* __restrict__ output_y,
+    DST_DTYPE* __restrict__ output_q,
+    float* __restrict__ output_s,
+    const int64_t hidden_dim,
+    const int64_t input_stride,
+    const int64_t num_tokens,
+    const float eps) {
+  const int64_t token_id = blockIdx.x;
+  if (token_id >= num_tokens) return;
+
+  const int tid = threadIdx.x;
+  const int32_t num_vec_elems = static_cast<int32_t>(hidden_dim / kVecSize);
+  using vec_t = PerTokenQuantVector<T, kVecSize>;
+
+  const T* src = input + token_id * input_stride;
+  vec_t reg_vecs[kMaxIters];
+  float sum_sq = 0.0f;
+
+#pragma unroll
+  for (int iter = 0; iter < kMaxIters; ++iter) {
+    const int32_t idx = tid + iter * kBlockSize;
+    if (idx < num_vec_elems) {
+      reg_vecs[iter].cast_load(src + static_cast<int64_t>(idx) * kVecSize);
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        const float value = static_cast<float>(reg_vecs[iter][j]);
+        sum_sq = fmaf(value, value, sum_sq);
+      }
+    }
+  }
+
+  const float total_sum_sq = per_token_quant_block_sum(sum_sq);
+  __shared__ float s_inv;
+  if (tid == 0) {
+    s_inv = rsqrtf(total_sum_sq / static_cast<float>(hidden_dim) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+
+  constexpr int kStoreChunk = 16 / static_cast<int>(sizeof(T));
+  float row_max = 0.0f;
+  T* dst_y = kWriteY ? (output_y + token_id * hidden_dim) : nullptr;
+
+#pragma unroll
+  for (int iter = 0; iter < kMaxIters; ++iter) {
+    const int32_t idx = tid + iter * kBlockSize;
+    if (idx < num_vec_elems) {
+      vec_t w_vec;
+      w_vec.cast_load(weight + static_cast<int64_t>(idx) * kVecSize);
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        const float value = static_cast<float>(reg_vecs[iter][j]) * inv * static_cast<float>(w_vec[j]);
+        const T rounded = static_cast<T>(value);
+        reg_vecs[iter][j] = rounded;
+        row_max = fmaxf(row_max, fabsf(static_cast<float>(rounded)));
+      }
+      if constexpr (kWriteY) {
+        T* dst = dst_y + static_cast<int64_t>(idx) * kVecSize;
+#pragma unroll
+        for (int j = 0; j < kVecSize; j += kStoreChunk) {
+          device::AlignedVector<T, kStoreChunk> chunk;
+#pragma unroll
+          for (int t = 0; t < kStoreChunk; ++t) {
+            chunk[t] = reg_vecs[iter][j + t];
+          }
+          chunk.store(dst + j);
+        }
+      }
+    }
+  }
+
+  const float row_absmax = per_token_quant_block_max(row_max);
+  __shared__ float s_scale_inv;
+  if (tid == 0) {
+    const float quant_range = kInt8 ? 127.0f : device::math::FP8_E4M3_MAX;
+    const float denom = kInt8 ? fmaxf(row_absmax, 1e-10f) : row_absmax;
+    const float scale = denom / quant_range;
+    output_s[token_id] = scale;
+    s_scale_inv = kInt8 ? (quant_range / denom) : (scale == 0.f ? 0.f : 1.0f / scale);
+  }
+  __syncthreads();
+  const float scale_inv = s_scale_inv;
+
+  DST_DTYPE* token_output = output_q + token_id * hidden_dim;
+#pragma unroll
+  for (int iter = 0; iter < kMaxIters; ++iter) {
+    const int32_t idx = tid + iter * kBlockSize;
+    if (idx < num_vec_elems) {
+      if constexpr (kInt8) {
+        per_token_quant_store_int8(reg_vecs[iter], scale_inv, token_output, idx);
+      } else {
+        per_token_quant_store(reg_vecs[iter], scale_inv, token_output, idx);
+      }
+    }
+  }
+}
+
+template <typename T, typename DST_DTYPE, bool kInt8, bool kWriteY>
+bool launch_rmsnorm_per_token_quant_small_batch(
+    DLDevice device,
+    const T* input,
+    const T* weight,
+    T* output_y,
+    DST_DTYPE* output_q,
+    float* output_s,
+    uint32_t hidden_dim,
+    int64_t input_stride,
+    uint32_t num_tokens,
+    float eps) {
+  auto launch = [&](auto kernel, uint32_t block_size) {
+    host::LaunchKernel(num_tokens, block_size, device)(
+        kernel,
+        input,
+        weight,
+        output_y,
+        output_q,
+        output_s,
+        static_cast<int64_t>(hidden_dim),
+        input_stride,
+        static_cast<int64_t>(num_tokens),
+        eps);
+  };
+  if (hidden_dim <= 2048) {
+    launch(rmsnorm_per_token_quant_small_batch_kernel<T, DST_DTYPE, 128, 16, 1, kInt8, kWriteY>, 128);
+    return true;
+  }
+  if (hidden_dim <= 4096) {
+    launch(rmsnorm_per_token_quant_small_batch_kernel<T, DST_DTYPE, 256, 16, 1, kInt8, kWriteY>, 256);
+    return true;
+  }
+  if (hidden_dim <= 8192) {
+    launch(rmsnorm_per_token_quant_small_batch_kernel<T, DST_DTYPE, 256, 16, 2, kInt8, kWriteY>, 256);
+    return true;
+  }
+  if (hidden_dim <= 16384) {
+    launch(rmsnorm_per_token_quant_small_batch_kernel<T, DST_DTYPE, 256, 16, 4, kInt8, kWriteY>, 256);
+    return true;
+  }
+  return false;
+}
+
 // Same CTA-size selection as the plain quant kernel so both launches pick a
 // comparable occupancy on the same row shape.
-template <typename T, typename DST_DTYPE, bool kInt8, bool kUseAIU>
+template <typename T, typename DST_DTYPE, bool kInt8, bool kUseAIU, bool kWriteY>
 bool launch_rmsnorm_per_token_quant_persistent(
     DLDevice device,
     const T* input,
@@ -1004,9 +1168,9 @@ bool launch_rmsnorm_per_token_quant_persistent(
       best_smem = smem;
     }
   };
-  consider(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 2, 16, kUseAIU, kInt8>, 2);
-  consider(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 4, 16, kUseAIU, kInt8>, 4);
-  consider(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 8, 16, kUseAIU, kInt8>, 8);
+  consider(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 2, 16, kUseAIU, kInt8, kWriteY>, 2);
+  consider(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 4, 16, kUseAIU, kInt8, kWriteY>, 4);
+  consider(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 8, 16, kUseAIU, kInt8, kWriteY>, 8);
   if (best_score == 0) return false;
   const uint32_t grid = std::min(sm_count * best_blocks, host::div_ceil(num_tokens, static_cast<uint32_t>(best_cta)));
   auto launch = [&](auto kernel) {
@@ -1024,19 +1188,19 @@ bool launch_rmsnorm_per_token_quant_persistent(
   };
   switch (best_cta) {
     case 2:
-      launch(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 2, 16, kUseAIU, kInt8>);
+      launch(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 2, 16, kUseAIU, kInt8, kWriteY>);
       break;
     case 4:
-      launch(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 4, 16, kUseAIU, kInt8>);
+      launch(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 4, 16, kUseAIU, kInt8, kWriteY>);
       break;
     case 8:
-      launch(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 8, 16, kUseAIU, kInt8>);
+      launch(rmsnorm_per_token_quant_persistent_kernel<T, DST_DTYPE, 8, 16, kUseAIU, kInt8, kWriteY>);
       break;
   }
   return true;
 }
 
-template <typename T, typename DST_DTYPE, bool kInt8>
+template <typename T, typename DST_DTYPE, bool kInt8, bool kWriteY>
 bool launch_rmsnorm_per_token_quant(
     DLDevice device,
     const T* input,
@@ -1049,11 +1213,24 @@ bool launch_rmsnorm_per_token_quant(
     uint32_t num_tokens,
     float eps) {
   const uint32_t sm_count = host::runtime::get_sm_count(device.device_id);
+  // Mirror launch_per_token_quant_fp8: use 1-token-per-CTA below the
+  // persistent warp-per-row saturation threshold so small/decode batches
+  // spread across all SMs with register-resident single-pass reads.
+  // Note: block-level vs warp-level variance reduction can differ by 1 fp32
+  // ulp across the threshold; callers requiring batch invariance or
+  // deterministic inference bypass fused RMSNorm+quant upstream.
+  const bool use_large_batch = num_tokens >= sm_count * 2 * kPerTokenQuantTokensPerCTA;
+  if (!use_large_batch) {
+    if (launch_rmsnorm_per_token_quant_small_batch<T, DST_DTYPE, kInt8, kWriteY>(
+            device, input, weight, output_y, output_q, output_s, hidden_dim, input_stride, num_tokens, eps)) {
+      return true;
+    }
+  }
   if (hidden_dim % 1024 == 0) {
-    return launch_rmsnorm_per_token_quant_persistent<T, DST_DTYPE, kInt8, true>(
+    return launch_rmsnorm_per_token_quant_persistent<T, DST_DTYPE, kInt8, true, kWriteY>(
         device, input, weight, output_y, output_q, output_s, hidden_dim, input_stride, num_tokens, eps, sm_count);
   }
-  return launch_rmsnorm_per_token_quant_persistent<T, DST_DTYPE, kInt8, false>(
+  return launch_rmsnorm_per_token_quant_persistent<T, DST_DTYPE, kInt8, false, kWriteY>(
       device, input, weight, output_y, output_q, output_s, hidden_dim, input_stride, num_tokens, eps, sm_count);
 }
 #endif
@@ -1125,11 +1302,11 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
  * point takes an E4M3 payload, the int8 entry point an int8 payload whose
  * scale is max(max|y|, 1e-10) / 127.
  */
-template <typename T, typename DST_DTYPE, bool kInt8>
+template <typename T, typename DST_DTYPE, bool kInt8, bool kWriteY>
 void rmsnorm_per_token_quant_impl(
     tvm::ffi::TensorView input,
     tvm::ffi::TensorView weight,
-    tvm::ffi::TensorView output_y,
+    T* output_y_ptr,
     tvm::ffi::TensorView output_q,
     tvm::ffi::TensorView output_s,
     double eps) {
@@ -1141,7 +1318,6 @@ void rmsnorm_per_token_quant_impl(
 
   TensorMatcher({M, K}).with_dtype<T>().with_device(device).with_strides({-1, 1}).verify(input);
   TensorMatcher({K}).with_dtype<T>().with_device(device).verify(weight);
-  TensorMatcher({M, K}).with_dtype<T>().with_device(device).verify(output_y);
   if constexpr (kInt8) {
     TensorMatcher({M, K}).with_dtype<int8_t>().with_device(device).verify(output_q);
   } else {
@@ -1155,15 +1331,32 @@ void rmsnorm_per_token_quant_impl(
   CHECK_HOST(M.unwrap() <= UINT32_MAX && K.unwrap() <= UINT32_MAX)
       << "rmsnorm_per_token_quant: dimensions exceed uint32 indexing";
 
+  const int64_t row_stride = input.stride(0);
+  CHECK_HOST(row_stride >= K.unwrap()) << "rmsnorm_per_token_quant: input row stride must be >= hidden_dim, got "
+                                       << row_stride << " < " << K.unwrap();
+  CHECK_HOST((row_stride * static_cast<int64_t>(sizeof(T))) % 16 == 0)
+      << "rmsnorm_per_token_quant: input row stride must be 16-byte aligned, got stride=" << row_stride << " elements ("
+      << row_stride * sizeof(T) << " bytes)";
+  CHECK_HOST(reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0)
+      << "rmsnorm_per_token_quant: input pointer must be 16-byte aligned";
+  CHECK_HOST(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0)
+      << "rmsnorm_per_token_quant: weight pointer must be 16-byte aligned";
+  CHECK_HOST(reinterpret_cast<uintptr_t>(output_q.data_ptr()) % 16 == 0)
+      << "rmsnorm_per_token_quant: output_q pointer must be 16-byte aligned";
+  if constexpr (kWriteY) {
+    CHECK_HOST(reinterpret_cast<uintptr_t>(output_y_ptr) % 16 == 0)
+        << "rmsnorm_per_token_quant: output_y pointer must be 16-byte aligned";
+  }
+
   const uint32_t num_tokens = static_cast<uint32_t>(M.unwrap());
   const uint32_t hidden_dim = static_cast<uint32_t>(K.unwrap());
   // Bound to a local first: CHECK_HOST is a macro, and the commas inside the
   // template argument list would be read as extra macro arguments.
-  const bool launched = launch_rmsnorm_per_token_quant<T, DST_DTYPE, kInt8>(
+  const bool launched = launch_rmsnorm_per_token_quant<T, DST_DTYPE, kInt8, kWriteY>(
       device.unwrap(),
       static_cast<const T*>(input.data_ptr()),
       static_cast<const T*>(weight.data_ptr()),
-      static_cast<T*>(output_y.data_ptr()),
+      output_y_ptr,
       static_cast<DST_DTYPE*>(output_q.data_ptr()),
       static_cast<float*>(output_s.data_ptr()),
       hidden_dim,
@@ -1181,7 +1374,25 @@ void rmsnorm_per_token_quant_fp8(
     tvm::ffi::TensorView output_q,
     tvm::ffi::TensorView output_s,
     double eps) {
-  rmsnorm_per_token_quant_impl<T, fp8_e4m3_t, false>(input, weight, output_y, output_q, output_s, eps);
+  using namespace host;
+  auto M = SymbolicSize{"num_tokens"};
+  auto K = SymbolicSize{"hidden_dim"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLCUDA>();
+  TensorMatcher({M, K}).with_dtype<T>().with_device(device).with_strides({-1, 1}).verify(input);
+  TensorMatcher({M, K}).with_dtype<T>().with_device(device).verify(output_y);
+  rmsnorm_per_token_quant_impl<T, fp8_e4m3_t, false, true>(
+      input, weight, static_cast<T*>(output_y.data_ptr()), output_q, output_s, eps);
+}
+
+template <typename T>
+void rmsnorm_per_token_quant_fp8_only(
+    tvm::ffi::TensorView input,
+    tvm::ffi::TensorView weight,
+    tvm::ffi::TensorView output_q,
+    tvm::ffi::TensorView output_s,
+    double eps) {
+  rmsnorm_per_token_quant_impl<T, fp8_e4m3_t, false, false>(input, weight, nullptr, output_q, output_s, eps);
 }
 
 template <typename T>
@@ -1192,7 +1403,15 @@ void rmsnorm_per_token_quant_int8(
     tvm::ffi::TensorView output_q,
     tvm::ffi::TensorView output_s,
     double eps) {
-  rmsnorm_per_token_quant_impl<T, int8_t, true>(input, weight, output_y, output_q, output_s, eps);
+  using namespace host;
+  auto M = SymbolicSize{"num_tokens"};
+  auto K = SymbolicSize{"hidden_dim"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLCUDA>();
+  TensorMatcher({M, K}).with_dtype<T>().with_device(device).with_strides({-1, 1}).verify(input);
+  TensorMatcher({M, K}).with_dtype<T>().with_device(device).verify(output_y);
+  rmsnorm_per_token_quant_impl<T, int8_t, true, true>(
+      input, weight, static_cast<T*>(output_y.data_ptr()), output_q, output_s, eps);
 }
 
 #endif  // !USE_ROCM (fused RMSNorm quantization)

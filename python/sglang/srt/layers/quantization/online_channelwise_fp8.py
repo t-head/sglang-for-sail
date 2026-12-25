@@ -242,6 +242,24 @@ class OnlineChannelwiseFp8LinearMethod(UnquantizedLinearMethod):
             output.copy_(target.view_as(output))
         return output
 
+    def apply_prequantized(
+        self,
+        layer: torch.nn.Module,
+        q: torch.Tensor,
+        scale: torch.Tensor,
+        out_shape: Tuple[int, ...],
+        bias=None,
+    ) -> torch.Tensor:
+        output = q.new_empty(out_shape, dtype=torch.bfloat16)
+        if q.numel() == 0:
+            return output
+        shape = (q.shape[0], layer.weight.shape[0])
+        target = output.view(shape)
+        gemm_nt_f8f8bf16(q, scale, layer.weight, layer.channel_scale, target)
+        if bias is not None:
+            target.add_(bias)
+        return output
+
 
 @contextmanager
 def host_staged_reload_context(
