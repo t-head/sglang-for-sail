@@ -85,6 +85,7 @@ class SparsePrefillKVBuffer:
     def __init__(self, device: torch.device):
         self.device = device
         self._buffer: Optional[torch.Tensor] = None
+        self._active_dtype: Optional[torch.dtype] = None
         self._head_source: Optional[tuple] = None
 
     def get(
@@ -96,10 +97,10 @@ class SparsePrefillKVBuffer:
         return self._reserve(num_tokens, dtype)
 
     def get_with_head(
-        self, num_tokens: int, head_source: tuple
+        self, num_tokens: int, head_source: tuple, *, dtype: torch.dtype = torch.bfloat16
     ) -> Tuple[torch.Tensor, bool]:
         """Returns the rows and whether the head already holds ``head_source``."""
-        buffer = self._reserve(num_tokens, torch.bfloat16)
+        buffer = self._reserve(num_tokens, dtype)
         head_filled = head_source == self._head_source
         self._head_source = head_source
         return buffer, head_filled
@@ -110,16 +111,24 @@ class SparsePrefillKVBuffer:
 
     def _reserve(self, num_tokens: int, dtype: torch.dtype) -> torch.Tensor:
         assert num_tokens > 0
-        current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
-        current_dtype = self._buffer.dtype if self._buffer is not None else None
-        if num_tokens > current_capacity or dtype != current_dtype:
+        # Serial eager layers may alternate between BF16 and E4M3. Reuse
+        # capacity in bytes, but never reuse a prefix across a dtype change.
+        if dtype != self._active_dtype:
+            self.forget_head()
+            self._active_dtype = dtype
+        size = num_tokens * WORKSPACE_DIM * dtype.itemsize
+        if self._buffer is None or size > self._buffer.nbytes:
             self._buffer = torch.empty(
                 (num_tokens, 1, WORKSPACE_DIM),
                 dtype=dtype,
                 device=self.device,
             )
             self._head_source = None
-        return self._buffer[:num_tokens]
+        if self._buffer.dtype == dtype:
+            return self._buffer[:num_tokens]
+        return self._buffer.view(dtype).flatten()[: num_tokens * WORKSPACE_DIM].view(
+            num_tokens, 1, WORKSPACE_DIM
+        )
 
 
 @dataclass
@@ -135,7 +144,7 @@ class CompressedGather:
     combined_lens: Optional[torch.Tensor] = None
     # Valid only for this forward's gather layout. Each ratio has its own
     # workspace; its compressed prefix survives consumer layers' SWA writes.
-    dequantized_source: Optional[tuple[int, int]] = None
+    dequantized_source: Optional[tuple[int, int, torch.dtype]] = None
 
 
 @dataclass
