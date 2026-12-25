@@ -1216,6 +1216,7 @@ class SchedulerPPMixin:
             logits_output=None,
             pp_hidden_states_proxy_tensors=None,
             next_token_ids=placeholder,
+            next_draft_input=getattr(batch, "spec_info", None),
             can_run_cuda_graph=(
                 mb_metadata.can_run_cuda_graph if mb_metadata else False
             ),

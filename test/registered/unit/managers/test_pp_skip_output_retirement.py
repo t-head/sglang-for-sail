@@ -133,6 +133,20 @@ class TestSkippedOutputRetirement(CustomTestCase):
         self.assertIs(forward_done.stream, forward_stream)
         self.assertEqual(stage.device_module.current.waited, [])
 
+    def test_preserves_batch_spec_info_for_speculative_decoding(self):
+        stage = _Stage()
+        meta = PPBatchMetadata(can_run_cuda_graph=False)
+        spec_info = object()
+        batch_with_spec = SimpleNamespace(reqs=[object()], spec_info=spec_info)
+
+        _, result_with_spec, _ = stage._pp_make_skip_output_result(
+            batch_with_spec, meta
+        )
+        self.assertIs(result_with_spec.next_draft_input, spec_info)
+
+        _, result_without_spec, _ = stage._pp_make_skip_output_result(_batch(), meta)
+        self.assertIsNone(result_without_spec.next_draft_input)
+
 
 class TestReceivedOutputRetirement(CustomTestCase):
     def test_completion_follows_the_local_forward(self):
