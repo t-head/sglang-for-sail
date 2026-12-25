@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: qwen3.8-flash-next-mxfp4, tokenizer: qwen3.8-flash-next-mxfp4}
   hf_model_id: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
-  golden_model_key: qwen3.8-flash-next-dp8-ep
   served_name: qwen3.8-flash-next-mxfp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
 model:
@@ -59,10 +58,9 @@ variants:
     precision: fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     assets: {model: qwen3.8-flash-next-fp8, tokenizer: qwen3.8-flash-next-fp8}
     hf_model_id: T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken
-    golden_model_key: qwen3.8_flash_next_fp8_dp8_ep
     served_name: qwen3.8-flash-next-fp8
     extra_args:
       - --trust-remote-code
@@ -107,10 +105,9 @@ variants:
     precision: w8a8_int8
     hardware: zhenwu_810e
     topology: {kind: single_node, nodes: 1, devices_per_node: 4}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     assets: {model: qwen3.8-flash-next-810e-w8a8, tokenizer: qwen3.8-flash-next-810e-w8a8}
     hf_model_id: T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
-    golden_model_key: qwen3.8_flash_next_w8a8
     served_name: qwen3.8-flash-next-810e-w8a8
     extra_args:
       - --trust-remote-code

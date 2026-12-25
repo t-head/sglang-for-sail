@@ -66,7 +66,6 @@ variants:
     topology: {kind: single_node, nodes: 1, devices_per_node: 1}
     assets: {model: qwen4-35b-a3b-fp8, tokenizer: qwen4-35b-a3b-fp8}
     hf_model_id: Qwen/Qwen4-35B-A3B-FP8
-    golden_model_key: qwen4_35b_a3b_fp8_tp1
     served_name: qwen4-35b-a3b-fp8
     extra_args:
       - --trust-remote-code
@@ -116,7 +115,6 @@ variants:
     allow_shared_fields: [hf_model_id]
     assets: {model: qwen4-35b-a3b-810e-bf16, tokenizer: qwen4-35b-a3b-810e-bf16}
     hf_model_id: Qwen/Qwen4-35B-A3B
-    golden_model_key: qwen4_35b_a3b_bf16_tp2
     served_name: qwen4-35b-a3b-810e-bf16
     extra_args:
       - --trust-remote-code
@@ -168,7 +166,6 @@ variants:
     allow_shared_fields: [hf_model_id]
     assets: {model: qwen4-35b-a3b-810e-int8, tokenizer: qwen4-35b-a3b-810e-int8}
     hf_model_id: Qwen/Qwen4-35B-A3B
-    golden_model_key: qwen4_35b_a3b_int8_tp1
     served_name: qwen4-35b-a3b-810e-int8
     extra_args:
       - --trust-remote-code

@@ -1,5 +1,6 @@
 schema_version: ppu-test-policy/v1
 recipe: test/ppu/recipes/zai-org/GLM-5.3-TP4.yaml
+golden_model_key: glm_5_3_mxfp4_tp4
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -14,6 +15,7 @@ tiers:
       max_tokens: 16
       temperature: 0.0
   model_sanity:
+    ready_timeout_s: 6600
     stages:
       - id: sanity
         kind: sanity

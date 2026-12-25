@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: pd-fixture, tokenizer: pd-fixture}
   hf_model_id: fixture/PD
-  golden_model_key: pd_fixture
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
 model:
   model_id: fixture/PD

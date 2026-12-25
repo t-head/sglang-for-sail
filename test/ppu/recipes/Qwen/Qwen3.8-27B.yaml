@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: qwen3.8-27b-fp8, tokenizer: qwen3.8-27b-fp8}
   hf_model_id: Qwen/Qwen3.8-27B-FP8
-  golden_model_key: qwen3.8_27b_fp8
   served_name: qwen3.8-27b-fp8
   external_env:
     - HGGC_EMBEDDED_COPY_THRESHOLD
@@ -66,7 +65,6 @@ variants:
     topology: {kind: single_node, nodes: 1, devices_per_node: 2}
     assets: {model: qwen3.8-27b-bf16, tokenizer: qwen3.8-27b-bf16}
     hf_model_id: Qwen/Qwen3.8-27B
-    golden_model_key: qwen3.8_27b_bf16
     served_name: qwen3.8-27b-810e-bf16
     extra_args:
       - --tp-size

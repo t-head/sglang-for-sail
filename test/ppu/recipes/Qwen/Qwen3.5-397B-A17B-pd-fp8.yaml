@@ -6,7 +6,6 @@ ppu:
   assets: {model: qwen3.5-397b-a17b-fp8, tokenizer: qwen3.5-397b-a17b-fp8}
   hf_model_id: T-HEAD/Qwen3.5-397B-A17B-FP8-Channelwise
   served_name: qwen3.5-397b-a17b-fp8
-  golden_model_key: qwen3.5_397b_a17b_fp8
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
 model:
   model_id: Qwen/Qwen3.5-397B-A17B

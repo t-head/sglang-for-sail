@@ -757,6 +757,8 @@ class PDRuntimeTest(unittest.TestCase):
                     write(f"pd-cleanup-ready-{peer}.json", peer, live=True)
             if name.startswith("pd-cleanup-ready-") and case == "worker_unplanned_exit":
                 processes[0].poll.return_value = 7
+            if name.startswith("pd-cleanup-ready-") and case == "early_peer_exit":
+                write("exit-rank-2.json", 2, exit_code=0)
             if name == "pd-cleanup.json":
                 for peer in range(1, nnodes):
                     write(
@@ -783,7 +785,8 @@ class PDRuntimeTest(unittest.TestCase):
 
         if rank:
             write("pd-measured.json", 0, status="ok")
-            write("pd-cleanup.json", 0, status="ok")
+            if case != "early_peer_exit":
+                write("pd-cleanup.json", 0, status="ok")
         handlers = {
             sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)
         }
@@ -835,6 +838,7 @@ class PDRuntimeTest(unittest.TestCase):
         failure_phase = {
             "network_peer_failure": "multinode_network",
             "peer_failure": "worker_exit",
+            "early_peer_exit": "worker_exit",
             "readiness_timeout": "readiness_timeout",
         }.get(case)
         if failure_phase:
@@ -876,6 +880,31 @@ class PDRuntimeTest(unittest.TestCase):
                 self.assertEqual(
                     sum(e[0] == "launch" for e in events), 2 if rank == 0 else 1
                 )
+
+    def test_worker_observes_peer_exit_during_cleanup(self):
+        # Rank 1's first cleanup read misses the authorization. Rank 2 has
+        # already seen it and exits before rank 1's next directory listing.
+        read = runner._pd_read
+        peer_exited = False
+
+        def race(root, name):
+            nonlocal peer_exited
+            if name == "pd-cleanup.json" and not peer_exited:
+                peer_exited = True
+                runner._barrier_write(
+                    root,
+                    "exit-rank-2.json",
+                    dict(
+                        rank=2, config_digest=self.config["config_digest"], exit_code=0
+                    ),
+                )
+                return None
+            return read(root, name)
+
+        with patch.object(runner, "_pd_read", race):
+            self.runtime_case("ok", rank=1)
+        self.assertTrue(peer_exited)
+        self.runtime_case("early_peer_exit", rank=1)
 
     def test_startup_success_workers_and_failure_cleanup_signal(self):
         for rank in range(4):

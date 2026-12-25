@@ -93,6 +93,13 @@ def _bind_policy(
         policy["hardware"] = serving._infer_variant_hardware(
             selected, context=f"{context}.variants.{variant}"
         )
+    # Only CI needs a baseline ID. The selected asset is the default for new policies.
+    if "golden_model_key" not in policy:
+        assets = selected.get("assets") or recipe.get("ppu", {}).get("assets", {})
+        policy["golden_model_key"] = assets.get("model")
+    key = policy["golden_model_key"]
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", key):
+        raise ValidationError(f"{context}: invalid golden_model_key")
     tiers = policy.get("tiers")
     if not isinstance(tiers, dict):
         return policy
@@ -284,6 +291,8 @@ def resolve_test_from_doc(
         served_model_name=served_model_name,
         runtime=include_runner_flags,
     )
+    if policy is not None:
+        result["golden_model_key"] = policy["golden_model_key"]
     ordered = serving._parse_flag_entries(result["flags"])
     if eff_cache == "enabled":
         ordered = _remove_flag_entries(ordered, ["--disable-radix-cache"])
@@ -622,6 +631,7 @@ def _validate_e2e_perf(
     hardware: str,
     context: str,
     base_dir: Path,
+    golden_model_key: str,
 ) -> dict[str, Any]:
     """Resolve the policy's named deployment and check workloads against the Golden."""
     cfg = _check_keys(
@@ -649,12 +659,9 @@ def _validate_e2e_perf(
     profile = cfg.get("golden_profile")
     if "golden_profile" in cfg and profile is None:
         raise ValidationError(f"{context}: invalid performance Golden profile")
-    identity = _effective_variant_identity(
-        recipe["ppu"], recipe["model"], recipe["variants"][variant]
-    )
     golden_rel, chip = golden_path_for(
         {
-            **identity,
+            "golden_model_key": golden_model_key,
             "hardware": hardware,
             "tier": "e2e_perf",
             "golden_profile": profile,
@@ -666,9 +673,7 @@ def _validate_e2e_perf(
     ):
         raise ValidationError(f"{context}: unsafe performance Golden path")
     try:
-        golden = load_performance_golden(
-            golden_path, model=identity["golden_model_key"], chip=chip
-        )
+        golden = load_performance_golden(golden_path, model=golden_model_key, chip=chip)
     except (OSError, ValueError) as exc:
         raise ValidationError(f"{context}: invalid performance Golden: {exc}") from exc
     stages = cfg["stages"]
@@ -727,6 +732,7 @@ def _validate_e2e_perf(
     result = {
         "deployment": name,
         "pd_config": pd,
+        "golden_model_key": golden_model_key,
         "golden": golden,
         "stages": copy.deepcopy(stages),
     }
@@ -948,6 +954,7 @@ def _validate_bound_policy(
             "model_id",
             "recipe",
             "variant",
+            "golden_model_key",
             "hardware",
             "frameworks",
             "measurement",
@@ -1020,6 +1027,7 @@ def _validate_bound_policy(
             recipe=rec_doc,
             variant=policy_variant,
             hardware=policy["hardware"],
+            golden_model_key=policy["golden_model_key"],
             context=f"{context}.tiers.e2e_perf",
             base_dir=base_dir,
         )
@@ -1095,10 +1103,16 @@ def _validate_bound_policy(
         if "model_sanity" in tiers:
             ms = _check_keys(
                 tiers["model_sanity"],
-                allowed={"stages"},
+                allowed={"stages", "ready_timeout_s"},
                 required={"stages"},
                 context=f"{context}.tiers.model_sanity",
             )
+            if "ready_timeout_s" in ms and (
+                type(ms["ready_timeout_s"]) is not int or ms["ready_timeout_s"] <= 0
+            ):
+                raise ValidationError(
+                    f"{context}.tiers.model_sanity.ready_timeout_s must be a positive integer"
+                )
             if not isinstance(ms["stages"], list):
                 raise ValidationError(
                     f"{context}.tiers.model_sanity.stages must be a list"

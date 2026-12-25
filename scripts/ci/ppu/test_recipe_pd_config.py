@@ -634,10 +634,10 @@ class RecipePDConfigTest(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 self.resolve()
-        recipe = recipes._load_yaml(RECIPE)
-        recipe["ppu"]["golden_model_key"] = "../escape"
-        with self.assertRaises(ValueError):
-            self.resolve(recipe=recipe)
+        policy = recipes._load_yaml(POLICY)
+        policy["golden_model_key"] = "../escape"
+        with self.assertRaisesRegex(ValueError, "golden_model_key"):
+            self.resolve(policy=policy)
 
     def test_digest_covers_nonleader_roles_workload_and_golden(self):
         resolved = self.resolve()

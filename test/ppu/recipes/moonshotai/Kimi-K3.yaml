@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: kimi-k3-mxfp4, tokenizer: kimi-k3-mxfp4}
   hf_model_id: moonshotai/Kimi-K3
-  golden_model_key: kimi_k3_mxfp4
   topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
   external_env:
     - DG_USE_MOE_DYNAMIC_TILE
@@ -61,7 +60,7 @@ variants:
     precision: mxfp4
     hardware: zhenwu_m890
     topology: {kind: multi_node, nodes: 2, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --tp-size
       - "4"
@@ -91,7 +90,7 @@ variants:
     precision: mxfp4
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --tp-size
       - "32"
@@ -126,7 +125,7 @@ variants:
     precision: mxfp4
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --tp-size
       - "32"
@@ -171,9 +170,8 @@ variants:
     hardware: zhenwu_810e
     requires_assets_map: true
     topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     assets: {model: kimi-k3-int4-w4a16, tokenizer: kimi-k3-int4-w4a16}
-    golden_model_key: kimi_k3_int4_w4a16_810e
     served_name: kimi-k3-810e-w4a16
     extra_args:
       - --tp-size
@@ -202,9 +200,8 @@ variants:
     hardware: zhenwu_810e
     requires_assets_map: true
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     assets: {model: kimi-k3-int4-w4a16, tokenizer: kimi-k3-int4-w4a16}
-    golden_model_key: kimi_k3_int4_w4a16_810e
     served_name: kimi-k3-810e-w4a16
     extra_args:
       - --tp-size

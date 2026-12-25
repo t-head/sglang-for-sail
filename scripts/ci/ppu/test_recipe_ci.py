@@ -1888,60 +1888,62 @@ class RecipeContractTest(unittest.TestCase):
                 self.assertIsNone(result["layer_override"])
                 self.assertNotIn("fallback_reason", result)
 
-    def test_model_sanity_startup_budget_accounts_for_slow_weight_loads(self):
-        for model, width, expected_timeout, board in (
-            ("glm-5.3", 8, 7200, "ZW-M890P"),
-            ("deepseek-v4-flash-810e-w8a8", 8, 2400, "OAM-810E"),
+    def test_model_sanity_startup_budget_comes_from_policy(self):
+        for model, nodes, width, board, budget in (
+            ("fixture-server", 1, 4, "ZW-M890P", None),
+            ("fixture-server-810e-w8a8", 1, 4, "OAM-810E", 7200),
+            ("fixture-multinode", 2, 8, "ZW-M890P", 8100),
         ):
-            env = {
-                "PPU_CI_BOARD": board,
-                "RECIPE_PPU_COUNT": str(width),
-            }
-            if board == "OAM-810E":
-                # Non-default 810E variants resolve weights through PPU_CI_HF_CACHE_ROOT.
-                use_cache_ref = True
-            else:
-                use_cache_ref = False
-            with (
-                self.subTest(model=model),
-                tempfile.TemporaryDirectory() as temp,
-            ):
-                run_env = dict(env)
-                if use_cache_ref:
-                    run_env["PPU_CI_HF_CACHE_ROOT"] = temp
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as temp:
+                policy = _load_yaml(DEFAULT_POLICY_ROOT / f"models/{model}.yaml")
+                if budget is not None:
+                    policy["tiers"]["model_sanity"]["ready_timeout_s"] = budget
+                path = Path(temp) / "policy.yaml"
+                path.write_text(yaml.safe_dump(policy), encoding="utf-8")
+                env = {
+                    "PPU_CI_BOARD": board,
+                    "RECIPE_PPU_COUNT": str(width),
+                    "PPU_CI_NNODES": str(nodes),
+                    "PPU_CI_RANKS_DIR": temp,
+                    "PPU_CI_DIST_INIT_ADDR": "127.0.0.1:2040",
+                }
+                if nodes > 1 or policy.get("variant"):
+                    env["PPU_CI_HF_CACHE_ROOT"] = temp
                 else:
-                    run_env["PPU_RECIPE_CONTAINER_MODEL"] = temp
+                    env["PPU_RECIPE_CONTAINER_MODEL"] = temp
                 with (
-                    patch(
-                        "recipe_runner.MODEL_SANITY_READY_TIMEOUTS",
-                        {"zai-org/GLM-5.3": 7200},
-                    ),
-                    patch.dict(os.environ, run_env, clear=False),
+                    patch.dict(os.environ, env, clear=True),
                     patch("recipe_runner.RESULTS", Path(temp) / "results"),
                     patch(
-                        "recipe_runner.cached_model_path",
+                        "recipe_runner._resolve_gang_snapshot",
                         return_value=(temp, "a" * 40),
-                    ) as mock_cache,
+                    ) as snapshot,
+                    patch("recipe_runner.warm_pp_stage_shards", return_value=0),
                     patch(
                         "recipe_runner.server",
                         side_effect=RuntimeError("stop at launch"),
                     ) as launch,
+                    self.assertRaisesRegex(RuntimeError, "stop at launch"),
                 ):
-                    with self.assertRaisesRegex(RuntimeError, "stop at launch"):
-                        run(
-                            DEFAULT_POLICY_ROOT / f"models/{model}.yaml",
-                            "model_sanity",
-                            0,
-                        )
-                    if use_cache_ref:
-                        mock_cache.assert_called_once()
-                    else:
-                        mock_cache.assert_not_called()
-                    config, tier, _, timeout = launch.call_args.args
-                    self.assertEqual(
-                        (tier, timeout), ("model_sanity", expected_timeout)
-                    )
-                    self.assertNotIn("dummy", config["flags"])
+                    run(path, "model_sanity", 0)
+                expected = 2400 if budget is None else budget
+                if "PPU_CI_HF_CACHE_ROOT" in env:
+                    self.assertEqual(snapshot.call_args.kwargs["timeout_s"], expected)
+                else:
+                    snapshot.assert_not_called()
+                config, tier, _, timeout = launch.call_args.args
+                self.assertEqual((tier, timeout), ("model_sanity", expected))
+                self.assertNotIn("dummy", config["flags"])
+
+    def test_model_sanity_ready_timeout_must_be_a_positive_integer(self):
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/fixture-server.yaml")
+        for value in (0, -1, True, 1.5, None, "600"):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValidationError, "ready_timeout_s"),
+            ):
+                policy["tiers"]["model_sanity"]["ready_timeout_s"] = value
+                validate_policy_structure(policy, context="test", tier="model_sanity")
 
     def test_worker_rejects_recipe_with_wrong_allocation(self):
         with (
@@ -2817,6 +2819,42 @@ class RunEvidenceTest(unittest.TestCase):
                 self.validate_performance_policy(
                     result, policy, golden, recipe_text=recipe
                 )
+
+    def test_performance_allocation_uses_node_fields_not_yaml_layout(self):
+        result = self.performance_result()
+        recipe = self.pd_recipe.read_text()
+        for node in (
+            "prefill-0: { devices: 8, rank: 0 }",
+            '"prefill-0": {"devices":8, "rank":0}  # one host',
+            "prefill-0:\n        devices: 8\n        rank: 0",
+            "'prefill-0':\n        'rank': 0  # first\n        'devices': 8",
+        ):
+            with self.subTest(node=node):
+                changed = recipe.replace("prefill-0: {rank: 0, devices: 8}", node)
+                self.assertNotEqual(changed, recipe)
+                self.assertEqual(yaml.safe_load(recipe), yaml.safe_load(changed))
+                self.validate_performance_policy(result, recipe_text=changed)
+
+    def test_performance_allocation_rejects_invalid_node_maps(self):
+        result = self.performance_result()
+        recipe = self.pd_recipe.read_text()
+        for node in (
+            "prefill-0: {devices: 8}",
+            "prefill-0: {devices: 8, rank: 0, extra: 1}",
+            "prefill-0: {devices: 8, rank: 1, 'rank': 0}",
+            'prefill-0:\n        rank: 0\n        devices: 4\n        "devices": 8',
+            "prefill-0: {rank: false, devices: 8}",
+            "prefill-0: {rank: 0, devices: 4}",
+            "prefill-0: {rank: 0, devices: *count}",
+            "prefill-0: &alias {rank: 0, devices: 8}",
+            "prefill-0: {rank: 0, devices: 8}\n      'prefill-0': {rank: 0, devices: 8}",
+        ):
+            with (
+                self.subTest(node=node),
+                self.assertRaisesRegex(ValueError, "allocation"),
+            ):
+                changed = recipe.replace("prefill-0: {rank: 0, devices: 8}", node)
+                self.validate_performance_policy(result, recipe_text=changed)
 
     def test_performance_policy_rejects_ambiguous_allocation_and_stages(self):
         result = self.performance_result()
@@ -5450,7 +5488,6 @@ class PresetCatalogContractTest(unittest.TestCase):
                 expected_identity = {**doc["ppu"], **variant}
                 for key in (
                     "hf_model_id",
-                    "golden_model_key",
                     "served_name",
                     "topology",
                 ):
@@ -5930,7 +5967,6 @@ class PresetCatalogContractTest(unittest.TestCase):
                     "tokenizer": "glm-5.3-w8a8-int8",
                 },
                 "hf_model_id": "T-HEAD/GLM-5.3-W8A8-INT8",
-                "golden_model_key": "glm_5_3_w8a8_int8",
                 "served_name": "glm-5.3-w8a8-int8",
                 "extra_args": ["--tp-size", "16"],
             }
@@ -6049,7 +6085,7 @@ class PresetCatalogContractTest(unittest.TestCase):
         fp8_id = base_glm["variants"]["fp8"]["hf_model_id"]
         mxfp4_asset = base_glm["ppu"]["assets"]["model"]
         fp8_asset = base_glm["variants"]["fp8"]["assets"]["model"]
-        fp8_golden = base_glm["variants"]["fp8"]["golden_model_key"]
+        fp8_golden = "fixture_custom_fp8"
 
         def _make_snapshot(cache_root: Path, repo_id: str, revision: str) -> Path:
             folder = f"models--{repo_id.replace('/', '--')}"
@@ -6090,6 +6126,7 @@ class PresetCatalogContractTest(unittest.TestCase):
 
                 pol = _load_yaml(root / "test/ppu/policy/models/glm-5.3.yaml")
                 pol["variant"] = "fp8"
+                pol["golden_model_key"] = fp8_golden
                 pol["tiers"] = {"fast_sanity": pol["tiers"]["fast_sanity"]}
                 pol_path = root / "test/ppu/policy/models/glm-5.3-fp8.yaml"
                 pol_path.write_text(yaml.safe_dump(pol, sort_keys=False))
@@ -7752,7 +7789,6 @@ class PresetCatalogContractTest(unittest.TestCase):
         for missing_field in (
             "assets",
             "hf_model_id",
-            "golden_model_key",
             "served_name",
         ):
             bad = copy.deepcopy(glm_doc)
@@ -7773,7 +7809,6 @@ class PresetCatalogContractTest(unittest.TestCase):
 
         for field, dup_val in (
             ("hf_model_id", glm_doc["ppu"]["hf_model_id"]),
-            ("golden_model_key", glm_doc["ppu"]["golden_model_key"]),
             ("served_name", glm_doc["ppu"]["served_name"]),
         ):
             dup = copy.deepcopy(glm_doc)
@@ -7825,7 +7860,6 @@ class PresetCatalogContractTest(unittest.TestCase):
         # 6. Fallback identity equivalence & exempted-sibling collision fail closed.
         fallback_dup = copy.deepcopy(glm_doc)
         for blk in (fallback_dup["ppu"], fallback_dup["variants"]["default"]):
-            blk.pop("golden_model_key", None)
             blk.pop("served_name", None)
             blk.pop("hf_model_id", None)
         fallback_dup["variants"]["fp8"]["served_name"] = fallback_dup["ppu"]["assets"][
@@ -8882,11 +8916,9 @@ class PresetCatalogContractTest(unittest.TestCase):
             qrec_dir.mkdir(parents=True)
             qpol_path = qpol_dir / "quoted.yaml"
             qrec_path = qrec_dir / "Quoted.yaml"
-            qrec_path.write_text(
-                "ppu:\n  'golden_model_key': 'qwen3.8_27b_bf16'\nvariants:\n  bf16_810e:\n    precision: bf16\n"
-            )
+            qrec_path.write_text("variants:\n  bf16_810e:\n    precision: bf16\n")
             qpol_path.write_text(
-                '\'hardware\': "zhenwu_810e"\nrecipe: test/ppu/recipes/fixture/Quoted.yaml\nvariant: "bf16_810e"\n'
+                "'hardware': \"zhenwu_810e\"\nrecipe: test/ppu/recipes/fixture/Quoted.yaml\ngolden_model_key: 'qwen3.8_27b_bf16'\nvariant: \"bf16_810e\"\n"
             )
             with patch.object(rp_mod, "MODEL_POLICY_ROOT", qpol_dir):
                 qcontract = rp_mod._policy_contract(qpol_path)

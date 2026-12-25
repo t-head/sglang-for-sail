@@ -4,7 +4,6 @@ ppu:
   visibility: public
   assets: {model: deepseek-v4.1-flash-1017-mxfp4, tokenizer: deepseek-v4.1-flash-1017-mxfp4}
   hf_model_id: T-HEAD/DeepSeek-V4.1-Flash-1017-MXFP4-FP8-Engram-MXFP8
-  golden_model_key: deepseek_v41_flash_1017_mxfp4
   topology: {kind: single_node, nodes: 1, devices_per_node: 8}
   external_env: [DG_USE_MOE_DYNAMIC_TILE, HGGC_EMBEDDED_COPY_THRESHOLD, MC_LOG_LEVEL, MC_TE_METRIC, MC_NUM_QP_PER_EP, MC_FORCE_HCA, MOONCAKE_PROTOCOL]
 model:
@@ -116,7 +115,7 @@ variants:
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --engram-config
@@ -197,9 +196,8 @@ variants:
     topology: {kind: single_node, nodes: 1, devices_per_node: 16}
     assets: {model: deepseek-v4.1-flash-1017-810e-w8a8, tokenizer: deepseek-v4.1-flash-1017-810e-w8a8}
     hf_model_id: T-HEAD/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken-Engram-MXFP8
-    golden_model_key: deepseek_v41_flash_1017_w8a8
     served_name: deepseek-v4.1-flash-1017-810e-w8a8
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --engram-config
@@ -253,9 +251,8 @@ variants:
     topology: {kind: single_node, nodes: 1, devices_per_node: 16}
     assets: {model: deepseek-v4.1-flash-1017-810e-w8a8, tokenizer: deepseek-v4.1-flash-1017-810e-w8a8}
     hf_model_id: T-HEAD/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken-Engram-MXFP8
-    golden_model_key: deepseek_v41_flash_1017_w8a8
     served_name: deepseek-v4.1-flash-1017-810e-w8a8
-    allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
+    allow_shared_fields: [assets, hf_model_id, served_name]
     extra_args:
       - --trust-remote-code
       - --engram-config

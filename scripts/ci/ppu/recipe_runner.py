@@ -70,24 +70,7 @@ MODEL = "recipe-model"
 RESULTS = Path(os.environ.get("PPU_CI_ARTIFACT_DIR", "/artifacts")) / "results"
 # Full-model graph capture and cold DeepGEMM compilation can exceed 30 minutes.
 SINGLE_NODE_READY_TIMEOUT = 3600
-MODEL_SANITY_READY_TIMEOUTS = {
-    # GLM's 141-shard cold load took 63 minutes on TP4 before CUDA graph capture and DeepGEMM warmup.
-    "zai-org/GLM-5.3": 6600,
-    # GLM Flash loaded 27 of 62 shards in 39 minutes.
-    "zai-org/GLM-5.3-Flash": 6600,
-    # MiniMax MXFP4/FP8 loaded 26 of 59 shards in 39 minutes.
-    "MiniMaxAI/MiniMax-M3": 6600,
-    # Both real-weight TP8 jobs were still loading MoE weights at 2400 seconds.
-    "deepseek-ai/DeepSeek-V4-Pro": 6000,
-    # DeepSeek V4 Flash 810E W8A8 DSPARK TP8 cold load + warmup hit 2396s against the 2400s default.
-    "deepseek-ai/DeepSeek-V4-Flash": 6000,
-    # DeepSeek V4.1 Flash 810E W8A8 TP16 cold load + warmup headroom.
-    "deepseek-ai/DeepSeek-V4.1-Flash": 5100,
-    # The first Qwen TP4 run loaded 93 of 131 shards in 39 minutes.
-    "Qwen/Qwen3.8-Flash-Next": 5100,
-    # 213-shard cold load (1.27 TiB) across 2 nodes plus DeepGEMM/graph warmup.
-    "Qwen/Qwen3.8-2.4T-A95B": 10800,
-}
+DEFAULT_MODEL_SANITY_READY_TIMEOUT = 2400
 
 
 def phase(name):
@@ -2306,19 +2289,22 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
         nonlocal authorized
         if interrupted:
             raise InterruptedError(f"PD interrupted by signal {interrupted[0]}")
-        if cleanup_ready:
+        # Observe exits before reading the cleanup grant. Otherwise a peer
+        # can receive the grant and exit between our two barrier reads.
+        worker_exited = not authorized and not worker_exits.isdisjoint(
+            _barrier_names(barrier)
+        )
+        return_codes = [process.poll() for process in processes]
+        if cleanup_ready and not authorized:
             cleanup = read("pd-cleanup.json", 0)
             authorized = cleanup is not None and cleanup.get("status") == "ok"
-        for process in processes:
-            rc = process.poll()
+        for rc in return_codes:
             if rc is not None and not (authorized and rc == 0):
                 phase("server_exit")
                 raise StartupError("server_exit")
         # A peer may reject the RoCE plan before this rank sees its offers.
         failed_phase = "multinode_network" if probing else "worker_exit"
-        if _peer_failures(barrier, own_rank=rank) or (
-            not authorized and worker_exits.intersection(_barrier_names(barrier))
-        ):
+        if _peer_failures(barrier, own_rank=rank) or (worker_exited and not authorized):
             phase(failed_phase)
             raise StartupError(failed_phase)
         if rank != 0:
@@ -2898,7 +2884,7 @@ def run(policy_path, tier, queue_s):
     if pd_perf or expected_nnodes > 1:
         if pd_perf:
             # The trusted allocator enforces pool limits; runtime checks its
-            # actual reservation against the effective Golden-bound topology.
+            # actual reservation against the policy-selected topology.
             allocation_ok = eff_topo["kind"] == "pd_disagg"
         else:
             allocation_ok = supports_multinode_allocation(
@@ -2944,8 +2930,8 @@ def run(policy_path, tier, queue_s):
             raise ValueError("incorrect recipe identity or device width")
     revision = _model_revision(effective["hf_model_id"])
     uses_cache_ref = revision is None and "PPU_CI_HF_CACHE_ROOT" in os.environ
-    snapshot_wait_timeout = (
-        MODEL_SANITY_READY_TIMEOUTS.get(policy["model_id"], 2400)
+    ready_timeout = (
+        policy["tiers"][tier].get("ready_timeout_s", DEFAULT_MODEL_SANITY_READY_TIMEOUT)
         if tier == "model_sanity"
         else 1800
     )
@@ -2963,7 +2949,7 @@ def run(policy_path, tier, queue_s):
             nnodes=expected_nnodes,
             node_rank=node_rank,
             barrier_dir=barrier_dir,
-            timeout_s=float(snapshot_wait_timeout),
+            timeout_s=float(ready_timeout),
             **(
                 {"read_record": lambda name: _pd_read(barrier_dir, name)}
                 if pd_perf
@@ -3078,7 +3064,6 @@ def run(policy_path, tier, queue_s):
         )
     else:
         stages = {stage["kind"]: stage for stage in policy["tiers"][tier]["stages"]}
-        ready_timeout = MODEL_SANITY_READY_TIMEOUTS.get(policy["model_id"], 2400)
         with server(config, "model_sanity", result, ready_timeout, **server_kwargs):
             if warm_s > 0:
                 result["cold_start_s"] = round(result["cold_start_s"] + warm_s, 3)

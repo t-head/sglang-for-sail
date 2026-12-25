@@ -1,5 +1,6 @@
 schema_version: ppu-test-policy/v1
 recipe: test/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+golden_model_key: qwen3.8_27b_fp8
 tiers:
   fast_sanity:
     dummy_weights: true
