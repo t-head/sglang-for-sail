@@ -21,6 +21,47 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestDeepseekV41DeepGemmProjections(CustomTestCase):
+    def test_fused_wv_o_output_is_bf16_for_bf16_and_fp8_q(self):
+        for rows in (256, 1024):
+            context = torch.empty(
+                (rows, 8, 4096), dtype=torch.float8_e4m3fn, device="meta"
+            )
+            scale = torch.empty((rows, 8), dtype=torch.float32, device="meta")
+            layer = SimpleNamespace(
+                attn_mqa=None,
+                compress_ratio=0,
+                mega_cos_sin_cache=None,
+                n_local_groups=8,
+                attn_tp_size=1,
+                mega_wo_a=object(),
+                _v41f_o_weight=object(),
+                _mega_mxfp8_output=lambda _: False,
+                _log_v41f_projection=mock.Mock(),
+            )
+            backend = SimpleNamespace(forward=mock.Mock(return_value=(context, scale)))
+            for q_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+                with self.subTest(rows=rows, q_dtype=q_dtype):
+                    q = torch.empty((rows, 64, 512), dtype=q_dtype, device="meta")
+                    project = mock.Mock()
+                    deep_gemm = SimpleNamespace(
+                        experimental=SimpleNamespace(v41f_wv_o_proj=project),
+                    )
+                    with (
+                        mock.patch.dict(sys.modules, deep_gemm=deep_gemm),
+                        mock.patch.object(
+                            deepseek_v4.mhc, "run_deferred_attn_stats_fork"
+                        ),
+                    ):
+                        output = MQALayer._mega_core(
+                            layer, q, None, None, backend, allow_mxfp8_output=True
+                        )
+                    project.assert_called_once()
+                    self.assertIs(project.call_args.args[-1], output)
+                    self.assertEqual(output.shape, (rows, 5120))
+                    self.assertEqual(output.dtype, torch.bfloat16)
+                    self.assertEqual(output.device, q.device)
+                    self.assertTrue(output.is_contiguous())
+
     def test_projection_flags_default_on_sail(self):
         for name in ("SGLANG_OPT_V41F_QKV_LORA", "SGLANG_OPT_V41F_WV_O"):
             flag = getattr(deepseek_v4.envs, name)
@@ -226,6 +267,26 @@ class TestDeepseekV41DeepGemmProjections(CustomTestCase):
         fused_weight, fused_scale = MQALayer._v41f_channel_weight(layer, 32, 64)
         self.assertEqual(fused_weight.data_ptr(), weight.data_ptr())
         self.assertEqual(fused_scale.data_ptr(), scale.data_ptr())
+
+    def test_packet_q_b_keeps_original_projected_weights_for_fused_qkv(self):
+        weight = torch.arange(8).reshape(4, 2).float()
+        scale = torch.arange(4).reshape(4, 1).float()
+        layer = SimpleNamespace(
+            wq_b=SimpleNamespace(weight=weight, weight_scale=scale),
+            _v41f_qkv_weights=(None, None, weight, scale, None, None),
+        )
+        MQALayer._preserve_v41f_q_b_weights(layer)
+        saved_weight, saved_scale = layer._v41f_qkv_weights[2:4]
+        weight.copy_(weight.flip((0,)))
+        scale.copy_(scale.flip((0,)))
+        self.assertTrue(torch.equal(saved_weight, weight.flip((0,))))
+        self.assertTrue(torch.equal(saved_scale, scale.flip((0,))))
+
+        # Separate QKV buffers (including the Indexer concatenation and weight
+        # reload) keep their addresses.
+        weights = layer._v41f_qkv_weights
+        MQALayer._preserve_v41f_q_b_weights(layer)
+        self.assertIs(layer._v41f_qkv_weights, weights)
 
     def test_direct_weight_update_rejects_either_enabled_projection(self):
         model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)

@@ -57,6 +57,95 @@ def test_q8kv8_sparse_prefill_backend_selector_uses_cli_value(monkeypatch):
     assert not use_dsv4_q8kv8_sparse_prefill("cutedsl_h16")
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_paged_swa_tail_gathers_only_live_uniform_fp8_slots():
+    from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
+        dequantize_k_cache_paged_dsv4,
+    )
+
+    if not get_platform().is_sail:
+        pytest.skip("native 512-byte MegaAttention is a SAIL path")
+    device = torch.device("cuda")
+    page_size, window = 256, 128
+    full = 126976 + 512
+    positions = torch.arange(full - window, full, dtype=torch.int32, device=device)
+    rel = torch.arange(window, dtype=torch.int32, device=device)
+    # Physical slots are deliberately different from their sequence positions.
+    live_slots = rel + 17
+    lengths = rel + 1
+    valid = rel[None, :] < lengths[:, None]
+    slots = torch.where(valid, live_slots[(rel[:, None] - rel).clamp_min(0)], -1)
+    slots = torch.nn.functional.pad(slots, (0, 0, 0, 1), value=7)
+    lengths = torch.nn.functional.pad(lengths, (0, 1))
+    seq = torch.tensor([full], dtype=torch.int32, device=device)
+    tail = torch.tensor([window], dtype=torch.int32, device=device)
+    cache = SparsePrefillChunkCache.build(
+        seq_lens=seq,
+        extend_seq_lens=tail,
+        query_lens=tail,
+        query_pos=torch.nn.functional.pad(positions, (0, 1)),
+        req_pool_indices=torch.zeros(1, dtype=torch.int32, device=device),
+        req_to_token=None,
+        full_to_swa=None,
+        swa_window_size=window,
+        swa_page_size=page_size,
+        num_qo_tokens=window + 1,
+        max_seq_len=full,
+        total_swa=window,
+        paged_swa=(slots, lengths),
+        seq_lens_cpu=[full],
+        query_lens_cpu=[window],
+    )
+    assert not torch.any(cache.swa_token_ids == 7)
+    assert cache.swa_token_ids.numel() == slots.numel()
+    assert (cache.swa_token_ids.view_as(slots)[window] == 0).all()
+    # Check the actual Triton combiner in both the SWA-only and C2 paths.
+    for ratio in (0, 2):
+        if ratio:
+            c_pages = (full // ratio + page_size - 1) // page_size
+            core = SimpleNamespace(
+                page_table=torch.arange(c_pages, dtype=torch.int32, device=device)
+                .expand(window + 1, -1)
+                .contiguous(),
+                sparse_raw_indices=lambda _: torch.zeros(
+                    (window + 1, 1), dtype=torch.int32, device=device
+                ),
+            )
+            extra_ids, combined, combined_lens = cache.layer_inputs(
+                ratio, core, page_size
+            )
+            base = extra_ids.numel()
+            torch.testing.assert_close(combined[:window, 0], torch.zeros_like(rel))
+        else:
+            combined, combined_lens = cache.c0_combined_indices, cache.c0_combined_lens
+            base = 0
+        torch.testing.assert_close(
+            combined_lens[:window], lengths[:window] + bool(ratio)
+        )
+        rebased = combined[:window, bool(ratio) : bool(ratio) + window] - base
+        assert (
+            cache.swa_token_ids[rebased[valid].long()] == slots[:window][valid]
+        ).all()
+        assert (combined[window] == -1).all() and combined_lens[window] == 0
+
+    src = (torch.arange(page_size * 512, device=device) % 37).float()
+    src = src.to(torch.float8_e4m3fn).view(page_size, 512)
+    for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        out = torch.empty(
+            (cache.swa_token_ids.numel(), 1, 512), dtype=dtype, device=device
+        )
+        dequantize_k_cache_paged_dsv4(
+            src.view(torch.uint8).reshape(1, -1),
+            cache.swa_token_ids,
+            page_size,
+            out=out,
+            layout=KVLayout.UNIFORM_FP8,
+        )
+        expected = src.float().index_select(0, cache.swa_token_ids.long())
+        torch.testing.assert_close(out[:, 0].float(), expected, rtol=0, atol=0)
+
+
 class _Pool:
     def __init__(self, page_size: int):
         self.page_size = page_size

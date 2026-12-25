@@ -8,10 +8,12 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
+    BuildCausalSwaPageIndices,
     late_layer_tail_layout,
 )
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
 from sglang.srt.layers.attention import deepseek_v4_backend
+from sglang.srt.layers.attention.dsv4 import sparse_prefill_utils
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
     DeepseekV4AttnBackend,
@@ -35,6 +37,180 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
+
+
+class TestNativeFp8SparsePrefillTail(CustomTestCase):
+    def test_paged_swa_gather_size_boundary(self):
+        for rows in (512, 513):
+            with self.subTest(rows=rows):
+                slots = (
+                    torch.arange(rows * SWA_WINDOW, dtype=torch.int32).view(
+                        rows, SWA_WINDOW
+                    )
+                    % 17
+                )
+                slots[:, 1] = -1
+                lengths = torch.full((rows,), 3, dtype=torch.int32)
+                seq = torch.tensor([rows], dtype=torch.int32)
+                with (
+                    patch.object(torch, "unique", wraps=torch.unique) as unique,
+                    patch.object(
+                        sparse_prefill_utils,
+                        "combine_topk_swa_indices",
+                        return_value=(None, None),
+                    ),
+                ):
+                    cache = sparse_prefill_utils.SparsePrefillChunkCache.build(
+                        seq_lens=seq,
+                        extend_seq_lens=seq,
+                        query_lens=seq,
+                        query_pos=torch.arange(rows, dtype=torch.int32),
+                        req_pool_indices=torch.zeros(1, dtype=torch.int32),
+                        req_to_token=None,
+                        full_to_swa=None,
+                        swa_window_size=SWA_WINDOW,
+                        swa_page_size=256,
+                        num_qo_tokens=rows,
+                        max_seq_len=rows,
+                        total_swa=rows,
+                        paged_swa=(slots, lengths),
+                    )
+                self.assertEqual(unique.call_count, int(rows > 512))
+                self.assertEqual(
+                    cache.swa_token_ids.numel(), slots.numel() if rows == 512 else 17
+                )
+                valid = (slots >= 0) & (torch.arange(SWA_WINDOW) < lengths[:, None])
+                self.assertTrue((cache.swa_indices[~valid] == -1).all())
+                indices = cache.swa_indices[valid].long()
+                torch.testing.assert_close(cache.swa_token_ids[indices], slots[valid])
+
+    def test_cold_and_cached_long_prefix_use_only_the_floored_swa_slots(self):
+        backend = object.__new__(DeepseekV4AttnBackend)
+        backend.is_dsv41 = backend.mega_attn = True
+        backend.trtllm_attn = False
+        backend.token_to_kv_pool = SimpleNamespace(
+            uniform_fp8=True,
+            request_window=None,
+            get_swa_key_page_size=lambda: 256,
+            full_to_swa_index_mapping=torch.arange(132096, dtype=torch.int64).roll(19),
+        )
+        backend.req_to_token = torch.arange(132096, dtype=torch.int32).view(1, -1)
+        backend.dsv4_prefill_backend = "flashmla_sparse_q8"
+        backend.sparse_prefill_kv_buffer = sparse_prefill_utils.SparsePrefillKVBuffer(
+            CPU
+        )
+
+        # Last cold chunk of the 124K prefix, then a short extend on that hit.
+        for full, extend in ((126976, 4096), (127488, 512)):
+            with self.subTest(full=full, extend=extend):
+                rows, tail_lens, floor = late_layer_tail_layout(
+                    extend_lens_cpu=[extend],
+                    seq_lens_cpu=[full],
+                    tail_len=SWA_WINDOW,
+                    device=CPU,
+                )
+                positions = (full - extend + rows).to(torch.int32)
+                live_rows = len(positions)
+                # Supply two padded rows containing a stale but legal physical
+                # slot. They must not get swept into the gathered workspace.
+                padded_rows = live_rows + 2
+                mapping = backend.token_to_kv_pool.full_to_swa_index_mapping
+                reqs = torch.zeros(live_rows, dtype=torch.int32)
+                slots = BuildCausalSwaPageIndices.torch(
+                    req_to_token=backend.req_to_token,
+                    full_to_swa_mapping=mapping,
+                    req_pool_indices_repeated=reqs,
+                    seq_lens_casual=positions + 1,
+                    swa_window=SWA_WINDOW,
+                    page_index_aligned_size=64,
+                    swa_replay_start=floor,
+                )
+                lengths = positions - floor + 1
+                core = SimpleNamespace(
+                    positions=torch.nn.functional.pad(positions, (0, 2)),
+                    seq_lens_casual=torch.nn.functional.pad(positions + 1, (0, 2)),
+                    request_window_layout=None,
+                    swa_page_indices=torch.nn.functional.pad(
+                        slots, (0, 0, 0, 2), value=17
+                    ),
+                    swa_topk_lengths=torch.nn.functional.pad(lengths, (0, 2), value=1),
+                )
+                backend.forward_metadata = SimpleNamespace(
+                    late_layer_tail=SimpleNamespace(
+                        extend_seq_lens=torch.tensor(tail_lens, dtype=torch.int32),
+                        extend_seq_lens_cpu=tail_lens,
+                    ),
+                    sparse_prefill_cache=None,
+                )
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    req_pool_indices=reqs[:1],
+                    seq_lens=torch.tensor([full]),
+                    seq_lens_cpu=torch.tensor([full]),
+                    extend_seq_lens=torch.tensor([extend]),
+                    extend_seq_lens_cpu=[extend],
+                )
+                with (
+                    patch.object(
+                        deepseek_v4_backend, "is_cp_active", return_value=False
+                    ),
+                    patch.object(
+                        deepseek_v4_backend,
+                        "get_platform",
+                        return_value=SimpleNamespace(is_sm120=False),
+                    ),
+                    deepseek_v4_backend.envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(
+                        False
+                    ),
+                    patch.object(
+                        sparse_prefill_utils,
+                        "build_swa_token_ids",
+                        side_effect=AssertionError(
+                            "tail must not gather unwritten history"
+                        ),
+                    ),
+                    patch.object(
+                        sparse_prefill_utils, "combine_topk_swa_indices"
+                    ) as combine,
+                ):
+                    combine.side_effect = lambda **kw: (
+                        kw["swa_indices"],
+                        kw["swa_lengths"],
+                    )
+                    self.assertTrue(
+                        backend._use_sparse_prefill(batch, num_qo_tokens=padded_rows)
+                    )
+                    for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                        with patch.object(batch, "forward_mode", mode):
+                            self.assertFalse(
+                                backend._use_sparse_prefill(
+                                    batch, num_qo_tokens=padded_rows
+                                )
+                            )
+                    with patch.object(backend.token_to_kv_pool, "uniform_fp8", False):
+                        self.assertFalse(
+                            backend._use_sparse_prefill(
+                                batch, num_qo_tokens=padded_rows
+                            )
+                        )
+                    cache = backend._build_sparse_prefill_chunk_cache(
+                        batch, core, num_qo_tokens=padded_rows
+                    )
+
+                self.assertEqual(int(cache.query_start_loc[-1]), live_rows)
+                self.assertEqual(cache.swa_token_ids.numel(), padded_rows * SWA_WINDOW)
+                self.assertNotIn(17, cache.swa_token_ids.tolist())
+                self.assertEqual(cache.swa_lengths.tolist(), lengths.tolist() + [0, 0])
+                self.assertTrue((cache.swa_indices[live_rows:] == -1).all())
+                for row, (pos, start) in enumerate(
+                    zip(positions.tolist(), floor.tolist())
+                ):
+                    expected = mapping[torch.arange(pos, start - 1, -1)].to(torch.int32)
+                    selected = cache.swa_indices[row, : len(expected)].to(torch.long)
+                    torch.testing.assert_close(cache.swa_token_ids[selected], expected)
+                    self.assertTrue(
+                        (cache.swa_indices[row, len(expected) :] == -1).all()
+                    )
 
 
 def _batch(extend_lens, starts=None, capture=CaptureHiddenMode.NULL):

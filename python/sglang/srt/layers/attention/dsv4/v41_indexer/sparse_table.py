@@ -12,6 +12,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
+    candidate_blocks_presorted,
     candidate_row_lens,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import (
@@ -29,7 +30,10 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_sparse,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_bf16
+from sglang.srt.layers.attention.dsv4.indexer import (
+    supports_sail_block_topk,
+    topk_transform_paged_bf16,
+)
 from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
 from sglang.srt.utils.device import async_h2d
 
@@ -58,6 +62,35 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
 
+def _use_ordered_source_blocks(logits):
+    return logits.shape[0] == 1024 and 131072 <= logits.shape[1] <= 147456
+
+
+def _select_decode_candidates(logits, lengths, blocks, output):
+    if (
+        logits.shape == (1024, 16384)
+        and logits.stride(0) % 8 == 0
+        and logits.storage_offset() % 8 == 0
+        and supports_sail_block_topk(
+            logits,
+            lengths,
+            blocks,
+            output,
+            CANDIDATE_BLOCK_SIZE,
+            compact_candidates=True,
+        )
+    ):
+        from sglang.kernels.ops.attention.dsv4.sampled_topk_sail import (
+            topk_transform_sampled,
+        )
+
+        topk_transform_sampled(
+            logits, lengths.reshape(-1), blocks, output, CANDIDATE_BLOCK_SIZE
+        )
+    else:
+        topk_transform_sparse(logits, lengths, blocks, output)
+
+
 class _SparseTable(CandidateMetadata, msgspec.Struct):
     # [rows, topk_blocks] int32: ascending logical block ids, valid for the first
     # min(topk_blocks, ceil(seq_len / 8)) entries of a row; DeepGEMM reads only those
@@ -72,6 +105,15 @@ class _SparseTable(CandidateMetadata, msgspec.Struct):
     valid_lens: torch.Tensor
     # recorded on the side stream once the fields above are complete
     ready: torch.cuda.Event
+
+
+class _SparseVerifyUnionTable(CandidateMetadata, msgspec.Struct):
+    blocks: torch.Tensor
+    phys_blocks: torch.Tensor
+    valid_lens: torch.Tensor
+    ready: torch.cuda.Event
+    union: tuple
+    num_pages: int
 
 
 class _SparsePrefillTable(_SparseTable):
@@ -299,37 +341,96 @@ class SparseTableBackend:
             indices=indices,
         )
         main_stream = torch.cuda.current_stream()
-        self.alt_stream.wait_stream(main_stream)
-        # The block-selection chain reads logits after the main stream moves on.
-        logits.record_stream(self.alt_stream)
-        # TODO(candidate): one kernel for both selections below (dense logits read once)
-        if logits.dtype == torch.bfloat16:
-            topk_transform_paged_bf16(
-                logits,
-                seq_lens,
-                metadata.page_table,
-                inputs.out_page_indices,
-                metadata.compressed_page_size,
+        use_block_scores = self.topk_blocks == 2048 and supports_sail_block_topk(
+            logits,
+            seq_lens,
+            metadata.page_table,
+            inputs.out_page_indices,
+            metadata.compressed_page_size,
+        )
+        published_physical = None
+        if use_block_scores:
+            from sglang.kernels.ops.attention.dsv4.source_topk_sail import (
+                prepare_source_topk,
+            )
+
+            ordered = _use_ordered_source_blocks(logits)
+            compact, token_blocks, token_lens, blocks, row_valid_lens = (
+                prepare_source_topk(
+                    logits,
+                    seq_lens,
+                    metadata.page_table,
+                    metadata.compressed_page_size,
+                    ordered_blocks=ordered,
+                )
+            )
+            self.alt_stream.wait_stream(main_stream)
+            blocks.record_stream(self.alt_stream)
+            if ordered:
+                published_physical = token_blocks
+                published_physical.record_stream(self.alt_stream)
+            _select_decode_candidates(
+                compact, token_lens, token_blocks, inputs.out_page_indices
             )
         else:
-            topk_transform_paged(
-                logits,
-                seq_lens,
-                metadata.page_table,
-                inputs.out_page_indices,
-                metadata.compressed_page_size,
-            )
-        # per row: block count for the block top-k, sparse-row length for the consumers
+            self.alt_stream.wait_stream(main_stream)
+            logits.record_stream(self.alt_stream)
+            if logits.dtype == torch.bfloat16:
+                topk_transform_paged_bf16(
+                    logits,
+                    seq_lens,
+                    metadata.page_table,
+                    inputs.out_page_indices,
+                    metadata.compressed_page_size,
+                )
+            else:
+                topk_transform_paged(
+                    logits,
+                    seq_lens,
+                    metadata.page_table,
+                    inputs.out_page_indices,
+                    metadata.compressed_page_size,
+                )
         with torch.cuda.stream(self.alt_stream):
-            nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
-            blocks = amax_topk_blocks(logits, seq_lens, nblocks, self.topk_blocks)
-            # in place: ascending, INT32_MAX padded, plus the blocks as pool slots / 8
-            phys_blocks = sort_candidate_blocks(
-                blocks,
-                seq_lens,
-                metadata.page_table,
-                metadata.compressed_page_size,
-            )
+            presorted = False
+            if not use_block_scores:
+                nblocks, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
+                presorted = candidate_blocks_presorted(logits)
+                blocks = amax_topk_blocks(
+                    logits, seq_lens, nblocks, self.topk_blocks, presorted=presorted
+                )
+            phys_blocks = published_physical
+            if phys_blocks is None:
+                phys_blocks = sort_candidate_blocks(
+                    blocks,
+                    seq_lens,
+                    metadata.page_table,
+                    metadata.compressed_page_size,
+                    pre_sorted=presorted,
+                )
+            if (
+                published_physical is not None
+                and inputs.is_verify
+                and data.k_cache.shape[1] == 128
+            ):
+                import deep_gemm
+
+                if hasattr(deep_gemm, "fp4_physical_union_mqa_logits"):
+                    from sglang.kernels.ops.attention.dsv4.physical_union_sail import (
+                        prepare_physical_union,
+                    )
+
+                    row_valid_lens.record_stream(self.alt_stream)
+                    pages = data.k_cache.shape[0]
+                    union = prepare_physical_union(phys_blocks, row_valid_lens, pages)
+                    for tensor in (blocks, phys_blocks, row_valid_lens, *union):
+                        tensor.record_stream(main_stream)
+                    ready = torch.cuda.Event()
+                    ready.record(self.alt_stream)
+                    return _SparseVerifyUnionTable(
+                        blocks, phys_blocks, row_valid_lens, ready, union, pages
+                    )
+
             schedule = build_sparse_indexer_schedule(
                 blocks,
                 seq_lens,
@@ -338,9 +439,8 @@ class SparseTableBackend:
                 data.q_fp4.dtype,
                 self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
             )
-            # consume_decode reads these on the main stream
-            for t in (blocks, schedule, phys_blocks, row_valid_lens):
-                t.record_stream(main_stream)
+            for tensor in (blocks, schedule, phys_blocks, row_valid_lens):
+                tensor.record_stream(main_stream)
             ready = torch.cuda.Event()
             ready.record(self.alt_stream)
             return _SparseTable(
@@ -394,13 +494,17 @@ class SparseTableBackend:
             nblocks, row_valid_lens = candidate_row_lens(
                 chunk_seq_lens, self.topk_blocks
             )
-            blocks = amax_topk_blocks(logits, chunk_seq_lens, nblocks, self.topk_blocks)
+            presorted = candidate_blocks_presorted(logits)
+            blocks = amax_topk_blocks(
+                logits, chunk_seq_lens, nblocks, self.topk_blocks, presorted=presorted
+            )
             del logits  # last use; release it before scoring the next chunk
             phys_blocks = sort_candidate_blocks(
                 blocks,
                 chunk_seq_lens,
                 metadata.page_table[rows],
                 metadata.compressed_page_size,
+                pre_sorted=presorted,
             )
             block_chunks.append(blocks)
             phys_block_chunks.append(phys_blocks)
@@ -428,22 +532,60 @@ class SparseTableBackend:
     def consume_decode(
         self,
         inputs: DecodeInputs,
-        published: Optional[_SparseTable],
+        published: Optional[_SparseTable | _SparseVerifyUnionTable],
     ) -> None:
         assert published is not None
         data = get_deep_gemm_decode_data(
             inputs, self.token_to_kv_pool, weights_dtype=torch.bfloat16
         )
         torch.cuda.current_stream().wait_event(published.ready)
-        logits = sparse_logits(
-            data.q_fp4,
-            data.q_sf,
-            data.k_cache,
-            data.weights.to(torch.bfloat16),
-            published.schedule,
-            published.blocks.shape[1],
-        )
-        topk_transform_sparse(
+        if isinstance(published, _SparseVerifyUnionTable) and data.k_cache.shape[
+            :2
+        ] == (published.num_pages, 128):
+            from sglang.kernels.ops.attention.dsv4.physical_union_sail import (
+                physical_union_logits,
+                physical_union_topk,
+            )
+
+            output = inputs.out_page_indices
+            if (
+                output.shape == (1024, 512)
+                and output.dtype == torch.int32
+                and output.stride(1) == 1
+            ):
+                physical_union_topk(
+                    data,
+                    published.union,
+                    published.valid_lens,
+                    published.phys_blocks,
+                    output,
+                )
+                return
+            logits = physical_union_logits(data, published.union, published.valid_lens)
+        else:
+            if isinstance(published, _SparseVerifyUnionTable):
+                metadata = inputs.paged_metadata
+                schedule = build_sparse_indexer_schedule(
+                    published.blocks,
+                    metadata.compressed_seq_lens.reshape(-1),
+                    metadata.page_table,
+                    metadata.compressed_page_size,
+                    data.q_fp4.dtype,
+                    self._get_request_ids(
+                        inputs, data.q_fp4.shape[0], data.q_fp4.device
+                    ),
+                )
+            else:
+                schedule = published.schedule
+            logits = sparse_logits(
+                data.q_fp4,
+                data.q_sf,
+                data.k_cache,
+                data.weights.to(torch.bfloat16),
+                schedule,
+                published.blocks.shape[1],
+            )
+        _select_decode_candidates(
             logits, published.valid_lens, published.phys_blocks, inputs.out_page_indices
         )
 
@@ -474,9 +616,12 @@ def _build_prefill_table(
     rows_per_request: Optional[List[int]],
     q_dtype: torch.dtype,
     valid_lens: torch.Tensor,
+    presorted: bool = False,
 ) -> _SparsePrefillTable:
     # in place: ascending, INT32_MAX padded, plus the blocks as pool slots / 8
-    phys_blocks = sort_candidate_blocks(blocks, compress_lens, page_table, page_size)
+    phys_blocks = sort_candidate_blocks(
+        blocks, compress_lens, page_table, page_size, pre_sorted=presorted
+    )
     schedule = build_sparse_indexer_schedule(
         blocks, compress_lens, page_table, page_size, q_dtype, request_ids
     )
@@ -523,10 +668,12 @@ def select_prefill_rows(
     nblocks: torch.Tensor,
     out_positions: torch.Tensor,
     out_blocks: torch.Tensor,
-) -> None:
+    presort_blocks: bool = False,
+) -> bool:
     """The source's own top-k (request-local compressed positions) and its top
     blocks from one pass over this query-row view's dense scores; one row of
-    each output per scored row, with ``nblocks`` matching the view."""
+    each output per scored row, with ``nblocks`` matching the view. Return
+    whether all output block rows are already sorted."""
     lens_all = data.compress_lens
     zero_offsets = torch.zeros_like(lens_all)
     topk_blocks = out_blocks.shape[1]
@@ -534,11 +681,24 @@ def select_prefill_rows(
         envs.SGLANG_OPT_DSV41_TOPK_CANDIDATES.get()
         and 0 < out_positions.shape[1] < topk_blocks
     )
+    all_presorted = None
     for tile, logits in score_tiles(data, kv):
+        if all_presorted is None:
+            # The first tile ends before the last row only for split scoring.
+            presort_blocks = presort_blocks and tile.stop < lens_all.shape[0]
+        presorted = presort_blocks and candidate_blocks_presorted(logits)
+        all_presorted = presorted and all_presorted is not False
         lens = lens_all[tile]
-        select_prefill_block_ids(
-            logits, lens, nblocks[tile], out_blocks[tile], offsets=zero_offsets[tile]
-        )
+        if presorted:
+            out_blocks[tile].copy_(
+                amax_topk_blocks(
+                    logits, lens, nblocks[tile], topk_blocks, presorted=True
+                )
+            )
+        else:
+            select_prefill_block_ids(
+                logits, lens, nblocks[tile], out_blocks[tile], offsets=zero_offsets[tile]
+            )
         if two_level and logits.dtype == torch.float32:
             topk_transform_candidates(
                 logits,
@@ -552,6 +712,7 @@ def select_prefill_rows(
                 logits, lens, out=out_positions[tile], offsets=zero_offsets[tile]
             )
         del logits
+    return all_presorted is True
 
 
 # TODO(dark): support fusion of publish + topk of publish layer
@@ -573,14 +734,16 @@ def publish_prefill_table(
     rows = data.num_rows
     device = data.q_fp4.device
     nblocks, valid_lens = candidate_row_lens(data.compress_lens, topk_blocks)
+    presorted = False
     if row_shard is None:
         blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=device)
-        select_prefill_rows(
+        presorted = select_prefill_rows(
             data=data,
             kv=kv,
             nblocks=nblocks,
             out_positions=out_positions,
             out_blocks=blocks,
+            presort_blocks=True,
         )
     else:
         local = row_shard.local_rows(rows)
@@ -605,6 +768,7 @@ def publish_prefill_table(
         rows_per_request=data.rows_per_request,
         q_dtype=data.q_fp4.dtype,
         valid_lens=valid_lens,
+        presorted=presorted,
     )
 
 

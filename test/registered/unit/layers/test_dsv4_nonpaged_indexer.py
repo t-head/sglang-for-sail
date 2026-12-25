@@ -1123,14 +1123,14 @@ class TestChunkedPagedDecode(CustomTestCase):
             patch.object(
                 mod,
                 "amax_topk_blocks",
-                side_effect=lambda _logits, lens, _nblocks, topk_blocks: torch.zeros(
-                    (lens.shape[0], topk_blocks), dtype=torch.int32
+                side_effect=lambda _logits, lens, _nblocks, topk_blocks, **_: (
+                    torch.zeros((lens.shape[0], topk_blocks), dtype=torch.int32)
                 ),
             ),
             patch.object(
                 mod,
                 "sort_candidate_blocks",
-                side_effect=lambda blocks, *_args: blocks + 1,
+                side_effect=lambda blocks, *_args, **_: blocks + 1,
             ),
             patch.object(
                 mod,
