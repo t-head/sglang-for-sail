@@ -8413,13 +8413,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             by_golden,
         )
 
-        # Explicit model_filter or include_all_810e=True exposes all 6 fast_sanity 810E policies.
+        # Explicit model_filter or include_all_810e=True exposes all 5 fast_sanity 810E policies.
         all_fast_810e = [
             item
             for item in select("fast_sanity", "", include_all_810e=True)["include"]
             if item.get("board") == "OAM-810E"
         ]
-        self.assertEqual(len(all_fast_810e), 6)
+        self.assertEqual(len(all_fast_810e), 5)
         self.assertEqual(
             select("fast_sanity", "deepseek-v4.1-flash-810e-w8a8"),
             {
@@ -8433,11 +8433,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-        # Nightly/model_sanity runs all 20 policies (13 M890 + 7 810E).
+        # Nightly/model_sanity runs all 19 policies (13 M890 + 6 810E).
         all_nightly = select("model_sanity", "")["include"]
-        self.assertEqual(len(all_nightly), 20)
+        self.assertEqual(len(all_nightly), 19)
         self.assertEqual(
-            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 7
+            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 6
         )
         self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 13)
 
@@ -8456,7 +8456,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             extra_doc = _load_yaml(extra)
             extra_doc["tiers"]["fast_sanity"]["pr_default"] = True
             extra.write_text(yaml.safe_dump(extra_doc, sort_keys=False))
-            fifth = root / "test/ppu/policy/models/deepseek-v4-pro-810e-w4a8.yaml"
+            fifth = root / "test/ppu/policy/models/deepseek-v4.1-flash-810e-w8a8.yaml"
             fifth_doc = _load_yaml(fifth)
             fifth_doc["tiers"]["fast_sanity"]["pr_default"] = True
             fifth.write_text(yaml.safe_dump(fifth_doc, sort_keys=False))
@@ -11562,10 +11562,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     for k in ("models", "models_810e", "multinode_models")
                 ]
 
-            # 1) Nightly label schedules 12 M890P + 7 OAM-810E single-node + 0 multi-node.
+            # 1) Nightly label schedules 12 M890P + 6 OAM-810E single-node + 0 multi-node.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 7, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 6, 0])
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -11582,7 +11582,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 7, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 6, 1])
 
             # 3) Prior run with active/completed single-node jobs suppresses duplicate single-node jobs.
             jobs_json.write_text(
@@ -11652,7 +11652,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 7, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 6, 1])
 
             # 6) Delegated sail_ci_cd runs prefix child job names with `release-v100 / `.
             runs_json.write_text(
@@ -11723,14 +11723,14 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 exp_nightly,
                 exp_noop,
             ) in (
-                ("in_progress", None, "queued", None, [0, 0, 0], [12, 7, 0], "true"),
+                ("in_progress", None, "queued", None, [0, 0, 0], [12, 6, 0], "true"),
                 (
                     "completed",
                     "failure",
                     "completed",
                     "success",
                     [0, 0, 0],
-                    [12, 7, 0],
+                    [12, 6, 0],
                     "true",
                 ),
                 (
@@ -11739,7 +11739,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "completed",
                     "failure",
                     [0, 0, 1],
-                    [12, 7, 1],
+                    [12, 6, 1],
                     "false",
                 ),
                 (
@@ -11748,7 +11748,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "completed",
                     "timed_out",
                     [0, 0, 1],
-                    [12, 7, 1],
+                    [12, 6, 1],
                     "false",
                 ),
             ):
@@ -11926,7 +11926,7 @@ const policy = req('./ppu_approval.cjs');
                                 second_lbl, g2["run-ci-ppu-multinode"]["approved"]
                             )
                             self.assertEqual(
-                                [c1[i] + c2[i] for i in range(3)], [12, 7, 1]
+                                [c1[i] + c2[i] for i in range(3)], [12, 6, 1]
                             )
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
