@@ -1795,6 +1795,29 @@ def engram_gate(
     return out
 
 
+class _PPUEngramWKV(ReplicatedLinear):
+    """DeepGEMM for the measured 1017 BF16 projection; keep other paths native."""
+
+    def forward(self, x: torch.Tensor):
+        from sglang.srt.layers.quantization import unquant
+
+        if (
+            not torch.compiler.is_compiling()
+            and type(self.quant_method) is unquant.UnquantizedLinearMethod
+            and x.ndim == 2
+            and (1 <= x.shape[0] <= 512 or x.shape[0] >= 1024)
+            and x.shape[1] == 6144
+            and self.weight.shape == (25600, 6144)
+            and self.bias is None
+        ):
+            from sglang.kernels.ops.gemm.ppu_bf16_projection import try_bf16_projection
+
+            out = try_bf16_projection(x, self.weight, torch.bfloat16)
+            if out is not None:
+                return out, None
+        return super().forward(x)
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -1808,6 +1831,10 @@ class Engram(nn.Module):
     ):
         super().__init__()
         self.layer_hash_index = layout.layer_ids.index(layer_id)
+        self._wkv_row_cache_enabled = (
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_ENGRAM_WKV_ROW_CACHE") == "1"
+        )
+        self._wkv_row_cache = None
         self.image_token_id = image_token_id
         self.eps = config.rms_norm_eps
         self.clamp_value = 1e-6
@@ -1820,7 +1847,12 @@ class Engram(nn.Module):
             mxfp4=_engram_table_is_mxfp4(config),
         )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
-        self.wkv = ReplicatedLinear(
+        wkv_cls = (
+            _PPUEngramWKV
+            if envs.SGLANG_OPT_PPU_ENGRAM_WKV_BF16.get()
+            else ReplicatedLinear
+        )
+        self.wkv = wkv_cls(
             n_hash_cols * layout.head_dim,
             dim * (hc_mult + 1),
             bias=False,
@@ -1838,27 +1870,36 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        prepared_kv: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
-        # The lookup runs first even for an idle DP-attention batch: under DP
-        # attention it is a collective every rank has to join.
-        if (
-            self.embed.staged_by_scheduler
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and is_in_breakable_cuda_graph()
-        ):
-            # Every replay stages new rows, so the lookup runs between segments.
-            emb = self.embed.new_rows(hash_ids)
-            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+        if prepared_kv is None:
+            # The lookup runs first even for an idle DP-attention batch: under DP
+            # attention it is a collective every rank has to join.
+            if (
+                self.embed.staged_by_scheduler
+                and forward_batch is not None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and is_in_breakable_cuda_graph()
+            ):
+                # Every replay stages new rows, so the lookup runs between segments.
+                emb = self.embed.new_rows(hash_ids)
+                _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+            else:
+                emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+            if x.shape[0] == 0:
+                # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
+                # empty M.
+                return x
+            activation = emb.flatten(-2)
+            kv = None
+            if self._wkv_row_cache_enabled and self.layer_hash_index == 0:
+                kv = self._cached_verify_wkv(hash_ids, activation, forward_batch)
+            if kv is None:
+                kv, _ = self.wkv(activation)
         else:
-            emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
-        if x.shape[0] == 0:
-            # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
-            # empty M.
-            return x
-        kv, _ = self.wkv(emb.flatten(-2))
+            kv = prepared_kv
         image_ids = input_ids if self.image_token_id is not None else None
         return engram_gate(
             x,
@@ -1870,6 +1911,99 @@ class Engram(nn.Module):
             image_ids,
             self.image_token_id,
         )
+
+    def supports_wkv_lookahead(self) -> bool:
+        # The PPU lookahead is qualified for GPU peer_read and BF16 WKV.
+        peer = self.embed.peer
+        return (
+            type(peer) is _PeerShards
+            and peer.ready
+            and isinstance(self.wkv, _PPUEngramWKV)
+        )
+
+    def project_lookahead_wkv(self, activation):
+        from sglang.srt.layers.quantization import unquant
+
+        if (
+            os.environ.get("SGLANG_EXPERIMENT_PPU_DSV41_SECOND_ENGRAM_WKV_SPLIT", "1") == "1"
+            and type(self.wkv) is _PPUEngramWKV
+            and type(self.wkv.quant_method) is unquant.UnquantizedLinearMethod
+            and self.wkv.bias is None
+            and activation.shape == (256, 6144)
+            and activation.dtype == torch.bfloat16
+            and activation.is_cuda and activation.is_contiguous()
+            and self.wkv.weight.shape == (25600, 6144)
+            and self.wkv.weight.dtype == torch.bfloat16
+            and self.wkv.weight.is_contiguous()
+            and torch.cuda.get_device_properties(activation.device).multi_processor_count == 36
+        ):
+            from sglang.kernels.ops.gemm.ppu_bf16_projection import try_bf16_projection
+
+            parts = []
+            for weight in self.wkv.weight.split(6400):
+                out = try_bf16_projection(activation, weight, torch.bfloat16)
+                if out is None:
+                    break
+                parts.append(out)
+            if len(parts) == 4:
+                return torch.cat(parts, dim=1)
+        return self.wkv(activation)[0]
+
+    def _cached_verify_wkv(self, hash_ids, activation, forward_batch):
+        from sglang.kernels.jit.utils.common import is_sail_runtime
+        from sglang.kernels.ops.gemm.ppu_b64_dispatch import ppu_b64_cu_count
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        weight = self.wkv.weight
+        if (
+            type(self.embed.peer) is not _PeerShards
+            or not self.embed.peer.ready
+            or self.embed.lookup != EngramLookup.PEER_READ
+            or type(self.wkv) is not _PPUEngramWKV
+            or type(self.wkv.quant_method) is not unquant.UnquantizedLinearMethod
+            or self.wkv.bias is not None
+            or self.image_token_id is not None
+            or weight.shape != (25600, 6144)
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+            or hash_ids.dtype != torch.int64
+            or hash_ids.stride(1) != 1
+            or activation.shape != (256, 6144)
+            or activation.dtype != torch.bfloat16
+            or not activation.is_contiguous()
+            or not activation.is_cuda
+            or forward_batch is None
+            or not forward_batch.forward_mode.is_target_verify()
+            or forward_batch.ragged_verify_layout is not None
+            or get_parallel().attn_dp_size not in (16, 64)
+            or not is_sail_runtime()
+        ):
+            return None
+        cu_count = ppu_b64_cu_count(activation.device)
+        if cu_count is None:
+            return None
+        if self._wkv_row_cache is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            from sglang.kernels.ops.embeddings.engram_wkv_row_cache import (
+                EngramWkvRowCache,
+                Kernels,
+            )
+
+            try:
+                kernels = Kernels(cu_count=cu_count)
+            except FileNotFoundError:
+                self._wkv_row_cache_enabled = False
+                return None
+            self._wkv_row_cache = EngramWkvRowCache(
+                activation.device, hash_ids.shape[1], kernels
+            )
+        if get_is_capture_mode():
+            return self._wkv_row_cache.project(hash_ids, activation, weight)[0]
+        return None
 
     def embed_rows(
         self,
