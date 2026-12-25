@@ -234,21 +234,107 @@ class RequiredDispatchTest(unittest.TestCase):
                 result, _ = self.run_plan(chosen, **change)
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_reviewed_three_pool_matrix(self):
+        chosen = json.dumps(
+            [
+                {"model": model, "board": board, "nnodes": nodes, "ppu_count": width}
+                for model, board, nodes, width in (
+                    ("glm-5.3-flash", "ZW-M890P", 1, 2),
+                    ("glm-5.3-flash-810e-w8a8", "OAM-810E", 1, 8),
+                    ("qwen3.8-2.4t-mxfp4", "ZW-M890P", 2, 8),
+                )
+            ]
+        )
+        result, outputs = self.run_plan(chosen)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_guard(chosen, outputs).returncode, 0)
+        for pool, row in zip(
+            ("models", "models_810e", "multinode_models"), json.loads(chosen)
+        ):
+            self.assertEqual(
+                [item["model"] for item in json.loads(outputs[pool])["include"]],
+                [row["model"]],
+            )
+
+    def matrix_requested(self, raw):
+        from test_recipe_pd_workflow import step
+
+        check = step(self.pr["lane-validation"], "matrix")
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "out"
+            subprocess.run(
+                ["bash", "-c", check["run"]],
+                env=dict(os.environ, PR_MODEL_MATRIX=raw, GITHUB_OUTPUT=str(output)),
+                capture_output=True,
+                check=True,
+            )
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())[
+                "requested"
+            ]
+
+    def test_reject_invalid_matrix_before_scheduling(self):
+        for raw in ("[", "   ", "null", "{}", '"[]"', "[] []", "[ ] trailing"):
+            with (
+                self.subTest(raw=raw),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                self.matrix_requested(raw)
+
+    def test_output_distinguishes_omission_from_early_failure(self):
+        from test_recipe_pd_workflow import rendered, workflow
+
+        value = workflow("pr-test-ppu.yml")["on"]["workflow_call"]["outputs"][
+            "model-sanity-result"
+        ]["value"]
+        for raw, requested, status, summary, expected in (
+            ("", "false", "skipped", "", ""),
+            ("[ ]", "false", "skipped", "", ""),
+            ("invalid", "", "skipped", "", "failure"),
+            ("[{}]", "true", "failure", "", "failure"),
+            ("[{}]", "true", "cancelled", "", "cancelled"),
+            ("[{}]", "true", "skipped", "", "failure"),
+            ("[{}]", "true", "success", "", "failure"),
+            ("[{}]", "true", "success", "success", "success"),
+            ("[{}]", "true", "failure", "cancelled", "cancelled"),
+            ("[{}]", "true", "failure", "failure", "failure"),
+        ):
+            jobs = {
+                "lane-validation": {"outputs": {"model-requested": requested}},
+                "ppu-model-sanity": {
+                    "result": status,
+                    "outputs": {"sanity-result": summary},
+                },
+            }
+            with self.subTest(raw=raw, status=status, summary=summary):
+                self.assertEqual(
+                    rendered(value, {"jobs": jobs, "inputs": {"pr_model_matrix": raw}}),
+                    expected,
+                )
+
     def test_optional_execution_is_scoped_to_routine_approved_prs(self):
         from test_recipe_pd_workflow import caller_context, job_enabled, workflow
 
         contract = workflow("pr-test-ppu.yml")["on"]["workflow_call"]
         self.assertEqual(contract["inputs"]["pr_model_matrix"]["default"], "")
         self.assertEqual(
-            contract["outputs"]["model-sanity-result"]["value"],
-            "${{ jobs.ppu-model-sanity.outputs.sanity-result }}",
+            self.pr["lane-validation"]["outputs"]["model-requested"],
+            "${{ steps.matrix.outputs.requested }}",
         )
         job = self.pr["ppu-model-sanity"]
         needs = {key: {"result": "success", "outputs": {}} for key in job["needs"]}
         needs["pr-gate"]["outputs"] = {"approved": "true", "sha": self.sha}
         needs["check-changes"]["outputs"] = {"source-sha": self.sha, "ppu": "true"}
         needs["ppu-build"]["outputs"] = {"wheel-artifact-id": "99"}
-        for matrix, enabled in [("", False), ("[]", False), ("[{}]", True)]:
+        for matrix, enabled in [
+            ("", False),
+            ("[]", False),
+            ("[ ]", False),
+            (" \n[\t]\n", False),
+            ("[{}]", True),
+        ]:
+            requested = self.matrix_requested(matrix)
+            self.assertEqual(requested, str(enabled).lower())
+            needs["lane-validation"]["outputs"]["model-requested"] = requested
             ctx = caller_context("run-ci-ppu", pr_model_matrix=matrix)
             self.assertEqual(job_enabled(job, ctx, needs), enabled)
         for kwargs in (

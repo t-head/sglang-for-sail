@@ -41,8 +41,12 @@ on:
   workflow_call:
     outputs:
       model-sanity-result:
-        description: Result of the requested Model Sanity execution, empty when omitted
-        value: ${{ jobs.ppu-model-sanity.outputs.sanity-result }}
+        description: Success, failure or cancellation for requested cases, empty for an omitted or empty matrix
+        # Planning can fail before the nested summary job ever runs.
+        value: >-
+          ${{ inputs.pr_model_matrix != '' && jobs.lane-validation.outputs.model-requested != 'false' &&
+            (jobs.ppu-model-sanity.outputs.sanity-result ||
+             (jobs.ppu-model-sanity.result == 'cancelled' && 'cancelled' || 'failure')) || '' }}
     inputs:
       pr_model_matrix:
         description: Optional JSON array of model, board, nnodes and ppu_count from the PR dispatcher
@@ -107,6 +111,8 @@ jobs:
   lane-validation:
     runs-on: ubuntu-latest
     permissions: {}
+    outputs:
+      model-requested: ${{ steps.matrix.outputs.requested }}
     steps:
       - name: Validate the requested approval lane
         env:
@@ -126,6 +132,23 @@ jobs:
           if [[ -n "$PPU_LANE" && "$PPU_LANE" != "$label_lane" ]]; then
             printf '%s\n' '::error::Explicit ppu_lane contradicts the triggering approval label.'
             exit 1
+          fi
+      - name: Check for a nonempty PR Model Sanity matrix
+        id: matrix
+        env:
+          PR_MODEL_MATRIX: ${{ inputs.pr_model_matrix }}
+        run: |
+          set -euo pipefail
+          # Slurp to reject missing or multiple JSON documents. The executor
+          # validates every row against the trusted policy catalog.
+          count=$(jq -es '
+            if length == 1 and (.[0] | type == "array") then .[0] | length
+            else error("Expected one PR Model Sanity array") end
+          ' <<< "${PR_MODEL_MATRIX:-[]}")
+          if (( count > 0 )); then
+            echo 'requested=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'requested=false' >> "$GITHUB_OUTPUT"
           fi
 
   check-changes:
@@ -546,11 +569,11 @@ jobs:
           if-no-files-found: error
 
   ppu-model-sanity:
-    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    needs: [lane-validation, check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' &&
       inputs.run_legacy_sanity != true && inputs.ppu_lane != 'e2e-perf' &&
-      inputs.pr_model_matrix != '' && inputs.pr_model_matrix != '[]' &&
+      needs.lane-validation.result == 'success' && needs.lane-validation.outputs.model-requested == 'true' &&
       needs.pr-gate.outputs.approved == 'true' && needs.check-changes.outputs.ppu == 'true' &&
       needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha &&
       needs.ppu-build.result == 'success' && needs.ppu-build.outputs.wheel-artifact-id != '' &&

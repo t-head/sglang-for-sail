@@ -38,8 +38,11 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 ## Model Sanity execution interface for approved PRs
 
 The default-branch dispatcher can pass `pr_model_matrix` to the reusable
-`pr-test-ppu.yml` workflow. Omitting it or passing `[]` leaves existing
-PR jobs unchanged. A nonempty value is a JSON array of exact allocations.
+`pr-test-ppu.yml` workflow. Omitting the input or passing an empty JSON
+array (including `[ ]`) skips Model Sanity and leaves `model-sanity-result`
+empty. Invalid JSON and non-array values fail validation. For requested
+cases the output is `success`, `failure` or `cancelled`, even if planning
+ends before the nested summary runs. A nonempty array lists exact allocations.
 
 ```json
 [{"model":"deepseek-v4-flash-tp8","board":"ZW-M890P","nnodes":1,"ppu_count":8}]
