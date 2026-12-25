@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4 as dequantize_k_cache_paged,
 )
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.kvcache.dsv4_dequant import (
     dequantize_k_cache_paged_cuda,
     dequantize_k_cache_paged_v2_cuda,
@@ -543,6 +544,35 @@ class TestDequantKCachePagedVectorized(CustomTestCase):
         del cache
         torch.cuda.empty_cache()
 
+
+@unittest.skipUnless(is_sail() and torch.accelerator.is_available(), "requires SAIL PPU")
+class TestPackedKVFP8Gather(CustomTestCase):
+    def test_packed_gather_e4m3_matches_bf16_then_cast(self):
+        device = torch.accelerator.current_accelerator()
+        page_size, pages, rows = 64, 19, 513
+        gen = torch.Generator().manual_seed(43)
+        ids = torch.randint(pages * page_size, (rows,), generator=gen).to(
+            device=device, dtype=torch.int32
+        )
+        for layout in (KVLayout.V41_NEW, KVLayout.V41_FP4_NEW):
+            with self.subTest(layout=layout):
+                cache = torch.randint(
+                    0, 256, (pages, page_size * layout.bytes_per_token),
+                    dtype=torch.uint8, generator=gen,
+                ).to(device)
+                expected = dequantize_k_cache_paged(
+                    cache, ids, page_size, layout=layout
+                ).to(torch.float8_e4m3fn)
+                actual = torch.empty_like(expected)
+                self.assertIs(
+                    dequantize_k_cache_paged(
+                        cache, ids, page_size, out=actual, layout=layout
+                    ),
+                    actual,
+                )
+                self.assertTrue(
+                    torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+                )
 
 if __name__ == "__main__":
     unittest.main()
