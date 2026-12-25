@@ -2318,8 +2318,10 @@ class Envs:
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
-    # CUDA: fuse inverse RoPE into the UE8M0 FP8 wo_a activation quantization.
-    # Off by default; requires the FP8 wo_a path.
+    # CUDA/SAIL: fuse inverse RoPE into FP8 wo_a activation quantization
+    # (UE8M0 scales on SM100+ and FP32 scales for Block-128 FP8 on SAIL).
+    # Off by default on CUDA; defaulted to True on SAIL in handle_ppu_backends.
+    # Requires an eligible FP8 wo_a layer.
     SGLANG_OPT_FP8_WO_A_FUSED_INVROPE = EnvBool(False)
     # DSv4.1 on SAIL SM89 with MegaAttention, attention TP=1 and DeepGEMM v41f_qkv_lora.
     # Enabled by default on SAIL; set to 0 to opt out. The fused QKV projection
