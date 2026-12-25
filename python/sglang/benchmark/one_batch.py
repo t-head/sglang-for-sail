@@ -1178,7 +1178,7 @@ def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inp
 
         shape = (bs, il, ol)
         if not warmed_shapes or (warmup_per_shape and shape not in warmed_shapes):
-            rank_print(f"Warmup {shape} ...")
+            rank_print(f"Warmup {shape} ..." if warmup_per_shape else "Warmup ...")
             # Keep the default synthetic warmup and bound its decode cost.
             # The forward pass mutates requests, so never reuse them for timing.
             reqs = prepare_synthetic_inputs_for_latency_test(
