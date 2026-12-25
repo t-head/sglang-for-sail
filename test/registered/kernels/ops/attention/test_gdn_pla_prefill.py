@@ -157,6 +157,9 @@ class TestPLAPrefillNumerics(CustomTestCase):
             dt_bias=d["dt_bias"],
         )
         backend = object.__new__(GDNAttnBackend)
+        backend.fuse_prefill_conv_gates = False
+        backend.fuse_prefill_kkt_wu = False
+        backend.fuse_prefill_chunk_output_norm = False
         backend.mis_metadata = None
         backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
         kernel = backend.kernel_dispatcher.extend_kernel = TritonGDNKernel()
