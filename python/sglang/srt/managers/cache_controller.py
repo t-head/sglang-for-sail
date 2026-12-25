@@ -887,6 +887,11 @@ class HiCacheController:
 
     @property
     def backup_skip(self) -> bool:
+        if (
+            self.storage_backend_type == "mooncake"
+            and self.storage_config.layer_shard_size > 1
+        ):
+            return not self.storage_config.is_layer_shard_writer
         return not self.storage_config.is_storage_writer
 
     def _generate_storage_config(
@@ -964,6 +969,21 @@ class HiCacheController:
                 for head_group in range(unified_plan.head_group_num)
             ]
 
+        shard_pool = (
+            anchor
+            if getattr(anchor, "layer_shard_enabled", False)
+            else self.mem_pool_device
+        )
+        layer_shard_size = (
+            getattr(shard_pool, "layer_shard_size", 1)
+            if getattr(shard_pool, "layer_shard_enabled", False)
+            else 1
+        )
+        layer_shard_rank = (
+            getattr(shard_pool, "layer_shard_rank", 0) if layer_shard_size > 1 else 0
+        )
+        attn_tp_rank = parallel.attn_tp_rank if layer_shard_size > 1 else None
+
         return HiCacheStorageConfig(
             tp_rank=tp_rank,
             tp_size=tp_size,
@@ -985,6 +1005,9 @@ class HiCacheController:
             dcp_size=dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
             logical_page_size=self.page_size if dcp_size > 1 else None,
+            layer_shard_size=layer_shard_size,
+            layer_shard_rank=layer_shard_rank,
+            attn_tp_rank=attn_tp_rank,
         )
 
     def _build_unified_plan(

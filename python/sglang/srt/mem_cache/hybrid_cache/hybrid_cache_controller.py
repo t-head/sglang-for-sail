@@ -2014,60 +2014,110 @@ class HybridCacheController(BaseHiCacheController):
         if needs_backup:
             _init_op_trace(operation, rid=operation.id, role="Backup")
 
-        if backup_transfers:
-            self._resolve_sidecar_kv_derived_pool_transfers(operation)
-            self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
-            # Sidecar backup also carries caller + trace ids so its mooncake
-            # spans correlate to the backup root; no request_id (per-node).
+        try:
             results = {}
-            for extra_info, transfers in _trailing_chain_groups(
-                operation.prefix_keys,
-                operation.hash_value,
-                backup_transfers,
-                extra_info=_storage_trace_extra(operation, include_request_id=False)
-                or None,
-            ):
-                if self.storage_stop_event.is_set():
-                    # Stopping: no new backend writes.
-                    break
-                results.update(
-                    self.storage_backend.batch_set_v2(transfers, extra_info=extra_info)
-                )
-            pool_hits = count_pool_hits(results)
-            operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
-
-        if not self.backup_skip:
-            self._page_backup_kv_with_trace(operation)
-        else:
-            sidecar_ok = bool(backup_transfers)
-            if sidecar_ok:
-                for transfer in backup_transfers:
-                    result = results.get(transfer.name)
-                    expected = len(transfer.keys or [])
-                    if expected == 0 and transfer.host_indices is not None:
-                        expected = int(transfer.host_indices.numel())
-                    if (
-                        not isinstance(result, (list, tuple))
-                        or len(result) != expected
-                        or not all(bool(ok) for ok in result)
-                    ):
-                        sidecar_ok = False
-                        break
-                if not sidecar_ok:
-                    # The ack drain settles the KV span on the writer rank's
-                    # evidence; a rank-sharded sidecar is not retried.
-                    logger.warning(
-                        "Write sidecar pages to storage failed (operation %d, "
-                        "%s); the sidecar span stays un-backed.",
-                        operation.id,
-                        [transfer.name for transfer in backup_transfers],
+            if backup_transfers:
+                self._resolve_sidecar_kv_derived_pool_transfers(operation)
+                self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
+                # Sidecar backup also carries caller + trace ids so its mooncake
+                # spans correlate to the backup root; no request_id (per-node).
+                for extra_info, transfers in _trailing_chain_groups(
+                    operation.prefix_keys,
+                    operation.hash_value,
+                    backup_transfers,
+                    extra_info=_storage_trace_extra(
+                        operation, include_request_id=False
                     )
-            operation.completed_tokens = (
-                len(operation.hash_value) * self.page_size if sidecar_ok else 0
-            )
+                    or None,
+                ):
+                    if self.storage_stop_event.is_set():
+                        # Stopping: no new backend writes.
+                        break
+                    results.update(
+                        self.storage_backend.batch_set_v2(
+                            transfers, extra_info=extra_info
+                        )
+                    )
+                pool_hits = count_pool_hits(results)
+                operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
 
-        if needs_backup:
-            _finish_op_trace(operation)
+            if not self.backup_skip:
+                try:
+                    self._page_backup_kv_with_trace(operation)
+                finally:
+                    if backup_transfers:
+                        completed_pages = operation.completed_tokens // self.page_size
+                        sidecar_pages = self._completed_sidecar_pages(
+                            backup_transfers, results, completed_pages
+                        )
+                        if sidecar_pages < completed_pages:
+                            logger.warning(
+                                "Write sidecar pages to storage incomplete (operation %d, "
+                                "%s): capping completed pages from %d to %d.",
+                                operation.id,
+                                [transfer.name for transfer in backup_transfers],
+                                completed_pages,
+                                sidecar_pages,
+                            )
+                            operation.completed_tokens = sidecar_pages * self.page_size
+            else:
+                sidecar_ok = bool(backup_transfers)
+                if sidecar_ok:
+                    for transfer in backup_transfers:
+                        result = results.get(transfer.name)
+                        expected = len(transfer.keys or [])
+                        if expected == 0 and transfer.host_indices is not None:
+                            expected = int(transfer.host_indices.numel())
+                        if (
+                            not isinstance(result, (list, tuple))
+                            or len(result) != expected
+                            or not all(bool(ok) for ok in result)
+                        ):
+                            sidecar_ok = False
+                            break
+                    if not sidecar_ok:
+                        # The ack drain settles the KV span on the writer rank's
+                        # evidence; a rank-sharded sidecar is not retried.
+                        logger.warning(
+                            "Write sidecar pages to storage failed (operation %d, "
+                            "%s); the sidecar span stays un-backed.",
+                            operation.id,
+                            [transfer.name for transfer in backup_transfers],
+                        )
+                operation.completed_tokens = (
+                    len(operation.hash_value) * self.page_size if sidecar_ok else 0
+                )
+        finally:
+            if needs_backup:
+                _finish_op_trace(operation)
+
+    @staticmethod
+    def _completed_sidecar_pages(
+        backup_transfers: List[PoolTransfer],
+        results: dict,
+        completed_pages: int,
+    ) -> int:
+        min_pages = completed_pages
+        for transfer in backup_transfers:
+            if transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
+                continue
+            result = results.get(transfer.name)
+            expected = len(transfer.keys or [])
+            if expected == 0 and transfer.host_indices is not None:
+                expected = int(transfer.host_indices.numel())
+            if not isinstance(result, (list, tuple)) or len(result) != expected:
+                return 0
+            if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                if not all(bool(ok) for ok in result):
+                    return 0
+                continue
+            leading_ok = 0
+            for ok in result:
+                if not bool(ok):
+                    break
+                leading_ok += 1
+            min_pages = min(min_pages, leading_ok)
+        return min_pages
 
     def should_backup(self, transfer: PoolTransfer) -> bool:
         if not self.backup_skip:
