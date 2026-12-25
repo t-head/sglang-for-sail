@@ -2889,6 +2889,12 @@ class Envs:
     # Opt-in: shard SAIL DSA TARGET_VERIFY indexer requests across attention-TP ranks,
     # gather logical TopK indices, and map through each rank's compact page table.
     SGLANG_SAIL_DSA_VERIFY_TP_SHARD = EnvBool(False)
+    # Opt-in: enable Kimi-K3.1 Mega DSA decode/verify on SAIL SM89
+    # (FlashMLA H=96 D=576 Mega decode + adaptive FP8/BF16 w_vc).
+    SGLANG_SAIL_KIMI_MEGA_DSA = EnvBool(False)
+    # Token-count threshold below/equal to which Kimi Mega DSA emits channel512 FP8
+    # output for deep_gemm.fp8_einsum w_vc projection; above uses direct head-major BF16.
+    SGLANG_SAIL_KIMI_MEGA_WVC_FP8_MAX_T = EnvInt(384)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
 

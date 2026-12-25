@@ -32,6 +32,7 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
+from sglang.srt.layers.attention.kimi_dsa_mega import prepare_kimi_mega_w_vc_fp8
 from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -4311,6 +4312,13 @@ class KimiK3LinearForCausalLM(nn.Module):
             self_attn.w_vc = bind_or_assign(
                 self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
             )
+            if is_sail():
+                prepare_kimi_mega_w_vc_fp8(
+                    self_attn,
+                    self_attn.w_vc,
+                    fp8_attr="_kimi_mega_w_vc_fp8",
+                    sf_attr="_kimi_mega_w_vc_sf",
+                )
             if self_attn._dcp_v_weights is not None:
                 self_attn._prepare_dcp_v_weights(get_parallel().dcp_group)
             kv_b_scale = getattr(self_attn.kv_b_proj, "weight_scale", None)

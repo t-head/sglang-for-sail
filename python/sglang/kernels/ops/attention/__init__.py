@@ -159,6 +159,20 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.flash_mla_kimi_mega_nope_decode",
+        backend=KernelBackend.FLASHMLA,
+        target="sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_kimi_mega_nope_decode",
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), require_sail=True
+                )
+            }
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.kda_qwen38_qsa_sm121",
         backend=KernelBackend.KDA,
         target=("sglang.kernels.kda_kernels.qwen38_qsa_sm121:qwen38_qsa_sm121"),
@@ -216,6 +230,34 @@ def flash_mla_sparse_quantized_decode_fwd(
     return out
 
 
+def flash_mla_kimi_mega_nope_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    topk_length: Optional[torch.Tensor] = None,
+    attn_sink: Optional[torch.Tensor] = None,
+    *,
+    emit_fp8: bool = False,
+    convert_lse_base2: bool = True,
+):
+    """Run PPU SM89 H=96 D=576 NoPE FlashMLA Mega DSA decode."""
+    return get_kernel(
+        "attention.flash_mla_kimi_mega_nope_decode", KernelBackend.FLASHMLA
+    )(
+        q,
+        k_cache,
+        indices,
+        sm_scale,
+        d_v=d_v,
+        topk_length=topk_length,
+        attn_sink=attn_sink,
+        emit_fp8=emit_fp8,
+        convert_lse_base2=convert_lse_base2,
+    )
+
+
 def can_use_kda_qwen38_qsa_sm121(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -268,6 +310,7 @@ def qwen38_qsa_sm121_varlen(
 
 __all__ = [
     "can_use_kda_qwen38_qsa_sm121",
+    "flash_mla_kimi_mega_nope_decode",
     "flash_mla_sparse_quantized_fwd",
     "qwen38_qsa_sm121_varlen",
 ]

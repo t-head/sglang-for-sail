@@ -174,6 +174,10 @@ def test_ppu_flashmla_sparse_quantized_kernel_is_inventoried():
             "attention.flash_mla_sparse_quantized_decode_fwd",
             "sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_sparse_quantized_decode_fwd",
         ),
+        (
+            "attention.flash_mla_kimi_mega_nope_decode",
+            "sglang.kernels.ops.attention.ppu_flash_mla:flash_mla_kimi_mega_nope_decode",
+        ),
     ):
         spec = K.registry.get_backend(op, KernelBackend.FLASHMLA)
         assert spec.target == target
