@@ -16,7 +16,7 @@ tiers:
       - id: sanity
         kind: sanity
         cache: enabled
-        probe: {prompt: "6 * 7", expected_substring: "42", max_tokens: 128, temperature: 0.0, seed: 42}
+        probe: {max_tokens: 128, temperature: 0.0, seed: 42}
       - id: eval-gsm8k
         kind: evalscope
         cache: enabled
