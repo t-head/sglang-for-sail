@@ -681,7 +681,7 @@ PY
             if [[ "$mode" != unit_test ]]; then
                 board_check=(--check-board "$MODEL_KEY" "$PPU_CI_BOARD")
                 if [[ "$mode" == e2e_perf ]]; then
-                    # Verify the selected Golden's exact allocation before enabling host access.
+                    # Verify the policy-selected deployment's allocation before enabling host access.
                     board_check+=(--check-pd-allocation "$RECIPE_NNODES" "$RECIPE_PPU_COUNT")
                 fi
                 PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \

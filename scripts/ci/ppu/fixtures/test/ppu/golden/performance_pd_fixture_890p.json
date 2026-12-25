@@ -2,8 +2,6 @@
   "schema_version": 2,
   "model": "pd_fixture",
   "chip": "890p",
-  "deployment": "2p1d",
-  "deployment_sha256": "fbbef05c9c4f67cb517765dd59eefa6c75e4f83d2e9ac1d7a9871f2f0ebae3ba",
   "performance": {
     "bench-100k-1k-c128-prefix97": {
       "workload": {

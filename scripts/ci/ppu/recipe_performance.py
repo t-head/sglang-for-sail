@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import hashlib
 import json
 import math
 import re
@@ -25,24 +24,9 @@ BENCH_METRICS = {
 }
 
 
-def performance_yaml_block(text, key):
-    lines = [
-        line.rstrip()
-        for line in text.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-    indent = min((len(line) - len(line.lstrip()) for line in lines), default=0)
-    keys = {" " * indent + name + ":" for name in (key, f'"{key}"', f"'{key}'")}
-    matches = [i for i, line in enumerate(lines) if line in keys]
-    if len(matches) != 1:
-        raise ValueError("missing or ambiguous performance policy block")
-    children = []
-    for line in lines[matches[0] + 1 :]:
-        if len(line) - len(line.lstrip()) <= indent:
-            break
-        children.append(line)
-    width = min((len(line) - len(line.lstrip()) for line in children), default=0)
-    return "\n".join(line[width:] for line in children)
+def validate_deployment_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+        raise ValueError("invalid performance deployment name")
 
 
 def load_performance_golden(path, *, model, chip):
@@ -57,40 +41,15 @@ def load_performance_golden(path, *, model, chip):
     golden = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
     if (
         type(golden) is not dict
-        or set(golden)
-        != {
-            "schema_version",
-            "model",
-            "chip",
-            "deployment",
-            "deployment_sha256",
-            "performance",
-        }
+        or set(golden) != {"schema_version", "model", "chip", "performance"}
         or type(golden["schema_version"]) is not int
         or golden["schema_version"] != 2
         or golden["model"] != model
         or golden["chip"] != chip
-        or not isinstance(golden["deployment"], str)
-        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", golden["deployment"])
-        or not isinstance(golden["deployment_sha256"], str)
-        or not re.fullmatch(r"[a-f0-9]{64}", golden["deployment_sha256"])
         or type(golden["performance"]) is not dict
     ):
-        raise ValueError("invalid checked-in performance Golden identity or deployment")
+        raise ValueError("invalid checked-in performance Golden identity")
     return golden
-
-
-def performance_deployment_sha256(block):
-    return hashlib.sha256(block.encode("utf-8")).hexdigest()
-
-
-def golden_deployment_block(recipe_text, golden):
-    block = performance_yaml_block(
-        performance_yaml_block(recipe_text, "deployments"), golden["deployment"]
-    )
-    if performance_deployment_sha256(block) != golden["deployment_sha256"]:
-        raise ValueError("performance Golden deployment does not match recipe")
-    return block
 
 
 def _finite_number(value):

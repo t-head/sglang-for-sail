@@ -59,7 +59,6 @@ from recipe_cluster_diagnostics import (
     recent_failures,
 )
 from recipe_commands import light_perf_argv
-from recipe_performance import performance_deployment_sha256, performance_yaml_block
 from recipe_policy import load_policy, resolve_test, validate_policy_structure
 from recipe_publish import main as publish_recipe
 from recipe_publish import (
@@ -1567,7 +1566,6 @@ class RecipeContractTest(unittest.TestCase):
     def test_e2e_selector_preserves_pd_allocation_and_failure_entries(self):
         model = "pd-fixture"
         policy_rel = f"test/ppu/policy/models/{model}.yaml"
-        resolved = resolve_test(FIXTURE_ROOT / policy_rel, tier="e2e_perf")
         self.assertEqual(
             select("e2e_perf", model, hardware="zhenwu_m890"),
             {"include": [{"model": model, "ppu_count": 8, "nnodes": 4}]},
@@ -1579,11 +1577,10 @@ class RecipeContractTest(unittest.TestCase):
             policy = _load_yaml(policy_path)
             recipe_path = root / policy["recipe"]
             recipe = _load_yaml(recipe_path)
-            golden_path = root / golden_path_for(resolved)[0]
-            golden = json.loads(golden_path.read_text())
+            tier = policy["tiers"]["e2e_perf"]
 
             # Reserve two whole hosts while using just four cards per role.
-            deployment = recipe["deployments"][golden["deployment"]]
+            deployment = recipe["deployments"][tier["deployment"]]
             recipe["deployments"] = {"two-host": deployment}
             deployment["nodes"] = {
                 "prefill-0": {"rank": 0, "devices": 8},
@@ -1600,29 +1597,19 @@ class RecipeContractTest(unittest.TestCase):
                 role["placements"] = [
                     dict(role["placements"][0], devices=list(range(4)))
                 ]
-            recipe_text = yaml.safe_dump(recipe, sort_keys=False)
-            recipe_path.write_text(recipe_text)
-            golden.update(
-                deployment="two-host",
-                deployment_sha256=performance_deployment_sha256(
-                    performance_yaml_block(
-                        performance_yaml_block(recipe_text, "deployments"), "two-host"
-                    )
-                ),
-            )
-            golden_path.write_text(json.dumps(golden))
+            recipe_path.write_text(yaml.safe_dump(recipe, sort_keys=False))
+            tier["deployment"] = "two-host"
+            policy_path.write_text(yaml.safe_dump(policy))
             invalid = {"include": [{"model": model, "validation_error": True}]}
             with use_catalog(root):
                 self.assertEqual(
                     select("e2e_perf", model),
                     {"include": [{"model": model, "ppu_count": 8, "nnodes": 2}]},
                 )
-                missing_deployment = dict(golden)
-                del missing_deployment["deployment"]
-                golden_path.write_text(json.dumps(missing_deployment))
+                del tier["deployment"]
+                policy_path.write_text(yaml.safe_dump(policy))
                 self.assertEqual(select("e2e_perf", model), invalid)
 
-                golden_path.write_text(json.dumps(golden))
                 policy["tiers"]["e2e_perf"] = {"invalid": True}
                 policy_path.write_text(yaml.safe_dump(policy))
                 self.assertEqual(select("e2e_perf", model), invalid)
@@ -2420,7 +2407,7 @@ class RunEvidenceTest(unittest.TestCase):
             collection="e2e_perf",
             ppu_count=32,
             bench_s=15,
-            deployment_sha256=golden["deployment_sha256"],
+            deployment=_load_yaml(self.pd_policy)["tiers"]["e2e_perf"]["deployment"],
             performance=[
                 {
                     "id": stage_id,
@@ -2787,7 +2774,7 @@ class RunEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid performance Golden metric"):
             self.validate_performance_policy(result, golden=golden)
 
-    def test_chat_performance_publication_for_golden_selected_two_hosts(self):
+    def test_chat_performance_publication_for_policy_selected_two_hosts(self):
         result = self.performance_result()
         sample = result["performance"][0]
         golden = json.loads(self.pd_golden.read_text())
@@ -2797,14 +2784,8 @@ class RunEvidenceTest(unittest.TestCase):
         )
         recipe = self.pd_recipe.read_text().replace("    hardware: zhenwu_m890\n", "")
         recipe += '  "1p2d":\n    nodes:\n      host: {rank: 0, devices: 8}\n      peer: {rank: 1, devices: 8}\n'
-        golden["deployment"] = "1p2d"
-        golden["deployment_sha256"] = result["deployment_sha256"] = (
-            performance_deployment_sha256(
-                performance_yaml_block(
-                    performance_yaml_block(recipe, "deployments"), "1p2d"
-                )
-            )
-        )
+        policy = policy.replace(result["deployment"], "1p2d")
+        result["deployment"] = "1p2d"
         result["ppu_count"] = 16
         sample["workload"]["engine"] = reference["workload"]["engine"] = (
             "sglang_chat_bench"
@@ -2843,16 +2824,14 @@ class RunEvidenceTest(unittest.TestCase):
         policy = self.pd_policy.read_text()
 
         validate(result)
-        with self.assertRaisesRegex(ValueError, "deployment does not match Golden"):
-            validate({**result, "deployment_sha256": "0" * 64})
-        with self.assertRaisesRegex(ValueError, "deployment does not match recipe"):
-            self.validate_performance_policy(
-                result,
-                recipe_text=recipe.replace(
-                    "ready_timeout_s: 3600", "ready_timeout_s: 3601"
-                ),
-            )
-        golden = json.loads(self.pd_golden.read_text())
+        with self.assertRaisesRegex(ValueError, "deployment does not match policy"):
+            validate({**result, "deployment": "another"})
+        with self.assertRaisesRegex(ValueError, "allocation does not match policy"):
+            validate({**result, "ppu_count": 16})
+        changed = recipe.replace("ready_timeout_s: 3600", "ready_timeout_s: 3601")
+        self.assertNotEqual(changed, recipe)
+        self.validate_performance_policy(result, recipe_text=changed)
+
         for before, after in (
             ("prefill-0: {rank: 0, devices: 8}", 'prefill-0: {rank: 0, devices: "8"}'),
             ("prefill-0: {rank: 0, devices: 8}", "prefill-0: {rank: 0, devices: 8.5}"),
@@ -2863,16 +2842,8 @@ class RunEvidenceTest(unittest.TestCase):
             changed = recipe.replace(before, after)
             with self.subTest(after=after):
                 self.assertNotEqual(changed, recipe)
-                golden["deployment_sha256"] = performance_deployment_sha256(
-                    performance_yaml_block(
-                        performance_yaml_block(changed, "deployments"),
-                        golden["deployment"],
-                    )
-                )
                 with self.assertRaisesRegex(ValueError, "allocation"):
-                    self.validate_performance_policy(
-                        result, golden=golden, recipe_text=changed
-                    )
+                    self.validate_performance_policy(result, recipe_text=changed)
 
         for before, after in (
             (
@@ -2891,6 +2862,7 @@ class RunEvidenceTest(unittest.TestCase):
             ),
             ("        input:\n", "        input: {}\n        input:\n"),
             ("  e2e_perf:\n", "  e2e_perf: {}\n  e2e_perf:\n"),
+            ("  e2e_perf:\n", "  e2e_perf:\n    deployment: other\n"),
             ("request_count: 1280", "request_count: 1280\n          seed: 43"),
             ("ignore_eos: true", "ignore_eos: true\n        cache_mode: extra"),
             ("engine: sglang_bench", 'engine: "sglang_bench"garbage'),
