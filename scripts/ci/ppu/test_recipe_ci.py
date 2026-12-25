@@ -8576,7 +8576,6 @@ class PresetCatalogContractTest(unittest.TestCase):
         dsv4_recipe = REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
         dsv4_810e_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-810e-w8a8.yaml"
         dsv4_890p_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
-        qwen_810e_pol = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e-bf16.yaml"
 
         dsv4_810e_doc = _load_yaml(dsv4_810e_pol)
         self.assertEqual(sorted(dsv4_810e_doc["tiers"]), ["model_sanity"])
@@ -8612,18 +8611,24 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", nightly_810e["server_env"])
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", fast_890p["server_env"])
 
-        qwen_doc = _load_yaml(qwen_810e_pol)
-        self.assertEqual(
-            qwen_doc["tiers"]["fast_sanity"]["probe"],
-            {
-                "prompt": "Compute 6 * 7 and reply with the integer only.",
-                "max_tokens": 16,
-                "temperature": 1.0,
-                "top_p": 1.0,
-                "top_k": -1,
-                "seed": 42,
-            },
-        )
+        for model in ("qwen3.8-27b-810e-bf16", "qwen3.8-flash-next-810e-bf16"):
+            with self.subTest(model=model):
+                policy_path = DEFAULT_POLICY_ROOT / "models" / f"{model}.yaml"
+                tiers = _load_yaml(policy_path)["tiers"]
+                self.assertEqual(
+                    tiers["fast_sanity"]["probe"],
+                    {
+                        "prompt": "Compute 6 * 7 and reply with the integer only.",
+                        "max_tokens": 16,
+                        "temperature": 1.0,
+                        "top_p": 1.0,
+                        "top_k": -1,
+                        "seed": 42,
+                    },
+                )
+                self.assertEqual(
+                    tiers["model_sanity"]["stages"][0]["probe"]["temperature"], 0.0
+                )
 
     def test_oam_810e_whole_node_caps_memory_at_1600gi(self):
         with tempfile.TemporaryDirectory() as temp:
