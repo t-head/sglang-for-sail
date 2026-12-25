@@ -1607,6 +1607,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             and layer.q_dim == layer.k_dim == layer.v_dim == h * 128
             and mixed_qkv.shape == (t, 3 * h * 128)
             and mixed_qkv.dtype == torch.bfloat16
+            and mixed_qkv.is_contiguous()
             and a.shape in ((1, t, h * 128), (1, t, h, 128))
             and a.is_contiguous()
             and b.shape == (1, t, h)
@@ -1635,13 +1636,14 @@ class KDAAttnBackend(MambaAttnBackendBase):
         qkv = self._convolve_prefill(
             layer, forward_batch, mixed_qkv, conv_pool.transpose(-1, -2), cache_indices
         )
-        if indexed is not None:
+        if indexed is not None and qkv.is_contiguous():
             return _tc03_split_indexed(
                 qkv, a, b, layer.A_log, layer.dt_bias, ssm_states, cache_indices,
                 query_start_loc, indexed, t, h,
             )
         if (
             _IS_SAIL
+            and qkv.is_contiguous()
             and layer.q_dim == layer.k_dim == layer.v_dim
             and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
         ):

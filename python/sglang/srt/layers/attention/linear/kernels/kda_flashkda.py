@@ -41,7 +41,7 @@ if _IS_SAIL:
     except ImportError:
         pass
 
-_pla_tc03_load = None
+_pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = _pla_tc03_validate_override = None
 if _pla_fused_conv_forward is not None:
     try:
         from pla.prefill.flashkdapro._tc03 import (
@@ -51,7 +51,7 @@ if _pla_fused_conv_forward is not None:
             validate_override as _pla_tc03_validate_override,
         )
     except ImportError:
-        _pla_tc03_load = None
+        _pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = _pla_tc03_validate_override = None
 
 
 def _log_sail_flashkda():
@@ -62,6 +62,8 @@ def _log_sail_flashkda():
 
 def _tc03_split_indexed(qkv, g, beta, a_log, dt_bias, state, slots, cu, raw, t, h):
     """Launch the checked native indexed route after split Conv1D."""
+    if _pla_tc03_load is None:
+        raise RuntimeError("PLA tc03 indexed kernel is unavailable")
     if not _SAIL_FLASHKDA_LOGGED:
         _log_sail_flashkda()
 
