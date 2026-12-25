@@ -2346,6 +2346,11 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # SAIL SM89+: fuse the tiny PyTorch elementwise/index metadata ops into
+    # single-launch Triton helpers: the target-verify uniform layout, the
+    # paged-indexer row prep shared by prefill/decode/verify, and the
+    # token_req_indices request-index repetition.
+    SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE = EnvBool(_default_sail)
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(

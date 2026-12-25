@@ -75,6 +75,21 @@ for _mod, _fn in _TRITON_KERNELS:
     )
 del _mod, _fn
 
+for _fn in (
+    "sail_uniform_verify_layout",
+    "sail_prepare_indexer_rows",
+    "sail_repeat_indices",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.dsv4.sail_verify_meta:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
 register_kernel(
     KernelSpec(
         op="attention.gdn_chunk_kkt_solve_wu",
