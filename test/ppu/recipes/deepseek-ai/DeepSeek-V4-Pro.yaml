@@ -192,7 +192,7 @@ variants:
     hardware: zhenwu_810e
     topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
     assets: {model: deepseek-v4-pro-810e-w8a8, tokenizer: deepseek-v4-pro-810e-w8a8}
-    hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-W8A8
+    hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
     golden_model_key: deepseek_v4_pro_w8a8
     served_name: deepseek-v4-pro-810e-w8a8
     allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
@@ -236,7 +236,7 @@ variants:
     hardware: zhenwu_810e
     topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
     assets: {model: deepseek-v4-pro-810e-w8a8, tokenizer: deepseek-v4-pro-810e-w8a8}
-    hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-W8A8
+    hf_model_id: T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
     golden_model_key: deepseek_v4_pro_w8a8
     served_name: deepseek-v4-pro-810e-w8a8
     allow_shared_fields: [assets, hf_model_id, golden_model_key, served_name]
@@ -284,5 +284,5 @@ variants:
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "256"
 notes:
   - The DeepSeek-V4-Pro-0813 best-practice doc's M890 MXFP4-FP8 and 810E W8A8-INT8 Prefill/Decode commands are synced as variants; the two PD disaggregation sets are in DeepSeek-V4-Pro-pd-mxfp4.yaml and DeepSeek-V4-Pro-pd-w8a8.yaml.
-  - Removed from the doc per schema; --disable-radix-cache, --enable-metrics, --served-model-name, --host/--port/--model-path, and cache-path/SGLANG_WARMUP_TIMEOUT env vars; the w8a8 hf_model_id keeps T-HEAD/DeepSeek-V4-Pro-0813-W8A8 due to the HF repo name length limit.
+  - Removed from the doc per schema; --disable-radix-cache, --enable-metrics, --served-model-name, --host/--port/--model-path, and cache-path/SGLANG_WARMUP_TIMEOUT env vars.
   - The 810E 2-node 16-device cases are declared with multi_node topology (multi-node launch flags are injected by the runner) to match the doc, which does not set expert-parallel flags for 810E; the default variant is the doc's M890 Decode TP16 case.

@@ -320,7 +320,7 @@ The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_
 
 An explicit HF revision for the selected `hf_model_id` takes precedence. To use a raw checkpoint for an unpinned model, add an optional top-level `checkpoints` object alongside `settings` in the digest-pinned private configuration. Map the exact Recipe variant's `owner/name` to its absolute directory inside the worker. For example, `"checkpoints": {"example/model-int8": "/weights/example/model-int8"}` applies only to that variant. Only the matching path is forwarded. Keep these directories immutable and readable by every selected node. A missing or incomplete mapped checkpoint fails the job.
 
-Without a mapping, the worker uses the offline HF snapshot selected by `refs/main`. Only if that file is missing does it look beside `PPU_CI_HF_CACHE_ROOT` under `checkpoints/LLM/<owner>/<name>` or `checkpoints/LLM/<owner>/v<version>/<name>` (for example `v3.8`). Exactly one matching directory must exist. An invalid HF revision or broken pinned snapshot still fails. The worker never downloads weights.
+Without a mapping, the worker first checks the offline HF snapshot selected by `refs/main`. Names longer than the HF limit of 96 characters are local checkpoint identifiers only and cannot use a pinned HF revision. For these names, or when `refs/main` is missing, the worker searches beside `PPU_CI_HF_CACHE_ROOT` under `checkpoints/LLM/<owner>/<name>` or `checkpoints/LLM/<owner>/v<version>/<name>` (for example `v3.8`). Exactly one matching directory must exist. An invalid HF revision or broken pinned snapshot still fails. The worker never downloads weights.
 
 Both formats require config and tokenizer metadata. A `kimi_k25` checkpoint may use its complete TikToken files. Real-weight runs also check the weight shards. A local revision records model metadata and the file inventory (including sizes and modification times) in the configuration digest. This avoids hashing large weight contents. Multi-node sanity and PD jobs check this revision across ranks.
 
@@ -332,18 +332,9 @@ Select the deployment with a Model filter in Nightly Test (PPU), using the `e2e_
 
 | Model filter | Deployment | Workload |
 | --- | --- | --- |
-| `deepseek-v4.1-flash-1017-1p1d` | One 8-device prefill, one 16-device decode across two hosts, random routing | Uncached random ShareGPT prompts at concurrency 48, 480 requests per shape |
 | `deepseek-v4.1-flash-1017` | Two 8-device prefills, one 16-device decode across two hosts, round robin | Existing 100K shared-prefix regression at concurrency 128 |
 
-The three-host reference follows the SGLang 1.0.0 best practice in §3.1.3. The worker needs the ShareGPT Vicuna dataset in its offline Hugging Face cache. The performance profile uses the following M890 model-test results. Each run completed all 480 requests.
-
-| Input / output tokens | Result ID | Output tok/s, all hosts | Mean TTFT (ms) | Mean TPOT (ms) |
-| --- | --- | ---: | ---: | ---: |
-| 4000 / 1500 | 605861 | 8039.90 | 433.68 | 4.94 |
-| 8000 / 1000 | 605849 | 7366.05 | 791.94 | 5.01 |
-| 64000 / 1500 | 605866 | 2211.04 | 24854.03 | 4.06 |
-
-Recover aggregate output throughput by multiplying the source output rate by the 16 decode devices. Cross-check it against completed requests times output length divided by elapsed seconds. The CI per-device metric divides that aggregate by all 24 allocated devices. The new profile allows a 15% regression from each measured reference. The shared-prefix workload keeps its existing Golden.
+The three-host `1p1d` deployment remains available in the [1017 recipe](../../../test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml) for manual use. Only the four-host `2p1d` deployment runs in `e2e_perf`.
 
 #### PD network preflight
 
