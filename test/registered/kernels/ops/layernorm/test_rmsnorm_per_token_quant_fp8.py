@@ -160,6 +160,22 @@ def test_matches_cpu_reference(num_tokens, hidden):
     _assert_fp8_matches_cpu(q.cpu(), q_ref)
 
 
+def test_fused_fp8_scale_rounding_matches_standalone():
+    """A one-ULP scale shift can turn the E4M3 midpoint at 92 into 88."""
+    x = torch.ones((1, 512), dtype=torch.bfloat16, device="cuda")
+    weight = torch.tensor([0.30078125, 0.061767578125], dtype=x.dtype, device=x.device)
+    weight = weight.repeat(x.shape[1] // 2)
+
+    y, q, scale = fused_rmsnorm_per_token_quant_fp8(x, weight, EPS)
+    # Normalizing ones leaves the boundary pair unchanged after BF16 rounding.
+    assert torch.equal(y[0], weight)
+    q_ref, scale_ref = sglang_per_token_quant_fp8(y)
+    assert torch.equal(scale, scale_ref)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert scale.item() == 11 / 16384
+    assert q[0, 1].item() == 96
+
+
 @pytest.mark.parametrize("hidden", [1280, 512])
 def test_strided_rows_read_the_row_stride(hidden):
     """q_lora is the leading slice of the fused wqkv_a row, stride(0) > hidden."""

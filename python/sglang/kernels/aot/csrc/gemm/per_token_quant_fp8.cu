@@ -132,7 +132,7 @@ __global__ void per_token_quant_fp8_kernel(
 
   // NOTE: one CTA has multiple warps (each warp handles one token), so `scale`
   // must be per-warp/per-thread (register) instead of a single shared variable.
-  const float scale = warp_max / FP8_E4M3_MAX;
+  const float scale = __fdiv_rn(warp_max, FP8_E4M3_MAX);
   // Broadcast scale
   if (lane_id == 0) {
     token_scale[0] = scale;
@@ -405,7 +405,7 @@ __global__ void per_token_quant_fp8_persistent_kernel(
     }
 #endif
 
-    const float scale = warp_max_result / FP8_E4M3_MAX;
+    const float scale = __fdiv_rn(warp_max_result, FP8_E4M3_MAX);
     if (lane_id == 0) {
       output_s[token_id] = scale;
     }
@@ -553,7 +553,7 @@ __global__ void per_token_quant_fp8_small_batch_kernel(
 
   __shared__ float scale;
   if (tid == 0) {
-    scale = max_value / FP8_E4M3_MAX;
+    scale = __fdiv_rn(max_value, FP8_E4M3_MAX);
     output_s[token_idx] = scale;
   }
   __syncthreads();
