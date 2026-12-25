@@ -4,7 +4,9 @@
 import ctypes
 import logging
 import socket
+import threading
 import warnings
+from contextlib import contextmanager
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import torch
@@ -35,6 +37,26 @@ from sglang.srt.utils import is_sail
 
 logger = logging.getLogger(__name__)
 _is_sail = is_sail()
+_ipc_state = threading.local()
+
+
+@contextmanager
+def suppress_sail_ipc_collectives():
+    """Use the normal collective fallback on this thread for the current scope."""
+    previous = getattr(_ipc_state, "suppressed", False)
+    _ipc_state.suppressed = True
+    try:
+        yield
+    finally:
+        _ipc_state.suppressed = previous
+
+
+def _sail_ipc_enabled() -> bool:
+    return (
+        _is_sail
+        and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
+        and not getattr(_ipc_state, "suppressed", False)
+    )
 
 
 def _is_eligible_buffer(t: torch.Tensor) -> bool:
@@ -452,7 +474,7 @@ class SailIpcCollectiveManager:
             return None
 
     def try_all_gather(self, group, output: torch.Tensor, input_: torch.Tensor) -> bool:
-        if not (_is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()):
+        if not _sail_ipc_enabled():
             return False
         world_size = group.world_size
         if not is_supported_world_size(world_size):
@@ -478,7 +500,7 @@ class SailIpcCollectiveManager:
     def try_reduce_scatter(
         self, group, output: torch.Tensor, input_: torch.Tensor
     ) -> bool:
-        if not (_is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()):
+        if not _sail_ipc_enabled():
             return False
         world_size = group.world_size
         if not is_supported_world_size(world_size):
@@ -507,7 +529,7 @@ class SailIpcCollectiveManager:
     def try_all_reduce(
         self, group, input_: torch.Tensor, out: Optional[torch.Tensor] = None
     ) -> Optional[torch.Tensor]:
-        if not (_is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()):
+        if not _sail_ipc_enabled():
             return None
         world_size = group.world_size
         if not is_supported_world_size(world_size):

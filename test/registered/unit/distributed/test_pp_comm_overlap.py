@@ -1,12 +1,15 @@
 import unittest
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
 
+from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.hardware_backend.sail import sail_ipc_collectives as ipc
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -99,6 +102,89 @@ class TestPPCommOverlap(CustomTestCase):
         self.assertIs(received, tensor_dict)
         self.assertIs(event, recv_event)
 
+    def test_sail_relay_uses_wire_tag_for_interleaved_outputs_and_proxies(self):
+        # Emulate a PP4 middle stage. Its upstream neighbor sends both
+        # message types over the same connection, in either order.
+        group = object.__new__(GroupCoordinator)
+        group.__dict__.update(
+            rank=1,
+            rank_in_group=1,
+            ranks=list(range(4)),
+            world_size=4,
+            cpu_group=object(),
+            device_group=object(),
+        )
+        metadata, payloads = deque(), deque()
+        group.send_object = lambda data, **kw: metadata.append(data) or []
+        group.recv_object = lambda **kw: metadata.popleft()
+        work = Mock()
+
+        def send(tensor, *args, **kwargs):
+            payloads.append(tensor.clone())
+            return work
+
+        def recv(tensor, *args, **kwargs):
+            tensor.copy_(payloads.popleft())
+            return work
+
+        proxy, output = torch.arange(8).view(2, 4), torch.arange(4)
+
+        def gather(shard, dim):
+            self.assertFalse(ipc._sail_ipc_enabled())
+            torch.testing.assert_close(shard, proxy.flatten()[:4])
+            return proxy.flatten()
+
+        scheduler = _make_scheduler(
+            pp_group=group,
+            pp_comm_stream=None,
+            pp_comm_stream_ctx=nullcontext(),
+            attn_tp_group=SimpleNamespace(
+                world_size=2, rank_in_group=0, all_gather=gather
+            ),
+            _pp_tensor_dict_inbox=defaultdict(deque),
+        )
+        with (
+            patch.object(pp_mod, "is_sail", return_value=True),
+            patch.object(parallel_state, "_is_sail", True),
+            patch.object(ipc, "_is_sail", True),
+            pp_mod.envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(True),
+            patch.multiple(
+                torch.distributed, is_initialized=lambda: True, isend=send, irecv=recv
+            ),
+        ):
+            for output_first in (False, True):
+                messages = [("output", {"ids": output}), ("proxy", {"x": proxy})]
+                if not output_first:
+                    messages.reverse()
+                for kind, payload in messages:
+                    scheduler._pp_send_dict_to_next_stage(payload, msg_type=kind)
+                self.assertEqual([t.numel() for t in payloads], [4, 4])
+                # Request the second message first to exercise both inboxes.
+                if output_first:
+                    hidden = scheduler._pp_recv_proxy_tensors()
+                    tensors, _ = scheduler._pp_recv_dict_from_prev_stage()
+                else:
+                    tensors, _ = scheduler._pp_recv_dict_from_prev_stage()
+                    hidden = scheduler._pp_recv_proxy_tensors()
+                torch.testing.assert_close(tensors["ids"], output)
+                torch.testing.assert_close(hidden.tensors["x"], proxy)
+                self.assertTrue(ipc._sail_ipc_enabled())
+                self.assertFalse(payloads or metadata)
+
+    def test_sail_ipc_suppression_is_thread_local_and_exception_safe(self):
+        with (
+            patch.object(ipc, "_is_sail", True),
+            pp_mod.envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(True),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with ipc.suppress_sail_ipc_collectives():
+                self.assertTrue(pool.submit(ipc._sail_ipc_enabled).result())
+                with self.assertRaisesRegex(RuntimeError, "gather"):
+                    with ipc.suppress_sail_ipc_collectives():
+                        raise RuntimeError("gather")
+                self.assertFalse(ipc._sail_ipc_enabled())
+            self.assertTrue(ipc._sail_ipc_enabled())
+
     def test_npu_pp2_outputs_match_across_paired_and_one_sided_transfers(self):
         """Output receives during graph replay must avoid model collectives,
         while paired and one-sided peers agree on every transmitted tensor.
@@ -185,6 +271,7 @@ class TestPPCommOverlap(CustomTestCase):
         with (
             published_topology(role="scheduler", pp_size=2, tp_size=tp_size),
             patch.object(pp_mod, "_is_npu", True),
+            patch.object(pp_mod, "is_sail", return_value=False),
             pp_mod.envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(False),
             patch.multiple(
                 torch.distributed,

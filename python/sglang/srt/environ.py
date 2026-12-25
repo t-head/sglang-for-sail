@@ -831,7 +831,9 @@ class Envs:
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
-    SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
+    SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(
+        lambda: _default_sail() and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
+    )
     # Order the last PP stage's next-slot schedule-stream work after the prior
     # forward launch. This is opt-in until the ordering change is generalized.
     SGLANG_PP_LAST_STAGE_STREAM_ORDERING = EnvBool(False)
