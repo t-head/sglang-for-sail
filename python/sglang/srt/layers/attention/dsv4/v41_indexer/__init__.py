@@ -241,8 +241,16 @@ def make_candidate_indexer(
         candidate_topk_blocks=candidate_topk_blocks,
         candidate_block_size=candidate_block_size,
     )
-    # A CP rank's rows are an interleaved subset of the batch, and without the dense
-    # indexer prefill scores on torch: both keep the sparse table on decode only.
-    if not use_deep_gemm_prefill or get_parallel().attn_cp_size > 1:
+    # Without the dense DeepGEMM publisher, prefill scores on torch.
+    if not use_deep_gemm_prefill:
+        return dense_blocks, sparse_table
+    if get_parallel().attn_cp_size > 1:
+        if is_sail() and get_device_sm() == 89 and not use_dsv41_int8_indexer():
+            from .sparse_table import ContextParallelSparseCandidates
+
+            return (
+                ContextParallelSparseCandidates(dense_blocks, sparse_table),
+                sparse_table,
+            )
         return dense_blocks, sparse_table
     return sparse_table, sparse_table
