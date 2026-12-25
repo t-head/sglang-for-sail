@@ -131,6 +131,46 @@ class TestAcceptTailParity(CustomTestCase):
                     )
                     self._run(simulated_correct_len, verify_lens)
 
+    def test_folded_epilogue_keeps_old_bonus_path_with_simulate_fold_off(self):
+        from unittest import mock
+
+        from sglang.kernels.ops.speculative.dspark import dspark_accept
+        from sglang.srt.speculative.dspark_components import dspark_verify as verify_mod
+
+        candidates, logits, prefix_lens = _greedy_inputs()
+        epilogue = DsparkVerifyEpilogue(
+            max_bs=BS + 1,
+            verify_num_draft_tokens=STRIDE,
+            device="cpu",
+            tp_sync=_RecordingTpSync(),
+            simulated_correct_len=torch.tensor([1], dtype=torch.int64),
+            simulate_fold=False,
+        )
+        captured = {}
+        original = verify_mod.build_accept_outs
+
+        def spy_build_accept_outs(**kwargs):
+            captured.update(kwargs)
+            return original(**kwargs)
+
+        with (
+            mock.patch.object(verify_mod, "build_accept_outs", spy_build_accept_outs),
+            mock.patch.object(
+                dspark_accept,
+                "simulated_bonus_from_target_predict",
+                side_effect=AssertionError(
+                    "folded accept must not use the reuse bonus kernel"
+                ),
+            ),
+        ):
+            epilogue._accept(
+                candidates=candidates,
+                logits=logits,
+                draft_tokens=candidates[:, 1:].contiguous(),
+                seq_lens=prefix_lens,
+            )
+        self.assertIsNone(captured.get("target_predict"))
+
 
 class _NoSiteTpSync(_RecordingTpSync):
     def enabled(self, site):

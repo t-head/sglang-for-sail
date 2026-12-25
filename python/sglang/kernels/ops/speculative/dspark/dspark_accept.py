@@ -858,6 +858,139 @@ def gather_row_bonus_triton(*, table: torch.Tensor, idx: torch.Tensor) -> torch.
     return out
 
 
+_BONUS_BLOCK_V = 4096
+_BONUS_SCAN_WARPS = 4
+_BONUS_FINALIZE_WARPS = 4
+
+
+@triton.jit
+def _sail_simulated_bonus_first_nan_kernel(
+    logits_ptr,
+    partial_ptr,
+    correct_len_scalar_ptr,
+    rows_per_request,
+    vocab,
+    row_stride,
+    N_CHUNKS: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    chunk = tl.program_id(1)
+    correct = tl.load(correct_len_scalar_ptr).to(tl.int64)
+    base_row = row * rows_per_request + correct
+    base = logits_ptr + base_row * row_stride
+    cols = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
+    mask = cols < vocab
+    vals = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
+    is_nan = (vals != vals) & mask
+    block_first = tl.min(tl.where(is_nan, cols, vocab), axis=0)
+    tl.store(partial_ptr + row * N_CHUNKS + chunk, block_first)
+
+
+@triton.jit
+def _sail_simulated_bonus_finalize_kernel(
+    partial_ptr,
+    target_predict_ptr,
+    correct_len_scalar_ptr,
+    correct_len_out_ptr,
+    bonus_out_ptr,
+    rows_per_request,
+    vocab,
+    N_CHUNKS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_R)
+    mask = offs < N_CHUNKS
+    partials = tl.load(partial_ptr + row * N_CHUNKS + offs, mask=mask, other=vocab)
+    first_nan = tl.min(partials, axis=0)
+    correct = tl.load(correct_len_scalar_ptr).to(tl.int64)
+    tl.store(correct_len_out_ptr + row, correct.to(tl.int32))
+    token = tl.load(target_predict_ptr + row * rows_per_request + correct).to(tl.int64)
+    bonus = tl.where(first_nan < vocab, first_nan.to(tl.int64), token)
+    tl.store(bonus_out_ptr + row, bonus)
+
+
+def simulated_bonus_from_target_predict(
+    *,
+    target_predict: torch.Tensor,
+    simulated_correct_len: torch.Tensor,
+    bs: int,
+    target_logits: torch.Tensor,
+    rows_per_request: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Write the simulated-acceptance ``correct_len`` and greedy bonus ids.
+
+    Callers compute ``target_predict`` with ``sampling_argmax`` for target
+    verify and ``AcceptGreedy`` reuses those same ids, so this only fills the
+    simulated bonus. ``sampling_argmax`` ignores NaNs while ``torch.argmax``
+    returns the first NaN, so each selected logits row is still scanned for its
+    first NaN column; that column wins over the recycled ``target_predict`` id.
+    Unlike ``row_argmax._medium_row_argmax`` (a general row argmax with no row
+    indirection) and ``simulated_bonus_partials_graph`` (temperature Gumbel-max
+    sampling), this keeps the precomputed argmax ids and only runs the
+    NaN-preserving scan.
+
+    Supported inputs: CUDA tensors on the same device; ``target_predict`` has
+    ``bs * T`` integer argmax ids in any shape with that many elements;
+    ``target_logits`` is a 2D ``[bs * T, vocab]`` float16/bfloat16/float32
+    tensor with unit column stride (a padded row stride is allowed; a
+    non-unit column stride is copied); ``rows_per_request`` defaults to ``T``
+    and must equal it; ``simulated_correct_len`` is a one-element int32/int64
+    tensor on the device, loaded in-kernel so CUDA Graph capture and replay are
+    safe. Returns ``correct_len`` ([bs] int32) and ``bonus`` ([bs] int64).
+    """
+    target_predict = target_predict.reshape(-1)
+    assert bs > 0 and target_predict.numel() % bs == 0
+    T = target_predict.numel() // bs
+    assert T > 0
+    if rows_per_request is None:
+        rows_per_request = T
+    assert rows_per_request == T
+    device = target_predict.device
+    assert target_predict.dtype in (torch.int32, torch.int64)
+    assert target_logits.device == device and simulated_correct_len.device == device
+    assert target_logits.is_cuda and target_logits.is_floating_point()
+    assert target_logits.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    assert target_logits.ndim == 2 and target_logits.shape[0] == bs * T
+    assert target_logits.shape[1] > 0
+    assert simulated_correct_len.numel() == 1
+    assert simulated_correct_len.dtype in (torch.int32, torch.int64)
+    if target_logits.stride(1) != 1:
+        target_logits = target_logits.contiguous()
+    vocab = target_logits.shape[1]
+    n_chunks = triton.cdiv(vocab, _BONUS_BLOCK_V)
+    correct_len = torch.empty(bs, dtype=torch.int32, device=device)
+    bonus = torch.empty(bs, dtype=torch.int64, device=device)
+    partials = torch.empty((bs, n_chunks), dtype=torch.int32, device=device)
+    sim_correct_len = simulated_correct_len.contiguous()
+    target_predict = target_predict.contiguous()
+    _sail_simulated_bonus_first_nan_kernel[(bs, n_chunks)](
+        target_logits,
+        partials,
+        sim_correct_len,
+        rows_per_request,
+        vocab,
+        target_logits.stride(0),
+        N_CHUNKS=n_chunks,
+        BLOCK_V=_BONUS_BLOCK_V,
+        num_warps=_BONUS_SCAN_WARPS,
+    )
+    _sail_simulated_bonus_finalize_kernel[(bs,)](
+        partials,
+        target_predict,
+        sim_correct_len,
+        correct_len,
+        bonus,
+        rows_per_request,
+        vocab,
+        N_CHUNKS=n_chunks,
+        BLOCK_R=max(2, triton.next_power_of_2(n_chunks)),
+        num_warps=_BONUS_FINALIZE_WARPS,
+    )
+    return correct_len, bonus
+
+
 def accept_greedy_triton(
     *,
     candidates: torch.Tensor,

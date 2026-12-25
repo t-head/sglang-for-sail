@@ -690,6 +690,9 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # SAIL: reuse the target verify argmax ids for the simulated-acceptance bonus
+    # select instead of re-gathering the [bs, vocab] rows and running torch.argmax.
+    SGLANG_OPT_SAIL_DSPARK_REUSE_BONUS_ARGMAX = EnvBool(_default_sail)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
