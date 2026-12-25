@@ -123,6 +123,11 @@ class MambaAttnBackendBase(AttentionBackend):
         self.retrieve_parent_token_list = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor = None
+        self._gdn_mega_graph_max_bs = 0
+        self._gdn_mega_graph_max_steps = 1
+        self._gdn_mega_output = None
+        self._gdn_mega_readers = None
+        self._gdn_mega_warmup_slots = None
         self.conv_states_shape: tuple[int, int] = None
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
@@ -635,6 +640,12 @@ class MambaAttnBackendBase(AttentionBackend):
             f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
         )
         draft_token_num = max_num_tokens // max_bs
+        # GDN scratch is allocated lazily at the configured maxima in warmup.
+        # Recapture reuses its storage instead of retaining per-shape bundles.
+        self._gdn_mega_graph_max_bs = max(self._gdn_mega_graph_max_bs, max_bs)
+        self._gdn_mega_graph_max_steps = max(
+            self._gdn_mega_graph_max_steps, draft_token_num
+        )
         # Per-bs static write-cursor / force-flush buffers, captured by pointer +
         # refreshed in-place each replay; sized like state_indices_list. None when off.
         self.replayssm_write_pos_list = [] if self._replayssm_enabled() else None
