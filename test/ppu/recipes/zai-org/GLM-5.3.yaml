@@ -12,6 +12,7 @@ ppu:
     kind: single_node
     nodes: 1
     devices_per_node: 8
+  default_features: [reasoning]
   external_env:
     - DG_USE_MOE_DYNAMIC_TILE
     - HGGC_EMBEDDED_COPY_THRESHOLD
@@ -317,6 +318,20 @@ presets:
       SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "512"
       SGLANG_HOST_IP: "{kv_ip}"
       SGLANG_SAIL_DEEPEP_RECV_HOOK: "0"
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    tp: 8
+    select:
+      features:
+        reasoning: true
+    args:
+      - --context-length
+      - "40960"
 notes: >-
   Reference #0 full-scenario serving recipe for zai-org/GLM-5.3 across Zhenwu
   M890 (default mxfp4 and public fp8 zai-org/GLM-5.3) and Zhenwu 810E (public

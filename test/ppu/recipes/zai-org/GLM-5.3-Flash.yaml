@@ -208,3 +208,18 @@ presets:
       - "64"
     env:
       SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8: "0"
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants: [default]
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    tp: 8
+    remove_args:
+      - --context-length
+    args:
+      - --context-length
+      - "40960"
+      - --reasoning-parser
+      - glm45
