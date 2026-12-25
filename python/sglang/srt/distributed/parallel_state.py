@@ -2106,10 +2106,13 @@ class GroupCoordinator:
     def recv_tensor_dict(
         self,
         src: Optional[int] = None,
-        all_gather_group: Optional["GroupCoordinator"] = None,
+        all_gather_group: Optional[
+            Union["GroupCoordinator", Dict[str, Optional["GroupCoordinator"]]]
+        ] = None,
         host_part: Optional[HostTensorDictPart] = None,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Recv the input tensor dictionary.
+        A group mapping selects sharding by the received message type.
         NOTE: `src` is the local rank of the source rank.
         `host_part`: this message's ``recv_tensor_dict_host_part``, already received.
         """
@@ -2127,6 +2130,11 @@ class GroupCoordinator:
         recv_metadata_list = (
             self.recv_object(src=src) if host_part is None else host_part.metadata_list
         )
+        if isinstance(all_gather_group, dict):
+            msg_type = dict(recv_metadata_list).get("__msg_type__", "default")
+            all_gather_group = all_gather_group.get(
+                msg_type, all_gather_group["default"]
+            )
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
@@ -2148,7 +2156,18 @@ class GroupCoordinator:
                     work.wait()
 
                 if use_all_gather:
-                    tensor = all_gather_group.all_gather(tensor, dim=0)
+                    # A PP proxy gather runs on the communication stream. Do
+                    # not open a second IPC workspace alongside the forward.
+                    if _is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get():
+                        from sglang.srt.hardware_backend.sail.sail_ipc_collectives import (
+                            suppress_sail_ipc_collectives,
+                        )
+
+                        ipc_scope = suppress_sail_ipc_collectives()
+                    else:
+                        ipc_scope = nullcontext()
+                    with ipc_scope:
+                        tensor = all_gather_group.all_gather(tensor, dim=0)
                     tensor = tensor.reshape(value.size)
 
                 tensor_dict[key] = tensor
