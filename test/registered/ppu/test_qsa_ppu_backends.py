@@ -492,5 +492,67 @@ def test_fa3_sparse_padded_production_width(rows):
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
 
 
+def test_fa3_packed_draft_graph_replay():
+    """FA3 must only attend to the live prefix, including after request reuse."""
+    if not is_sail() or get_device_sm() not in (80, 89):
+        pytest.skip("requires a supported PPU")
+    assert backend_module._resolve_ppu_fa3_qsa_with_kvcache() is not None
+    torch.manual_seed(42)
+    backend = object.__new__(QwenSparseAttnBackend)
+    batch = 48
+    req = torch.arange(batch, device="cuda", dtype=torch.int32)
+    lengths = torch.full((batch,), 4097, device="cuda", dtype=torch.int32)
+    table = torch.randperm(batch * 4100, device="cuda", dtype=torch.int32).view(
+        batch, -1
+    )
+    meta = SimpleNamespace(
+        is_cuda_graph=True,
+        sequence_lengths=lengths,
+        token_to_batch_idx=torch.arange(batch, device="cuda"),
+        row_req_pool_indices=req,
+        req_to_token=table,
+    )
+    layer = SimpleNamespace(scaling=1 / 16)
+    cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+    indices = torch.full((batch, 2055), -1, device="cuda", dtype=torch.int32)
+    indices[:, :2048] = torch.arange(2048, device="cuda")
+    indices[:, 2048] = 4096
+    q = torch.randn(batch, 16, 256, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(table.numel(), 2, 256, dtype=q.dtype, device="cuda")
+    v = torch.randn_like(k)
+
+    def forward():
+        return backend._forward_fa3_qsa_sparse(
+            q, k, v, layer, meta, indices, cu, packed_draft=True
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = forward()
+
+    for count in (2049, 2050):
+        if count == 2050:
+            req.copy_(req.flip(0))
+            table.copy_(table.roll(17, dims=1))
+            lengths.add_(1)
+            indices[:, 2049] = 4097
+        graph.replay()
+        slots = table[req.long()[:, None], indices[:, :count].long()].long()
+        keys = k[slots].float().transpose(1, 2)
+        values = v[slots].float().transpose(1, 2)
+        scores = q.float().view(batch, 2, 8, 256) @ keys.transpose(2, 3)
+        ref = (scores * layer.scaling).softmax(-1) @ values
+        actual = output.float().view_as(ref)
+        assert torch.isfinite(actual).all()
+        error = (actual - ref).flatten(1).norm(dim=1)
+        assert (error < 0.02 * ref.flatten(1).norm(dim=1)).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
