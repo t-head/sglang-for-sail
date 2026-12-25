@@ -1797,12 +1797,15 @@ class SchedulerPPMixin:
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
                 # Early irecv polling can starve SAIL IPC or other forward
                 # kernels of SMs. Leave sends and downstream receives free.
+                recv_after_forward = envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD
                 if (
-                    envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
+                    recv_after_forward.get()
                     and get_parallel().pp_async_batch_depth == 0
                     and self.pp_group.is_first_rank
                     and not self._pp_spec_relay
                     and self.launch_event is not None
+                    # TP1 has no IPC collective to protect. Honor explicit opt-in.
+                    and (recv_after_forward.is_set() or get_parallel().tp_size > 1)
                 ):
                     with self.pp_comm_stream_ctx:
                         self.device_module.current_stream().wait_event(
