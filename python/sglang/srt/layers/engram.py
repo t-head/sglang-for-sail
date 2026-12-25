@@ -956,6 +956,8 @@ class _PeerShards:
                 s_bias.append(0)
         assert starts[0] == 0 and starts[:world] == sorted(starts[:world]), starts
         device = torch.device("cuda", self.device_id)
+        self._static_starts = tuple(starts) if world == 8 else None
+        self._aligned_payload = all(ptr % 16 == 0 for ptr in w_bias)
         self.w_bias = torch.tensor(w_bias, dtype=torch.int64, device=device)
         self.s_bias = torch.tensor(s_bias, dtype=torch.int64, device=device)
         self.starts = torch.tensor(starts, dtype=torch.int64, device=device)
@@ -977,6 +979,8 @@ class _PeerShards:
             self.dim,
             FP8_BLOCK_SIZE,
             mxfp4=self.mxfp4,
+            aligned_payload=self._aligned_payload,
+            static_starts=self._static_starts,
         )
         return out.view(*indices.shape, self.dim)
 
