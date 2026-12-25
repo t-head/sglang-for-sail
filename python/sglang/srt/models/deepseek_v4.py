@@ -4806,6 +4806,12 @@ class DeepseekV4Model(nn.Module):
             and not getattr(config, "language_model_only", False)
         )
         self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        if self.late_layer_start is not None:
+            for idx, layer in enumerate(self.layers):
+                layer_id = getattr(layer, "layer_id", idx)
+                mlp = getattr(layer, "mlp", None)
+                if layer_id >= self.late_layer_start and mlp is not None:
+                    mlp._sail_ced_decoder_tail = True
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
