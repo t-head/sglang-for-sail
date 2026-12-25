@@ -15,6 +15,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 BACKEND_SHA = "b8bccd58db59ba91b42fef8dd89749585afae94d"
+NAS_BACKEND_SHA = "0ef9756fe814ab970d4039847a903da2931b5f00"
 CONFIG_NAME = ".sglang-recipe-ci-v0523"
 PINNED_MODEL_REVISION_SPECS = {
     "glm-5.3": (
@@ -145,7 +146,12 @@ def main():
     head = subprocess.check_output(
         ["git", "-C", str(backend), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL
     )
-    if head.decode().strip() != BACKEND_SHA:
+    expected_backend = (
+        NAS_BACKEND_SHA
+        if os.environ.get("PPU_CI_DEEPGEMM_PODS") == "true"
+        else BACKEND_SHA
+    )
+    if head.decode().strip() != expected_backend:
         raise ValueError("Cluster Run revision mismatch")
     directory = staging_root(backend) / CONFIG_NAME
     expected = os.environ["PPU_CI_K8S_CONFIG_SHA256"]

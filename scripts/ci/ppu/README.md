@@ -271,16 +271,54 @@ The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 
-### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
+### DeepGEMM caches for Recipe jobs
 
 The cache component is maintained on `sail_ci_cd` under
 `scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
 trusted runner directory, then stages the worker files from that checkout into
 the Pod source bundle. The runner uses that same checkout to publish after
-result validation. Release workflow triggers accept `release/**`; protected
-pushes publish only for their own ref.
+result validation.
 
-With a pinned runtime digest, the runner looks under its private scratch root
+#### Shared snapshots
+
+Under **Settings → Secrets and variables → Actions → Variables**, create the
+repository variable `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` with the absolute store
+path. The release workflow `nightly-test-ppu.yml` reads it for both PR and
+Nightly jobs. Leave it unset to keep the per-branch cache. Changing this
+variable requires no change to the private Cluster Run settings or their
+SHA256 digest. Actions variables can appear in logs.
+
+The CPU runner only prepares mount instructions and validates recipe
+evidence. It does not need the snapshot filesystem. Its existing configuration
+and evidence mounts remain in use. The Nightly workflow pins Cluster Run
+with read-only NAS roots. Each compute Pod receives a writable scratch
+subdirectory for its own job. A trusted publisher Pod can write only the
+versioned snapshot subtree. A separate cleanup Pod removes the current
+attempt's tier under `.ci-runs`, including failed and cancelled cases.
+
+Fast Sanity, Light Perf, Nightly Model Sanity and E2E Perf detect the exact
+SDK and DeepGEMM builds inside the Pod. A new image can restore an existing
+compatible snapshot on its first run. Each worker reads the snapshot for
+its builds and board into a private JIT directory. Missing or writable
+storage, unreadable versions and corrupt snapshots cause a private run
+without export. Successful protected pushes can bootstrap an empty store
+and publish only the new keys.
+
+Scheduled and manual jobs can also publish when the approval gate identifies
+the tested SHA as protected. A protected dispatcher alone is insufficient.
+PRs, unprotected targets and dispatches reusing an external wheel artifact
+cannot publish shared keys. Multi-node workers export to separate rank
+directories. After the matrix finishes, the maintenance job selects passing
+evidence from the current attempt and publishes only those deltas. Maintenance
+uses the default digest-pinned image and trusted code from the release workflow
+and default branch. Its outcome is separate from the recipe verdict.
+See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
+for storage permissions, runtime version detection, retention and rollback.
+
+#### Default per-branch cache
+
+With the shared root unset, the existing single-node Fast Sanity and Light
+Perf behavior applies. With a pinned runtime digest, the runner looks under its private scratch root
 in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/` for Fast Sanity.
 For Light Perf the path is
 `.deepgemm-seeds-v2/<scope>/light_perf/<digest>/<board>/<card-count>/<model>/<case-id>/`.
