@@ -20,6 +20,14 @@ from sglang.srt.layers.attention.dsa_backend import (
     uses_raw_fp8_dsa_kv_layout,
 )
 from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
+from sglang.srt.layers.attention.kimi_dsa_mega import (
+    dequant_kimi_mega_fp8_to_bf16,
+    has_prepared_kimi_mega_w_vc_fp8,
+    is_in_kimi_piecewise_or_breakable_cuda_graph,
+    is_kimi_mega_dsa_enabled,
+    prepare_kimi_mega_w_vc_fp8,
+    project_kimi_mega_v_fp8,
+)
 from sglang.srt.layers.cp.interleave import (
     DSAInterleaveCPIndexerOverlap,
     is_interleave_extend,
@@ -163,6 +171,17 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
     return output, topk_indices if module.next_skip_topk else None
 
 
+def _resolve_dsa_backend(forward_batch: ForwardBatch):
+    backend = getattr(forward_batch, "attn_backend", None)
+    if backend is None:
+        backend = get_attn_backend()
+    if hasattr(backend, "full_attn_backend"):
+        backend = backend.full_attn_backend
+    if hasattr(backend, "_select_backend"):
+        backend = backend._select_backend(forward_batch.forward_mode)
+    return backend
+
+
 def _resolve_flashmla_kv_q_fn(forward_batch: ForwardBatch):
     """Return the underlying DSAAttnBackend._flashmla_kv_q helper when an
     in-place padded Q buffer is active (non-TBO flashmla_kv capture), else None."""
@@ -202,6 +221,13 @@ class DeepseekMLAForwardMixin:
         else:
             # Captured graphs keep the gathered buffer's address on weight reload.
             cached.copy_(weights)
+        if _is_sail:
+            prepare_kimi_mega_w_vc_fp8(
+                self,
+                self._dcp_v_weights,
+                fp8_attr="_kimi_mega_dcp_v_fp8",
+                sf_attr="_kimi_mega_dcp_v_sf",
+            )
         return self._dcp_v_weights
 
     def is_dcp_mla_decode_phase(
@@ -318,6 +344,52 @@ class DeepseekMLAForwardMixin:
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         k_pe = latent_cache[..., self.kv_lora_rank :].unsqueeze(1)
         return q_nope, q_pe, k_pe
+
+    def _can_consume_kimi_mega_fp8_output(
+        self: DeepseekV2AttentionMLA,
+        forward_batch: ForwardBatch,
+        *,
+        is_dcp_decode: bool,
+    ) -> bool:
+        if (
+            not _is_sail
+            or not is_kimi_mega_dsa_enabled()
+            or is_in_kimi_piecewise_or_breakable_cuda_graph()
+            or getattr(forward_batch, "can_run_tbo", False)
+            or hasattr(get_attn_backend(), "primary")
+        ):
+            return False
+        if (
+            self.w_vc is None
+            or self.w_vc.dtype != torch.bfloat16
+            or self.use_deep_gemm_bmm
+            or _SGLANG_EXPERIMENTAL_LORA_OPTI
+            or is_kv_b_lora_active(self)
+            or kv_b_lora_correction(self) is not None
+            or self.v_head_dim >= self.kv_lora_rank
+        ):
+            return False
+        if is_dcp_decode:
+            if get_in_autotune_dummy_run():
+                return False
+            dcp_comm_backend = get_parallel().dcp_comm_backend
+            return (
+                self.dcp_v_preproject
+                and dcp_comm_backend == "a2a"
+                and self._dcp_v_weights is not None
+                and has_prepared_kimi_mega_w_vc_fp8(
+                    self,
+                    self._dcp_v_weights,
+                    fp8_attr="_kimi_mega_dcp_v_fp8",
+                    sf_attr="_kimi_mega_dcp_v_sf",
+                )
+            )
+        return has_prepared_kimi_mega_w_vc_fp8(
+            self,
+            self.w_vc,
+            fp8_attr="_kimi_mega_w_vc_fp8",
+            sf_attr="_kimi_mega_w_vc_sf",
+        )
 
     def _make_mla_bmm_fusion_plan(
         self: DeepseekV2AttentionMLA,
@@ -987,39 +1059,73 @@ class DeepseekMLAForwardMixin:
                     topk_indices=topk_indices,
                 )
                 attn_output = fusion_plan.attn_output_buf
-            elif self.is_dcp_mla_decode_phase(forward_batch):
-                # set return_lse=True to correct attn_output
-                attn_output, lse = self.attn_mqa_for_dcp_decode(
-                    q_nope_out,
-                    k_nope,
-                    k_nope,
-                    forward_batch,
-                    save_kv_cache=save_kv_cache,
-                    q_rope=q_pe,
-                    k_rope=k_pe,
-                    **extra_args,
-                    **(
-                        dict(topk_indices=topk_indices)
-                        if topk_indices is not None
-                        else {}
-                    ),
-                )
             else:
-                attn_output = self.attn_mqa(
-                    q_nope_out,
-                    k_nope,
-                    k_nope,
-                    forward_batch,
-                    save_kv_cache=save_kv_cache,
-                    q_rope=q_pe,
-                    k_rope=k_pe,
-                    **extra_args,
-                    **(
-                        dict(topk_indices=topk_indices)
-                        if topk_indices is not None
-                        else {}
-                    ),
+                is_dcp_decode = self.is_dcp_mla_decode_phase(forward_batch)
+                if (
+                    _is_sail
+                    and is_kimi_mega_dsa_enabled()
+                    and is_dcp_decode
+                    and self.dcp_v_preproject
+                    and get_parallel().dcp_comm_backend == "a2a"
+                    and self._dcp_v_weights is None
+                    and self.w_vc is not None
+                    and self.w_vc.dtype == torch.bfloat16
+                    and not self.use_deep_gemm_bmm
+                    and self.v_head_dim < self.kv_lora_rank
+                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                    and not is_kv_b_lora_active(self)
+                    and kv_b_lora_correction(self) is None
+                    and not torch.cuda.is_current_stream_capturing()
+                    and not get_in_autotune_dummy_run()
+                ):
+                    self._prepare_dcp_v_weights(get_parallel().dcp_group)
+                sail_backend = _resolve_dsa_backend(forward_batch) if _is_sail else None
+                has_fp8_hook = sail_backend is not None and hasattr(
+                    sail_backend, "set_kimi_mega_allow_fp8"
                 )
+                if has_fp8_hook:
+                    sail_backend.set_kimi_mega_allow_fp8(
+                        self._can_consume_kimi_mega_fp8_output(
+                            forward_batch, is_dcp_decode=is_dcp_decode
+                        )
+                    )
+                try:
+                    if is_dcp_decode:
+                        # set return_lse=True to correct attn_output
+                        attn_output, lse = self.attn_mqa_for_dcp_decode(
+                            q_nope_out,
+                            k_nope,
+                            k_nope,
+                            forward_batch,
+                            save_kv_cache=save_kv_cache,
+                            q_rope=q_pe,
+                            k_rope=k_pe,
+                            **extra_args,
+                            **(
+                                dict(topk_indices=topk_indices)
+                                if topk_indices is not None
+                                else {}
+                            ),
+                        )
+                    else:
+                        attn_output = self.attn_mqa(
+                            q_nope_out,
+                            k_nope,
+                            k_nope,
+                            forward_batch,
+                            save_kv_cache=save_kv_cache,
+                            q_rope=q_pe,
+                            k_rope=k_pe,
+                            **extra_args,
+                            **(
+                                dict(topk_indices=topk_indices)
+                                if topk_indices is not None
+                                else {}
+                            ),
+                        )
+                finally:
+                    if has_fp8_hook:
+                        sail_backend.set_kimi_mega_allow_fp8(None)
         else:
             if _is_sail:
                 q = concat_mla_absorb_q_general(q_nope_out, q_pe)
@@ -1077,7 +1183,8 @@ class DeepseekMLAForwardMixin:
                             or (
                                 _is_sail
                                 and dcp_comm_backend == "a2a"
-                                and attn_output.dtype == torch.bfloat16
+                                and attn_output.dtype
+                                in (torch.bfloat16, torch.float8_e4m3fn)
                             )
                         )
                         and self.w_vc is not None
@@ -1096,10 +1203,42 @@ class DeepseekMLAForwardMixin:
                                 get_parallel().dcp_group
                             )
                         if weights is not None:
-                            attn_output = torch.bmm(
-                                attn_output.transpose(0, 1), weights
-                            ).transpose(0, 1)
+                            if attn_output.dtype == torch.float8_e4m3fn:
+                                out_sf = _resolve_dsa_backend(
+                                    forward_batch
+                                ).pop_kimi_mega_out_sf()
+                                assert out_sf is not None
+                                if has_prepared_kimi_mega_w_vc_fp8(
+                                    self,
+                                    weights,
+                                    fp8_attr="_kimi_mega_dcp_v_fp8",
+                                    sf_attr="_kimi_mega_dcp_v_sf",
+                                ):
+                                    attn_output = project_kimi_mega_v_fp8(
+                                        attn_output,
+                                        out_sf,
+                                        self,
+                                        fp8_attr="_kimi_mega_dcp_v_fp8",
+                                        sf_attr="_kimi_mega_dcp_v_sf",
+                                    )
+                                else:
+                                    attn_output = dequant_kimi_mega_fp8_to_bf16(
+                                        attn_output, out_sf
+                                    )
+                                    attn_output = torch.bmm(
+                                        attn_output.transpose(0, 1), weights
+                                    ).transpose(0, 1)
+                            else:
+                                attn_output = torch.bmm(
+                                    attn_output.transpose(0, 1), weights
+                                ).transpose(0, 1)
                             dcp_v_projected = True
+                    if attn_output.dtype == torch.float8_e4m3fn:
+                        out_sf = _resolve_dsa_backend(
+                            forward_batch
+                        ).pop_kimi_mega_out_sf()
+                        assert out_sf is not None
+                        attn_output = dequant_kimi_mega_fp8_to_bf16(attn_output, out_sf)
                     reduced = None
                     if dcp_v_projected:
                         # One kernel pushes the peers' heads over NVLink and
@@ -1128,6 +1267,12 @@ class DeepseekMLAForwardMixin:
                             comm_backend=dcp_comm_backend,
                         )
                 else:
+                    if attn_output.dtype == torch.float8_e4m3fn:
+                        out_sf = _resolve_dsa_backend(
+                            forward_batch
+                        ).pop_kimi_mega_out_sf()
+                        assert out_sf is not None
+                        attn_output = dequant_kimi_mega_fp8_to_bf16(attn_output, out_sf)
                     attn_output = cp_lse_ag_out_rs_mla(
                         attn_output,
                         lse,
@@ -1155,7 +1300,27 @@ class DeepseekMLAForwardMixin:
 
             _kvb_v = mla_correction.prepare_v_correction(self, attn_output)
 
-        attn_bmm_output = self.project_mla_values(attn_output, zero_allocator)
+        if attn_output.dtype == torch.float8_e4m3fn:
+            out_sf = _resolve_dsa_backend(forward_batch).pop_kimi_mega_out_sf()
+            assert out_sf is not None
+            if not self.use_deep_gemm_bmm and has_prepared_kimi_mega_w_vc_fp8(
+                self,
+                self.w_vc,
+                fp8_attr="_kimi_mega_w_vc_fp8",
+                sf_attr="_kimi_mega_w_vc_sf",
+            ):
+                attn_bmm_output = project_kimi_mega_v_fp8(
+                    attn_output,
+                    out_sf,
+                    self,
+                    fp8_attr="_kimi_mega_w_vc_fp8",
+                    sf_attr="_kimi_mega_w_vc_sf",
+                ).flatten(1, 2)
+            else:
+                attn_output = dequant_kimi_mega_fp8_to_bf16(attn_output, out_sf)
+                attn_bmm_output = self.project_mla_values(attn_output, zero_allocator)
+        else:
+            attn_bmm_output = self.project_mla_values(attn_output, zero_allocator)
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
             from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
                 kv_b_lora_v_apply,

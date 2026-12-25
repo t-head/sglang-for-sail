@@ -23,6 +23,11 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa_nvtx import flashmla_kv_leaf_nvtx, in_sparse_range
+from sglang.srt.layers.attention.kimi_dsa_mega import (
+    forward_kimi_mega_dsa_decode,
+    is_kimi_mega_dsa_eligible,
+    should_use_kimi_mega_fp8_epilogue,
+)
 
 try:
     import flash_mla as _flashmla
@@ -46,7 +51,7 @@ if SGLANG_PROFILE_NVTX:
     try:
         from torch.cuda.nvtx import range_pop as th_nvtx_range_pop
         from torch.cuda.nvtx import range_push as th_nvtx_range_push
-    except ImportError as e:
+    except ImportError:
         SGLANG_PROFILE_NVTX = False
         SGLANG_PROFILE_NVTX_PRINT_SEQLEN = False
 
@@ -519,12 +524,14 @@ def forward_sail_flashmla_sparse_q8_decode(
     q_graph_buf: Optional[torch.Tensor] = None,
     dcp_partial: bool = False,
     attn_sink: Optional[torch.Tensor] = None,
+    kimi_mega_sf_out: Optional[list] = None,
+    allow_kimi_mega_fp8_epilogue: bool = False,
 ):
     """Run native PPU SM89 split-KV quantized sparse decode/verify over raw FP8 KV."""
     if (
         page_table_1.ndim != 2
         or page_table_1.dtype != torch.int32
-        or not 0 < page_table_1.shape[1] <= 2048
+        or page_table_1.shape[1] <= 0
         or page_table_1.shape[1] % 64 != 0
     ):
         raise ValueError(
@@ -533,6 +540,23 @@ def forward_sail_flashmla_sparse_q8_decode(
             f"shape={tuple(page_table_1.shape)}, dtype={page_table_1.dtype}."
         )
     rows = q_all.shape[0]
+    mega_eligible = is_kimi_mega_dsa_eligible(
+        q_all.shape[1],
+        kv_dim,
+        v_head_dim,
+        is_sail=True,
+        dcp_partial=dcp_partial,
+        has_attn_sink=attn_sink is not None,
+        rows=rows,
+        topk=page_table_1.shape[1],
+        kv_cache=kv_cache,
+    )
+    if not mega_eligible and page_table_1.shape[1] > 2048:
+        raise ValueError(
+            "PPU flashmla_sparse_q8 decode expects a 2D int32 page_table_1 with "
+            "width in (0, 2048] and multiple of 64; got "
+            f"shape={tuple(page_table_1.shape)}, dtype={page_table_1.dtype}."
+        )
     if (
         q_graph_buf is not None
         and rows <= q_graph_buf.shape[0]
@@ -542,6 +566,28 @@ def forward_sail_flashmla_sparse_q8_decode(
         q_fp8.copy_(q_all)
     else:
         q_fp8 = q_all.to(torch.float8_e4m3fn).contiguous()
+
+    if mega_eligible:
+        emit_fp8 = should_use_kimi_mega_fp8_epilogue(
+            rows, allow_fp8_epilogue=allow_kimi_mega_fp8_epilogue
+        )
+        o, out_sf, lse = forward_kimi_mega_dsa_decode(
+            q_fp8=q_fp8,
+            kv_cache=kv_cache,
+            indices_2d=page_table_1,
+            kv_dim=kv_dim,
+            sm_scale=sm_scale,
+            v_head_dim=v_head_dim,
+            topk_length=topk_length,
+            attn_sink=attn_sink,
+            emit_fp8=emit_fp8,
+            convert_lse_base2=dcp_partial,
+        )
+        if kimi_mega_sf_out is not None:
+            kimi_mega_sf_out.clear()
+            if out_sf is not None:
+                kimi_mega_sf_out.append(out_sf)
+        return (o, lse) if dcp_partial else o
 
     o, lse = flash_mla_sparse_quantized_decode_fwd(
         q=q_fp8,

@@ -47,6 +47,9 @@ def _make_backend_stub(
     b.dsa_decode_impl = "flashmla_sparse_q8" if sail_decode else "flashmla_kv"
     b.kv_cache_dtype = torch.float8_e4m3fn
     b._sail_q8_q_graph_buf = None
+    b.kimi_k31 = False
+    b._kimi_mega_sf_out = []
+    b._kimi_mega_allow_fp8_override = None
     b.device = device
     return b
 
