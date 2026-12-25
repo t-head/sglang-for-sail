@@ -1,11 +1,20 @@
 import unittest
+from contextlib import ExitStack, contextmanager
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import torch
+import torch.nn.functional as F
 
+import sglang.srt.layers.quantization.unquant as unquant
+import sglang.srt.models.deepseek_v4  # noqa: F401  (import side-effect)
+import sglang.srt.models.deepseek_v4_dspark as dspark_v4_module
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
+)
+from sglang.srt.models.deepseek_v4_dspark import (
+    DSparkV4MarkovHead,
+    MarkovW2ShardGeometry,
 )
 from sglang.srt.models.dspark import (
     DSparkConfidenceHead,
@@ -27,6 +36,230 @@ register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
 
 DEVICE = torch.device("cuda")
 VOCAB, RANK, BS, GAMMA = 10000, 16, 8, 5
+
+
+class TestDSparkV4MarkovW2SailRoute(CustomTestCase):
+    VOCAB, RANK = 256, 32
+
+    def _make_head(self):
+        torch.manual_seed(19)
+        head = object.__new__(DSparkV4MarkovHead)
+        torch.nn.Module.__init__(head)
+        head.vocab_size = self.VOCAB
+        head.markov_rank = self.RANK
+        head._is_dsv41 = False
+        head._opt_markov_w2_bf16 = True
+        head._opt_markov_w2_tp_shard = True
+        head._tp_shard = None
+        head._shard_group = None
+        head._markov_w2_warmup_m = None
+        head.vocab_shard = None
+        head.markov_w1 = torch.nn.Embedding(self.VOCAB, self.RANK).to(
+            device=DEVICE, dtype=torch.bfloat16
+        )
+        head.markov_w2 = torch.nn.Linear(
+            self.RANK, self.VOCAB, bias=False, dtype=torch.bfloat16
+        ).to(DEVICE)
+        return head
+
+    def _configure_shard(self, head):
+        head._tp_shard = MarkovW2ShardGeometry(
+            tp_size=2,
+            org_vocab_start=32,
+            org_vocab_end=160,
+            num_embeddings_per_partition=128,
+            num_embeddings_padded=256,
+        )
+
+    @contextmanager
+    def _route(
+        self,
+        *,
+        ppu=True,
+        jit=True,
+        backend=None,
+        batch_invariant=False,
+        compiling=False,
+    ):
+        if backend is None:
+            backend = unquant.Bf16GemmBackend.AUTO
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(unquant, "is_sail", return_value=ppu))
+            stack.enter_context(
+                mock.patch.object(
+                    unquant,
+                    "get_platform",
+                    return_value=SimpleNamespace(device_sm=89),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", jit)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    unquant, "get_bf16_gemm_backend", return_value=backend
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    unquant,
+                    "is_batch_invariant_mode_enabled",
+                    return_value=batch_invariant,
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    torch.compiler, "is_compiling", return_value=compiling
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    dspark_v4_module, "get_exec", side_effect=ValueError("unpublished")
+                )
+            )
+            yield
+
+    def test_project_bias_dispatches_through_shared_helper(self):
+        head = self._make_head()
+        latent = torch.randn(3, self.RANK, device=DEVICE, dtype=torch.bfloat16)
+        seen = []
+        warmups = []
+
+        def shared(x, w, **kwargs):
+            seen.append((tuple(x.shape), tuple(w.shape)))
+            warmups.append(kwargs.get("warmup_m_list"))
+            return F.linear(x, w)
+
+        with (
+            self._route(),
+            mock.patch.object(
+                unquant, "_ppu_bf16_dense_linear", side_effect=shared
+            ) as shared_mock,
+        ):
+            out = head.project_bias(latent)
+        self.assertEqual(seen, [((3, self.RANK), (self.VOCAB, self.RANK))])
+        self.assertEqual(shared_mock.call_count, 1)
+        self.assertIsNotNone(warmups[0])
+        self.assertIn(3, warmups[0])
+        self.assertLessEqual(max(warmups[0]), 64)
+        self.assertNotIn(16384, warmups[0])
+        expected = F.linear(latent, head.markov_w2.weight).float()
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertTrue(torch.equal(out, expected))
+
+    def test_tp_sharded_step_bias_dispatches_through_shared_helper(self):
+        head = self._make_head()
+        self._configure_shard(head)
+        prev = torch.randint(0, self.VOCAB, (4,), device=DEVICE)
+        latent = head.get_prev_embeddings(prev)
+        weight_local = head.markov_w2.weight[32:160]
+        with (
+            self._route(),
+            mock.patch.object(
+                unquant,
+                "_ppu_bf16_dense_linear",
+                side_effect=lambda x, w, **kwargs: F.linear(x, w),
+            ) as shared_mock,
+        ):
+            bias, state = head.step_bias(prev, hidden_states=None, state=None)
+        self.assertEqual(shared_mock.call_count, 1)
+        self.assertIsNone(state)
+        warmup = shared_mock.call_args.kwargs["warmup_m_list"]
+        self.assertIn(4, warmup)
+        self.assertLessEqual(max(warmup), 64)
+        self.assertNotIn(16384, warmup)
+        expected = F.linear(latent, weight_local)
+        self.assertEqual(bias.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(bias, expected))
+
+    def test_markov_warmup_list_tracks_decode_graph_buckets(self):
+        decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        with mock.patch.object(
+            dspark_v4_module,
+            "get_exec",
+            return_value=SimpleNamespace(graph=graph),
+        ):
+            rows = dspark_v4_module._markov_w2_warmup_m_list()
+        self.assertEqual(rows, (1, 2, 4, 8))
+        self.assertLess(max(rows), 16384)
+
+    def test_markov_warmup_list_falls_back_without_runtime_context(self):
+        with mock.patch.object(
+            dspark_v4_module, "get_exec", side_effect=ValueError("not published")
+        ):
+            rows = dspark_v4_module._markov_w2_warmup_m_list()
+        self.assertEqual(rows, tuple(range(1, 65)))
+        self.assertNotIn(16384, rows)
+
+    def test_opt_outs_keep_linear_fallback(self):
+        head = self._make_head()
+        self._configure_shard(head)
+        latent = torch.randn(3, self.RANK, device=DEVICE, dtype=torch.bfloat16)
+        prev = torch.randint(0, self.VOCAB, (4,), device=DEVICE)
+        for name, kwargs in (
+            ("not sail", dict(ppu=False)),
+            ("jit disabled", dict(jit=False)),
+            ("torch backend", dict(backend=unquant.Bf16GemmBackend.TORCH)),
+            ("deterministic", dict(batch_invariant=True)),
+            ("compiling", dict(compiling=True)),
+        ):
+            with (
+                self.subTest(name=name),
+                self._route(**kwargs),
+                mock.patch.object(
+                    unquant,
+                    "_ppu_bf16_dense_linear",
+                    side_effect=AssertionError("must not route"),
+                ) as shared_mock,
+            ):
+                out = head.project_bias(latent)
+                bias, state = head.step_bias(prev, hidden_states=None, state=None)
+            self.assertEqual(shared_mock.call_count, 0)
+            self.assertIsNone(state)
+            expected_out = F.linear(latent, head.markov_w2.weight).float()
+            self.assertTrue(torch.equal(out, expected_out))
+            expected_bias = F.linear(
+                head.get_prev_embeddings(prev), head.markov_w2.weight[32:160]
+            )
+            self.assertTrue(torch.equal(bias, expected_bias))
+
+    def test_backend_errors_fall_back_to_linear_with_diagnostics(self):
+        head = self._make_head()
+        self._configure_shard(head)
+        latent = torch.randn(3, self.RANK, device=DEVICE, dtype=torch.bfloat16)
+        prev = torch.randint(0, self.VOCAB, (4,), device=DEVICE)
+        expected_out = F.linear(latent, head.markov_w2.weight).float()
+        expected_bias = F.linear(
+            head.get_prev_embeddings(prev), head.markov_w2.weight[32:160]
+        )
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        try:
+            for error in (
+                ImportError("missing kernel"),
+                AttributeError("no backend"),
+                RuntimeError("boom"),
+            ):
+                with self.subTest(error=type(error).__name__):
+                    unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+                    with (
+                        self._route(),
+                        mock.patch.object(
+                            unquant, "_ppu_gemm_nt_bf16", side_effect=error
+                        ),
+                        mock.patch.object(unquant.logger, "warning"),
+                    ):
+                        out = head.project_bias(latent)
+                        bias, state = head.step_bias(
+                            prev, hidden_states=None, state=None
+                        )
+                    self.assertIsNone(state)
+                    self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+                    self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 0)
+                    self.assertTrue(torch.equal(out, expected_out))
+                    self.assertTrue(torch.equal(bias, expected_bias))
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
 
 
 class TestDraftMarkovBlockGraph(CustomTestCase):
