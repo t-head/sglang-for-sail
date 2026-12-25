@@ -75,6 +75,10 @@ presets:
   prefill:
     hardware: zhenwu_810e
     variants: [w8a8_810e]
+    # Dummy weights skip the peer shard mapping performed by the checkpoint loader.
+    args:
+      - --engram-config
+      - '{"lookup":"all_reduce"}'
     env:
       DG_USE_MOE_DYNAMIC_TILE: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
