@@ -22,6 +22,7 @@ from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBankOutputRead,
 )
 from sglang.srt.models import kimi_k3
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -232,18 +233,22 @@ class TestKimiK3BankOnShards(CustomTestCase):
 
     def test_the_shard_mode_is_decided_at_construction(self):
         # A rank holds only its own rows of the bank: no pipeline rank after
-        # it, no draft model capturing the target's hidden states, and no
-        # dense layer after an MoE layer.
+        # it, no EAGLE3 capture, and no dense layer after an MoE layer.
+        # DFLASH/DSPARK remain enabled on SAIL/PPU (aggregating local slices
+        # and gathering only captured layers) while non-SAIL stays unchanged.
         cases = {
-            (None, 1, 1): True,
-            ("EAGLE", 1, 1): True,
-            (None, 2, 1): False,
-            ("EAGLE3", 1, 1): False,
-            ("DFLASH", 1, 1): False,
-            ("DSPARK", 1, 1): False,
-            (None, 1, 2): False,
+            (None, 1, 1, False): True,
+            ("EAGLE", 1, 1, False): True,
+            (None, 2, 1, False): False,
+            ("EAGLE3", 1, 1, False): False,
+            ("EAGLE3", 1, 1, True): False,
+            ("DFLASH", 1, 1, False): False,
+            ("DSPARK", 1, 1, False): False,
+            ("DFLASH", 1, 1, True): True,
+            ("DSPARK", 1, 1, True): True,
+            (None, 1, 2, False): False,
         }
-        for (algorithm, pp_size, moe_layer_freq), carries in cases.items():
+        for (algorithm, pp_size, moe_layer_freq, sail), carries in cases.items():
             config = SimpleNamespace(
                 **{
                     **vars(CONFIG),
@@ -257,8 +262,10 @@ class TestKimiK3BankOnShards(CustomTestCase):
                     algorithm=algorithm,
                     pp_size=pp_size,
                     moe_layer_freq=moe_layer_freq,
+                    sail=sail,
                 ),
                 patch.object(kimi_k3, "_shards_moe_rows", return_value=True),
+                patch.object(kimi_k3, "is_sail", return_value=sail),
                 envs.SGLANG_K3_SP_ATTN_RES.override(True),
                 patch.object(
                     kimi_k3, "get_parallel", lambda: SimpleNamespace(pp_size=pp_size)
@@ -270,6 +277,114 @@ class TestKimiK3BankOnShards(CustomTestCase):
                 ),
             ):
                 self.assertEqual(kimi_k3._carries_bank_slices(config), carries)
+
+    def test_dspark_capture_stream_aggregates_local_slice_and_gathers(self):
+        import torch
+
+        from sglang.srt.layers.attn_residual import AttnResidual, aggregate_stream
+        from sglang.srt.layers.layer_boundary.residual.attn_bank import AttnBank
+
+        torch.manual_seed(7)
+        total_rows, attn_tp_size, hidden = 16, 4, 32
+        shard_rows = total_rows // attn_tp_size
+        nvb = 2
+
+        full_hidden = torch.randn(total_rows, hidden, dtype=torch.bfloat16)
+        full_bank_tensor = torch.randn(total_rows, 3, hidden, dtype=torch.bfloat16)
+
+        class _Proj(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.randn(1, hidden, dtype=torch.bfloat16) * 0.05
+                )
+
+            def forward(self, x):
+                return torch.nn.functional.linear(x, self.weight), None
+
+        class _Norm(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.ones(hidden, dtype=torch.bfloat16)
+                )
+                self.variance_epsilon = 1e-6
+
+            def forward(self, x):
+                xf = x.float()
+                inv = torch.rsqrt(
+                    (xf * xf).mean(dim=-1, keepdim=True) + self.variance_epsilon
+                )
+                return (xf * inv * self.weight.float()).to(x.dtype)
+
+        score_proj = _Proj()
+        score_norm = _Norm()
+
+        expected = aggregate_stream(
+            full_hidden, full_bank_tensor, nvb, score_proj, score_norm
+        )
+
+        # Simulate each rank holding only its own slice of hidden_states and
+        # bank rows (poisoning all non-local rows with NaN to prove they are
+        # never read), then gathering across attention TP. Return a distinct
+        # full-row sentinel tensor from fake_gather so the test fails if
+        # _dspark_capture_stream ignores _gather's return value.
+        local_slices = []
+        for rank in range(attn_tp_size):
+            r_slice = slice(rank * shard_rows, (rank + 1) * shard_rows)
+            poisoned_bank = torch.full_like(full_bank_tensor, float("nan"))
+            poisoned_bank[r_slice].copy_(full_bank_tensor[r_slice])
+
+            bank = AttnBank()
+            ar = AttnResidual(full_hidden, 3)
+            ar.block_residual.copy_(poisoned_bank)
+            ar.num_valid_blocks = nvb
+            ar.written_on_slice = True
+            bank.current = ar
+
+            gathered_calls = []
+            full_sentinel = torch.full(
+                (total_rows, hidden), float(rank + 1), dtype=full_hidden.dtype
+            )
+
+            def fake_gather(local_out):
+                gathered_calls.append(local_out.shape)
+                local_slices.append(local_out.clone())
+                return full_sentinel
+
+            fake_model = SimpleNamespace(
+                end_layer=4,
+                layers=[
+                    None,
+                    None,
+                    SimpleNamespace(
+                        self_attention_res_proj=score_proj,
+                        self_attention_res_norm=score_norm,
+                        prev_valid_blocks=nvb,
+                    ),
+                ],
+                attn_bank=bank,
+                carries_bank_slices=True,
+                _final_read=SimpleNamespace(_gather=fake_gather),
+            )
+            with (
+                patch.object(
+                    kimi_k3.residual_batch,
+                    "snapshot",
+                    side_effect=lambda h, fb: h,
+                ),
+                patch.object(kimi_k3, "_is_gfx95", False),
+                get_parallel().override(attn_tp_size=attn_tp_size, attn_tp_rank=rank),
+            ):
+                out_gathered = kimi_k3.KimiK3LinearModel._dspark_capture_stream(
+                    fake_model, 1, full_hidden[r_slice], SimpleNamespace()
+                )
+            self.assertEqual(gathered_calls, [(shard_rows, hidden)])
+            self.assertIs(out_gathered, full_sentinel)
+            self.assertEqual(out_gathered.shape, (total_rows, hidden))
+
+        reconstructed = torch.cat(local_slices, dim=0)
+        torch.testing.assert_close(reconstructed, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
