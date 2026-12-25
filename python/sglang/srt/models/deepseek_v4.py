@@ -6302,62 +6302,176 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if _is_npu or _is_xpu:
             return
-        layer = next(
-            (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
-            None,
-        )
-        if layer is None:
+        decoder_layers = [
+            m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)
+        ]
+        if not decoder_layers:
             return
+        layer = decoder_layers[0]
 
-        from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
+        do_tilelang = bool(envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get())
+        do_mega = bool(
+            envs.SGLANG_JIT_DEEPGEMM_PRECOMPILE.get()
+            and (
+                envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get()
+                or envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.get()
+            )
+        )
+        if not do_tilelang and not do_mega:
+            return
 
         tic = time.perf_counter()
-        residual = torch.zeros(
-            (1, layer.hc_mult, layer.hidden_size),
-            dtype=torch.bfloat16,
-            device=layer.hc_attn_fn.device,
-        )
-        prewarm_mhc_pre(
-            # Template carrying dtype/device; buckets allocate their own sizes.
-            residual=residual,
-            fn=layer.hc_attn_fn,
-            hc_scale=layer.hc_attn_scale,
-            hc_base=layer.hc_attn_base,
-            rms_eps=layer.rms_norm_eps,
-            hc_pre_eps=layer.hc_eps,
-            hc_sinkhorn_eps=layer.hc_eps,
-            hc_post_mult_value=MHC_POST_MULT_VALUE,
-            sinkhorn_repeat=layer.hc_sinkhorn_iters,
-            n_splits=1,
-            n_splits_pre=32,
-            norm_weight=layer.input_layernorm.weight.data,
-            norm_eps=layer.input_layernorm.variance_epsilon,
-        )
-        mhc_post(
-            x=residual.new_zeros((1, layer.hidden_size)),
-            residual=residual,
-            post_layer_mix=torch.zeros(
-                (1, layer.hc_mult, 1),
-                dtype=torch.float32,
-                device=residual.device,
-            ),
-            comb_res_mix=torch.zeros(
-                (1, layer.hc_mult, layer.hc_mult),
-                dtype=torch.float32,
-                device=residual.device,
-            ),
-        )
+        parallel = get_parallel()
+        tp_group = parallel.tp_group
+        norm_weight = layer.input_layernorm.weight.data
+        if do_tilelang:
+            from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
+
+            residual = torch.zeros(
+                (1, layer.hc_mult, layer.hidden_size),
+                dtype=torch.bfloat16,
+                device=layer.hc_attn_fn.device,
+            )
+            prewarm_mhc_pre(
+                # Template carrying dtype/device; buckets allocate their own sizes.
+                residual=residual,
+                fn=layer.hc_attn_fn,
+                hc_scale=layer.hc_attn_scale,
+                hc_base=layer.hc_attn_base,
+                rms_eps=layer.rms_norm_eps,
+                hc_pre_eps=layer.hc_eps,
+                hc_sinkhorn_eps=layer.hc_eps,
+                hc_post_mult_value=MHC_POST_MULT_VALUE,
+                sinkhorn_repeat=layer.hc_sinkhorn_iters,
+                n_splits=1,
+                n_splits_pre=32,
+                norm_weight=norm_weight,
+                norm_eps=layer.input_layernorm.variance_epsilon,
+            )
+            mhc_post(
+                x=residual.new_zeros((1, layer.hidden_size)),
+                residual=residual,
+                post_layer_mix=torch.zeros(
+                    (1, layer.hc_mult, 1),
+                    dtype=torch.float32,
+                    device=residual.device,
+                ),
+                comb_res_mix=torch.zeros(
+                    (1, layer.hc_mult, layer.hc_mult),
+                    dtype=torch.float32,
+                    device=residual.device,
+                ),
+            )
+
+        if do_mega:
+            from sglang.kernels.ops.layernorm.mhc_mega import prewarm_mhc_mega
+
+            include_mxfp8 = any(
+                getattr(
+                    getattr(m, "self_attn", None),
+                    "accepts_deepgemm_mxfp8_input",
+                    lambda: False,
+                )()
+                for m in decoder_layers
+            )
+            flashinfer_mxfp8 = False
+            if include_mxfp8:
+                try:
+                    flashinfer_mxfp8 = deepgemm_pair_takes_flashinfer()
+                except ValueError:
+                    # Without a published exec context, use DeepGEMM scales.
+                    pass
+
+            include_token_fp8 = False
+            if bool(envs.SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8.get()):
+                include_token_fp8 = any(
+                    getattr(
+                        getattr(m, "self_attn", None),
+                        "accepts_ppu_mhc_token_fp8_input",
+                        lambda: False,
+                    )()
+                    or getattr(
+                        getattr(m, "self_attn", None), "_v41f_qkv_weights", None
+                    )
+                    is not None
+                    for m in decoder_layers
+                )
+                if not include_token_fp8 and any(
+                    callable(
+                        getattr(
+                            getattr(m, "mlp", None),
+                            "accepts_ppu_mhc_shared_fp8_input",
+                            None,
+                        )
+                    )
+                    for m in decoder_layers
+                ):
+                    from sglang.srt.models.deepseek_v4_mhc import (
+                        accepts_shared_token_fp8,
+                    )
+
+                    include_token_fp8 = any(
+                        accepts_shared_token_fp8(m) for m in decoder_layers
+                    )
+
+            include_mxfp4 = False
+            if (
+                bool(envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get())
+                and getattr(parallel, "attn_tp_size", 1) <= 1
+                and any(
+                    hasattr(getattr(m, "mlp", None), "mega_shared_l1_weights")
+                    for m in decoder_layers
+                )
+            ):
+                from sglang.srt.layers.moe.mega_moe import (
+                    is_mega_moe_experts_ready,
+                    mega_moe_mma_type,
+                )
+                from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+                include_mxfp4 = get_moe_a2a_backend().is_megamoe() and any(
+                    hasattr(getattr(m, "mlp", None), "mega_shared_l1_weights")
+                    and is_mega_moe_experts_ready(getattr(m.mlp, "experts", None))
+                    and mega_moe_mma_type(getattr(m.mlp, "experts", None))
+                    == "mxf4xmxf4"
+                    for m in decoder_layers
+                )
+
+            # Let TP rank 0 populate the shared JIT cache before peers warm
+            # their own DeepGEMM streams.
+            if tp_group is not None and tp_group.rank_in_group != 0:
+                tp_group.barrier()
+            prewarm_mhc_mega(
+                # Only shape and device are needed; avoid allocating a template.
+                residual_template=norm_weight.expand(1, layer.hc_mult, -1),
+                fn=layer.hc_attn_fn,
+                scale=layer.hc_attn_scale,
+                base=layer.hc_attn_base,
+                weight=norm_weight,
+                rms_eps=layer.rms_norm_eps,
+                hc_eps=layer.hc_eps,
+                norm_eps=layer.input_layernorm.variance_epsilon,
+                sinkhorn_iters=layer.hc_sinkhorn_iters,
+                include_mxfp8=include_mxfp8,
+                flashinfer_mxfp8=flashinfer_mxfp8,
+                include_token_fp8=include_token_fp8,
+                include_mxfp4=include_mxfp4,
+            )
+            if tp_group is not None and tp_group.rank_in_group == 0:
+                tp_group.barrier()
+
         torch.cuda.synchronize()
-        compile_secs = time.perf_counter() - tic
+        prewarm_secs = time.perf_counter() - tic
         # Runs before init_memory_pool(); don't let transients skew pool sizing.
         torch.cuda.empty_cache()
-        get_parallel().tp_group.barrier()
+        if tp_group is not None:
+            tp_group.barrier()
         logger.info(
-            "DeepSeek V4 MHC prewarm at load: compile %.1fs, rank sync +%.1fs",
-            compile_secs,
-            time.perf_counter() - tic - compile_secs,
+            "DeepSeek V4 MHC prewarm at load: %.1fs, final rank sync +%.1fs",
+            prewarm_secs,
+            time.perf_counter() - tic - prewarm_secs,
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
