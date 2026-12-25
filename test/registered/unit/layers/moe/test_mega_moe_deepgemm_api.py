@@ -1466,6 +1466,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
                         get_forward().scoped(sp_active=False),
                         patch.object(mega_moe, "_is_sail", ppu),
+                        patch.object(mega_gate_runtime, "_is_sail", ppu),
+                        patch.object(
+                            mega_gate_runtime, "_device_sm", 90 if ppu else 100
+                        ),
                         patch.object(
                             mega_moe, "_mega_moe_mma_type", return_value="fp8xfp4"
                         ),
@@ -1499,20 +1503,83 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     )
                     self.assertEqual(
                         run_experts.call_args.kwargs["routed_scaling_factor"],
-                        1.0 if direct else 2.0,
+                        1.0,
                     )
                     ids, weights = run_experts.call_args.args[2:4]
                     if not direct:
                         get_buffer.assert_not_called()
                         self.assertIsNone(gate.call_args.args[3])
                         torch.testing.assert_close(ids, torch.tensor([[0, 1]] * 2))
-                        torch.testing.assert_close(weights, torch.full((2, 2), 0.5))
+                        torch.testing.assert_close(weights, torch.ones((2, 2)))
                     else:
                         get_buffer.assert_called_once_with(moe)
                         self.assertIs(gate.call_args.args[3], buf)
                         self.assertIsNone(ids)
                         self.assertIsNone(weights)
                     moe.gate.assert_not_called()
+
+    def test_mega_gate_ppu_finalizes_eplb_once(self):
+        moe = self._mega_gate_moe()
+        hidden = torch.ones((2, 256), dtype=torch.bfloat16)
+        bound = torch.tensor([1])
+        info = ExpertLocationDispatchInfo(
+            "dynamic",
+            None,
+            torch.arange(7, -1, -1)[:, None],
+            torch.ones(8, dtype=torch.int32),
+            8,
+        )
+        for sm in (89, 90):
+            for simulate in (False, True):
+                buf = (
+                    SimpleNamespace(
+                        topk_idx=torch.empty((2, 2), dtype=torch.int64),
+                        topk_weights=torch.empty((2, 2)),
+                    )
+                    if sm == 90
+                    else None
+                )
+                with (
+                    self.subTest(sm=sm, simulate=simulate),
+                    self._mega_gate_env(),
+                    patch.object(mega_gate_runtime, "_device_sm", sm),
+                    patch.object(mega_gate_runtime, "_is_sail", True),
+                    patch.object(
+                        moe.topk, "routing_inputs", return_value=(bound, info)
+                    ),
+                    patch.object(
+                        mega_gate_runtime,
+                        "routing_simulation_enabled",
+                        return_value=simulate,
+                    ),
+                    patch.object(
+                        mega_gate_runtime, "apply_routing_simulation"
+                    ) as override,
+                    patch.object(mega_gate_runtime, "_post_process_topk_ids") as post,
+                ):
+                    routing = mega_gate_runtime.run_mega_gate(
+                        moe, hidden, None, buf, SimpleNamespace()
+                    )
+                post.assert_not_called()
+                self.assertEqual(routing.in_buffer, buf is not None)
+                self.assertEqual(routing.routed_scaling_factor, 1.0)
+                ids = buf.topk_idx if buf else routing.topk_ids
+                weights = buf.topk_weights if buf else routing.topk_weights
+                if simulate:
+                    override.assert_called_once()
+                    self.assertIs(override.call_args.kwargs["dispatch_info"], info)
+                    self.assertEqual(override.call_args.kwargs["weight_scale"], 2.0)
+                    for arg, output in zip(override.call_args.args, (ids, weights)):
+                        self.assertEqual(arg.data_ptr(), output.data_ptr())
+                else:
+                    override.assert_not_called()
+                # The mock leaves the gate output intact. Only the last writer
+                # should translate the logical pair to its physical placement.
+                expected = [0, 1] if simulate else [7, 6]
+                torch.testing.assert_close(ids, torch.tensor([expected, [-1, -1]]))
+                torch.testing.assert_close(
+                    weights, torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+                )
 
     def test_mega_gate_maps_eplb_in_kernel_and_records_from_buffer(self):
         moe = self._mega_gate_moe()

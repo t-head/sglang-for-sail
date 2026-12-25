@@ -780,6 +780,18 @@ def compute_logical_to_rank_dispatch_physical_map(
             )
         )
 
+    # Keep static placement in MegaGate's native format across EPLB updates.
+    # Casting a layer slice inside the captured forward adds a kernel per layer.
+    from sglang.srt.utils import is_sail
+
+    if (
+        is_sail()
+        and logical_to_all_physical_map.is_cuda
+        and get_exec().moe.moe_a2a_backend == "megamoe"
+    ):
+        logical_to_rank_dispatch_physical_map = (
+            logical_to_rank_dispatch_physical_map.int()
+        )
     return _copy_to_device_if_needed(
         logical_to_rank_dispatch_physical_map, str(logical_to_all_physical_map.device)
     )

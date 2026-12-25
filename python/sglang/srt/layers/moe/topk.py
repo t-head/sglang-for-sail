@@ -18,6 +18,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
+from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -476,10 +477,15 @@ def _simulate_balanced_routing_kernel(
     stride_wm,
     stride_wk,
     num_non_padded_ptr,
+    physical_map,
+    replica_counts,
+    replica_steps,
+    map_stride,
     K: tl.constexpr,
     BLOCK_K: tl.constexpr,
     RANDOM: tl.constexpr,
     HAS_NON_PADDED: tl.constexpr = False,
+    RANK_INVARIANT: tl.constexpr = False,
 ):
     """One program per token: overwrite its top-k row with a balanced expert
     assignment and uniform ``1/k`` weights, in a single launch — so the
@@ -499,10 +505,8 @@ def _simulate_balanced_routing_kernel(
     per-shard rotation computed by the wrapper. ``RANDOM=True`` is a random
     per-token base (uniform, balanced in expectation; ``seed`` is a kernel arg,
     so it is baked at CUDA-graph capture and replays stay balanced) spread by
-    ``step``; it is the only path that reads ``token_shard_rank`` /
-    ``num_token_shards``, to seed scattered DP shards differently. Both emit
-    global expert ids (any EP logical->physical remap happens later in
-    ``_post_process_topk_ids``)."""
+    ``step``. PPU MegaMoE can supply a placement table to emit physical ids
+    directly. Both random draws distinguish scattered DP shards."""
     t = tl.program_id(0)
     j = tl.arange(0, BLOCK_K)
     mask = j < K
@@ -515,6 +519,22 @@ def _simulate_balanced_routing_kernel(
         gid = (deal % num_ranks) * experts_per_rank + (
             deal // num_ranks
         ) % experts_per_rank
+    if physical_map is not None:
+        if replica_counts is None:
+            gid = tl.load(physical_map + gid * map_stride, mask=mask, other=0)
+        else:
+            count = tl.load(replica_counts + gid, mask=mask, other=1)
+            if RANK_INVARIANT:
+                replica = t % count
+            else:
+                # Graph replay freezes the logical seed. Advance one counter
+                # per row so redundant experts still rotate across replays.
+                step_id = tl.load(replica_steps + t)
+                tl.store(replica_steps + t, step_id + 1)
+                slot = (t * num_token_shards + token_shard_rank) * K + j
+                draw = tl.randint(step_id ^ 0x5A17, slot) & 0xFFFF
+                replica = draw.to(tl.int32) % count
+            gid = tl.load(physical_map + gid * map_stride + replica, mask=mask, other=0)
     w = tl.full((BLOCK_K,), inv_k, tl.float32)
     if HAS_NON_PADDED:
         is_pad = t >= tl.load(num_non_padded_ptr)
@@ -527,6 +547,12 @@ def _simulate_balanced_routing_kernel(
 # Per-launch seed for the uniform (RANDOM=True) path: varies across eager calls so
 # the random base differs, while being baked at CUDA-graph capture (graph-safe).
 _simulate_uniform_seed = 0
+
+
+@lru_cache(maxsize=None)
+def _replica_steps(stream: torch.cuda.Stream, capacity: int) -> torch.Tensor:
+    # Reuse warmup storage during graph capture. Each stream owns its rows.
+    return torch.zeros(capacity, dtype=torch.int32, device=stream.device)
 
 
 def _simulate_balanced_routing(
@@ -542,6 +568,7 @@ def _simulate_balanced_routing(
     seed: Optional[int] = None,
     num_token_non_padded: Optional[torch.Tensor] = None,
     weight_scale: float = 1.0,
+    dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
 ) -> None:
     """Benchmark-only fused override (in place): replace ``topk_ids`` with a
     balanced expert assignment and ``topk_weights`` with ``1/k`` using a single
@@ -589,6 +616,21 @@ def _simulate_balanced_routing(
     deal_offset = (
         (0 if layer_id is None else layer_id) + rank_rotation + expert_rotation
     )
+    physical_map = replica_counts = replica_steps = None
+    rank_invariant = False
+    if dispatch_info is not None:
+        if dispatch_info.ep_dispatch_algorithm == "static":
+            physical_map = dispatch_info.partial_logical_to_rank_dispatch_physical_map
+        else:
+            assert dispatch_info.ep_dispatch_algorithm == "dynamic"
+            physical_map = dispatch_info.partial_logical_to_all_physical_map
+            replica_counts = dispatch_info.partial_logical_to_all_physical_map_num_valid
+            rank_invariant = dispatch_info.rank_invariant
+            if not rank_invariant:
+                replica_steps = _replica_steps(
+                    torch.cuda.current_stream(topk_ids.device),
+                    triton.next_power_of_2(num_tokens),
+                )
     if random and seed is None:
         seed = _simulate_uniform_seed
         _simulate_uniform_seed += 1
@@ -611,10 +653,15 @@ def _simulate_balanced_routing(
         topk_weights.stride(0),
         topk_weights.stride(1),
         num_token_non_padded if num_token_non_padded is not None else topk_ids,
+        physical_map,
+        replica_counts,
+        replica_steps,
+        physical_map.stride(0) if physical_map is not None else 0,
         K=k,
         BLOCK_K=triton.next_power_of_2(k),
         RANDOM=random,
         HAS_NON_PADDED=num_token_non_padded is not None,
+        RANK_INVARIANT=rank_invariant,
     )
 
 
@@ -2455,6 +2502,7 @@ def apply_routing_simulation(
     layer_id: Optional[int],
     num_token_non_padded: Optional[torch.Tensor] = None,
     weight_scale: float = 1.0,
+    dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
 ) -> None:
     simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
     # Benchmark-only: override gating with a balanced expert assignment (so
@@ -2497,6 +2545,7 @@ def apply_routing_simulation(
         num_token_shards=num_token_shards,
         num_token_non_padded=num_token_non_padded,
         weight_scale=weight_scale,
+        dispatch_info=dispatch_info,
     )
 
 

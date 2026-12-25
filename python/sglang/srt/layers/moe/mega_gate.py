@@ -232,23 +232,43 @@ def run_mega_gate(
 
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
-    # The benchmark override writes logical ids, so with EPLB it must run before the remap.
-    in_buffer = (
-        buf is not None
-        and not _captures_routed_experts(moe)
-        and not (dispatch_info is not None and routing_simulation_enabled())
+    simulation_enabled = routing_simulation_enabled()
+    simulate = not moe.is_hash and simulation_enabled
+    # Only the MegaMoE caller supplies forward_batch. The standalone DeepGEMM
+    # runner owns its output scaling, and capture needs the logical ids.
+    ppu_mega_moe = (
+        _is_sail
+        and _device_sm in (89, 90)
+        and (forward_batch is not None or buf is not None)
+        and not moe.is_hash
     )
+    if ppu_mega_moe:
+        # Native MegaGate hashes the EP rank into its replica choice, so
+        # rank-invariant dynamic dispatch needs the regular postprocessor.
+        finalize = not _captures_routed_experts(moe) and (
+            simulate
+            or dispatch_info is None
+            or dispatch_info.ep_dispatch_algorithm == "static"
+            or not dispatch_info.rank_invariant
+        )
+        in_buffer = finalize and buf is not None
+    else:
+        in_buffer = (
+            buf is not None
+            and not _captures_routed_experts(moe)
+            and not (dispatch_info is not None and simulation_enabled)
+        )
+        finalize = in_buffer
     to_physical_map = logical_count = None
-    if in_buffer and dispatch_info is not None:
-        # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
-        # under EPLB the gate must map logical ids in-kernel to stay on this path.
+    # Only the final writer maps logical experts to physical slots.
+    if finalize and dispatch_info is not None and not simulate:
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
     weights, ids = bf16_mega_gate(
         hidden_states,
         moe.gate.weight,
         moe.config.num_experts_per_tok,
         routed_scaling_factor=(
-            routed_scaling_factor if in_buffer or fused_in_topk else 1.0
+            routed_scaling_factor if finalize or fused_in_topk else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
         bias=moe.gate.e_score_correction_bias,
@@ -264,7 +284,7 @@ def run_mega_gate(
             else None
         ),
     )
-    if not moe.is_hash and routing_simulation_enabled():
+    if simulate:
         top_k = ids.shape[1]
         apply_routing_simulation(
             ids,
@@ -275,14 +295,15 @@ def run_mega_gate(
             layer_id=moe.layer_id,
             num_token_non_padded=bound,
             weight_scale=(
-                routed_scaling_factor if in_buffer and not fused_in_topk else 1.0
+                routed_scaling_factor if finalize and not fused_in_topk else 1.0
             ),
+            dispatch_info=dispatch_info if finalize else None,
         )
-    if in_buffer:
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=buf.topk_idx[:num_tokens]
-        )
-        return MegaGateRouting(None, None, 1.0, True)
+    if finalize:
+        get_global_expert_distribution_recorder().on_select_experts(topk_ids=ids)
+        if in_buffer:
+            return MegaGateRouting(None, None, 1.0, True)
+        return MegaGateRouting(weights, ids, 1.0, False)
 
     if moe.is_hash:
         config = TopKConfig(
