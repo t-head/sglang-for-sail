@@ -64,6 +64,47 @@ def test_available_backends():
     }
 
 
+def test_tilelang_default_priority_auto_dispatch():
+    from unittest.mock import patch
+
+    import sglang.kernels.fused_op as fo
+    from sglang.kernels.spec import PlatformInfo
+
+    class _ToyTileLang(BaseFusedOp):
+        op = "test.toy_tilelang"
+        # Inherits DEFAULT_PRIORITY without overriding priority.
+        capabilities = {
+            KernelBackend.TILELANG: {
+                Cap.cuda(min_sm=(8, 9), max_sm=(8, 9), name_contains="ZW")
+            }
+        }
+
+        def forward_native(self, a, b):
+            return a + b
+
+        def forward_tilelang(self, a, b):
+            return a + b + 2000
+
+    zw_sm89 = PlatformInfo(
+        device_type="cuda",
+        cuda_arch_major=8,
+        cuda_arch_minor=9,
+        cuda_device_name="ZW-M890P",
+    )
+    cpu = PlatformInfo(device_type="cpu")
+
+    with patch.object(fo, "_platform", return_value=zw_sm89):
+        op = _ToyTileLang()
+        assert KernelBackend.TILELANG in op.available_backends()
+        assert op.auto_selected_backend() is KernelBackend.TILELANG
+        assert op(_t(1.0), _t(2.0)).item() == 2003.0
+
+    with patch.object(fo, "_platform", return_value=cpu):
+        op_cpu = _ToyTileLang()
+        assert op_cpu.auto_selected_backend() is None
+        assert op_cpu(_t(1.0), _t(2.0)).item() == 3.0
+
+
 def test_capability_gates_eligibility():
     if K.PlatformInfo.detect().is_cuda:
         pytest.skip("requires a CPU-only environment")
