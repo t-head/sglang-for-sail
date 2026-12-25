@@ -226,6 +226,10 @@ class BaseKVSender(ABC):
         """
         ...
 
+    def can_ack_handoff(self) -> bool:
+        """Backends must confirm final submission to allow an early PP0 response."""
+        return False
+
     def mark_prefill_complete(self) -> None:
         """Publish retained final-prefill KV for an enabled allocation policy."""
         raise NotImplementedError
