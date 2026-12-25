@@ -335,7 +335,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # host-expanded logical IDs.  Account for the entire dense
                     # address space that KVCacheConfigurator allocates below.
                     draft_loc_space_scale = parse_hisparse_config().host_to_device_ratio
-                if is_deepseek_dsa(kvc.model_config.hf_config):
+                eagle3_cell_size = self._minimax_eagle3_draft_cell_size(
+                    kvc, draft_num_layers
+                )
+                if eagle3_cell_size is not None:
+                    self._cell_size += eagle3_cell_size * draft_loc_space_scale * dcp_size
+                elif is_deepseek_dsa(kvc.model_config.hf_config):
                     target_indexer_size = self._compute_dsa_indexer_cell_size(
                         kvc=kvc,
                         num_layers=num_layers,
@@ -401,6 +406,55 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+
+    @staticmethod
+    def _minimax_eagle3_draft_cell_size(
+        kvc: KVCacheConfigurator, num_layers: int
+    ) -> int | None:
+        if not (
+            kvc.spec_algorithm.is_eagle3()
+            and is_minimax_sparse(kvc.model_config.hf_config)
+            and kvc.pp_size == 1
+            and get_spec().speculative_draft_window_size is None
+        ):
+            return None
+        draft = kvc.spec_aux_config.draft_model_config
+        if (
+            draft is None
+            or draft.is_hybrid_swa
+            or "LlamaForCausalLMEagle3" not in (draft.hf_config.architectures or ())
+        ):
+            return None
+
+        from sglang.srt.mem_cache.kv_cache_configurator import _draft_quant_config
+        from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+        from sglang.srt.speculative.dflash_utils import dflash_draft_cell_size_per_token
+
+        spec = get_spec()
+        draft_dtype = spec.speculative_draft_kv_cache_dtype or get_model().kv_cache_dtype
+        if draft_dtype not in ("auto", "bf16", "bfloat16", "fp8_e4m3", "fp8_e5m2"):
+            return None
+        _, dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=draft_dtype,
+            quant_config=_draft_quant_config(draft) if draft_dtype == "auto" else None,
+            model_dtype=draft.dtype,
+            is_draft_worker=True,
+            is_dflash=False,
+            speculative_draft_attention_backend=spec.speculative_draft_attention_backend,
+        )
+        cell_size = dflash_draft_cell_size_per_token(
+            draft_model_config=draft,
+            draft_num_layers=num_layers,
+            draft_kv_cache_dtype=dtype,
+            tp_size=kvc.draft_attn_tp_size,
+        )
+        logger.info(
+            "MiniMax EAGLE3 draft KV: %d bytes/token (attention TP=%d, dtype=%s)",
+            cell_size,
+            kvc.draft_attn_tp_size,
+            dtype,
+        )
+        return cell_size
 
     def _compute_cell_size(
         self,

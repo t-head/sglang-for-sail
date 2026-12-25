@@ -934,6 +934,33 @@ class TestAllSWAConfigurator(CustomTestCase):
 class TestEagleConfigurator(CustomTestCase):
     """EAGLE: draft KV cache must be accounted for so total allocation fits in budget."""
 
+    def test_minimax_eagle3_prices_external_draft_kv(self):
+        import torch
+
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        mr = _make_model_runner(self)
+        mr.spec_algorithm.is_eagle3.return_value = True
+        mr.model_config.hf_config.architectures = ["MiniMaxM3SparseForConditionalGeneration"]
+        mr.draft_attn_tp_size = 4
+        mr.spec_aux_config.draft_model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLMEagle3"]),
+            is_hybrid_swa=False,
+            attention_arch=AttentionArch.MHA,
+            dtype=torch.bfloat16,
+            head_dim=128,
+            v_head_dim=128,
+            get_num_kv_heads=lambda tp: 64 // tp,
+        )
+        for override, expected in ((None, 4096), ("bf16", 8192)):
+            with self.subTest(override=override), get_context().override_server_args(
+                kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype=override
+            ):
+                self.assertEqual(
+                    DefaultPoolConfigurator._minimax_eagle3_draft_cell_size(mr, 1),
+                    expected,
+                )
+
     def test_eagle_does_not_exceed_budget(self):
         """Total memory (target + draft KV cache) must not exceed available."""
         available = 10_000_000
