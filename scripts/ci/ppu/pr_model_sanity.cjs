@@ -4,7 +4,7 @@ const approval = require("./ppu_approval.cjs");
 
 const MARKER = "<!-- ppu-pr-model-sanity-multinode -->";
 
-async function notifyMultinode({github, context, rows, reasons}) {
+async function notifyMultinode({github, context, rows, reasons, pushId}) {
   const pr = context.payload.pull_request;
   const sha = pr.head.sha;
   const issue = {...context.repo, issue_number: pr.number};
@@ -33,7 +33,8 @@ async function notifyMultinode({github, context, rows, reasons}) {
   const body = lines.join("\n");
   if (prior?.body === body) return;
   const current = await approval.resolve({github, context, label: "run-ci-ppu", ref: sha});
-  if (!current.approved || current.sha !== sha || current.targetBranch !== "release/v1.0.0") return;
+  if (!current.approved || current.sha !== sha || current.targetBranch !== "release/v1.0.0" ||
+      !pushId || current.pushId !== pushId) return;
   if (prior) {
     await github.rest.issues.updateComment({...context.repo, comment_id: prior.id, body});
   } else {
@@ -51,9 +52,17 @@ function validRow(row) {
 // Use the same attempt-aware job list as the existing Fast Sanity gate.
 function requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed}) {
   const selection = needs["plan-model-sanity"];
-  const {source, matrix, count} = selection?.outputs || {};
+  const {source, matrix, count, push_id: pushId, attempt} = selection?.outputs || {};
   if (selection?.result !== "success" || source !== context.payload.pull_request.head.sha) {
     throw new Error("Model Sanity selection failed, was skipped or belongs to another head.");
+  }
+  if (!pushId || pushId !== needs["pr-gate"].outputs.push_id) {
+    throw new Error("Model Sanity selection belongs to a different push.");
+  }
+  // A newly approved plan cannot use a previous attempt's build, even for
+  // an empty matrix. Retrying only failed cases on the same plan is valid.
+  if (!/^[1-9][0-9]*$/.test(attempt) || build.executedIn < Number(attempt)) {
+    throw new Error("Missing a build for the approved Model Sanity plan.");
   }
   const rows = JSON.parse(matrix);
   if (!Array.isArray(rows) || count !== String(rows.length) ||

@@ -21,19 +21,24 @@ the following rules in priority order.
    environment names. For changes to `environ.py`, read literal aliases and
    keys in `_DEPRECATED_ENVS` and `REMOVED_ENVS` at both the merge base and the
    approved head. This catches policies that still set a deleted alias.
+   Registered `Envs.SGLANG_*` fields also mark their legacy `SGL_*` spellings
+   as invalid. Only policies using an affected name match this rule.
 2. For changes to distributed communication, IPC or pipeline scheduling
    (including `managers/scheduler.py`), include multi-node cases using both
    TP and PP.
 3. Include directly changed policies. For a changed recipe, compare each
    policy's resolved Model Sanity configuration against the PR merge base.
-   A change to a single preset selects its consumers. Shared
+   Resolve recipe references to the same repository-relative path Git reports
+   before loading the baseline. A change to a single preset selects its consumers. Shared
    arguments, features and variants select all policies whose effective
    settings change. Notes and Light Perf-only presets add no Model Sanity
    rows. If a recipe or preset is new or its baseline cannot be resolved,
    keep the affected policies and report the fallback.
 4. For mapped model implementations, prefer one single-node decode case per
    family. Shared modules can select several families. For example,
-   `models/deepseek_v2.py` covers DeepSeek V4, GLM-5 and Kimi K2.
+   `models/deepseek_v2.py` and its shared attention modules cover DeepSeek V4,
+   GLM-5 and Kimi K2. The corresponding serving overrides cover GLM-5 and
+   Kimi K2. ROCm- and CPU-only attention paths are excluded.
 
 Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` for
 the model mapping and tie breaks. The report labels each case **Rules**,
@@ -84,10 +89,14 @@ environment variable alone does not trigger every model.
   before scheduling. A case failure does not cancel its matrix siblings.
 - `pr-test-ppu-finish` requires successful execution and checked evidence
   for every selected policy. Planning errors, missing results, failures,
-  cancellations and timeouts block merge. Retry failed jobs only while the same push remains approved. A later Copilot recommendation requires a full restart
-  to produce a new plan.
-- A new push invalidates the previous approval and results. Review the latest
-  head before reapproving. Scheduled Nightly coverage stays unchanged.
+  cancellations and timeouts block merge. Retry failed jobs only while the
+  same push remains approved. A later Copilot recommendation requires a full
+  restart to produce a new plan.
+- The plan records the approved branch activity ID and workflow attempt.
+  A new push invalidates the previous approval and results even when it
+  restores the same SHA. Review and approve the new push, then run the
+  complete workflow. The build must be at least as recent as the plan,
+  including when no Model Sanity cases were selected.
 
 Deploy the release workflow with its optional `pr_model_matrix` input and
 `model-sanity-result` output before enabling this dispatcher. For rollback,

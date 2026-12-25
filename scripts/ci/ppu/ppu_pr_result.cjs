@@ -74,6 +74,7 @@ async function verifyCurrentApproval({github, context, pr, targetBranch, config}
       : "";
     throw new Error(`PR approval or target branch changed while ${config.model} was running.${detail}`);
   }
+  return current;
 }
 
 module.exports = async function requirePpuLane({github, context, needs, runAttempt, lane = "fast_sanity"}) {
@@ -160,5 +161,8 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
     throw new Error(`The ${config.model} wheel bundle is missing for the approved PR head and build attempt.`);
   }
 
-  await verifyCurrentApproval({github, context, pr, targetBranch, config});
+  const current = await verifyCurrentApproval({github, context, pr, targetBranch, config});
+  if (lane === "fast_sanity" && target === "release-v100" && current.pushId !== gate.outputs.push_id) {
+    throw new Error("PPU results belong to a previous push. Run CI for the latest approved push.");
+  }
 };

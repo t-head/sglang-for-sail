@@ -401,8 +401,21 @@ class ChangedFileRulesTest(unittest.TestCase):
     def test_shared_model_files_select_each_consumer_once(self):
         shared = {self.baseline, "glm-5.3", "kimi-k2.6"}
         catalog = shared | {"minimax-m3", "qwen3.8-flash-next"}
+        attention = "deepseek_common/attention_forward_methods/"
         for files, expected in (
             (["deepseek_v2.py"], shared),
+            (["deepseek_common/__init__.py"], shared | {"minimax-m3"}),
+            (["deepseek_common/attention_backend_handler.py"], shared),
+            ([attention + "__init__.py"], shared),
+            ([attention + "forward_methods.py"], shared),
+            ([attention + "forward_mha.py"], shared),
+            ([attention + "forward_mla.py"], shared),
+            (["deepseek_common/moe_transport.py"], {self.baseline}),
+            (["deepseek_common/decoder_swa_bounded_replay.py"], {self.baseline}),
+            ([attention + "forward_mla_rocm.py"], set()),
+            ([attention + "triton_qk_rmsnorm.py"], set()),
+            ([attention + "forward_mla_fused_rope_cpu.py"], set()),
+            (["deepseek_common/amd/deepseek_v4_hip.py"], set()),
             (["deepseek_common/deepseek_weight_loader.py"], shared),
             (["deepseek_common/utils.py"], shared | {"minimax-m3"}),
             (["minimax_common/minimax_weight_loader.py"], {"minimax-m3"}),
@@ -415,6 +428,50 @@ class ChangedFileRulesTest(unittest.TestCase):
             with self.subTest(files=files):
                 paths = ["python/sglang/srt/models/" + name for name in files]
                 self.assertEqual(set(rule_cases(paths, catalog)), expected)
+        override = "python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py"
+        self.assertEqual(set(rule_cases([override], catalog)), {"glm-5.3", "kimi-k2.6"})
+        self.assertEqual(
+            set(
+                rule_cases(
+                    [
+                        override,
+                        "python/sglang/srt/models/" + attention + "forward_mla.py",
+                    ],
+                    catalog,
+                )
+            ),
+            shared,
+        )
+
+    def test_legacy_sgl_names_follow_registered_env_fields_only(self):
+        source = """
+SGLANG_GLOBAL = 1
+class Other:
+    SGLANG_OTHER = 2
+class Envs:
+    SGLANG_FOO = EnvBool(False)
+    SGLANG_BAR: EnvInt = EnvInt(0)
+    SGLANG_CONSTANT = 1
+    SGLANG_UNBOUND: EnvInt
+    def local(self):
+        SGLANG_LOCAL = True
+raise RuntimeError("never import the registry")
+"""
+        self.assertEqual(deprecated_names(source), {"SGL_FOO", "SGL_BAR"})
+        with (
+            patch("pr_model_sanity_rules.Path.read_text", return_value=source),
+            patch("pr_model_sanity_rules.resolve_recipe") as resolve,
+            patch(
+                "pr_model_sanity_rules._load_yaml", return_value={"recipe": self.recipe}
+            ),
+        ):
+            resolve.side_effect = [
+                {"server_env": {"SGL_FOO": "1"}},
+                {"server_env": {"SGLANG_BAR": "1", "SGL_OTHER": "1"}},
+            ]
+            rules = rule_cases([ENVIRON], {"a", "b"})
+            self.assertEqual(list(rules), ["a"])
+            self.assertIn("SGL_FOO", rules["a"])
 
     def test_alias_extraction_only_reads_literal_arguments(self):
         source = '''
@@ -473,6 +530,29 @@ raise RuntimeError("must not execute")
         self.assertIn("tp8", rules[self.tp8])
         base["presets"]["dp_ep_low_latency"]["args"][-1] = "4"
         self.assertEqual(set(self._compare_recipe(base)), {self.tp8, self.dp})
+
+    def test_recipe_refs_match_git_paths_and_share_one_baseline(self):
+        base = _load_yaml(REPO_ROOT / self.recipe)
+        base["presets"]["tp8"]["env"]["SGLANG_OPT_FLASHMLA_SPARSE_PREFILL"] = "1"
+        for ref in (
+            "./" + self.recipe,
+            self.recipe.replace("/recipes/", "/recipes/./"),
+            self.recipe.replace("/recipes/", "/recipes//"),
+        ):
+
+            def with_alternate_path(path):
+                doc = _load_yaml(path)
+                if doc["recipe"] == self.recipe:
+                    doc["recipe"] = ref
+                return doc
+
+            with (
+                self.subTest(ref=ref),
+                patch(
+                    "pr_model_sanity_rules._load_yaml", side_effect=with_alternate_path
+                ),
+            ):
+                self.assertEqual(list(self._compare_recipe(base)), [self.tp8])
 
     def test_unchanged_sibling_cannot_reenter_through_alias_rule(self):
         base = _load_yaml(REPO_ROOT / self.recipe)

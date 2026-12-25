@@ -401,6 +401,14 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         self.assertIn("target_branch", approval_workflow["jobs"]["approval"]["outputs"])
         self.assertIn("reason", approval_workflow["on"]["workflow_call"]["outputs"])
         self.assertIn("reason", approval_workflow["jobs"]["approval"]["outputs"])
+        self.assertEqual(
+            approval_workflow["on"]["workflow_call"]["outputs"]["push_id"]["value"],
+            "${{ jobs.approval.outputs.push_id }}",
+        )
+        self.assertEqual(
+            approval_workflow["jobs"]["approval"]["outputs"]["push_id"],
+            "${{ steps.policy.outputs.push_id }}",
+        )
         for name, workflow in self.workflows.items():
             jobs = workflow["jobs"]
             self.assertEqual(
@@ -418,6 +426,9 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 self.assertNotIn("github.base_ref", job_if)
         self.assertIn("pr-test-ppu-finish", self.workflows["pr"]["jobs"])
         jobs = self.workflows["pr"]["jobs"]
+        selection = jobs["plan-model-sanity"]["outputs"]
+        self.assertEqual(selection["push_id"], "${{ needs.pr-gate.outputs.push_id }}")
+        self.assertEqual(selection["attempt"], "${{ github.run_attempt }}")
         notice = jobs["notify-multinode"]
         self.assertEqual(notice["needs"], ["pr-gate", "plan-model-sanity"])
         self.assertEqual(str(notice["continue-on-error"]).lower(), "true")
@@ -519,6 +530,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         selection="success",
         selection_sha="a" * 40,
         selection_matrix="[]",
+        push_id="101",
+        selection_push="101",
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -577,12 +590,17 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                     "outputs": {
                         "approved": approved,
                         "sha": "a" * 40,
+                        "push_id": push_id,
                         "target_branch": branch,
                     },
                 },
                 "plan-model-sanity": {
                     "result": selection,
-                    "outputs": {"source": selection_sha, "matrix": selection_matrix},
+                    "outputs": {
+                        "source": selection_sha,
+                        "matrix": selection_matrix,
+                        "push_id": selection_push,
+                    },
                 },
                 "plan-performance": {
                     "result": plan,
@@ -1090,6 +1108,8 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             {"selection": "cancelled"},
             {"selection": "skipped"},
             {"selection_sha": "b" * 40},
+            {"selection_push": "102"},
+            {"push_id": "", "selection_push": ""},
             {"selection_matrix": ""},
             {"approved": "false"},
         ):

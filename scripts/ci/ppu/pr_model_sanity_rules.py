@@ -17,6 +17,9 @@ from ppu_recipe import (
 
 ENVIRON = "python/sglang/srt/environ.py"
 MODELS = "python/sglang/srt/models/"
+OVERRIDES = "python/sglang/srt/arg_groups/model_overrides/"
+DEEPSEEK_COMMON = MODELS + "deepseek_common/"
+ATTENTION = DEEPSEEK_COMMON + "attention_forward_methods/"
 SCHEDULER = "python/sglang/srt/managers/scheduler.py"
 RECIPES = "test/ppu/recipes/"
 POLICIES = "test/ppu/policy/models/"
@@ -43,10 +46,38 @@ FAMILIES = {
 DEEPSEEK_V2_CONSUMERS = ("deepseek_v4", "glm5_next", "kimi_k25")
 SHARED_MODELS = {
     MODELS + "deepseek_v2.py": DEEPSEEK_V2_CONSUMERS,
-    MODELS + "deepseek_common/utils.py": (*DEEPSEEK_V2_CONSUMERS, "minimax_m3"),
-    MODELS + "deepseek_common/deepseek_weight_loader.py": DEEPSEEK_V2_CONSUMERS,
+    OVERRIDES + "deepseek_v2.py": ("glm5_next", "kimi_k25"),
+    DEEPSEEK_COMMON + "__init__.py": (*DEEPSEEK_V2_CONSUMERS, "minimax_m3"),
+    DEEPSEEK_COMMON + "utils.py": (*DEEPSEEK_V2_CONSUMERS, "minimax_m3"),
+    DEEPSEEK_COMMON + "deepseek_weight_loader.py": DEEPSEEK_V2_CONSUMERS,
+    DEEPSEEK_COMMON + "moe_transport.py": ("deepseek_v4",),
+    DEEPSEEK_COMMON + "decoder_swa_bounded_replay.py": ("deepseek_v4",),
+    DEEPSEEK_COMMON + "attention_backend_handler.py": DEEPSEEK_V2_CONSUMERS,
+    # triton_qk_rmsnorm.py is only imported by the ROCm forward path.
+    ATTENTION + "__init__.py": DEEPSEEK_V2_CONSUMERS,
+    ATTENTION + "forward_methods.py": DEEPSEEK_V2_CONSUMERS,
+    ATTENTION + "forward_mha.py": DEEPSEEK_V2_CONSUMERS,
+    ATTENTION + "forward_mla.py": DEEPSEEK_V2_CONSUMERS,
     MODELS + "minimax_common/minimax_weight_loader.py": ("minimax_m3",),
 }
+
+
+def _legacy_env_names(envs):
+    """Mirror the startup check for SGL_ aliases of registered Envs fields."""
+    for field in envs.body:
+        if not isinstance(field, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = field.value
+        if not (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id.startswith("Env")
+        ):
+            continue
+        targets = field.targets if isinstance(field, ast.Assign) else [field.target]
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id.startswith("SGLANG_"):
+                yield "SGL_" + target.id.removeprefix("SGLANG_")
 
 
 def deprecated_names(source):
@@ -57,7 +88,10 @@ def deprecated_names(source):
         for node in ast.walk(tree)
         if isinstance(node, ast.keyword) and node.arg == "deprecated_name"
     ]
+    legacy = set()
     for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "Envs":
+            legacy.update(_legacy_env_names(node))
         if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(
             node.value, ast.Dict
         ):
@@ -68,7 +102,7 @@ def deprecated_names(source):
             for t in targets
         ):
             keys.extend(node.value.keys)
-    return {
+    return legacy | {
         key.value
         for key in keys
         if isinstance(key, ast.Constant)
@@ -126,7 +160,8 @@ def rule_cases(changed, catalog, *, base_ref=None):
     modules = {
         Path(path).stem
         for path in paths
-        if path.startswith((MODELS, "python/sglang/srt/arg_groups/model_overrides/"))
+        if path.startswith((MODELS, OVERRIDES))
+        and not path.startswith(DEEPSEEK_COMMON)
         and path.endswith(".py")
     }
     families = {
@@ -159,7 +194,8 @@ def rule_cases(changed, catalog, *, base_ref=None):
         doc = _load_yaml(policy_path)
         if policy_path.relative_to(REPO_ROOT).as_posix() in paths:
             policies[key] = "Model Sanity policy changed"
-        recipe = doc["recipe"]
+        # Git reports canonical paths even when policies spell them differently.
+        recipe = (REPO_ROOT / doc["recipe"]).resolve().relative_to(REPO_ROOT).as_posix()
         recipe_changed = recipe in paths and key not in policies
         family = next((f for f in families if doc["model_id"].startswith(f)), None)
         inspect_env = aliases and (ENVIRON in paths or key in policies)
