@@ -95,9 +95,6 @@ def get_k_and_s_triton():
     num_k_threads = (index_head_dim + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
 
     grid = (batch, num_token_blocks, num_k_threads)
-    seq_num_pow2 = 1
-    while seq_num_pow2 < batch:
-        seq_num_pow2 *= 2
 
     # acc test =====================
     _get_k_and_s_triton_kernel[grid](
@@ -106,7 +103,6 @@ def get_k_and_s_triton():
         k_out_ptr=triton_k_out,
         s_out_ptr=triton_s_out,
         seq_len_ptr=seq_len_tensor,
-        seq_len_num_pow=seq_num_pow2,
         page_size=page_size,
         buf_page_stride=buffer.stride(0),
         index_head_dim=index_head_dim,
@@ -143,7 +139,6 @@ def get_k_and_s_triton():
             k_out_ptr=triton_k_out,
             s_out_ptr=triton_s_out,
             seq_len_ptr=seq_len_tensor,
-            seq_len_num_pow=seq_num_pow2,
             page_size=page_size,
             buf_page_stride=buffer.stride(0),
             index_head_dim=index_head_dim,
@@ -162,7 +157,6 @@ def get_k_and_s_triton():
         k_out_ptr=triton_k_out,
         s_out_ptr=triton_s_out,
         seq_len_ptr=seq_len_tensor,
-        seq_len_num_pow=seq_num_pow2,
         page_size=page_size,
         buf_page_stride=buffer.stride(0),
         index_head_dim=index_head_dim,
