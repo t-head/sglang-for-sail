@@ -1434,6 +1434,13 @@ class Engine(EngineScoreMixin, EngineBase):
             tokenizer_manager.max_req_input_len = scheduler_init_result.scheduler_infos[
                 0
             ]["max_req_input_len"]
+            cold_limits = [
+                info["cold_prefill_input_limit"]
+                for info in scheduler_init_result.scheduler_infos
+                if "cold_prefill_input_limit" in info
+            ]
+            if cold_limits:
+                tokenizer_manager.cold_prefill_input_limit = min(cold_limits)
 
             # Set up subprocess liveness watchdog to detect crashes
             # Note: RayEngine returns scheduler_procs=None as it uses Ray actors instead of mp.Process
@@ -1476,6 +1483,10 @@ class Engine(EngineScoreMixin, EngineBase):
             TokenizerManagerClass=get_tokenizer_worker_class(server_args),
         )
         tokenizer_manager.max_req_input_len = scheduler_info["max_req_input_len"]
+        if "cold_prefill_input_limit" in scheduler_info:
+            tokenizer_manager.cold_prefill_input_limit = scheduler_info[
+                "cold_prefill_input_limit"
+            ]
         tokenizer_manager.set_startup_time(scheduler_info["startup_time"])
         return tokenizer_manager, template_manager
 

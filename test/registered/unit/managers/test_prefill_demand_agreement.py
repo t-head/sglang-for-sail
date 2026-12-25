@@ -574,6 +574,43 @@ class TestMemoryClip(_AdderCase):
         peaks = {call.args[0].window_tokens[window] for call in admits.call_args_list}
         self.assertEqual(peaks, {8 + 16 + 16 + 4})
 
+    def test_online_clip_leaves_actual_prefill_window_to_prefix_admission(self):
+        allocator = _storage(windows=(4,)).allocator
+        (window,) = allocator.window_pool_names()
+        kwargs = dict(token_capacity=32, sliding_window_size=4, chunk_size=None)
+
+        def fits(demand, *, empty_pool):
+            self.assertTrue(empty_pool)
+            return demand.full_tokens <= 32 and demand.window_tokens[window] <= 16
+
+        with patch.object(allocator, "admits", side_effect=fits):
+            clip = allocator.max_new_tokens_for_memory
+            self.assertIsNone(clip(16, 1, **kwargs, **RETIRE_AT_ONCE))
+            self.assertEqual(
+                clip(16, 1, allow_cached_prefill=True, **kwargs, **RETIRE_AT_ONCE),
+                1,
+            )
+            # The warm result is not reused for cold startup shapes.
+            self.assertIsNone(clip(16, 1, **kwargs, **RETIRE_AT_ONCE))
+            # Even the most favourable window case cannot erase FULL rows.
+            self.assertIsNone(
+                clip(40, 1, allow_cached_prefill=True, **kwargs, **RETIRE_AT_ONCE)
+            )
+        warm = demand_inputs(
+            DemandPurpose.ADMIT,
+            4,
+            1,
+            windows={window: 4},
+            page_size=4,
+            chunk_limit=None,
+            cached_tokens=12,
+            **RETIRE_AT_ONCE,
+        ).demand()
+        # Four retained SWA rows plus ceil_page(nine new rows) fit.
+        self.assertEqual(warm.window_tokens[window], 9)
+        new_pages = (warm.window_tokens[window] + 3) // 4
+        self.assertEqual(4 + new_pages * 4, 16)
+
     def test_clip_prices_stated_windows_before_retention_binds(self):
         """BUG REGRESSION. Before retention binds, a window that states its own
         length (a draft's) is priced by it, as after binding."""

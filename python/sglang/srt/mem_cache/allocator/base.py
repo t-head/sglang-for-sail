@@ -139,6 +139,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
         chunk_align: int | None = None,
+        allow_cached_prefill: bool = False,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.
 
@@ -147,11 +148,12 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         The window retirement inputs (`demand.window_retirement`, and the
         cache's `window_checkpoint_interval`) matter only to pools that keep
         windows.
+        `allow_cached_prefill` only affects window pools: cached FULL rows
+        still occupy the same configured capacity.
         """
         paged_input = -(-input_tokens // self.page_size) * self.page_size
-        return max(
-            0, min(max_new_tokens, token_capacity - paged_input - self.page_size - 1)
-        )
+        remaining = token_capacity - paged_input - self.page_size - 1
+        return None if remaining < 0 else min(max_new_tokens, remaining)
 
     def window_pool_names(self) -> Tuple[str, ...]:
         """The window pools this allocator keeps, by the names a

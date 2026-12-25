@@ -87,6 +87,18 @@ def _single_window_hit(
     return max((window_host_hit_lengths or {}).values(), default=0)
 
 
+def paged_swa_chunk_capacity(
+    capacity: int, headroom: int, page_size: int, *, prefix_tokens: int | None
+) -> int:
+    """Window space available to a truncated chunk, in admission units."""
+    cap = max(0, (capacity - headroom) // page_size * page_size)
+    if is_cp_sharded_padded() and cap > 0:
+        return get_cp_sharded_padded_chunk_tokens(
+            cap + page_size - 1, prefix_tokens=prefix_tokens
+        )
+    return cap
+
+
 class PrefillBudget:
     """Fixed token pool. Offsets include pending allocations and decode headroom."""
 
@@ -381,15 +393,12 @@ class SWAPrefillBudget(PrefillBudget):
         headroom = self.swa_tokens(
             0, max_new_tokens, window_host_hit_lengths=window_host_hit_lengths
         )
-        cap = int(self.remaining_window_tokens) - headroom
-        cap = max(0, cap // self.page_size * self.page_size)
-        if is_cp_sharded_padded() and cap > 0:
-            # Keep SWA availability at the caller; the helper only aligns tokens.
-            cap = get_cp_sharded_padded_chunk_tokens(
-                cap + self.page_size - 1,
-                prefix_tokens=prefix_tokens,
-            )
-        return cap
+        return paged_swa_chunk_capacity(
+            int(self.remaining_window_tokens),
+            headroom,
+            self.page_size,
+            prefix_tokens=prefix_tokens,
+        )
 
     def check_prefill(
         self,

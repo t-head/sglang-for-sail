@@ -112,8 +112,11 @@ class _ListenerClient:
         timeout: float,
         api_key: Optional[str],
         is_draining: Callable[[], bool],
+        prefill_shape_limit: Optional[int] = None,
     ):
         self._url = f"{base_url}/generate"
+        self.prefill_shape_limit = prefill_shape_limit
+        self.cold_prefill_input_limit: Optional[int] = None
         # Checked before each request: a warmup may send hundreds, and a
         # draining listener still admits them.
         self._is_draining = is_draining
@@ -180,18 +183,26 @@ def _run_warmups(
     scheduler_loop_started: threading.Event,
     is_draining: Callable[[], bool],
     on_failure: Callable[[str], None],
+    prefill_shape_limit: Optional[int],
+    cold_prefill_input_limit: Optional[Callable[[], Optional[int]]],
 ) -> None:
     # What a failure names.
     stage = "startup"
     try:
         client = _ListenerClient(
-            base_url, _warmup_timeout(disaggregation_mode), api_key, is_draining
+            base_url,
+            _warmup_timeout(disaggregation_mode),
+            api_key,
+            is_draining,
+            prefill_shape_limit=prefill_shape_limit,
         )
         # Python runs them once the schedulers are up; each request's timeout
         # must not count the rest of scheduler initialization.
         while not scheduler_loop_started.wait(timeout=1.0):
             if is_draining():
                 raise _WarmupsStopped()
+        if cold_prefill_input_limit is not None:
+            client.cold_prefill_input_limit = cold_prefill_input_limit()
         for name in warmup_names:
             stage = name
             logger.info(f"Running warmup {name}")
@@ -222,6 +233,9 @@ def start_rust_server_warmups(
     scheduler_loop_started: threading.Event,
     is_draining: Callable[[], bool],
     on_failure: Callable[[str], None],
+    *,
+    prefill_shape_limit: Optional[int] = None,
+    cold_prefill_input_limit: Optional[Callable[[], Optional[int]]] = None,
 ) -> Optional[threading.Thread]:
     """Run the warmups off the scheduler thread, once ``scheduler_loop_started``
     is set; release health once they all finish, and call ``on_failure`` with
@@ -240,6 +254,8 @@ def start_rust_server_warmups(
             scheduler_loop_started,
             is_draining,
             on_failure,
+            prefill_shape_limit,
+            cold_prefill_input_limit,
         ),
         name="rust-server-warmups",
         daemon=True,
