@@ -17,6 +17,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    build_prefill_k_slots,
     finish_paged_indexer_topk,
     flat_selection_slots,
     fp4_index_logits_decode,
@@ -339,6 +340,26 @@ def prefill_k_slots(
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
     lens = async_h2d(lens_per_request, dtype=torch.int64, device=device)
     starts_dev = async_h2d(starts, dtype=torch.int64, device=device)
+    # Skip the per-column request and position tensors on SAIL. Bound the
+    # rectangular grid to four times the useful work for uneven batches.
+    if (
+        columns > 0
+        and ratio in (1, 2)
+        and is_sail()
+        and req_pool_indices.is_cuda
+        and req_pool_indices.ndim == 1
+        and req_pool_indices.numel() == len(lens_per_request) <= 65535
+        and req_pool_indices.is_contiguous()
+        and req_pool_indices.dtype in (torch.int32, torch.int64)
+        and req_to_token.device == device
+        and req_to_token.ndim == 2
+        and req_to_token.dtype in (torch.int32, torch.int64)
+    ):
+        longest = max(lens_per_request)
+        if longest * len(lens_per_request) <= 4 * columns:
+            return build_prefill_k_slots(
+                req_to_token, req_pool_indices, lens, starts_dev, columns, longest, ratio
+            )
     request = torch.repeat_interleave(
         torch.arange(len(lens_per_request), device=device), lens, output_size=columns
     )
