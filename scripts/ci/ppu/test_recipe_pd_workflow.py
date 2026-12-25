@@ -16,7 +16,6 @@ from unittest import mock
 
 import recipe_select
 import yaml
-from recipe_performance import performance_deployment_sha256, performance_yaml_block
 from recipe_test_fixtures import use_catalog
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -27,7 +26,7 @@ SHA = "a" * 40
 
 
 def install_pd_allocations(source, root):
-    """Keep three Golden-selected allocations in the same synthetic catalog."""
+    """Keep three policy-selected allocations in the same synthetic catalog."""
     shutil.copytree(source / "test", root / "test")
     ppu = root / "test/ppu"
     recipe = ppu / "recipes/fixture/PD.yaml"
@@ -77,25 +76,10 @@ def install_pd_allocations(source, root):
 
     policies = ppu / "policy/models"
     policy = (policies / f"{MODEL}.yaml").read_text(encoding="utf-8")
-    goldens = ppu / "golden"
-    golden = json.loads((goldens / "performance_pd_fixture_890p.json").read_text())
-    for model, profile in ((SMALL_MODEL, "1p1d"), (SINGLE_MODEL, "collocated")):
+    for model, deployment in ((SMALL_MODEL, "1p1d"), (SINGLE_MODEL, "collocated")):
         (policies / f"{model}.yaml").write_text(
-            policy.replace(
-                "  e2e_perf:\n", f"  e2e_perf:\n    golden_profile: {profile}\n"
-            ),
-            encoding="utf-8",
-        )
-        block = performance_yaml_block(
-            performance_yaml_block(text, "deployments"), profile
-        )
-        (goldens / f"performance_pd_fixture_890p_{profile}.json").write_text(
-            json.dumps(
-                {
-                    **golden,
-                    "deployment": profile,
-                    "deployment_sha256": performance_deployment_sha256(block),
-                }
+            re.sub(
+                r"(?m)^    deployment: .+$", f"    deployment: {deployment}", policy
             ),
             encoding="utf-8",
         )

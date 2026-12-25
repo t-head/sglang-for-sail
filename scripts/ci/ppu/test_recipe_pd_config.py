@@ -12,7 +12,6 @@ from unittest.mock import patch
 import ppu_recipe as recipes
 import recipe_select as selector
 import yaml
-from recipe_performance import performance_deployment_sha256, performance_yaml_block
 from recipe_test_fixtures import ROOT, use_catalog
 
 RECIPE = ROOT / "test/ppu/recipes/fixture/PD.yaml"
@@ -31,33 +30,9 @@ class RecipePDConfigTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(use_catalog())
 
-    def resolve(
-        self,
-        policy=None,
-        recipe=None,
-        golden=None,
-        tier="e2e_perf",
-        *,
-        bind=True,
-        **kwargs,
-    ):
+    def resolve(self, policy=None, recipe=None, golden=None, tier="e2e_perf", **kwargs):
         load = recipes._load_yaml
         read = Path.read_text
-        recipe_text = (
-            yaml.safe_dump(recipe, sort_keys=False) if recipe is not None else None
-        )
-        if recipe_text is not None and tier == "e2e_perf" and bind:
-            golden = (
-                copy.deepcopy(golden)
-                if golden is not None
-                else json.loads(GOLDEN.read_text())
-            )
-            golden["deployment_sha256"] = performance_deployment_sha256(
-                performance_yaml_block(
-                    performance_yaml_block(recipe_text, "deployments"),
-                    golden["deployment"],
-                )
-            )
 
         def patched(path):
             if path == POLICY and policy is not None:
@@ -69,8 +44,6 @@ class RecipePDConfigTest(unittest.TestCase):
         def patched_read(path, *args, **options):
             if path == GOLDEN and golden is not None:
                 return json.dumps(golden)
-            if path == RECIPE and recipe_text is not None:
-                return recipe_text
             return read(path, *args, **options)
 
         with (
@@ -90,6 +63,7 @@ class RecipePDConfigTest(unittest.TestCase):
         self.assertEqual(
             config["topology"], {"kind": "pd_disagg", "nodes": 4, "devices_per_node": 8}
         )
+        self.assertEqual(config["deployment"], "2p1d")
         self.assertEqual(config["golden"], json.loads(GOLDEN.read_text()))
         self.assertEqual(
             config["stages"],
@@ -179,7 +153,7 @@ class RecipePDConfigTest(unittest.TestCase):
                 }
             ]
         perf = policy["tiers"]["e2e_perf"]
-        golden["deployment"] = "1p1d"
+        perf["deployment"] = "1p1d"
         stage = perf["stages"][0]
         stage["engine"] = "sglang_chat_bench"
         baseline = golden["performance"][stage["id"]]
@@ -225,7 +199,7 @@ class RecipePDConfigTest(unittest.TestCase):
             {"node": "decode-1", "devices": [0, 1, 2, 3]}
         ]
         recipe["deployments"]["1p2d"] = recipe["deployments"].pop("1p1d")
-        golden["deployment"] = "1p2d"
+        perf["deployment"] = "1p2d"
         config = self.resolve(policy=policy, recipe=recipe, golden=golden)
         self.assertEqual(config["ppu_count"], 16)
         self.assertEqual(
@@ -264,16 +238,43 @@ class RecipePDConfigTest(unittest.TestCase):
                     {"include": [{"model": MODEL, "ppu_count": 8}]},
                 )
 
-    def test_golden_cannot_select_unknown_or_changed_deployment(self):
-        golden = json.loads(GOLDEN.read_text())
-        with self.assertRaisesRegex(ValueError, "Golden deployment"):
-            self.resolve(golden={**golden, "deployment": "missing"})
-        recipe = recipes._load_yaml(RECIPE)
-        recipe["deployments"]["2p1d"]["roles"]["decode"]["placements"][1][
-            "devices"
-        ].reverse()
-        with self.assertRaisesRegex(ValueError, "deployment does not match recipe"):
-            self.resolve(recipe=recipe, bind=False)
+    def test_policy_requires_a_known_deployment(self):
+        policy = recipes._load_yaml(POLICY)
+        perf = policy["tiers"]["e2e_perf"]
+        del perf["deployment"]
+        with self.assertRaisesRegex(ValueError, "deployment"):
+            self.resolve(policy=policy)
+        for invalid in ("missing", "", "../escape", None, 1, ["2p1d"]):
+            perf["deployment"] = invalid
+            with (
+                self.subTest(deployment=invalid),
+                self.assertRaisesRegex(ValueError, "deployment"),
+            ):
+                self.resolve(policy=policy)
+
+    def test_recipe_edits_do_not_require_golden_updates(self):
+        original = self.resolve()
+        read = Path.read_text
+        text = RECIPE.read_text()
+        for port in (8008, 8009):
+            formatted = text.replace("port: 8008,", f"port:  {port},")
+            self.assertNotEqual(formatted, text)
+            with (
+                self.subTest(port=port),
+                patch.object(
+                    Path,
+                    "read_text",
+                    lambda path, *args, **kwargs: (
+                        formatted if path == RECIPE else read(path, *args, **kwargs)
+                    ),
+                ),
+            ):
+                resolved = self.resolve()
+                self.assertEqual(resolved["pd_config"]["router"]["port"], port)
+                self.assertEqual(resolved["golden"], original["golden"])
+                self.assertEqual(
+                    resolved["config_digest"] == original["config_digest"], port == 8008
+                )
 
     def test_router_metrics_port_is_configurable_and_checked_for_collisions(self):
         recipe = recipes._load_yaml(RECIPE)
@@ -327,7 +328,7 @@ class RecipePDConfigTest(unittest.TestCase):
 
     def test_performance_errors_do_not_block_sanity_selection(self):
         policy = recipes._load_yaml(POLICY)
-        policy["tiers"]["e2e_perf"]["pd"] = "missing"
+        policy["tiers"]["e2e_perf"]["deployment"] = "missing"
         load = recipes._load_yaml
         with patch.object(
             recipes,
@@ -364,12 +365,12 @@ class RecipePDConfigTest(unittest.TestCase):
         deployment["cache"] = "disabled"
         recipe["deployments"]["one-pair"] = deployment
         cfg = policy["tiers"]["e2e_perf"]
+        cfg["deployment"] = "one-pair"
         cfg["golden_profile"] = "one-pair"
         stage = cfg["stages"][0]
         stage["cache"] = "disabled"
         stage["input"]["prefix_length"] = 0
         golden = json.loads(GOLDEN.read_text())
-        golden["deployment"] = "one-pair"
         workload = golden["performance"][stage["id"]]["workload"]
         workload.update(cache="disabled", input=copy.deepcopy(stage["input"]))
         separate = GOLDEN.with_name(GOLDEN.stem + "_one-pair.json")
@@ -381,12 +382,6 @@ class RecipePDConfigTest(unittest.TestCase):
 
         def profile(path, *args, **options):
             if path == separate:
-                golden["deployment_sha256"] = performance_deployment_sha256(
-                    performance_yaml_block(
-                        performance_yaml_block(RECIPE.read_text(), "deployments"),
-                        golden["deployment"],
-                    )
-                )
                 return json.dumps(golden)
             return read(path, *args, **options)
 
@@ -596,6 +591,8 @@ class RecipePDConfigTest(unittest.TestCase):
             (("model",), "wrong"),
             (("chip",), "810e"),
             (("schema_version",), True),
+            (("deployment",), "2p1d"),
+            (("deployment_sha256",), "a" * 64),
             (("performance",), {}),
             (("performance", "bench-100k-1k-c128-prefix97", "workload"), {}),
             (
@@ -693,7 +690,7 @@ class RecipePDConfigTest(unittest.TestCase):
             (root / "models").mkdir()
             valid = recipes._load_yaml(POLICY)
             invalid = copy.deepcopy(valid)
-            invalid["tiers"]["e2e_perf"]["pd"] = "secret-diagnostic"
+            invalid["tiers"]["e2e_perf"]["deployment"] = "secret-diagnostic"
             unrelated = copy.deepcopy(valid)
             unrelated["tiers"].pop("e2e_perf")
             unrelated["tiers"]["fast_sanity"] = "invalid-unrelated-tier"

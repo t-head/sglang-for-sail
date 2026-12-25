@@ -181,7 +181,10 @@ class RecipeBoundaryTest(unittest.TestCase):
     def test_publisher_uses_deployment_for_pd_capacity(self):
         path = self.models / "pd-fixture.yaml"
         plan = policy.resolve_test(path, tier="e2e_perf")
-        allocation, _, reference, workloads = recipe_publish._performance_contract(path)
-        self.assertEqual(allocation, (plan["nodes"], plan["devices_per_node"]))
-        self.assertEqual(reference, plan["golden"])
-        self.assertEqual(set(workloads), {stage["id"] for stage in plan["stages"]})
+        contract = recipe_publish._performance_contract(path)
+        self.assertEqual(contract.deployment, plan["deployment"])
+        self.assertEqual(contract.allocation, (plan["nodes"], plan["devices_per_node"]))
+        self.assertEqual(contract.golden, plan["golden"])
+        self.assertEqual(
+            set(contract.workloads), {stage["id"] for stage in plan["stages"]}
+        )

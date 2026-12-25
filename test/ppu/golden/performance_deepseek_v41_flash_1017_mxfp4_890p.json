@@ -2,8 +2,6 @@
   "schema_version": 2,
   "model": "deepseek_v41_flash_1017_mxfp4",
   "chip": "890p",
-  "deployment": "1p1d-chat",
-  "deployment_sha256": "2c80645839d0ea41c049c8f9990945b1217dd9b7ec6191f885cce2902a9a07b5",
   "performance": {
     "bench-100k-1k-c128-prefix97": {
       "workload": {

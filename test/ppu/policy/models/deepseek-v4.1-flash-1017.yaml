@@ -55,6 +55,7 @@ tiers:
           1: 2
           16: 8
   e2e_perf:
+    deployment: 1p1d-chat
     stages:
       - id: bench-100k-1k-c128-prefix97
         kind: bench

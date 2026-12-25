@@ -34,8 +34,8 @@ from ppu_recipe import (
 )
 from recipe_performance import (
     BENCH_WORKLOAD_FIELDS,
-    golden_deployment_block,
     load_performance_golden,
+    validate_deployment_name,
     validate_performance_golden_metrics,
     validate_performance_workload,
 )
@@ -622,12 +622,30 @@ def _validate_e2e_perf(
     hardware: str,
     context: str,
     base_dir: Path,
-    recipe_path: Path,
 ) -> dict[str, Any]:
-    """Resolve the Golden's named deployment and validate its benchmark workload."""
+    """Resolve the policy's named deployment and check workloads against the Golden."""
     cfg = _check_keys(
-        cfg, allowed={"stages", "golden_profile"}, required={"stages"}, context=context
+        cfg,
+        allowed={"deployment", "stages", "golden_profile"},
+        required={"deployment", "stages"},
+        context=context,
     )
+    name = cfg["deployment"]
+    try:
+        validate_deployment_name(name)
+    except ValueError as exc:
+        raise ValidationError(f"{context}: {exc}") from exc
+    if name not in recipe.get("deployments", {}):
+        raise ValidationError(f"{context}: unknown PD deployment {name!r}")
+    pd = serving.resolve_pd_deployment(
+        recipe["deployments"][name],
+        recipe=recipe,
+        variant=variant,
+        hardware=hardware,
+        context=context,
+    )
+    if len({node["devices"] for node in pd["nodes"].values()}) != 1:
+        raise ValidationError(f"{context}: PD runner requires uniform node allocations")
     profile = cfg.get("golden_profile")
     if "golden_profile" in cfg and profile is None:
         raise ValidationError(f"{context}: invalid performance Golden profile")
@@ -651,17 +669,8 @@ def _validate_e2e_perf(
         golden = load_performance_golden(
             golden_path, model=identity["golden_model_key"], chip=chip
         )
-        golden_deployment_block(recipe_path.read_text(encoding="utf-8"), golden)
-        deployment = recipe["deployments"][golden["deployment"]]
-    except (OSError, ValueError, KeyError) as exc:
-        raise ValidationError(
-            f"{context}: invalid performance Golden deployment: {exc}"
-        ) from exc
-    pd = serving.resolve_pd_deployment(
-        deployment, recipe=recipe, variant=variant, hardware=hardware, context=context
-    )
-    if len({node["devices"] for node in pd["nodes"].values()}) != 1:
-        raise ValidationError(f"{context}: PD runner requires uniform node allocations")
+    except (OSError, ValueError) as exc:
+        raise ValidationError(f"{context}: invalid performance Golden: {exc}") from exc
     stages = cfg["stages"]
     if type(stages) is not list or not stages:
         raise ValidationError(f"{context}: e2e_perf requires benchmark stages")
@@ -715,7 +724,12 @@ def _validate_e2e_perf(
             )
         except ValueError as exc:
             raise ValidationError(f"{context}: {exc}") from exc
-    result = {"pd_config": pd, "golden": golden, "stages": copy.deepcopy(stages)}
+    result = {
+        "deployment": name,
+        "pd_config": pd,
+        "golden": golden,
+        "stages": copy.deepcopy(stages),
+    }
     if profile is not None:
         result["golden_profile"] = profile
     return result
@@ -1008,7 +1022,6 @@ def _validate_bound_policy(
             hardware=policy["hardware"],
             context=f"{context}.tiers.e2e_perf",
             base_dir=base_dir,
-            recipe_path=_recipe_path(policy, context=context, base_dir=base_dir),
         )
     if "replaces_legacy_cases" in policy and tier is None:
         cases = policy["replaces_legacy_cases"]

@@ -24,8 +24,10 @@ portable BF16 variant, an explicit hardware target can select the other board.
 Set `tiers.model_sanity.preset` once for the shared server. Put the probe, evaluation
 and benchmark settings in `stages`. For a disaggregated deployment, define the node
 ranks, paired `pd_prefill` and `pd_decode` roles, router, network and timeouts under
-`deployments` in the recipe. The selected performance Golden names the deployment
-and binds it to the recipe's deployment block using `deployment_sha256`.
+`deployments` in the recipe. Set `tiers.e2e_perf.deployment` in the
+policy to the name of a recipe deployment. The performance Golden records the
+workload and expected metrics. Recheck the baseline when changing the hardware
+layout or serving parameters that affect performance.
 Only deployments selected through a policy enter the E2E matrix. The three-host
 `1p1d` deployment in the [1017 recipe](recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml)
 is available for manual use without a formal E2E policy.

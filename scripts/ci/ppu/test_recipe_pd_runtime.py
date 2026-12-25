@@ -24,8 +24,6 @@ import recipe_report
 import recipe_runner as runner
 from recipe_test_fixtures import ROOT, use_catalog
 
-DEPLOYMENT_SHA256 = "e" * 64
-
 
 class Response(io.BytesIO):
     status = 200
@@ -184,11 +182,6 @@ class PDRuntimeTest(unittest.TestCase):
             with runner._pd_no_proxy(self.addresses.values()):
                 self.assertIn("127.0.0.1", os.environ["no_proxy"])
             self.assertNotIn("no_proxy", os.environ)
-
-    def runtime_config(self):
-        config = copy.deepcopy(self.config)
-        config["golden"]["deployment_sha256"] = DEPLOYMENT_SHA256
-        return config
 
     def test_role_local_ranks_nics_and_assigned_devices(self):
         gid = dict(family="ipv6", index=5, port=1, devices=["mlx5_1"])
@@ -670,7 +663,7 @@ class PDRuntimeTest(unittest.TestCase):
             stop.assert_called_once_with(process)
 
     def runtime_case(self, case, rank=0, *, retry=False, single_prefill=False):
-        config = self.runtime_config()
+        config = copy.deepcopy(self.config)
         pd = config["pd_config"]
         if single_prefill:
             del pd["nodes"]["prefill-1"]
@@ -821,7 +814,7 @@ class PDRuntimeTest(unittest.TestCase):
                     config, 2, rank, barrier, self.addresses[0] + ":2040", poll_s=0.001
                 )
                 self.assertEqual(result["outcome"], "pass")
-                self.assertEqual(result["deployment_sha256"], DEPLOYMENT_SHA256)
+                self.assertEqual(result["deployment"], config["deployment"])
                 if rank == 0:
                     health.assert_any_call(
                         f"http://{self.addresses[0]}:{pd['router']['port']}",
@@ -910,7 +903,7 @@ class PDRuntimeTest(unittest.TestCase):
         self.runtime_case("worker_unplanned_exit", 1)
 
     def test_collocated_roles_require_two_probe_engines_and_clean_up(self):
-        config = self.runtime_config()
+        config = copy.deepcopy(self.config)
         pd = config["pd_config"]
         node = next(iter(pd["nodes"]))
         pd["nodes"] = {node: {"rank": 0, "devices": 8}}
@@ -1001,7 +994,7 @@ class PDRuntimeTest(unittest.TestCase):
                 )
 
     def test_mixed_hosts_probe_local_and_cross_host_paths_before_launch(self):
-        config = self.runtime_config()
+        config = copy.deepcopy(self.config)
         pd = config["pd_config"]
         templates = {role["kind"]: role for role in pd["roles"].values()}
         pd["nodes"] = {f"node{r}": {"rank": r, "devices": 8} for r in (2, 0, 1)}
@@ -1110,7 +1103,7 @@ class PDRuntimeTest(unittest.TestCase):
             results = list(pool.map(run_rank, range(3)))
         for result in results:
             self.assertEqual(result["outcome"], "pass")
-            self.assertEqual(result["deployment_sha256"], DEPLOYMENT_SHA256)
+            self.assertEqual(result["deployment"], config["deployment"])
         self.assertEqual(
             launches,
             {
@@ -1167,7 +1160,7 @@ class PDRuntimeTest(unittest.TestCase):
         barrier = ranks / "barrier"
         barrier.mkdir(mode=0o700)
         model = str(self.root / "snapshot")
-        config = self.runtime_config()
+        config = copy.deepcopy(self.config)
         config.update(
             hardware="zhenwu_810e",
             topology={"kind": "pd_disagg", "nodes": 2, "devices_per_node": 6},

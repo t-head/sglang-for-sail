@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -17,9 +18,9 @@ from recipe_diagnostics import PHASES  # noqa: E402
 from recipe_performance import (  # noqa: E402
     BENCH_WORKLOAD_FIELDS,
     MAX_PD_NODES,
-    golden_deployment_block,
     load_performance_golden,
     performance_meets_golden,
+    validate_deployment_name,
     validate_performance_golden_metrics,
     validate_performance_workload,
 )
@@ -71,7 +72,7 @@ BASE = {
     "parser_checked",
     "sse_verified",
 }
-PERFORMANCE = {"collection", "ppu_count", "performance", "bench_s", "deployment_sha256"}
+PERFORMANCE = {"collection", "ppu_count", "performance", "bench_s", "deployment"}
 STEADY_STATE_METRIC = "steady_state_output_throughput"
 LIGHT_PERF_THROUGHPUT_METRICS = {
     STEADY_STATE_METRIC,
@@ -461,7 +462,15 @@ def _performance_yaml_scalars(text, blocks=()):
     return fields
 
 
-def _performance_contract(policy_path):
+class _PerformanceContract(NamedTuple):
+    deployment: str
+    allocation: tuple[int, int]
+    expected: set[tuple[str, int, int, int]]
+    golden: dict
+    workloads: dict
+
+
+def _performance_contract(policy_path) -> _PerformanceContract:
     contract = _policy_contract(policy_path)
     key = contract["golden_model_key"]
     if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
@@ -469,8 +478,11 @@ def _performance_contract(policy_path):
     policy_text = policy_path.read_text(encoding="utf-8")
     tier = _yaml_block(_yaml_block(policy_text, "tiers"), "e2e_perf")
     settings = _performance_yaml_scalars(tier, blocks={"stages"})
-    if settings.get("stages") != "" or settings.keys() - {"stages", "golden_profile"}:
+    allowed = {"deployment", "stages", "golden_profile"}
+    if settings.get("stages") != "" or settings.keys() - allowed:
         raise ValueError("invalid performance policy fields")
+    deployment = settings.get("deployment")
+    validate_deployment_name(deployment)
     profile = settings.get("golden_profile")
     if "golden_profile" in settings and (
         not isinstance(profile, str)
@@ -485,7 +497,7 @@ def _performance_contract(policy_path):
     )
     golden = load_performance_golden(path, model=key, chip=contract["chip"])
     recipe = _read_recipe(policy_path, _extract_top_scalars(policy_text)["recipe"])
-    pd = golden_deployment_block(recipe, golden)
+    pd = _yaml_block(_yaml_block(recipe, "deployments"), deployment)
     cache = _extract_top_scalars(pd).get("cache", "enabled")
     nodes = _yaml_block(pd, "nodes")
     names, ranks, widths = set(), set(), []
@@ -568,7 +580,9 @@ def _performance_contract(policy_path):
         validate_performance_golden_metrics(
             reference["metrics"], workloads[stage_id]["engine"]
         )
-    return (len(widths), widths[0]), expected, golden, workloads
+    return _PerformanceContract(
+        deployment, (len(widths), widths[0]), expected, golden, workloads
+    )
 
 
 def _validate_performance(payload, policy_path):
@@ -582,21 +596,15 @@ def _validate_performance(payload, policy_path):
     samples = payload.get("performance", [])
     if type(samples) is not list or len(samples) > 32:
         raise ValueError("invalid performance samples")
-    allocation, expected, golden, workloads = (
-        _performance_contract(policy_path)
-        if passing or samples
-        else (None, None, None, None)
-    )
-    if "deployment_sha256" in payload and (
-        type(payload["deployment_sha256"]) is not str
-        or not re.fullmatch(r"[0-9a-f]{64}", payload["deployment_sha256"])
-    ):
-        raise ValueError("invalid performance deployment fingerprint")
-    if passing or samples:
-        if payload.get("ppu_count") != math.prod(allocation):
-            raise ValueError("performance allocation does not match Golden")
-        if payload.get("deployment_sha256") != golden["deployment_sha256"]:
-            raise ValueError("performance result deployment does not match Golden")
+    if "deployment" in payload:
+        validate_deployment_name(payload["deployment"])
+    if not passing and not samples:
+        return
+    contract = _performance_contract(policy_path)
+    if payload.get("ppu_count") != math.prod(contract.allocation):
+        raise ValueError("performance allocation does not match policy")
+    if payload.get("deployment") != contract.deployment:
+        raise ValueError("performance result deployment does not match policy")
     seen = set()
     for sample in samples:
         if type(sample) is not dict or set(sample) != {
@@ -628,13 +636,13 @@ def _validate_performance(payload, policy_path):
             sample["requests"],
             sample["repeat"],
         )
-        if identity in seen or identity not in expected:
+        if identity in seen or identity not in contract.expected:
             raise ValueError("duplicate or unconfigured performance sample")
         seen.add(identity)
         validate_performance_workload(sample["workload"])
-        reference = golden["performance"][sample["id"]]
+        reference = contract.golden["performance"][sample["id"]]
         if (
-            sample["workload"] != workloads[sample["id"]]
+            sample["workload"] != contract.workloads[sample["id"]]
             or sample["workload"] != reference["workload"]
         ):
             raise ValueError(
@@ -665,7 +673,7 @@ def _validate_performance(payload, policy_path):
                 raise ValueError("performance golden gate failed")
             if not sample["golden_passed"]:
                 raise ValueError("performance sample did not meet gate")
-    if passing and seen != expected:
+    if passing and seen != contract.expected:
         raise ValueError("passing performance result lacks configured samples")
 
 
@@ -1106,7 +1114,7 @@ def main():
                 board != "ZW-M890P"
                 or args.check_pd_allocation[1] != 8
                 or tuple(args.check_pd_allocation)
-                != _performance_contract(policy_path)[0]
+                != _performance_contract(policy_path).allocation
             ):
                 raise ValueError("PD allocation mismatches selected deployment")
         except (ValueError, OSError, KeyError, RecursionError):
