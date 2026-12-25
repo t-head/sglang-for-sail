@@ -339,6 +339,101 @@ class TestPpuBf16DenseWarmupExecutor(CustomTestCase):
         self.assertEqual(deep_gemm.bf16_gemm_nt.call_count, 2)
 
 
+class TestPpuEngramWkvRoute(CustomTestCase):
+    def test_route_declares_default_off(self):
+        self.assertIs(
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.default,
+            False,
+        )
+
+    def test_bounded_warmup_uses_configured_serving_and_capture_sizes(self):
+        schedule = SimpleNamespace(
+            max_running_requests=32,
+            chunked_prefill_size=4096,
+            max_prefill_tokens=16384,
+        )
+        graph = SimpleNamespace(
+            cuda_graph_config=SimpleNamespace(
+                decode=SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8),
+                prefill=SimpleNamespace(bs=[512, 1024], max_bs=1024),
+            )
+        )
+        with (
+            patch.object(unquant, "get_schedule", return_value=schedule),
+            patch.object(
+                unquant,
+                "get_exec",
+                return_value=SimpleNamespace(graph=graph),
+            ),
+            patch(
+                "sglang.srt.runtime_context.max_decode_batch_tokens",
+                return_value=64,
+            ),
+        ):
+            rows = unquant._engram_wkv_warmup_m_list()
+        self.assertEqual(rows, (1, 2, 4, 8, 32, 64, 512, 1024, 4096, 16384))
+
+    def test_engram_route_uses_bounded_warmup_kernel(self):
+        kernel = Mock()
+
+        def _fake_kernel(lhs, rhs, out):
+            out.fill_(1.0)
+
+        kernel.side_effect = _fake_kernel
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        saved = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with patch.object(unquant, "_ppu_engram_wkv_gemm_nt_bf16", kernel):
+                out = unquant._ppu_bf16_dense_linear(x, weight, engram_wkv=True)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved)
+        kernel.assert_called_once()
+        self.assertEqual(kernel.call_args.args[0].shape, (4, 64))
+        self.assertEqual(out.shape, (4, 32))
+        self.assertTrue(torch.all(out == 1.0))
+
+    def test_engram_wkv_op_passes_bounded_warmup_list(self):
+        with (
+            patch.object(unquant, "_engram_wkv_warmup_m_list", return_value=(1, 32)),
+            patch.object(unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16bf16") as gemm,
+        ):
+            # Bypass the CUDA-only custom-op dispatcher for this CPU test.
+            unquant._ppu_engram_wkv_gemm_nt_bf16.__wrapped__(
+                torch.zeros(2, 4), torch.zeros(3, 4), torch.zeros(2, 3)
+            )
+        gemm.assert_called_once()
+        self.assertEqual(gemm.call_args.kwargs["warmup_m_list"], (1, 32))
+
+    def test_try_engram_wkv_forwards_to_engram_warmup_kernel(self):
+        layer = SimpleNamespace(
+            quant_method=unquant.UnquantizedLinearMethod(),
+            weight=torch.empty((32, 64), dtype=torch.bfloat16),
+            bias=None,
+        )
+        x = torch.empty((4, 64), dtype=torch.bfloat16)
+        expected = torch.empty((4, 32), dtype=torch.bfloat16)
+        with (
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                unquant, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as linear,
+        ):
+            out = unquant.try_ppu_engram_wkv_bf16(layer, x)
+        self.assertIs(out, expected)
+        linear.assert_called_once_with(x, layer.weight, engram_wkv=True)
+
+
 if __name__ == "__main__":
     import unittest
 
