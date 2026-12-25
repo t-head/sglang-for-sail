@@ -69,6 +69,10 @@ from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
+    get_spec,
+)
+from sglang.srt.speculative.dspark_components.draft_expert_layout import (
+    DraftExpertLayout,
 )
 from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
@@ -589,6 +593,7 @@ class DSparkV4StageMixin:
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
         hc_stats_stream: Optional[torch.cuda.Stream] = None,
         moe_routed_quant_stream: Optional[torch.cuda.Stream] = None,
+        draft_redundant_experts: int = 0,
     ) -> None:
         super().__init__(
             config=_dspark_stage_config(config),
@@ -598,6 +603,7 @@ class DSparkV4StageMixin:
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
             boundary_mhc_fusions=False,
+            draft_redundant_experts=draft_redundant_experts,
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
@@ -737,6 +743,29 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.num_fused_shared_experts = get_num_fused_shared_experts()
+        num_replicas = get_spec().speculative_dspark_num_redundant_experts
+        self.draft_expert_layout: Optional[DraftExpertLayout] = None
+        if num_replicas:
+            if (
+                not _is_sail
+                or config.model_type != "deepseek_v41"
+                or self.num_fused_shared_experts
+            ):
+                raise ValueError(
+                    "DSpark expert replicas require a PPU DSV4.1 draft with "
+                    "unfused shared experts."
+                )
+            self.draft_expert_layout = DraftExpertLayout(
+                _dspark_stage_config(config).n_routed_experts,
+                num_replicas,
+                get_parallel().moe_ep_size,
+            )
+            logger.info(
+                "DSpark draft expert placement: %d logical + %d redundant (EP%d).",
+                self.draft_expert_layout.num_logical_experts,
+                num_replicas,
+                self.draft_expert_layout.ep_size,
+            )
 
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
         if not dspark_config.require_markov():
@@ -810,6 +839,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                         alt_streams=self.alt_streams,
                         hc_stats_stream=self.hc_stats_stream,
                         moe_routed_quant_stream=self.moe_routed_quant_stream,
+                        draft_redundant_experts=num_replicas,
                     )
                     for stage_id in range(self.num_stages)
                 ]
@@ -1052,6 +1082,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
         weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
+        layout = self.draft_expert_layout
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -1112,13 +1143,20 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                         continue
                     param = params_dict[candidate]
                     weight_loader = param.weight_loader
-                    weight_loader(
-                        param,
-                        loaded_weight,
-                        candidate,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
+                    # The standard weight loader filters nonlocal physical IDs.
+                    destinations = (
+                        (expert_id,)
+                        if layout is None
+                        else layout.physical_ids(expert_id)
                     )
+                    for physical_id in destinations:
+                        weight_loader(
+                            param,
+                            loaded_weight,
+                            candidate,
+                            shard_id=shard_id,
+                            expert_id=physical_id,
+                        )
                     loaded_params.add(candidate)
                     break
                 else:
@@ -1140,6 +1178,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if self.draft_expert_layout is not None:
+            # One immutable map for all draft stages; create it before graph capture.
+            dispatch = self.draft_expert_layout.make_dispatch_info(
+                self.stages[0].mlp.gate.weight.device
+            )
+            for stage in self.stages:
+                stage.mlp.topk.draft_expert_dispatch_info = dispatch
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
 

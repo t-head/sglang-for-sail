@@ -169,6 +169,28 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         ),
     )
 
+    num_draft_replicas = cfg.speculative_dspark_num_redundant_experts
+    if num_draft_replicas < 0:
+        raise ValueError(
+            "--speculative-dspark-num-redundant-experts must be nonnegative."
+        )
+    if num_draft_replicas and not (
+        cfg.speculative_algorithm == "DSPARK"
+        and get_platform().is_sail
+        and cfg.moe_a2a_backend == "megamoe"
+        and cfg.attn_dp_size == cfg.ep_size == cfg.tp_size
+        and cfg.ep_size > 1
+        and cfg.attn_cp_size == 1
+        and cfg.elastic_ep_backend is None
+        and cfg.ep_join_mode is None
+        and cfg.disaggregation_mode != "prefill"
+        and model_config_of(server_args).hf_config.model_type == "deepseek_v41"
+    ):
+        raise ValueError(
+            "--speculative-dspark-num-redundant-experts requires PPU DSV4.1 DSpark "
+            "Decode with MegaMoE, matching attention DP/TP/EP, and no Elastic EP."
+        )
+
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP.
     if (

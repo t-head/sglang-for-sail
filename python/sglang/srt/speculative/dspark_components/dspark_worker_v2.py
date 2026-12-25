@@ -247,6 +247,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
         self.draft_model = bundle.draft_model
+        if (
+            get_spec().speculative_dspark_num_redundant_experts
+            and getattr(self.draft_model, "draft_expert_layout", None) is None
+        ):
+            raise ValueError(
+                "--speculative-dspark-num-redundant-experts requires a DSV4.1 "
+                "DSpark draft checkpoint."
+            )
         self._draft_sampler = None
 
         # The mask token is input-only (it is embedded, never sampled), so its
