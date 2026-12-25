@@ -7,7 +7,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from sglang.srt.layers.attention import deepseek_v4_backend as backend
+from sglang.srt.layers.attention import (
+    deepseek_v4_backend as backend,
+    deepseek_v4_mega_backend as mega_backend,
+)
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     WORKSPACE_DIM,
     CompressedGather,
@@ -18,6 +21,105 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+
+
+def test_native_prefill_workspace_dtype_invalidates_compressed_head():
+    """Exercise routing and reuse independently of the Native Mega callable."""
+    from sglang.kernels.ops import attention
+
+    backend_instance = object.__new__(mega_backend.DeepseekV4MegaAttnBackend)
+    backend_instance.is_dsv41 = True
+    backend_instance.softmax_scale = WORKSPACE_DIM**-0.5
+    backend_instance._swa_interleaved = True
+    backend_instance._native_fp8_prefill_logged = False
+    backend_instance.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(
+        torch.device("cpu")
+    )
+    extra = torch.full((1, 1, WORKSPACE_DIM), 2, dtype=torch.bfloat16)
+    swa = torch.full_like(extra, 3)
+    token_ids = torch.zeros(1, dtype=torch.int32)
+    indices = [torch.zeros((1, 2), dtype=torch.int32)]
+    lengths = torch.full((1,), 2, dtype=torch.int32)
+    layout = [backend.KVLayout.UNIFORM_FP8]
+    pool = NS(
+        get_swa_key_layout=lambda: layout[0],
+        get_swa_key_buffer_radix=lambda _: swa,
+        get_extra_key_layout=lambda _: layout[0],
+        get_extra_key_buffer=lambda _: extra,
+        get_extra_key_page_size=lambda _: 1,
+    )
+    backend_instance.forward_metadata = NS(
+        sparse_prefill_cache=NS(
+            swa_token_ids=token_ids,
+            swa_page_size=1,
+            layer_inputs=lambda *_: (token_ids, indices[0], lengths),
+        )
+    )
+    metadata = NS(positions=torch.zeros(1, dtype=torch.int32))
+    parallel = NS(attn_dp_size=8, moe_ep_size=8, attn_tp_size=1, attn_cp_size=1)
+    q = torch.empty((1, 1, 64, WORKSPACE_DIM), dtype=torch.bfloat16)
+    sources = []
+
+    def dequant(src, ids, *, out, **kwargs):
+        sources.append("swa" if src is swa else "extra")
+        out.copy_(src.index_select(0, ids.long()).to(out.dtype))
+
+    expected = torch.tensor([2.0, 3.0])
+
+    def check(dtype, expected_sources, *, native_fp8):
+        sources.clear()
+        workspace, _ = backend_instance._forward_prefill_sparse(
+            q, 0, 1, NS(), pool, metadata, torch.zeros(64), cos_sin_cache=torch.zeros(1)
+        )
+        assert workspace.dtype == dtype
+        assert torch.equal(workspace.float()[:, 0, 0], expected)
+        assert sources == expected_sources
+        assert api.flash_mla_mega_prefill.call_args.kwargs["fp8_compute"] is native_fp8
+
+    with (
+        mega_backend.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True),
+        patch.object(
+            mega_backend, "get_platform", return_value=NS(is_sail=True, device_sm=89)
+        ),
+        patch.object(attention, "flash_mla_interface", create=True) as api,
+        patch.object(backend, "get_parallel", return_value=parallel),
+        patch.object(backend, "is_cp_active", return_value=False),
+        patch.object(backend, "dequantize_k_cache_paged_dsv4", side_effect=dequant),
+    ):
+        api.supports_native_fp8_prefill.return_value = True
+        api.flash_mla_mega_prefill.side_effect = lambda _q, kv, *args, **kwargs: (
+            kv,
+            None,
+            None,
+            None,
+        )
+        for fmt, dtype, expected_sources in (
+            (backend.KVLayout.UNIFORM_FP8, torch.float8_e4m3fn, ["extra", "swa"]),
+            (backend.KVLayout.UNIFORM_FP8, torch.float8_e4m3fn, ["swa"]),
+            (backend.KVLayout.V41, torch.bfloat16, ["extra", "swa"]),
+            (backend.KVLayout.UNIFORM_FP8, torch.float8_e4m3fn, ["extra", "swa"]),
+        ):
+            layout[0] = fmt
+            check(dtype, expected_sources, native_fp8=True)
+
+        # The native kernel can still run with BF16 gather + cast when only
+        # the direct E4M3 gather is ineligible.
+        parallel.attn_dp_size = 4
+        check(torch.bfloat16, ["extra", "swa"], native_fp8=True)
+        parallel.attn_dp_size = 8
+        check(torch.float8_e4m3fn, ["extra", "swa"], native_fp8=True)
+
+        # Missing native support and excessive width must choose BF16 both
+        # for the gather and for the kernel, even with a uniform FP8 pool.
+        api.supports_native_fp8_prefill.return_value = False
+        check(torch.bfloat16, ["extra", "swa"], native_fp8=False)
+        api.supports_native_fp8_prefill.return_value = True
+        check(torch.float8_e4m3fn, ["extra", "swa"], native_fp8=True)
+        indices[0] = torch.zeros((1, 2177), dtype=torch.int32)
+        check(torch.bfloat16, ["extra", "swa"], native_fp8=False)
+        indices[0] = torch.zeros((1, 2), dtype=torch.int32)
+        with mega_backend.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(False):
+            check(torch.bfloat16, ["swa"], native_fp8=False)
 
 
 def test_shared_compressed_dequant_lifetime():
