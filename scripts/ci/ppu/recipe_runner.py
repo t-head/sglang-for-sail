@@ -68,6 +68,22 @@ from recipe_select import BOARD_BY_HARDWARE, supports_multinode_allocation
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
 RESULTS = Path(os.environ.get("PPU_CI_ARTIFACT_DIR", "/artifacts")) / "results"
+MODEL_SANITY_MIN_CORRECT = 6
+MODEL_SANITY_QUESTIONS = (
+    ("What is the capital of France? Reply with the city name only.", "Paris"),
+    ("Compute 6 * 7 and reply with the integer only.", "42"),
+    ("What is the capital of Japan? Reply with the city name only.", "Tokyo"),
+    ("Which planet is called the Red Planet? Reply with one word.", "Mars"),
+    ("Which day comes immediately after Monday? Reply with one word.", "Tuesday"),
+    ("What is the opposite of hot? Reply with one word.", "cold"),
+    ("Which planet do we live on? Reply with one word.", "Earth"),
+    (
+        "What is the first month of the Gregorian calendar? Reply with one word.",
+        "January",
+    ),
+    ("What is the first letter of the English alphabet? Reply with one letter.", "A"),
+    ("What color is a clear daytime sky? Reply with one word.", "blue"),
+)
 # Full-model graph capture and cold DeepGEMM compilation can exceed 30 minutes.
 SINGLE_NODE_READY_TIMEOUT = 3600
 DEFAULT_MODEL_SANITY_READY_TIMEOUT = 2400
@@ -878,20 +894,62 @@ def server(
             raise wait_error
 
 
-def probes(cfg, *, fast):
-    phase("chat_probe")
-    payload = probe_payload(cfg, model=MODEL, fast=fast)
+def _chat_completion(payload):
     with request(
         "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
     ) as response:
-        completion = json.load(response)
+        return json.load(response)
+
+
+def _score_model_sanity(payload):
+    answers = []
+    for prompt, expected in MODEL_SANITY_QUESTIONS:
+        messages = [{"role": "user", "content": prompt}]
+        answer = _chat_completion({**payload, "messages": messages})["choices"][0]
+        finish = answer.get("finish_reason")
+        if finish not in ("stop", "length"):
+            raise ValueError(
+                f"incomplete non-streaming response (finish_reason={finish!r})"
+            )
+        # Without a reasoning parser, GLM returns reasoning and the answer together.
+        content = answer["message"].get("content")
+        final = content.rsplit("</think>", 1)[-1] if isinstance(content, str) else ""
+        # A truncated answer can look correct even when it is only a prefix.
+        matched = finish == "stop" and (
+            final.strip(" \t\r\n*_`'\".!").casefold() == expected.casefold()
+        )
+        answers.append(
+            {
+                "prompt": prompt,
+                "expected": expected,
+                "correct": matched,
+                "response": answer,
+            }
+        )
+
+    correct = sum(item["correct"] for item in answers)
+    report = {
+        "correct": correct,
+        "total": len(answers),
+        "required": MODEL_SANITY_MIN_CORRECT,
+        "answers": answers,
+    }
+    (RESULTS / "chat-probe-response.json").write_text(json.dumps(report) + "\n")
+    score = f"Model Sanity scored {correct}/{len(answers)} correct (need {MODEL_SANITY_MIN_CORRECT})"
+    print(score, flush=True)
+    if correct < MODEL_SANITY_MIN_CORRECT:
+        raise ValueError(score)
+
+
+def _check_fast_sanity(payload):
+    completion = _chat_completion(payload)
     answer = completion["choices"][0]
     (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
     message = answer["message"]
     content = message.get("content")
-    text_fields = (content, message.get("reasoning_content")) if fast else (content,)
+    text_fields = (content, message.get("reasoning_content"))
     has_text = any(isinstance(field, str) and field.strip() for field in text_fields)
-    if fast and not has_text:
+    if not has_text:
         # Fast Sanity requires dummy weights, which can emit only newlines.
         # Accept whitespace only when the server confirms the full token budget.
         usage = completion.get("usage")
@@ -904,10 +962,18 @@ def probes(cfg, *, fast):
         )
     if not has_text or not answer.get("finish_reason"):
         raise ValueError("incomplete non-streaming response")
-    if not fast and not re.search(
-        r"(?<!\d)" + re.escape(cfg["expected_substring"]) + r"(?!\d)", content
-    ):
-        raise ValueError("deterministic sanity answer did not match")
+
+
+def probes(cfg, *, fast):
+    phase("chat_probe")
+    if not fast:
+        # Use the first question again for the independent streaming check.
+        cfg = {**cfg, "prompt": MODEL_SANITY_QUESTIONS[0][0]}
+    payload = probe_payload(cfg, model=MODEL, fast=fast)
+    if fast:
+        _check_fast_sanity(payload)
+    else:
+        _score_model_sanity(payload)
 
     payload["stream"] = True
     token_seen = False

@@ -71,6 +71,7 @@ from recipe_report import legacy_result
 from recipe_report import main as report_recipe
 from recipe_retention import retain
 from recipe_runner import (
+    MODEL_SANITY_QUESTIONS,
     cached_model_path,
     check_one_batch_results,
     light_perf_worker_args,
@@ -96,6 +97,24 @@ def setUpModule():
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
+
+
+def _chat_response(content, *, reasoning=None, finish="stop"):
+    choice = {
+        "message": {"content": content, "reasoning_content": reasoning},
+        "finish_reason": finish,
+    }
+    return io.BytesIO(json.dumps({"choices": [choice]}).encode())
+
+
+def _chat_stream(*, done=True):
+    stream = io.BytesIO(
+        b'data: {"choices":[{"delta":{"content":"Paris"},"finish_reason":"stop"}]}\n\n'
+        + (b"data: [DONE]\n\n" if done else b"")
+    )
+    stream.headers = Mock()
+    stream.headers.get_content_type.return_value = "text/event-stream"
+    return stream
 
 
 def _parse_github_output(path: Path) -> dict[str, str]:
@@ -1645,12 +1664,11 @@ class RecipeContractTest(unittest.TestCase):
                     json.loads((results / "chat-probe-response.json").read_text()),
                     answer,
                 )
-                for fast, choice in (
-                    (True, dict(answer, finish_reason=None)),
-                    (True, dict(answer, message={"content": " "})),
-                    (False, answer),
+                for choice in (
+                    dict(answer, finish_reason=None),
+                    dict(answer, message={"content": " "}),
                 ):
-                    with self.subTest(fast=fast, choice=choice):
+                    with self.subTest(choice=choice):
                         response = io.BytesIO(
                             json.dumps({"choices": [choice]}).encode()
                         )
@@ -1658,7 +1676,7 @@ class RecipeContractTest(unittest.TestCase):
                             with self.assertRaisesRegex(
                                 ValueError, "non-streaming response"
                             ):
-                                probes(settings, fast=fast)
+                                probes(settings, fast=True)
 
     def test_whitespace_probe_requires_confirmed_dummy_generation(self):
         settings = {"prompt": "Answer briefly.", "max_tokens": 16}
@@ -1685,27 +1703,139 @@ class RecipeContractTest(unittest.TestCase):
                 probes(settings, fast=True)
                 self.assertEqual(request.call_count, 2)
 
-            for fast, choice, tokens in (
-                (True, answer, 0),
-                (True, answer, 15),
-                (True, answer, "16"),
-                (True, dict(answer, finish_reason=None), 16),
-                (True, dict(answer, finish_reason="error"), 16),
+            for choice, tokens in (
+                (answer, 0),
+                (answer, 15),
+                (answer, "16"),
+                (dict(answer, finish_reason=None), 16),
+                (dict(answer, finish_reason="error"), 16),
                 (
-                    True,
                     dict(answer, message={"content": "", "reasoning_content": None}),
                     16,
                 ),
-                (False, dict(answer, message={"content": "\n" * 16}), 16),
             ):
                 with (
-                    self.subTest(fast=fast, choice=choice, tokens=tokens),
+                    self.subTest(choice=choice, tokens=tokens),
                     patch(
                         "recipe_runner.request", return_value=response(choice, tokens)
                     ),
                     self.assertRaisesRegex(ValueError, "non-streaming response"),
                 ):
-                    probes(settings, fast=fast)
+                    probes(settings, fast=True)
+
+    def test_model_sanity_scores_ten_independent_answers_before_streaming(self):
+        probe = {"max_tokens": 128}
+        prompts = [prompt for prompt, _ in MODEL_SANITY_QUESTIONS]
+        self.assertEqual(len(set(prompts)), 10)
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+        ):
+            results.mkdir()
+            for score in (0, 5, 6, 10):
+                responses = [
+                    _chat_response(ans)
+                    for ans in (
+                        "PARIS.",
+                        "42",
+                        "Tokyo",
+                        "Mars",
+                        "Tuesday",
+                        "cold",
+                        "**Earth**",
+                        "January",
+                        "A",
+                        "blue",
+                    )
+                ]
+                if score == 0:
+                    responses = [
+                        _chat_response("\n" * 16, finish="length") for _ in prompts
+                    ]
+                elif score < 10:
+                    # Neither of the former single questions is a hard gate.
+                    responses[:4] = [
+                        _chat_response("Parisian", reasoning="Paris"),
+                        _chat_response("12", reasoning="42"),
+                        _chat_response(None, reasoning="Tokyo", finish="length"),
+                        _chat_response("NotMars"),
+                    ]
+                    responses[4] = _chat_response(
+                        "TUESDAY." if score == 6 else "Monday"
+                    )
+                responses.append(_chat_stream())
+                with (
+                    self.subTest(score=score),
+                    patch("recipe_runner.request", side_effect=responses) as request,
+                ):
+                    if score < 6:
+                        with self.assertRaisesRegex(ValueError, f"{score}/10 correct"):
+                            probes(probe, fast=False)
+                    else:
+                        probes(probe, fast=False)
+                    sent = [json.loads(call.args[1]) for call in request.call_args_list]
+                    self.assertEqual(
+                        [p["messages"] for p in sent if not p.get("stream")],
+                        [[{"role": "user", "content": q}] for q in prompts],
+                    )
+                    self.assertEqual(len(sent), 11 if score >= 6 else 10)
+                    if score >= 6:
+                        self.assertEqual(sent[-1], {**sent[0], "stream": True})
+                    report = json.loads(
+                        (results / "chat-probe-response.json").read_text()
+                    )
+                    self.assertEqual(report["correct"], score)
+                    self.assertEqual(report["required"], 6)
+                    self.assertEqual(report["total"], 10)
+                    self.assertEqual(len(report["answers"]), 10)
+
+    def test_model_sanity_scores_only_complete_final_answers(self):
+        # GLM can return the reasoning and final answer in the same content field.
+        responses = [
+            _chat_response("Choosing a city.</think>\n**Paris**"),
+            _chat_response("42", finish="length"),
+            _chat_response("<think>Tokyo</think>Osaka"),
+            _chat_response("Mars</think>"),
+            _chat_response("First draft</think>Rechecking</think>Tuesday."),
+            _chat_response(None, reasoning="cold"),
+            *[_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS[6:]],
+            _chat_stream(),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+            patch("recipe_runner.request", side_effect=responses),
+        ):
+            results.mkdir()
+            probes({"max_tokens": 128}, fast=False)
+            report = json.loads((results / "chat-probe-response.json").read_text())
+        self.assertEqual(report["correct"], 6)
+        self.assertEqual(
+            [item["correct"] for item in report["answers"][:6]],
+            [True, False, False, False, True, False],
+        )
+
+    def test_model_sanity_requires_complete_responses(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+        ):
+            results.mkdir()
+            responses = [_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS]
+            responses.append(_chat_stream(done=False))
+            with patch("recipe_runner.request", side_effect=responses):
+                with self.assertRaisesRegex(ValueError, "incomplete SSE"):
+                    probes({"max_tokens": 128}, fast=False)
+            for finish in (None, "abort", "tool_calls"):
+                responses = [_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS]
+                responses[-1] = _chat_response("blue", finish=finish)
+                responses.append(_chat_stream())
+                with (
+                    self.subTest(finish=finish),
+                    patch("recipe_runner.request", side_effect=responses),
+                    self.assertRaisesRegex(ValueError, "incomplete non-streaming"),
+                ):
+                    probes({"max_tokens": 128}, fast=False)
 
     def test_sanity_matrices_match_policy_catalog(self):
         # Production inputs are validated by validate --all and render-matrix in CI.
@@ -10867,96 +10997,38 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
 
     def test_probes_respects_always_thinking_override_and_chat_template_kwargs(self):
-        from unittest import mock
-
-        import recipe_runner
-
-        captured = []
-
-        class FakeHeaders:
-            def __init__(self, ctype):
-                self._ctype = ctype
-
-            def get_content_type(self):
-                return self._ctype
-
-        class FakeResp:
-            def __init__(self, body, ctype):
-                self._lines = body
-                self.headers = FakeHeaders(ctype)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return b"".join(self._lines)
-
-            def __iter__(self):
-                return iter(self._lines)
-
-        def fake_request(path, data=None, timeout=15):
-            payload = json.loads(data.decode())
-            captured.append(payload)
-            if payload.get("stream"):
-                return FakeResp(
-                    [
-                        b'data: {"choices":[{"delta":{"content":"42"},"finish_reason":"stop"}]}\n',
-                        b"data: [DONE]\n",
-                    ],
-                    "text/event-stream",
-                )
-            return FakeResp(
-                [
-                    json.dumps(
-                        {
-                            "choices": [
-                                {
-                                    "message": {
-                                        "content": "42",
-                                        "reasoning_content": "6 * 7 = 42",
-                                    },
-                                    "finish_reason": "stop",
-                                }
-                            ]
-                        }
-                    ).encode()
-                ],
-                "application/json",
-            )
-
-        with tempfile.TemporaryDirectory() as raw_root:
-            results_dir = Path(raw_root) / "art/results"
-            results_dir.mkdir(parents=True)
-            with (
-                mock.patch.object(recipe_runner, "RESULTS", results_dir),
-                mock.patch.object(recipe_runner, "request", side_effect=fake_request),
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+        ):
+            results.mkdir()
+            for probe in (
+                {"max_tokens": 128},
+                {
+                    "max_tokens": 1024,
+                    "thinking": None,
+                    "chat_template_kwargs": {"reasoning_effort": "low"},
+                },
             ):
-                recipe_runner.probes(
-                    {
-                        "prompt": "Compute 6 * 7",
-                        "expected_substring": "42",
-                        "max_tokens": 1024,
-                        "thinking": None,
-                        "chat_template_kwargs": {"reasoning_effort": "low"},
-                    },
-                    fast=False,
-                )
-                recipe_runner.probes(
-                    {
-                        "prompt": "Compute 6 * 7",
-                        "expected_substring": "42",
-                        "max_tokens": 128,
-                    },
-                    fast=False,
-                )
-        self.assertNotIn("thinking", captured[0])
-        self.assertEqual(
-            captured[0]["chat_template_kwargs"], {"reasoning_effort": "low"}
-        )
-        self.assertEqual(captured[2]["thinking"], {"type": "disabled"})
+                responses = [_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS]
+                responses.append(_chat_stream())
+                with (
+                    self.subTest(probe=probe),
+                    patch("recipe_runner.request", side_effect=responses) as request,
+                ):
+                    probes(probe, fast=False)
+                    for call in request.call_args_list:
+                        payload = json.loads(call.args[1])
+                        self.assertEqual(payload["max_tokens"], probe["max_tokens"])
+                        if "thinking" in probe:
+                            self.assertNotIn("thinking", payload)
+                            self.assertEqual(
+                                payload["chat_template_kwargs"],
+                                {"reasoning_effort": "low"},
+                            )
+                        else:
+                            self.assertEqual(payload["thinking"], {"type": "disabled"})
+                            self.assertNotIn("chat_template_kwargs", payload)
 
     def test_orchestrator_aborts_before_submit_on_cleanup_state_write_failure(self):
         script = (REPO_ROOT / "scripts/ci/ppu/run_recipe_cluster.sh").read_text(

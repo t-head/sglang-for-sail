@@ -27,7 +27,10 @@ does not need a baseline or CI policy. Set `tiers.model_sanity.ready_timeout_s`
 to override the default 2400-second server startup timeout for a slow checkpoint.
 
 Set `tiers.model_sanity.preset` once for the shared server. Put the probe, evaluation
-and benchmark settings in `stages`. For a disaggregated deployment, define the node
+and benchmark settings in `stages`. The runner supplies the Model Sanity questions
+and answer key. Only Fast Sanity needs a prompt in its policy.
+
+For a disaggregated deployment, define the node
 ranks, paired `pd_prefill` and `pd_decode` roles, router, network and timeouts under
 `deployments` in the recipe. Set `tiers.e2e_perf.deployment` in the
 policy to the name of a recipe deployment. The performance Golden records the
