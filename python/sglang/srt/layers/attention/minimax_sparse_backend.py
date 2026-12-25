@@ -20,6 +20,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
 )
+from sglang.srt.layers.cp.utils import cp_materialize_global_token_order, is_cp_active
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1592,6 +1593,25 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
         kv_cached_by_fusion = (
             self.is_hip and not save_kv_cache
         ) or self._is_sparse_kv_cached_by_fusion(forward_batch, layer.layer_id)
+        cp_active = is_cp_active(forward_batch)
+        if disable_value:
+            idx_v = None
+        if cp_active:
+            if self.is_npu or kv_cached_by_fusion:
+                raise RuntimeError("Sparse zigzag CP requires an unfused KV store")
+            # 一次通信收集主 KV 和索引 KV；策略负责去 padding 并恢复原 token 顺序。
+            local_kv = (k, v, idx_k) if idx_v is None else (k, v, idx_k, idx_v)
+            flat = [tensor.flatten(1) for tensor in local_kv]
+            full = cp_materialize_global_token_order(torch.cat(flat, dim=-1), forward_batch)
+            if full.shape[0] != forward_batch.out_cache_loc.numel():
+                raise RuntimeError("Sparse zigzag CP KV rows do not match cache locations")
+            k, v, idx_k, *index_values = (
+                part.view(full.shape[0], *tensor.shape[1:]).contiguous()
+                for part, tensor in zip(
+                    full.split([x.shape[1] for x in flat], dim=-1), local_kv
+                )
+            )
+            idx_v = index_values[0] if index_values else None
         if not kv_cached_by_fusion:
             self.kv_pool.set_fused_kv_index_buffer(
                 layer,
@@ -1599,7 +1619,7 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 k,
                 v,
                 idx_k,
-                None if disable_value else idx_v,
+                idx_v,
                 layer.k_scale_float,
                 layer.v_scale_float,
                 layer.idx_k_scale_float,
@@ -1618,9 +1638,25 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
 
         cached = self._prefill_seqblock_meta
         if cached is None or cached[0] is not forward_batch:
-            cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(
-                forward_batch, q, forward_batch.extend_seq_lens
-            )
+            slot_ids = forward_batch.req_pool_indices
+            q_lens_cpu = forward_batch.extend_seq_lens_cpu
+            kv_lens_cpu = forward_batch.seq_lens_cpu
+            max_seqlen_q = self._max_seqlen_q
+            if cp_active:
+                meta = forward_batch.attn_cp_metadata
+                cu_seqlens = meta.cu_seqlens_q_combined_tensor
+                seq_lens = meta.kv_len_combined_tensor
+                prefix_lens = seq_lens - meta.actual_seq_q_combined_tensor
+                slot_ids = slot_ids.repeat(2)
+                q_lens_cpu = meta.actual_seq_q_prev_list + meta.actual_seq_q_next_list
+                kv_lens_cpu = torch.tensor(
+                    meta.kv_len_prev_list + meta.kv_len_next_list, dtype=torch.int32
+                )
+                max_seqlen_q = meta.max_seqlen_q_combined
+            else:
+                cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(
+                    forward_batch, q, forward_batch.extend_seq_lens
+                )
             if self.is_npu:
                 cu_seqblocks_q = max_seqblock_q = all_seqblock_q = None
             else:
@@ -1631,10 +1667,10 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = (
                     get_cu_seqblocks(
                         cu_seqlens,
-                        self._max_seqlen_q,
+                        max_seqlen_q,
                         self.block_size_q,
                         self.block_size_k,
-                        forward_batch.extend_seq_lens_cpu,
+                        q_lens_cpu,
                     )
                 )
             cached = (
@@ -1642,6 +1678,10 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 cu_seqlens,
                 seq_lens,
                 prefix_lens,
+                slot_ids,
+                q_lens_cpu,
+                kv_lens_cpu,
+                max_seqlen_q,
                 cu_seqblocks_q,
                 max_seqblock_q,
                 all_seqblock_q,
@@ -1652,14 +1692,18 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
             cu_seqlens,
             seq_lens,
             prefix_lens,
+            slot_ids,
+            q_lens_cpu,
+            kv_lens_cpu,
+            max_seqlen_q,
             cu_seqblocks_q,
             max_seqblock_q,
             all_seqblock_q,
         ) = cached
 
         # DP attention pads q beyond real tokens; trim (CPU list avoids a sync).
-        if forward_batch.extend_seq_lens_cpu is not None:
-            actual_num_tokens = int(sum(forward_batch.extend_seq_lens_cpu))
+        if q_lens_cpu is not None:
+            actual_num_tokens = int(sum(q_lens_cpu))
         else:
             actual_num_tokens = int(cu_seqlens[-1].item())
         original_num_tokens = q.shape[0]
@@ -1733,11 +1777,11 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 idx_v_cache,
                 None,
                 self.req_to_token,
-                forward_batch.req_pool_indices,
+                slot_ids,
                 cu_seqlens,
                 seq_lens,
                 prefix_lens,
-                self._max_seqlen_q,
+                max_seqlen_q,
                 self._max_seqlen_k,
                 self.block_size_q,
                 self.block_size_k,
@@ -1747,8 +1791,8 @@ class MiniMaxSparseAttnBackend(AttentionBackend):
                 score_type=self.score_type,
                 disable_index_value=disable_value,
                 use_msa=self.use_msa,
-                seqlens_cpu=forward_batch.extend_seq_lens_cpu,
-                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                seqlens_cpu=q_lens_cpu,
+                seq_lens_cpu=kv_lens_cpu,
                 cu_seqblocks_q=cu_seqblocks_q,
                 max_seqblock_q=max_seqblock_q,
                 all_seqblock_q=all_seqblock_q,
@@ -2001,6 +2045,8 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
     ):
         self.dense = dense_backend
         self.sparse = sparse_backend
+        self.token_to_kv_pool = sparse_backend.token_to_kv_pool
+        self.req_to_token_pool = sparse_backend.req_to_token_pool
         self.runner_ids = dense_backend.runner_ids
         self.sparse_layer_ids = sparse_layer_ids
         # Let the sparse decode reuse the dense paged backend (page table + workspace).
