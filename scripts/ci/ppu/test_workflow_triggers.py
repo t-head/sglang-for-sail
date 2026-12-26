@@ -91,8 +91,215 @@ class TestWorkflowTriggers(unittest.TestCase):
         )
         self.assertCountEqual(
             nightly["workflow_dispatch"]["inputs"],
-            "target_ref model_filter image_tag image_digest skip_wheel_build wheel_artifact_run_id".split(),
+            "target_ref model_filter image_ref image_tag image_digest skip_wheel_build wheel_artifact_run_id hardware_filter".split(),
         )
+
+    def test_nightly_test_manual_dispatch_uses_shared_planner(self):
+        nightly = self.workflows["nightly"]
+        form = nightly["on"]["workflow_dispatch"]["inputs"]
+        dispatch = self.dispatch["on"]["workflow_dispatch"]["inputs"]
+        contract = self.dispatch["on"]["workflow_call"]
+        manual = nightly["jobs"]["manual"]
+        self.assertEqual(manual["uses"], "./.github/workflows/nightly-dispatch-ppu.yml")
+        self.assertEqual(form["image_ref"], dispatch["image_ref"])
+        self.assertEqual(form["target_ref"]["default"], "release/v1.0.0")
+        self.assertEqual(
+            {key: spec["type"] for key, spec in form.items()},
+            {key: spec["type"] for key, spec in contract["inputs"].items()},
+        )
+        self.assertEqual(
+            manual["with"], {key: f"${{{{ inputs.{key} }}}}" for key in form}
+        )
+        self.assertEqual(manual["secrets"], nightly["jobs"]["release-v100"]["secrets"])
+        self.assertLessEqual(manual["secrets"].keys(), contract["secrets"].keys())
+        for name in BRANCHES:
+            job = self.dispatch["jobs"][name]
+            self.assertLessEqual(job["secrets"].keys(), contract["secrets"].keys())
+            for run_id in ("", "1234567"):
+                scope = self.nightly_scope(event="workflow_dispatch")
+                scope["inputs"].update(
+                    skip_wheel_build=True, wheel_artifact_run_id=run_id
+                )
+                fields = self.evaluate_workflow(
+                    {
+                        key: job["with"][key]
+                        for key in ("skip_wheel_build", "wheel_artifact_run_id")
+                    },
+                    scope,
+                )
+                self.assertEqual(
+                    fields, {"skip_wheel_build": True, "wheel_artifact_run_id": run_id}
+                )
+
+    def test_nightly_test_manual_dispatch_is_isolated_from_pr_approval(self):
+        jobs = self.workflows["nightly"]["jobs"]
+        conditions = {
+            name: jobs[name]["if"] for name in ("manual", "require-target-branch")
+        }
+        for event, branch, repo, expected, rejected in (
+            ("workflow_dispatch", "sail_ci_cd", "t-head/sglang-for-sail", True, False),
+            ("workflow_dispatch", "feature", "t-head/sglang-for-sail", False, True),
+            ("workflow_dispatch", "sail_ci_cd", "contributor/fork", False, False),
+            (
+                "pull_request_target",
+                "sail_ci_cd",
+                "t-head/sglang-for-sail",
+                False,
+                False,
+            ),
+        ):
+            with self.subTest(event=event, branch=branch, repo=repo):
+                scope = self.nightly_scope(event=event, branch=branch, repository=repo)
+                result = self.evaluate_workflow(conditions, scope)
+                self.assertEqual(
+                    result, {"manual": expected, "require-target-branch": rejected}
+                )
+
+    def run_nightly_plan(self, scope):
+        job = self.dispatch["jobs"]["plan"]
+        planner = next(s for s in job["steps"] if s.get("id") == "refs")
+        outputs = run_node(
+            r"""
+const {script, env, eventName, root} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const localRequire = require('node:module').createRequire(root + '/package.json');
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const plan = new AsyncFunction('context', 'core', 'require', 'process', script);
+const outputs = {};
+plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env})
+  .then(() => console.log(JSON.stringify(outputs)))
+  .catch(error => { console.error(error.message); process.exitCode = 1; });
+""",
+            script=planner["with"]["script"],
+            env=self.evaluate_workflow(planner["env"], scope),
+            eventName=scope["github"]["event_name"],
+            root=str(ROOT),
+        )
+        scope["steps"] = {"refs": {"outputs": outputs}}
+        return self.evaluate_workflow(job["outputs"], scope)
+
+    def test_nightly_image_policy_comes_from_trusted_settings(self):
+        scope = self.nightly_scope(event="workflow_dispatch")
+        repo = "ghcr.io/example/runtime"
+        scope["inputs"]["image_ref"] = f"{repo}:nightly"
+        for default, allowlist in (
+            ("", "   "),
+            ("registry.example/team/runtime:v1", ""),
+            (f"{repo}:v1", "ghcr.io/unrelated/"),
+        ):
+            with self.subTest(default=default, allowlist=allowlist):
+                scope["secrets"] = {
+                    "PPU_CI_K8S_RUNTIME_DIGEST": default,
+                    "PPU_CI_RECIPE_IMAGE_REPO": repo,
+                    "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": allowlist,
+                }
+                with self.assertRaises(subprocess.CalledProcessError) as exc:
+                    self.run_nightly_plan(scope)
+                self.assertIn("allowlist", exc.exception.stderr)
+                self.assertNotIn(repo, exc.exception.stderr)
+
+    def test_nightly_image_dispatch_uses_existing_release_interfaces(self):
+        image = self.dispatch["on"]["workflow_dispatch"]["inputs"]["image_ref"]
+        self.assertEqual(image["default"], "")
+        self.assertEqual(image["type"], "string")
+        jobs = self.dispatch["jobs"]
+        planner = next(s for s in jobs["plan"]["steps"] if s.get("id") == "refs")
+        for expression in planner["env"].values():
+            self.assertNotIn("secrets.PPU_CI_RECIPE_IMAGE_REPO", expression)
+        for key in ("image_ref", "image_tag", "image_digest"):
+            self.assertEqual(planner["env"][key.upper()], f"${{{{ inputs.{key} }}}}")
+        self.assertEqual(
+            jobs["plan"]["outputs"]["image"], "${{ steps.refs.outputs.image }}"
+        )
+        self.assertNotIn("image_ref", jobs["performance"]["with"])
+        self.assertEqual(
+            jobs["performance"]["secrets"]["PPU_CI_RECIPE_IMAGE_REPO"],
+            "${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}",
+        )
+
+        repo = "ghcr.io/example/runtime"
+        digest = "sha256:" + "a" * 64
+        original = "registry.example/team/default"
+        expressions = {}
+        for name in BRANCHES:
+            job = jobs[name]
+            self.assertNotIn("image_ref", job["with"])
+            for key in (
+                "PPU_CI_K8S_RUNTIME_DIGEST",
+                "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS",
+            ):
+                self.assertEqual(job["secrets"][key], f"${{{{ secrets.{key} }}}}")
+            expressions[f"{name}-repo"] = job["secrets"]["PPU_CI_RECIPE_IMAGE_REPO"]
+            expressions[f"{name}-tag"] = job["with"]["image_tag"]
+            expressions[f"{name}-digest"] = job["with"]["image_digest"]
+
+        scope = self.nightly_scope(cron="0 16 * * *")
+        scope["vars"].update(
+            PPU_NIGHTLY_IMAGE_TAG_V0523="nightly-0523",
+            PPU_NIGHTLY_IMAGE_TAG_V100="nightly-100",
+        )
+        for event, override, tag, pin, configured, allowed, runtime in (
+            ("workflow_dispatch", repo, "nightly", "", "", repo, ""),
+            ("workflow_dispatch", repo, "nightly", "", "", f"{original},\n{repo}", ""),
+            ("workflow_dispatch", repo, "", digest, "", f" {repo}\r\n", ""),
+            ("workflow_dispatch", repo, "", digest, "", "  ghcr.io/example/  ", ""),
+            (
+                "workflow_dispatch",
+                repo,
+                "nightly",
+                "",
+                f" {repo}\n",
+                f"{original},{repo}",
+                "",
+            ),
+            ("workflow_dispatch", repo, "nightly", "", "", "", f"\t{repo}  "),
+            ("workflow_dispatch", repo, "", digest, original, "ghcr.io/example/", ""),
+            ("workflow_dispatch", repo, "nightly", "", repo, f"{original},{repo}", ""),
+            ("workflow_dispatch", repo, "", digest, original, f"{original},{repo}", ""),
+            ("workflow_dispatch", repo, "nightly", "", "", "", repo),
+            ("workflow_dispatch", repo, "nightly", "", original, "", f"{repo}:stable"),
+            ("workflow_dispatch", "", "legacy", digest, original, "", ""),
+            ("workflow_dispatch", "", "", "", "", "", ""),
+            ("schedule", "", "", "", original, "", ""),
+        ):
+            with self.subTest(
+                event=event, repo=override, allowed=allowed, configured=configured
+            ):
+                scope["github"]["event_name"] = event
+                scope["secrets"] = {
+                    "PPU_CI_K8S_RUNTIME_DIGEST": runtime,
+                    "PPU_CI_RECIPE_IMAGE_REPO": configured,
+                    "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": allowed,
+                }
+                if override:
+                    scope["inputs"] = {
+                        "image_ref": f"{override}@{pin}" if pin else f"{override}:{tag}"
+                    }
+                else:
+                    scope["inputs"] = {"image_tag": tag, "image_digest": pin}
+                outputs = self.run_nightly_plan(scope)
+                for secret in filter(None, scope["secrets"].values()):
+                    self.assertNotIn(secret, outputs["image"])
+                    # The Actions runner also registers trimmed nonempty lines.
+                    for line in secret.splitlines():
+                        if line.strip():
+                            self.assertNotIn(line.strip(), outputs["image"])
+                scope["needs"]["plan"] = {"outputs": outputs}
+                values = self.evaluate_workflow(expressions, scope)
+                for name, scheduled in (
+                    ("release-v0523", "nightly-0523"),
+                    ("release-v100", "nightly-100"),
+                ):
+                    self.assertEqual(values[f"{name}-repo"], override or configured)
+                    self.assertEqual(
+                        values[f"{name}-tag"], scheduled if event == "schedule" else tag
+                    )
+                    self.assertEqual(values[f"{name}-digest"], pin)
+
+        # GitHub can omit a job output that it suspects contains a secret.
+        scope["needs"]["plan"]["outputs"] = {"image": ""}
+        for name in BRANCHES:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.evaluate_workflow({"repo": expressions[f"{name}-repo"]}, scope)
 
     def test_branch_delete_delegates_to_same_commit_cleanup(self):
         path = ROOT / ".github/workflows/ppu-deepgemm-delete.yml"
@@ -367,6 +574,7 @@ const vm = require('node:vm');
 const {expressions, scope} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const context = vm.createContext(Object.assign(scope, {
   fromJSON: JSON.parse, always: () => true, cancelled: () => false,
+  join: (values, separator) => values.join(separator),
   contains: (values, value) => values.includes(value),
   format: (pattern, ...args) => pattern.replace(/\{(\d+)\}/g, (_, i) => args[i]),
 }));
@@ -408,6 +616,7 @@ console.log(JSON.stringify(Object.fromEntries(
         return {
             "github": {
                 "repository": repository,
+                "ref": f"refs/heads/{branch}",
                 "ref_name": branch,
                 "event_name": event,
                 "event": {"schedule": cron},
@@ -882,6 +1091,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         for name, event, prop, required in (
             ("pr", "pull_request_target", "types", "synchronize"),
             ("nightly", "pull_request_target", "types", "synchronize"),
+            ("nightly", "workflow_dispatch", "inputs", "image_ref"),
             ("pr", "workflow_dispatch", "inputs", "run_legacy_sanity"),
         ):
             with self.subTest(workflow=name, event=event, required=required):

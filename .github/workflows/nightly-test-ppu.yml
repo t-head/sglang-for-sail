@@ -15,11 +15,15 @@ on:
   workflow_dispatch:
     inputs:
       target_ref:
-        description: Target branch or 40-char commit SHA (blank uses default/caller ref)
+        description: 'Supported release branch or its current head SHA (default: release/v1.0.0)'
         type: string
-        default: ''
+        default: 'release/v1.0.0'
       model_filter:
         description: Optional comma-separated Recipe model policy slugs (blank = all)
+        type: string
+        default: ''
+      image_ref:
+        description: 'Full allowlisted image (registry/repo:tag or registry/repo@sha256:<hex>). Leave image_tag and image_digest blank.'
         type: string
         default: ''
       image_tag:
@@ -38,6 +42,10 @@ on:
         description: Optional prior run ID to reuse built wheels from when skip_wheel_build is true
         type: string
         default: ''
+      hardware_filter:
+        description: 'Target hardware pool (zhenwu_m890 or zhenwu_810e; default: zhenwu_m890)'
+        type: string
+        default: 'zhenwu_m890'
 
 permissions:
   actions: read
@@ -127,13 +135,31 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  manual:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 't-head/sglang-for-sail' && github.ref == 'refs/heads/sail_ci_cd'
+    uses: ./.github/workflows/nightly-dispatch-ppu.yml
+    with:
+      target_ref: ${{ inputs.target_ref }}
+      model_filter: ${{ inputs.model_filter }}
+      image_ref: ${{ inputs.image_ref }}
+      image_tag: ${{ inputs.image_tag }}
+      image_digest: ${{ inputs.image_digest }}
+      skip_wheel_build: ${{ inputs.skip_wheel_build }}
+      wheel_artifact_run_id: ${{ inputs.wheel_artifact_run_id }}
+      hardware_filter: ${{ inputs.hardware_filter }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   require-target-branch:
-    name: require-target-branch
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/sail_ci_cd'
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Require an active release or development branch ref
+      - name: Require the default branch for manual dispatch
         run: |
-          printf '%s\n' '::error::Select release/v0.5.23 or release/v1.0.0 as the workflow branch (--ref) when dispatching nightly-test-ppu.yml.'
+          printf '%s\n' '::error::Select sail_ci_cd as the workflow branch (--ref) and specify the release in target_ref.'
           exit 1
