@@ -1,8 +1,10 @@
 # SGLang PPU Recipe CI
 
-**Requesters with Write, Maintain or Admin access can retry immediately.** GitHub's Re-run controls and the PPU comment commands already require write access. The workflow checks who requested this attempt. For a comment retry, it verifies the bot's receipt for this run and attempt and checks the original commenter's current access. The exemption only removes the wait. All normal PR approval checks still apply.
+**PR authors can retry failed jobs on their own approved revision** with `/rerun-failed-ci ppu` or `/rerun-failed-ci`. This applies to fork PRs too. Only people with Write, Maintain or Admin access can approve PPU CI, add the approval label or restart the full suite. They can retry immediately, including on someone else's PR. Other commenters cannot retry PPU jobs.
 
-Other requests, including automated retries without a verified writer, wait **15 minutes after the first failed PPU run, 30 after the second, and 60 after each subsequent failure** on the same PR and head SHA. The clock starts when the attempt finishes. Reapplying a label or retrying only failed jobs preserves that history. GitHub can accept a retry during cooldown, but the workflow stops before building or running tests. Check the error for the earliest retry time in UTC.
+Authors without write access wait **15 minutes after the first failed PPU run, 30 after the second, and 60 after each subsequent failure** on the same PR and head SHA. The clock starts when the attempt finishes, including attempts requested by maintainers. During the wait, the bot replies with the earliest retry time in UTC without starting another attempt. Post a new comment when the wait ends.
+
+The workflow also checks the current requester before building or testing. For a comment retry, it verifies the bot's receipt for this run and attempt and checks the original commenter's current access. Automated retries without a verified writer observe the same wait. Reapplying a label or retrying only failed jobs preserves the failure history.
 
 Each failed attempt that actually ran a build or test counts once, regardless of how many shards failed. Missing approvals, cancelled runs and blocked retries do not extend the wait. A new commit starts fresh and still needs normal approval. Scheduled runs and manual workflow dispatches are unaffected.
 
@@ -16,7 +18,7 @@ For PRs targeting `release/x.x.x`, review the latest push before approving PPU C
 
 GitHub reads `.github/workflows/slash-command-handler.yml` from the **default branch**. Its **Route release PPU commands** step selects which PR targets use `.github/scripts/ppu-slash-command.cjs`. For other targets, use the manual column.
 
-PPU approval and retries require write access or higher. Put the command on the first line of a new PR comment. Editing a comment does not grant approval.
+Put the command on the first line of a new PR comment. Edited comments cannot approve or retry PPU CI. The manual alternatives require write access.
 
 | Action | PR comment | Manual alternative |
 | --- | --- | --- |
@@ -24,7 +26,7 @@ PPU approval and retries require write access or higher. Put the command on the 
 | Approve a new push or restart the full suite | `/approve-ci` | Remove and reapply `run-ci-ppu` |
 | Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Select **Re-run failed jobs** on the PPU run |
 
-Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. PR authors can use `/rerun-failed-ci` for eligible non-PPU failures such as lint. PPU retries still require write access and an approved push. Do not add `run-ci` for PPU tests.
+Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. The bare `/rerun-failed-ci` command also retries eligible non-PPU failures such as lint under their own rules. Neither retry command approves a push. Do not add `run-ci` for PPU tests.
 
 On a routine PR, `run-ci-ppu` approves the exact Model Sanity selection, including multi-node cases. Multi-node jobs use privileged host-network Pods. Review the current push with that access in mind.
 
