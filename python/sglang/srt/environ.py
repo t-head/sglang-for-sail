@@ -2248,6 +2248,9 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Fuse the pending mHC post (including a deferred shared-expert add) with the
+    # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
+    SGLANG_OPT_SAIL_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

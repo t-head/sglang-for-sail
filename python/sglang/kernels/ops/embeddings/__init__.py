@@ -64,6 +64,15 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="embeddings.fused_engram_post_gate",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.embeddings.engram_gate:fused_engram_post_gate",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 __all__ = []
 
 

@@ -25,7 +25,10 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
-from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
+from sglang.kernels.ops.embeddings.engram_gate import (
+    fused_engram_gate,
+    fused_engram_post_gate,
+)
 from sglang.kernels.ops.embeddings.engram_gather import (
     engram_gather,
     engram_rows_to_token_major,
@@ -1838,9 +1841,11 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        post_fusion: Optional[tuple] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer. With ``post_fusion``, x is the pre-post residual and the carried
+        mHC update (y, shared, post_mix, comb) folds into the gate on SAIL."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
@@ -1860,6 +1865,22 @@ class Engram(nn.Module):
             return x
         kv, _ = self.wkv(emb.flatten(-2))
         image_ids = input_ids if self.image_token_id is not None else None
+        if post_fusion is not None:
+            y, shared, post_mix, comb = post_fusion
+            return fused_engram_post_gate(
+                x,
+                y,
+                shared,
+                post_mix,
+                comb,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                self.eps,
+                self.clamp_value,
+                image_ids,
+                self.image_token_id,
+            )
         return engram_gate(
             x,
             kv,

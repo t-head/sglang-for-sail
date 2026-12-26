@@ -303,5 +303,253 @@ class TestMoeSourceRows(unittest.TestCase):
                 call.release()
 
 
+class TestEngramMaterialize(unittest.TestCase):
+    T, HC, D = 5, 2, 8
+
+    def _make_case(
+        self, *, attention=False, value_kind="tensor", shared=None, owed=False
+    ):
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+
+        batch = SimpleNamespace(forward_batch_id=1)
+        layer = SimpleNamespace(
+            boundary_pre_from_prev=True,
+            boundary_mhc_fusions=True,
+            ffn_hc=SimpleNamespace(),
+        )
+        update = boundary.HcUpdate(layer, attention)
+        residual = torch.randn(self.T, self.HC, self.D, dtype=torch.bfloat16)
+        y = torch.randn(self.T, self.D, dtype=torch.bfloat16)
+        state = SimpleNamespace(
+            streams=residual, stats=None, stats_stream=None, batch=batch
+        )
+        stream = ResidualStream(state)
+        batch.residual_stream = stream
+        value = (
+            y
+            if value_kind == "tensor"
+            else boundary.MoEOutput(y, shared, None, 1.0, False)
+        )
+        hidden = (
+            stream.record(value, update, declared_sum=SumGroup.MOE_OUTPUT)
+            if owed
+            else stream.record(value, update)
+        )
+        return SimpleNamespace(
+            batch=batch,
+            stream=stream,
+            state=state,
+            residual=residual,
+            y=y,
+            value=value,
+            hidden=hidden,
+            pending=stream.pending,
+        )
+
+    def test_fuses_pending_ffn_post_once(self):
+        pre = torch.randn(self.T, self.HC, dtype=torch.float32)
+        post_mix = torch.rand(self.T, self.HC, dtype=torch.float32)
+        comb = torch.rand(self.T, self.HC, self.HC, dtype=torch.float32)
+        triplet = (pre, post_mix, comb)
+        hash_ids = torch.zeros(self.T, dtype=torch.int64)
+        input_ids = torch.arange(self.T, dtype=torch.int32)
+        case = self._make_case()
+        new_residual = torch.randn(self.T, self.HC, self.D, dtype=torch.bfloat16)
+        calls = []
+
+        def engram(
+            residual,
+            hash_ids_in,
+            batch,
+            *,
+            input_ids,
+            cp_all_tokens=False,
+            post_fusion=None,
+        ):
+            calls.append(
+                (
+                    residual,
+                    hash_ids_in,
+                    batch,
+                    input_ids,
+                    cp_all_tokens,
+                    post_fusion,
+                )
+            )
+            return new_residual
+
+        with (
+            patch(
+                "sglang.kernels.ops.embeddings.engram_gate.engram_post_gate_available",
+                return_value=True,
+            ),
+            patch.object(boundary.mhc, "_compute_triplet", return_value=triplet),
+        ):
+            result = boundary.materialize_engram(
+                case.hidden,
+                case.batch,
+                engram=engram,
+                hash_ids=hash_ids,
+                input_ids=input_ids,
+            )
+        self.assertEqual(len(calls), 1)
+        residual, got_hash_ids, batch, ids, cp, fusion = calls[0]
+        self.assertIs(residual, case.residual)
+        self.assertIs(got_hash_ids, hash_ids)
+        self.assertIs(batch, case.batch)
+        self.assertIs(ids, input_ids)
+        self.assertFalse(cp)
+        self.assertEqual(len(fusion), 4)
+        self.assertIs(fusion[0], case.y)
+        self.assertIsNone(fusion[1])
+        self.assertIs(fusion[2], post_mix)
+        self.assertIs(fusion[3], comb)
+        self.assertIsInstance(result, mhc.HcState)
+        self.assertIs(result.residual, new_residual)
+        self.assertIs(result.pre, pre)
+        self.assertIs(case.stream.residual, result)
+        self.assertIsNone(case.stream.pending)
+        # The consumed contribution released its tensors.
+        self.assertIsNone(case.pending.value)
+        self.assertIsNone(case.pending.update)
+
+    def test_rejections_keep_pending_for_regular_path(self):
+        from sglang.kernels.ops.embeddings import engram_gate
+        from sglang.srt.environ import envs
+
+        engram = Mock(side_effect=AssertionError("engram must not run"))
+        hash_ids = torch.zeros(self.T, dtype=torch.int64)
+        input_ids = torch.arange(self.T, dtype=torch.int32)
+        triplet = (
+            torch.rand(self.T, self.HC),
+            torch.rand(self.T, self.HC),
+            torch.rand(self.T, self.HC, self.HC),
+        )
+        cases = (
+            ("attention", dict(attention=True), True),
+            ("owed", dict(owed=True), True),
+            ("kernel_unavailable", dict(), False),
+            # Raw MoE pieces still owe scaling/reduction/shared work.
+            ("raw_moe_output", dict(value_kind="output"), True),
+            (
+                "raw_moe_output_shared",
+                dict(
+                    value_kind="output",
+                    shared=torch.randn(self.T, self.D, dtype=torch.bfloat16),
+                ),
+                True,
+            ),
+        )
+        for name, kwargs, available in cases:
+            with self.subTest(case=name):
+                case = self._make_case(**kwargs)
+                compute = Mock(return_value=triplet)
+                with (
+                    patch.object(
+                        engram_gate,
+                        "engram_post_gate_available",
+                        return_value=available,
+                    ),
+                    patch.object(boundary.mhc, "_compute_triplet", compute),
+                ):
+                    result = boundary.materialize_engram(
+                        case.hidden,
+                        case.batch,
+                        engram=engram,
+                        hash_ids=hash_ids,
+                        input_ids=input_ids,
+                    )
+                self.assertIsNone(result)
+                engram.assert_not_called()
+                compute.assert_not_called()
+                self.assertIs(case.stream.pending, case.pending)
+                self.assertIs(case.stream.residual, case.state)
+                self.assertIs(case.pending.value, case.value)
+                self.assertEqual(case.pending.owed is not None, name == "owed")
+
+        case = self._make_case()
+        compute = Mock(return_value=triplet)
+        with (
+            patch.object(engram_gate, "is_sail", return_value=True),
+            patch.object(engram_gate, "get_device_sm", return_value=89),
+            patch.object(
+                engram_gate,
+                "current_arch",
+                return_value=SimpleNamespace(smem_per_block_optin=240 * 1024),
+            ),
+            patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+            patch.object(boundary.mhc, "_compute_triplet", compute),
+        ):
+            with envs.SGLANG_OPT_SAIL_ENGRAM_POST_GATE.override(True):
+                self.assertTrue(
+                    engram_gate.engram_post_gate_available(case.residual, case.y, None)
+                )
+            with envs.SGLANG_OPT_SAIL_ENGRAM_POST_GATE.override(False):
+                self.assertFalse(
+                    engram_gate.engram_post_gate_available(case.residual, case.y, None)
+                )
+                result = boundary.materialize_engram(
+                    case.hidden,
+                    case.batch,
+                    engram=engram,
+                    hash_ids=hash_ids,
+                    input_ids=input_ids,
+                )
+        self.assertIsNone(result)
+        engram.assert_not_called()
+        compute.assert_not_called()
+        self.assertIs(case.stream.pending, case.pending)
+        self.assertIs(case.stream.residual, case.state)
+        self.assertIs(case.pending.value, case.y)
+
+    def test_availability_respects_device_smem_cap(self):
+        from sglang.kernels.ops.embeddings import engram_gate
+        from sglang.srt.environ import envs
+
+        x = torch.randn(2, 4, 5120, dtype=torch.bfloat16)
+        y = torch.randn(2, 5120, dtype=torch.bfloat16)
+        with (
+            patch.object(engram_gate, "is_sail", return_value=True),
+            patch.object(engram_gate, "get_device_sm", return_value=89),
+            patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+            envs.SGLANG_OPT_SAIL_ENGRAM_POST_GATE.override(True),
+        ):
+            # ~41 KiB of dynamic shared memory for this shape.
+            for optin_bytes, expected in (
+                (240 * 1024, True),
+                (32 * 1024, False),
+                (1024 * 1024, True),
+            ):
+                with self.subTest(optin_bytes=optin_bytes):
+                    with patch.object(
+                        engram_gate,
+                        "current_arch",
+                        return_value=SimpleNamespace(smem_per_block_optin=optin_bytes),
+                    ):
+                        self.assertEqual(
+                            engram_gate.engram_post_gate_available(x, y, None),
+                            expected,
+                        )
+                        self.assertEqual(
+                            engram_gate._engram_gate_sail_available(x, 4, 5120),
+                            expected,
+                        )
+            # The estimate stays clamped at 240 KiB even on a device that
+            # reports a larger opt-in limit.
+            big_x = torch.randn(2, 8, 15360, dtype=torch.bfloat16)
+            big_y = torch.randn(2, 15360, dtype=torch.bfloat16)
+            with patch.object(
+                engram_gate,
+                "current_arch",
+                return_value=SimpleNamespace(smem_per_block_optin=1024 * 1024),
+            ):
+                self.assertFalse(
+                    engram_gate.engram_post_gate_available(big_x, big_y, None)
+                )
+                self.assertFalse(
+                    engram_gate._engram_gate_sail_available(big_x, 8, 15360)
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
