@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 const assert = require("node:assert/strict");
 const {test} = require("node:test");
-const {findCooldown, checkAttempt} = require("./cooldown.cjs");
+const {checkAttempt} = require("./cooldown.cjs");
+const {findCooldown} = require("./history.cjs");
 
 const repo = {owner: "t-head", repo: "sglang-for-sail"};
 const pr = {number: 42, head: {sha: "a".repeat(40), repo: {id: 123}}};
@@ -45,7 +46,7 @@ function fixture(attempts, others = []) {
   const inspected = [];
   github.paginate.iterator = async function* (route, {run_id, attempt_number, per_page}) {
     assert.equal(route, actions.listJobsForWorkflowRunAttempt);
-    assert.equal(per_page, 50);
+    assert.equal(per_page, 30);
     inspected.push([run_id, attempt_number]);
     const item = [...attempts, ...others].find(a => a.id === run_id && a.run_attempt === attempt_number);
     yield {data: [{started_at: item.run_started_at, steps: [{name: "PPU approval missing", conclusion: "success"}]}]};
