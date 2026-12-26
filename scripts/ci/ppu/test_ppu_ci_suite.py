@@ -341,6 +341,55 @@ class TestPPUCIWorkflow(unittest.TestCase):
         cls.workflow = yaml.safe_load(path.read_text())
         cls.jobs = cls.workflow["jobs"]
 
+    def test_cooldown_is_rechecked_before_work_on_partial_reruns(self):
+        root = RUNNER.parent.parent / ".github/workflows"
+        action = "t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd"
+        approval = yaml.safe_load((root / "ppu-approval.yml").read_text())
+        gate = approval["jobs"]["approval"]
+        self.assertEqual(gate["steps"][-1]["uses"], action)
+        self.assertIn(
+            "steps.cooldown.outcome == 'success'", gate["outputs"]["approved"]
+        )
+        self.assertIn("github.run_attempt", gate["outputs"]["cooldown-attempt"])
+        self.assertEqual(approval["permissions"]["actions"], "read")
+        self.assertEqual(approval["permissions"]["pull-requests"], "read")
+
+        for name, parent, protected in (
+            ("pr-test-ppu", "check-changes", ("ppu-ci-selftest", "ppu-build")),
+            (
+                "nightly-test-ppu",
+                "plan",
+                (
+                    "ppu-build",
+                    "evalscope-wheels",
+                    "recipe-sanity",
+                    "recipe-sanity-810e",
+                    "recipe-sanity-multinode",
+                ),
+            ),
+            ("pr-test-cpu-unit", "cpu-unit-approval", ("cpu-unit-shard",)),
+        ):
+            workflow = yaml.safe_load((root / f"{name}.yml").read_text())
+            jobs = workflow["jobs"]
+            if parent != "cpu-unit-approval":
+                self.assertIn(
+                    "needs.pr-gate.outputs.cooldown-attempt",
+                    jobs[parent]["outputs"]["cooldown-attempt"],
+                )
+            for job_id in protected:
+                with self.subTest(workflow=name, job=job_id):
+                    job = jobs[job_id]
+                    step = job["steps"][0]
+                    self.assertEqual(step["uses"], action)
+                    self.assertEqual(
+                        step["if"],
+                        "github.event_name == 'pull_request_target' && "
+                        f"needs.{parent}.outputs.cooldown-attempt != github.run_attempt",
+                    )
+                    permissions = job.get("permissions", workflow["permissions"])
+                    self.assertEqual(permissions["actions"], "read")
+                    self.assertEqual(permissions["pull-requests"], "read")
+
     def test_runtime_image_is_only_configured_by_runner_environment(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
         workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
