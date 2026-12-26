@@ -6,6 +6,52 @@ import triton.language as tl
 
 
 @triton.jit
+def _compact_bonus_draw(
+    P,
+    Ids,
+    Length,
+    Noise,
+    Result,
+    K: tl.constexpr,
+    ID_STRIDE: tl.constexpr,
+    LEN_STRIDE: tl.constexpr,
+):
+    req = tl.program_id(0)
+    col = tl.arange(0, K)
+    length = tl.load(Length + req * LEN_STRIDE).to(tl.int32)
+    # Match torch's negative-index convention for the four Verify rows.
+    length = tl.where(length < 0, length + 4, length)
+    row = req * 4 + length
+    p = tl.load(P + row * K + col)
+    e = tl.load(Noise + req * K + col)
+    slot = tl.argmax(tl.div_rn(p, e), 0, tie_break_left=True)
+    tl.store(Result + req, tl.load(Ids + row * ID_STRIDE + slot))
+
+
+def draw_compact_bonus(probs, ids, correct_len):
+    """Draw from one of four normalized Verify rows per request.
+
+    The caller validates the B64/K1024 layout. Lengths are clipped to the
+    available Verify rows before dispatch. Keep PyTorch's exponential draw so
+    generator advancement is the same as multinomial with one sample.
+    """
+    noise = probs.new_empty((64, 1024)).exponential_()
+    result = ids.new_empty((64,))
+    _compact_bonus_draw[(64,)](
+        probs,
+        ids,
+        correct_len,
+        noise,
+        result,
+        1024,
+        ids.stride(1),
+        correct_len.stride(0),
+        num_warps=4,
+    )
+    return result
+
+
+@triton.jit
 def _simulated_bonus_row_partial_kernel(
     logits_ptr,
     logits_stride,
