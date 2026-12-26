@@ -29,6 +29,7 @@ from sglang.srt.speculative.online_acceptance_estimator import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.utils import is_xpu
+from sglang.srt.utils.device import is_sail
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,11 @@ class DsparkDraftSampler:
     ):
         self.model = model
         self.markov_head = model.markov_head
+        self._w2_row_cache_enabled = (
+            envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE.get()
+        )
+        self._w2_row_cache = None
+        self._w2_cache_weight = None
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
@@ -224,6 +230,56 @@ class DsparkDraftSampler:
                 out=self.verify_ids[:bs],
             )
 
+    def _get_w2_cache(self, device):
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+        from sglang.srt.models.deepseek_v4_dspark import DSparkV4MarkovHead
+        from sglang.srt.runtime_context import get_parallel
+
+        head = self.markov_head
+        if (
+            not is_sail()
+            or type(head) is not DSparkV4MarkovHead
+            or not head._is_dsv41
+            or not head._opt_markov_w2_bf16
+            or getattr(head, "_ppu_bf16_markov_w2", False)
+            or head._tp_shard is None
+            or torch.compiler.is_compiling()
+            or get_parallel().attn_tp_size != 1
+            or torch.cuda.get_device_properties(device).multi_processor_count
+            not in (36, 39)
+        ):
+            return None
+        shard = head._tp_shard
+        weight = head.markov_w2.weight
+        if (
+            (shard.org_vocab_start, shard.org_vocab_end) != (0, 129280)
+            or weight.shape != (129280, 256)
+            or weight.dtype != torch.bfloat16
+            or not weight.is_contiguous()
+        ):
+            return None
+        if self._w2_cache_weight is not weight:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            from sglang.kernels.ops.speculative.dspark.draft_markov_w2_cache import (
+                MarkovW2Cache,
+                W2Kernel,
+            )
+
+            try:
+                kernel = W2Kernel()
+            except (OSError, RuntimeError, AttributeError) as exc:
+                logger.warning("Disabling the optional Draft Markov W2 cache: %s", exc)
+                self._w2_row_cache_enabled = False
+                return None
+            self._w2_row_cache = MarkovW2Cache(device, kernel)
+            self._w2_cache_weight = weight
+            head._draft_w2_cache = self._w2_row_cache
+        # The single full-B64 replay stream owns both dependent steps.
+        return (self._w2_row_cache, weight) if get_is_capture_mode() else None
+
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
         base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
         base_logits = base_logits.view(bs, self.gamma, -1)
@@ -240,6 +296,14 @@ class DsparkDraftSampler:
             # step of the default walk.
             draft_tokens = self._tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, draft_tokens)
             return draft_tokens, confidence_features
+        cached_bias = None
+        if (
+            self._w2_row_cache_enabled
+            and bs == 64
+            and self.gamma == 3
+            and self._markov_walker is None
+        ):
+            cached_bias = self._get_w2_cache(anchor.device)
         draft_tokens, _ = draft_markov_block(
             markov_head=self.markov_head,
             base_logits=base_logits,
@@ -253,6 +317,7 @@ class DsparkDraftSampler:
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
+            cached_bias=cached_bias,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
