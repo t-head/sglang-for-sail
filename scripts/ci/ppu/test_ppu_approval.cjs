@@ -184,6 +184,37 @@ test("release Fast Sanity authorizes only a fresh, unedited maintainer comment",
   assert.equal(await approved(f), false, "missing edit history cannot approve");
 });
 
+test("author retries can reuse a maintainer's approval but cannot replace it after a push", async () => {
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  f.pr.user = {login: "contributor"};
+  f.timeline[0].actor.login = "github-actions[bot]";
+  const comments = [];
+  const paginate = f.github.paginate;
+  f.github.rest.issues.listComments = Symbol("comments");
+  f.github.paginate = async (route, args) => route === f.github.rest.issues.listComments
+    ? [...comments] : paginate(route, args);
+  f.github.graphql = async (_, {id}) => ({
+    node: {lastEditedAt: null, body: comments.find(item => item.node_id === id).body},
+  });
+  function post(user, body, minute) {
+    comments.push({
+      node_id: String(comments.length), user, body,
+      created_at: `2026-11-20T10:0${minute}:00Z`,
+    });
+  }
+  post({login: "maintainer"}, "/approve-ci", 2);
+  post(f.pr.user, "/rerun-failed-ci ppu", 3);
+  assert.equal(await approved(f), true);
+  f.change.timestamp = "2026-11-20T10:04:00Z";
+  for (const body of ["/rerun-failed-ci", "/rerun-failed-ci ppu", "/approve-ci", "/tag-and-rerun-ci ppu"]) {
+    post(f.pr.user, body, 5);
+    assert.equal(await approved(f), false, body);
+  }
+  post({login: "maintainer"}, "/approve-ci", 6);
+  assert.equal(await approved(f), true);
+});
+
 test("reject stale, missing and withdrawn approvals", async () => {
   for (const update of [
     f => { f.pr.draft = true; },

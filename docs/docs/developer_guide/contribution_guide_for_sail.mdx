@@ -248,7 +248,7 @@ For PRs targeting `release/x.x.x`, one approval covers the routine checks enable
 
 GitHub handles PR comments on the repository’s **default branch**. To check whether your target branch supports the commands below, see **Route release PPU commands** in `.github/workflows/slash-command-handler.yml` on the default branch. If your branch is outside that list, use the manual column.
 
-PPU approvals and retries require write access or higher. Put each command on the first line of a **new PR comment**. Editing an existing comment does not grant approval.
+On `release/v1.0.0`, **PR authors can retry failed PPU jobs on their own approved revision**, including on fork PRs. Approving a push, adding the PPU label and using GitHub's manual rerun controls require Write, Maintain or Admin access. Put each command on the first line of a **new PR comment**. Editing an existing comment cannot approve or retry PPU CI.
 
 | What you need | PR comment | Manual alternative |
 | --- | --- | --- |
@@ -259,8 +259,9 @@ PPU approvals and retries require write access or higher. Put each command on th
 **Every push or force-push requires fresh approval**, even if the label remains. Ask the reviewer to check the new changes before approving again.
 
 - **Full restart.** `/approve-ci` keeps the label. If PPU CI is running, it requests cancellation and starts a fresh attempt after checking approval again. Previously successful PPU jobs run again. Independent checks such as lint are unaffected.
-- **Failed jobs only.** A retry includes dependent jobs and requires a completed run. It cannot approve a new push or carry individual failed test cases across commits.
-- **Other CI failures.** PR authors can use `/rerun-failed-ci` to retry eligible jobs such as lint. The same command also retries eligible PPU jobs if the commenter has write access or higher and the current push is approved.
+- **Failed jobs only.** A retry includes dependent jobs and requires a completed run. It cannot approve a new push or carry individual failed test cases across commits. Other users without write access cannot retry your PPU jobs.
+- **Retry timing.** On the same PR and commit, authors without write access wait 15 minutes after the first failed PPU attempt, 30 after the second and 60 after each later failure. The bot replies with the earliest retry time in UTC. A blocked comment does not extend the wait. A new commit starts fresh. Write, Maintain and Admin users can retry immediately.
+- **Other CI failures.** The bare `/rerun-failed-ci` command also retries eligible jobs such as lint. The PPU part follows the same rules as `/rerun-failed-ci ppu`.
 
 **Model Sanity** uses real weights and runs separately in **Nightly Test (PPU)**. Apply `run-ci-ppu-nightly`. If the target branch supports multi-node coverage and you need it, also apply `run-ci-ppu-multinode`. After each push, remove and reapply each requested label. These labels require separate approval even if routine PPU CI has passed.
 
