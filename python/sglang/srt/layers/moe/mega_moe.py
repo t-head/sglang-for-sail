@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -57,6 +58,40 @@ logger = logging.getLogger(__name__)
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _is_sail = is_sail()
+
+
+def _use_sail_dual_stream_low_smem(
+    num_tokens: int, fork_mega_moe: bool, fused_shared: bool
+) -> bool:
+    if not (_is_sail and not _use_amd_flydsl_mega_moe()):
+        return False
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().device_sm < 89:
+        return False
+    if not (fork_mega_moe and not fused_shared):
+        return False
+    if not envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM.get():
+        return False
+    min_tokens = envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MIN_TOKENS.get()
+    max_tokens = envs.SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MAX_TOKENS.get()
+    return (
+        min_tokens > 0
+        and max_tokens >= min_tokens
+        and min_tokens <= num_tokens <= max_tokens
+    )
+
+
+@contextmanager
+def _scoped_default_env(key: str, value: str, enabled: bool):
+    if not enabled or key in os.environ:
+        yield
+        return
+    os.environ[key] = value
+    try:
+        yield
+    finally:
+        os.environ.pop(key, None)
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -384,17 +419,25 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    use_low_smem = _use_sail_dual_stream_low_smem(
+        num_tokens, fork_mega_moe, fused_shared
+    )
+    if fused_shared:
+        shared_output = None
+    else:
+        with _scoped_default_env("DG_FP8_CUTE_FREE_MED_M", "1", use_low_smem):
+            shared_output = moe._forward_shared_experts(hidden_states)
 
     with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as eplb_load_row:
-        y = _run_mega_routed(
-            moe,
-            hidden_states,
-            forward_batch,
-            input_ids_global,
-            num_tokens,
-            eplb_load_row=eplb_load_row,
-        )
+        with _scoped_default_env("DG_MEGA_GATE_LOW_SMEM_TILE", "1", use_low_smem):
+            y = _run_mega_routed(
+                moe,
+                hidden_states,
+                forward_batch,
+                input_ids_global,
+                num_tokens,
+                eplb_load_row=eplb_load_row,
+            )
 
     if fork_mega_moe:
         current_stream.wait_stream(moe.alt_stream)

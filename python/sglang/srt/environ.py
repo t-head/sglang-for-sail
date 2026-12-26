@@ -2837,6 +2837,12 @@ class Envs:
     SGLANG_TEST_PPU_W4A8_INTERMEDIATE = EnvInt(128)
     SGLANG_TEST_PPU_W4A8_TOPK = EnvInt(2)
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(True)
+    # SAIL dual-stream MegaMoE (concurrent shared-expert and MegaGate streams):
+    # opt into low-SMEM tiles only inside the middle token window below. Enabled
+    # by default on SAIL; set to 0 to opt out. Bounds are inclusive.
+    SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM = EnvBool(_default_sail)
+    SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MIN_TOKENS = EnvInt(65)
+    SGLANG_SAIL_MEGAMOE_DUAL_STREAM_LOW_SMEM_MAX_TOKENS = EnvInt(128)
     # Fused SiLU+Mul + per-token fp8 quant JIT kernel in the channel-wise
     # masked DeepGEMM path. Set =0 to fall back to the Triton implementation.
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
