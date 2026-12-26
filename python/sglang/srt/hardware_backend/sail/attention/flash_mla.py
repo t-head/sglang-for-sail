@@ -296,9 +296,22 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    bf16_output: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse).
+
+    ``bf16_output=True`` requests BF16 native output (num_per_channels=0); out_sf
+    is None and the kernel skips the FP8 cast. Prototype b1, WV layout retained.
+    """
     _mega = _load_mega()
+    cast_params = dict(_SAIL_MEGA_FIXED_PARAMS)
+    if bf16_output:
+        cast_params.update(
+            num_per_channels=0,
+            use_tma_aligned_col_major_sf=False,
+            round_sf=False,
+            use_packed_ue8m0=False,
+        )
     # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
     return _mega.decode(
         token_positions=positions,
@@ -315,7 +328,7 @@ def flash_mla_mega_decode(
         extra_topk_length=extra_topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
-        **_SAIL_MEGA_FIXED_PARAMS,
+        **cast_params,
     )
 
 

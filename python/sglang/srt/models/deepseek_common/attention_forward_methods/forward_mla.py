@@ -835,9 +835,16 @@ class DeepseekMLAForwardMixin:
             # Already applied at the q-prep/indexer overlap fork.
             and not self._q8kv8_qprep_overlap_pending
         ):
-            q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
-                positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
-            )
+            if self._glm_mega_q_raw(forward_batch, q_pe.shape[0]):
+                # GLM DSA MegaAttention: rope k_pe for the cache, keep q_pe RAW
+                # (the fused kernel applies Q-RoPE itself).
+                from sglang.srt.layers.attention.glm_dsa_mega import rope_k_pe_only
+
+                q_pe, k_pe = rope_k_pe_only(self.rotary_emb, positions, q_pe, k_pe)
+            else:
+                q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
+                    positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
+                )
 
         if born_q_backend is not None:
             # Born-fp8 q (SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q): one fused
@@ -959,6 +966,17 @@ class DeepseekMLAForwardMixin:
                     cos_sin_cache=self.rotary_emb.cos_sin_cache,
                     is_neox=self.rotary_emb.is_neox_style,
                     llama_4_scaling=llama_4_scaling,
+                )
+            if (
+                q_pe is not None
+                and self.rotary_emb is not None
+                and self._glm_mega_q_raw(forward_batch, q_pe.shape[0])
+            ):
+                # GLM DSA MegaAttention: hand the fused kernel the model RoPE
+                # table (non-neox interleaved for GLM5.3) to rope RAW q_pe.
+                extra_args.update(
+                    cos_sin_cache=self.rotary_emb.cos_sin_cache,
+                    is_neox=self.rotary_emb.is_neox_style,
                 )
             # SailFlashMLABackend consumes the split q/k and has no
             # llama_4_scaling argument of its own, so scale both halves before
@@ -1290,6 +1308,44 @@ class DeepseekMLAForwardMixin:
             )
             and get_attn_backend().data_type == torch.float8_e4m3fn
         )
+
+    def _glm_mega_q_raw(
+        self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch, num_q_tokens: int
+    ) -> bool:
+        """True when the GLM DSA MegaAttention fused path is active for this call.
+
+        The fused kernel ropes Q internally, so q_pe must stay RAW while k_pe is
+        roped for the cache write. Default-off; only GLM DSA archs inside the
+        backend's supported envelope (see glm_dsa_mega.mega_supported_shape).
+
+        Top-level replacement wiring: decode is always mega inside the envelope;
+        prefill (EXTEND/MIXED) is mega only inside the per-batch short-q x
+        long-kv domain. Out-of-domain prefill falls back to the configured stock
+        impl (q8 or sparse), which needs ROPED q — so this gate evaluates the
+        SAME mega_prefill_domain predicate with the SAME q row count as the
+        backend dispatch (single synchronization point).
+        """
+        if not envs.SGLANG_GLM_DSA_MEGA_ATTN.get():
+            return False
+        backend = get_attn_backend()
+        if not getattr(backend, "_glm_mega_active", False):
+            return False
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        mode = forward_batch.forward_mode
+        if mode.is_decode_or_idle():
+            return True
+        if mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            # Defensive: the MHA one-shot dense fallback (never fires on SAIL
+            # SM89) and a missing rotary table keep the stock rope path.
+            if getattr(backend, "use_mha", False):
+                return False
+            if self.qk_rope_head_dim != 0 and self.rotary_emb is None:
+                return False
+            from sglang.srt.layers.attention.glm_dsa_mega import mega_prefill_domain
+
+            return mega_prefill_domain(forward_batch, num_q_tokens=num_q_tokens)
+        return False
 
     @eager_on_graph
     def _eager_bmm_attention(
