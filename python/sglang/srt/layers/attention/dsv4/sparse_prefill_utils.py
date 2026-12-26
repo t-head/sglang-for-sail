@@ -191,6 +191,8 @@ class SparsePrefillChunkCache:
     # CP can leave a request with no query rows on this rank. Such requests
     # have no representative page-table row and must not be gathered.
     query_lens_cpu: Optional[list[int]] = None
+    # SAIL MegaAttention prefers [window | top-k] columns for L2 locality.
+    swa_first: bool = False
 
     @classmethod
     def build(
@@ -210,6 +212,7 @@ class SparsePrefillChunkCache:
         request_window_layout=None,
         seq_lens_cpu: Optional[list[int]] = None,
         query_lens_cpu: Optional[list[int]] = None,
+        swa_first: bool = False,
     ) -> "SparsePrefillChunkCache":
         """``query_lens`` / ``query_pos``: the rows this forward runs (the extend, or
         a CP rank's interleaved share of it); the SWA gather spans the whole extend."""
@@ -260,6 +263,7 @@ class SparsePrefillChunkCache:
             swa_offsets=swa_offsets,
             swa_indices=swa_indices,
             swa_lengths=swa_lengths,
+            swa_first=swa_first,
         )
 
         # Pre-compute the c0 combine output: TOPK=0, compressed_base=0,
@@ -280,6 +284,7 @@ class SparsePrefillChunkCache:
             topk=0,
             swa_indices=swa_indices,
             swa_lengths=swa_lengths,
+            swa_first=swa_first,
         )
         return cache
 
@@ -373,6 +378,7 @@ class SparsePrefillChunkCache:
             topk=c128_max,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            swa_first=self.swa_first,
         )
 
         gather = CompressedGather(
@@ -516,4 +522,5 @@ class SparsePrefillChunkCache:
             out_lens=gather.combined_lens,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            swa_first=self.swa_first,
         )

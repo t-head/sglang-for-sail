@@ -15,6 +15,10 @@ Checks the Triton kernel against a per-row torch reference:
    is given rather than rely on a ``-1`` fill pass.
 """
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -217,6 +221,158 @@ def test_swa_only_layer():
     _check(**case)
     _, got_lens = combine_topk_swa_indices(**case)
     assert got_lens.tolist() == [WINDOW, WINDOW, 49, 50]
+
+
+def test_swa_first_layout_holes_and_full_width_cpu_interpreter():
+    """Run the CPU-interpreted layout checks in a child with TRITON_INTERPRET
+    set only in its environment, so collection of this module is unaffected."""
+    child_env = {**os.environ, "TRITON_INTERPRET": "1"}
+    result = subprocess.run(
+        [sys.executable, "-c", _SWA_FIRST_CPU_SCRIPT],
+        env=child_env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SWA_FIRST_CPU_INTERPRETER_PASS" in result.stdout
+
+
+_SWA_FIRST_CPU_SCRIPT = r"""
+import torch
+from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
+    combine_topk_swa_indices,
+)
+
+WINDOW = 128
+
+
+def _width(topk, window):
+    return ((topk + window + 127) // 128) * 128
+
+
+def _reference(topk_indices, query_start_loc, query_pos, seq_lens, gather_lens,
+               compressed_base, swa_base, window_size, compress_ratio, topk,
+               swa_indices=None, swa_lengths=None, swa_first=False):
+    num_tokens = topk_indices.shape[0]
+    width = _width(topk, window_size)
+    out = torch.full((num_tokens, width), -1, dtype=torch.int32)
+    lens = torch.zeros(num_tokens, dtype=torch.int32)
+    qsl = query_start_loc.tolist()
+    base = qsl[0]
+    for r in range(seq_lens.shape[0]):
+        gather_start = int(seq_lens[r]) - int(gather_lens[r])
+        for token in range(qsl[r] - base, qsl[r + 1] - base):
+            pos = int(query_pos[token])
+            topk_len = min((pos + 1) // compress_ratio, topk)
+            swa_len = int(swa_lengths[token]) if swa_indices is not None else min(pos + 1, window_size)
+            vals = topk_indices[token, :topk_len]
+            mapped_topk = torch.where(vals >= 0, vals + int(compressed_base[r]), torch.full_like(vals, -1))
+            if swa_indices is not None:
+                raw = swa_indices[token, :swa_len]
+                swa_vals = torch.where(raw >= 0, raw + int(swa_base[r]), torch.full_like(raw, -1))
+            else:
+                swa_vals = torch.arange(swa_len, dtype=torch.int32) + (
+                    int(swa_base[r]) + pos - swa_len + 1 - gather_start
+                )
+            if swa_first:
+                out[token, :swa_len] = swa_vals
+                out[token, swa_len:swa_len + topk_len] = mapped_topk
+            else:
+                out[token, :topk_len] = mapped_topk
+                out[token, topk_len:topk_len + swa_len] = swa_vals
+            lens[token] = topk_len + swa_len
+    return out, lens
+
+
+def _case(seq_lens, extend_lens, *, topk, compress_ratio, pad_rows=0, explicit_swa=False):
+    gen = torch.Generator().manual_seed(0)
+    query_pos = []
+    for seq_len, extend_len in zip(seq_lens, extend_lens):
+        query_pos.extend(range(seq_len - extend_len, seq_len))
+    query_pos.extend([0] * pad_rows)
+    num_tokens = len(query_pos)
+    if topk == 0:
+        topk_indices = torch.zeros((num_tokens, 1), dtype=torch.int32)
+    else:
+        topk_indices = torch.randint(0, 1 << 20, (num_tokens, topk), generator=gen, dtype=torch.int32)
+    starts = [0]
+    for extend_len in extend_lens:
+        starts.append(starts[-1] + extend_len)
+    gather_lens = [min(s, e + WINDOW - 1) for s, e in zip(seq_lens, extend_lens)]
+    case = dict(
+        topk_indices=topk_indices,
+        query_start_loc=torch.tensor(starts, dtype=torch.int32),
+        query_pos=torch.tensor(query_pos, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        gather_lens=torch.tensor(gather_lens, dtype=torch.int32),
+        compressed_base=torch.tensor([1000 * r for r in range(len(seq_lens))], dtype=torch.int32),
+        swa_base=torch.tensor([5000 + 300 * r for r in range(len(seq_lens))], dtype=torch.int32),
+        window_size=WINDOW,
+        compress_ratio=compress_ratio,
+        topk=topk,
+    )
+    if explicit_swa:
+        swa_indices = torch.arange(WINDOW, dtype=torch.int32).repeat(num_tokens, 1)
+        swa_indices[:, :3] = -1
+        swa_lengths = torch.tensor([min(int(p) + 1, WINDOW) for p in query_pos], dtype=torch.int32)
+        case["swa_indices"] = swa_indices
+        case["swa_lengths"] = swa_lengths
+    return case
+
+
+def _check(case):
+    got, lens = combine_topk_swa_indices(**case, swa_first=True)
+    ref, ref_lens = _reference(**case, swa_first=True)
+    assert torch.equal(lens, ref_lens), (lens, ref_lens)
+    assert torch.equal(got, ref)
+    got0, lens0 = combine_topk_swa_indices(**case, swa_first=False)
+    ref0, ref_lens0 = _reference(**case, swa_first=False)
+    assert torch.equal(lens0, ref_lens0)
+    assert torch.equal(got0, ref0)
+    for row in range(got.shape[0]):
+        length = int(lens[row])
+        assert (got[row, length:] == -1).all()
+        assert sorted(int(v) for v in got[row, :length].tolist() if v >= 0) == sorted(
+            int(v) for v in got0[row, : int(lens0[row])].tolist() if v >= 0
+        )
+
+
+for seq_lens, extend_lens, kw in (
+    ([96, 144], [3, 2], dict(topk=64, compress_ratio=4)),
+    ([512, 1024], [2, 3], dict(topk=128, compress_ratio=2)),
+    ([300, 40], [4, 2], dict(topk=64, compress_ratio=1)),
+    ([384, 512], [2, 2], dict(topk=64, compress_ratio=128)),
+    ([200, 50], [2, 2], dict(topk=0, compress_ratio=4)),
+    ([200, 150], [3, 2], dict(topk=64, compress_ratio=4, explicit_swa=True)),
+    ([96, 144], [3, 2], dict(topk=64, compress_ratio=4, pad_rows=2)),
+):
+    _check(_case(seq_lens, extend_lens, **kw))
+
+holes = _case([512, 640], [4, 4], topk=64, compress_ratio=4)
+holes["topk_indices"][:, 0] = -1
+holes["topk_indices"][:, 5] = -1
+holes["topk_indices"][3, 10:20] = -1
+got, lens = combine_topk_swa_indices(**holes, swa_first=True)
+_check(holes)
+assert (lens == 64 + WINDOW).all()
+assert (got[:, :WINDOW].min() >= 0).all()
+assert (got[:, WINDOW] == -1).all()
+assert (got[:, WINDOW + 5] == -1).all()
+assert (got[3, WINDOW + 10:WINDOW + 20] == -1).all()
+
+full = _case([1025], [2], topk=512, compress_ratio=2)
+full["topk_indices"][0, 0] = -1
+full["topk_indices"][0, 511] = -1
+got, lens = combine_topk_swa_indices(**full, swa_first=True)
+_check(full)
+assert got.shape == (2, 640) and (lens == 640).all()
+swa_base = int(full["swa_base"][0])
+gather_start = int(full["seq_lens"][0] - full["gather_lens"][0])
+for row, pos in enumerate((1023, 1024)):
+    start = swa_base + pos - WINDOW + 1 - gather_start
+    assert torch.equal(got[row, :WINDOW], torch.arange(start, start + WINDOW, dtype=torch.int32))
+print("SWA_FIRST_CPU_INTERPRETER_PASS")
+"""
 
 
 if __name__ == "__main__":
