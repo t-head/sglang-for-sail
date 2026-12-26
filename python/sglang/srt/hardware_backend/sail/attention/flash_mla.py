@@ -17,6 +17,7 @@ forward_sail_flashmla_sparse_q8_decode
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Tuple
 
 import torch
@@ -247,6 +248,60 @@ def _load_mega():
     return fused_norm_rope_attn_rope_cast
 
 
+def _mega_bf16_decode_probe(decode_fn, device: torch.device) -> bool:
+    """Run one minimal BF16 MegaAttention decode and report whether it succeeds.
+
+    A source-text check is unreliable: pre-#108 wheels already carry the BF16
+    return branch, yet their native guard only permits BF16 decode on SM80, so
+    on SM89 they reject ``num_per_channels=0`` at launch. Probing the real
+    kernel on the actual device makes an SM89 rank fall back to the legacy path
+    on an SM80-only wheel instead of failing mid-decode.
+    """
+    heads, head_dim, page_size, topk = 64, 512, 256, 192
+    try:
+        q = torch.zeros(1, heads, head_dim, dtype=torch.bfloat16, device=device)
+        cache = torch.zeros(1, page_size, 1, 528, dtype=torch.uint8, device=device)
+        indices = torch.arange(topk, dtype=torch.int32, device=device).unsqueeze(0)
+        positions = torch.zeros(1, dtype=torch.int32, device=device)
+        cos_sin = torch.zeros(1, 64, dtype=torch.float32, device=device)
+        out, out_sf, _ = decode_fn(
+            enable_q_norm=False,
+            rms_norm_eps=0.0,
+            token_positions=positions,
+            is_rope_neox_style=False,
+            rope_dim=64,
+            cos_sin_cache=cos_sin,
+            n_wv_group=heads // 8,
+            num_per_channels=0,
+            use_tma_aligned_col_major_sf=False,
+            round_sf=False,
+            use_packed_ue8m0=False,
+            q=q,
+            k_cache=cache,
+            indices_in_kvcache=indices,
+            sm_scale=head_dim**-0.5,
+        )
+        torch.cuda.synchronize()
+    except Exception:
+        return False
+    return out.dtype == torch.bfloat16 and out_sf is None
+
+
+@functools.lru_cache(maxsize=1)
+def flash_mla_mega_supports_bf16_output() -> bool:
+    """Whether the installed SAIL flash_mla wheel emits BF16 MegaAttention decode
+    output on the current device (cached startup decode probe)."""
+    try:
+        mega = _load_mega()
+        decode_fn = getattr(mega, "decode", None)
+        if decode_fn is None or not torch.cuda.is_available():
+            return False
+        device = torch.device("cuda", torch.cuda.current_device())
+        return _mega_bf16_decode_probe(decode_fn, device)
+    except Exception:
+        return False
+
+
 def flash_mla_mega_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -296,9 +351,13 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    bf16_output: bool = False,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """MegaAttention decode over a paged cache: (out, out_sf, lse)."""
     _mega = _load_mega()
+    fixed = dict(_SAIL_MEGA_FIXED_PARAMS)
+    if bf16_output:
+        fixed["num_per_channels"] = 0
     # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
     return _mega.decode(
         token_positions=positions,
@@ -315,7 +374,7 @@ def flash_mla_mega_decode(
         extra_topk_length=extra_topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
-        **_SAIL_MEGA_FIXED_PARAMS,
+        **fixed,
     )
 
 

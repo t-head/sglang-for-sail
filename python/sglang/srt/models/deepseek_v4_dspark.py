@@ -67,6 +67,7 @@ from sglang.srt.models.dspark import (
 )
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_platform,
 )
@@ -156,6 +157,112 @@ class DSparkAttention(MqaAttentionBase):
                 torch.ones(self.head_dim),
                 persistent=False,
             )
+        # Strict-BF16 SAIL decode can reuse the fused MegaAttention kernel
+        # (Q RoPE + attention + inverse output RoPE + cast) instead of the
+        # legacy sparse decode + metadata + combine + two RoPE launches.
+        self.mega_decode_enabled = (
+            _is_sail
+            and self.is_dsv41
+            and get_platform().device_sm >= 89
+            and envs.SGLANG_SAIL_DSPARK_MEGA_ATTN.get()
+            and not (
+                get_parallel().enable_cp_decode_attn_tp
+                and get_parallel().attn_cp_size > 1
+            )
+            and not self.q_head_norm
+            and self.attn_tp_size == 1
+            and self.n_local_heads == 64
+            and self.n_local_groups == 8
+            and self.head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and getattr(get_exec().kernel, "dsv4_attn_backend", None) == "flashmla_mega"
+        )
+        if self.mega_decode_enabled:
+            from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+                flash_mla_mega_supports_bf16_output,
+            )
+
+            self.mega_decode_enabled = flash_mla_mega_supports_bf16_output()
+        self.mega_cos_sin_cache = None
+        self.mega_wo_a = None
+        self.mega_wq_b_permuted = False
+        self.mega_wq_b_layout = None
+        self._mega_setup_done = False
+        if self.mega_decode_enabled:
+            from sglang.kernels.ops.attention.dsv4.rope import (
+                precompute_cos_sin_table,
+            )
+
+            self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
+            self.mega_wq_b_layout = torch.zeros(
+                1, dtype=torch.int32, device=self.wq_b.weight.device
+            )
+
+    def _wq_b_is_ppu_per_channel_fp8(self) -> bool:
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+        return (
+            _is_sail
+            and isinstance(
+                getattr(self.wq_b, "quant_method", None), W8A8Fp8LinearMethod
+            )
+            and getattr(self.wq_b, "weight_scale", None) is not None
+            and self.wq_b.weight_scale.numel() == self.n_local_heads * self.head_dim
+            and self.wq_b.weight.shape[0] == self.n_local_heads * self.head_dim
+        )
+
+    def _set_mega_derived_weight_error(self) -> None:
+        self._derived_weight_cache_error = (
+            "Online weight updates are not supported with "
+            "SGLANG_SAIL_DSPARK_MEGA_ATTN: the SAIL MegaAttention draft path "
+            "pre-permutes wq_b/wo_a weights at load time."
+        )
+
+    def setup_mega_attention(self) -> None:
+        if not self.mega_decode_enabled or self._mega_setup_done:
+            return
+        self._mega_setup_done = True
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_output_columns,
+            interleave_query_rows,
+        )
+
+        groups, rank = self.n_local_groups, self.o_lora_rank
+        width = self.n_local_heads * self.head_dim // groups
+        wo = self.wo_a.weight.data
+        if wo.dtype != torch.bfloat16 or wo.shape != (groups * rank, width):
+            self.mega_decode_enabled = False
+            return
+        # MegaAttention emits the WV layout [16 tiles][8 heads][32] per group;
+        # permute the BF16 wo_a K columns once so the projection consumes it in
+        # place, avoiding a per-step output copy.
+        self.mega_wo_a = interleave_output_columns(
+            wo.view(groups, rank, width)
+        ).contiguous()
+        if self._wq_b_is_ppu_per_channel_fp8():
+            for param in (self.wq_b.weight, self.wq_b.weight_scale):
+                param.data.copy_(interleave_query_rows(param.data, self.n_local_heads))
+            self.mega_wq_b_permuted = True
+            if self.mega_wq_b_layout is not None:
+                self.mega_wq_b_layout.fill_(1)
+        self._set_mega_derived_weight_error()
+
+    def restore_mega_attention_state(self) -> None:
+        if not self.mega_decode_enabled:
+            return
+        layout = getattr(self, "mega_wq_b_layout", None)
+        if layout is not None and layout.numel() > 0:
+            self.mega_wq_b_permuted = bool(int(layout.reshape(-1)[0].item()))
+        self._mega_setup_done = True
+        if self.mega_wq_b_permuted or self.mega_wo_a is not None:
+            self._set_mega_derived_weight_error()
+
+    def _mega_decode_active(self) -> bool:
+        return (
+            self.mega_decode_enabled
+            and self.mega_wo_a is not None
+            and self.mega_cos_sin_cache is not None
+        )
 
     def kv_proj_only(self, x: torch.Tensor) -> torch.Tensor:
         kv, _ = self.wkv(x)
@@ -199,11 +306,36 @@ class DSparkAttention(MqaAttentionBase):
         x: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        *,
+        mega: bool = False,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
         q = self.q_norm(q)
         q, _ = self.wq_b(q)
-        q = q.view(-1, self.n_local_heads, self.head_dim)
+        if mega:
+            q = q.view(-1, self.n_local_heads, self.head_dim)
+            # The fused MegaAttention decode kernel applies Q RoPE itself and
+            # consumes the kernel's permuted [32][heads][16] query layout.
+            if not self.mega_wq_b_permuted:
+                from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+                    pack_query,
+                )
+
+                # The Mega gate fixes real heads == padded heads == 64, so the
+                # pack overwrites every element; an uninitialized buffer avoids
+                # a wasted zero-fill launch on each layer and decode step.
+                out = q.new_empty(q.shape[0], self.n_local_heads, self.head_dim)
+                q = pack_query(q, self.n_local_heads, out=out)
+            return q
+        if self.mega_wq_b_permuted:
+            q = (
+                q.view(-1, self.head_dim // 16, self.n_local_heads, 16)
+                .transpose(1, 2)
+                .contiguous()
+                .view(-1, self.n_local_heads, self.head_dim)
+            )
+        else:
+            q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
                 fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
@@ -272,6 +404,16 @@ class DSparkAttention(MqaAttentionBase):
         attn_backend = get_attn_backend()
         rd = self.rope_head_dim
 
+        use_mega = (
+            self._mega_decode_active()
+            and pool.get_swa_key_layout().is_interleaved
+            and getattr(attn_backend, "mega_attn", False)
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_decode()
+            )
+        )
+
         enable_multi_stream = (
             self.alt_streams is not None
             and get_is_capture_mode()
@@ -311,7 +453,7 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(hidden_states, positions, q_out=q_out, mega=use_mega)
             current_stream.wait_stream(stream_kv)
         else:
             kv = self.kv_proj_only(hidden_states)
@@ -322,55 +464,76 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(hidden_states, positions, q_out=q_out, mega=use_mega)
 
         if q_padded is not None:
             q = q_padded
         attn_sink = self.attn_sink if _is_sail else self._local_attn_sink()
 
-        o = attn_backend.forward(
-            q=q,
-            k=kv,
-            v=kv,
-            layer=self.attn,
-            forward_batch=forward_batch,
-            compress_ratio=0,
-            attn_sink=attn_sink,
-            save_kv_cache=False,
-        )
-
-        if o.shape[1] != self.n_local_heads:
-            o = o[:, : self.n_local_heads, :]
-
-        if not _is_npu:
-            fused_rope_inplace(
-                o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
+        if use_mega:
+            o = attn_backend.forward(
+                q=q,
+                k=kv,
+                v=kv,
+                layer=self.attn,
+                forward_batch=forward_batch,
+                compress_ratio=0,
+                attn_sink=attn_sink,
+                save_kv_cache=False,
+                cos_sin_cache=self.mega_cos_sin_cache,
+                mega_bf16_output=True,
             )
+            wo_a = self.mega_wo_a
         else:
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
-            cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
-                positions,
-                o.dtype,
-                view_4d=True,
-                inverse=True,
-                allow_build=True,
-                cache_dtype=torch.float32,
-            )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                o,
-                None,
-                cos4,
-                sin4,
-                qk_nope_dim=o.shape[-1] - rd,
+            o = attn_backend.forward(
+                q=q,
+                k=kv,
+                v=kv,
+                layer=self.attn,
+                forward_batch=forward_batch,
+                compress_ratio=0,
+                attn_sink=attn_sink,
+                save_kv_cache=False,
             )
 
-        o = o.view(
-            o.shape[0],
-            self.n_local_groups,
-            o.shape[1] * o.shape[2] // self.n_local_groups,
-        )
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+            if o.shape[1] != self.n_local_heads:
+                o = o[:, : self.n_local_heads, :]
+
+            if not _is_npu:
+                fused_rope_inplace(
+                    o[..., -rd:],
+                    None,
+                    self.freqs_cis,
+                    positions=positions,
+                    inverse=True,
+                )
+            else:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
+                    Dsv4NpuRoPE,
+                )
+
+                cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
+                    positions,
+                    o.dtype,
+                    view_4d=True,
+                    inverse=True,
+                    allow_build=True,
+                    cache_dtype=torch.float32,
+                )
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    o,
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=o.shape[-1] - rd,
+                )
+
+            o = o.view(
+                o.shape[0],
+                self.n_local_groups,
+                o.shape[1] * o.shape[2] // self.n_local_groups,
+            )
+            wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if not _is_npu:
             o = _apply_wo_a_bf16_matmul(
                 o,
@@ -1141,6 +1304,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
+            stage.self_attn.setup_mega_attention()
+            stage.refresh_mhc_norm_weight_cache()
+
+    def post_presharded_load(self) -> None:
+        for stage in self.stages:
+            stage.self_attn.restore_mega_attention_state()
             stage.refresh_mhc_norm_weight_cache()
 
     def _assert_confidence_head_loaded(
