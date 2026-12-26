@@ -289,6 +289,85 @@ class TestPpuBf16DenseLinear(CustomTestCase):
         self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 1)
 
 
+class TestDsv41IndexerWeightsProjRoute(CustomTestCase):
+    @staticmethod
+    def _route(
+        *,
+        ppu=True,
+        jit=True,
+        backend="auto",
+        batch_invariant=False,
+        compiling=False,
+        dtype=torch.bfloat16,
+    ):
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+
+        class _FakeTensor:
+            is_cuda = True
+            device = "cuda"
+
+            def __init__(self, shape):
+                self.shape = shape
+                self.dtype = dtype
+
+            def dim(self):
+                return len(self.shape)
+
+            def is_contiguous(self):
+                return True
+
+            def data_ptr(self):
+                return 0
+
+        x = _FakeTensor((8, 64))
+        w = _FakeTensor((32, 64))
+        sentinel = object()
+        with (
+            patch.object(dsv41_sparse, "is_sail", return_value=ppu),
+            patch.object(
+                dsv41_sparse, "get_platform", return_value=SimpleNamespace(device_sm=89)
+            ),
+            patch.object(dsv41_sparse.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", jit),
+            patch.object(
+                dsv41_sparse,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend(backend),
+            ),
+            patch.object(
+                dsv41_sparse,
+                "is_batch_invariant_mode_enabled",
+                return_value=batch_invariant,
+            ),
+            patch.object(torch.compiler, "is_compiling", return_value=compiling),
+            patch.object(
+                dsv41_sparse,
+                "_ppu_bf16_dense_linear",
+                return_value=sentinel,
+            ) as shared,
+        ):
+            got = dsv41_sparse._sail_deepgemm_bf16_linear(x, w)
+        return got, shared
+
+    def test_routes_eligible_inputs_through_shared_helper(self):
+        got, shared = self._route()
+        self.assertIs(got, shared.return_value)
+        shared.assert_called_once()
+
+    def test_rejects_explicit_opt_outs_and_guards(self):
+        for kwargs in (
+            dict(ppu=False),
+            dict(jit=False),
+            dict(backend="torch"),
+            dict(batch_invariant=True),
+            dict(compiling=True),
+            dict(dtype=torch.float16),
+        ):
+            with self.subTest(**kwargs):
+                got, shared = self._route(**kwargs)
+                self.assertIsNone(got)
+                shared.assert_not_called()
+
+
 class TestPpuBf16DenseWarmupExecutor(CustomTestCase):
     @staticmethod
     def _executor(max_m):

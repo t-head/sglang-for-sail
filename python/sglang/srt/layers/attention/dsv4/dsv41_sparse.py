@@ -20,10 +20,17 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import (
+    _ppu_bf16_dense_linear,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils import is_gfx95_supported, is_sail
 
@@ -189,6 +196,38 @@ class DeepseekV41Compressor(nn.Module):
         return (kv2 * score2.softmax(dim=1)).sum(dim=1)
 
 
+def _sail_deepgemm_bf16_linear(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    if not (
+        is_sail()
+        and get_platform().device_sm >= 89
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.dim() == 2
+        and weight.dim() == 2
+        and x.shape[0] > 0
+        and weight.shape[0] > 0
+        and x.shape[1] > 0
+        and x.shape[1] == weight.shape[1]
+        and weight.shape[1] % 16 == 0
+        and weight.shape[0] % 2 == 0
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    ):
+        return None
+    return _ppu_bf16_dense_linear(x, weight)
+
+
 # Decode batches up to 32 rows take the tiny GEMM for the two shapes it was measured
 # on: weights_proj (32 heads x 5120) and wk (128 x 512).
 _TINY_GEMM_SHAPES = ((32, 5120), (128, 512))
@@ -305,6 +344,9 @@ class DeepseekV41Indexer(nn.Module):
         """`weights_proj(x)` before the scale, [tokens, n_heads] bf16."""
         if 0 < x.shape[0] <= self.weights_proj_small_max_m and x.is_cuda:
             return tiny_gemm_bf16(x, self.weights_proj.weight)
+        w = _sail_deepgemm_bf16_linear(x, self.weights_proj.weight)
+        if w is not None:
+            return w
         w, _ = self.weights_proj(x)
         return w
 
