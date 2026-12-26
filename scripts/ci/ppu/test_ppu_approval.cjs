@@ -113,6 +113,7 @@ function commandFixture() {
     data: {permission: ["maintainer", "other-writer"].includes(username) ? "write" : "read"},
   });
   pr.base.ref = "release/v1.0.0";
+  pr.user = {login: "author", id: 42};
   pr.labels = [];
   context.issue = {number: pr.number};
   context.payload = {action: "created"};
@@ -127,6 +128,7 @@ function commandFixture() {
     cancelWorkflowRun: ({run_id}) => cancellations.push(run_id),
     getWorkflowRun: () => ({data: {...run}}),
     listWorkflowRuns: Symbol("runs"),
+    listJobsForWorkflowRunAttempt: Symbol("attempt-jobs"),
     listJobsForWorkflowRun: Symbol("jobs"),
     reRunWorkflow: ({run_id}) => restarts.push(["all", run_id]),
     reRunWorkflowFailedJobs: ({run_id}) => restarts.push(["failed", run_id]),
@@ -134,6 +136,7 @@ function commandFixture() {
   const run = {
     event: "pull_request_target", path: ".github/workflows/pr-test-ppu.yml", head_sha: head, run_attempt: 1,
     id: 12, display_title: "PPU CI for PR #268", head_repository: pr.head.repo,
+    run_started_at: "2026-11-20T10:02:01Z", updated_at: "2026-11-20T10:03:00Z",
     status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
   };
   const runs = [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
@@ -143,6 +146,8 @@ function commandFixture() {
   github.paginate = async (route, args) => {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
+      if (args.workflow_id === "nightly-test-ppu.yml") return [];
+      if (!args.created) return [run];
       assert.equal(args.branch, pr.head.ref);
       return runs;
     }
@@ -150,11 +155,18 @@ function commandFixture() {
     assert.equal(args.run_id, run.id);
     return jobs;
   };
+  github.paginate.iterator = async function* (route, args) {
+    assert.equal(route, github.rest.actions.listJobsForWorkflowRunAttempt);
+    assert.equal(args.run_id, run.id);
+    assert.equal(args.attempt_number, run.run_attempt);
+    yield {data: jobs};
+  };
 
   async function post(body, login = "maintainer") {
     const timestamp = "2026-11-20T10:02:00Z";
     const id = comments.length + 1;
-    context.payload.comment = {id, node_id: String(id), body, user: {login}, created_at: timestamp, updated_at: timestamp};
+    const user = {login, id: login === "author" ? 42 : 99};
+    context.payload.comment = {id, node_id: String(id), body, user, created_at: timestamp, updated_at: timestamp};
     comments.push(structuredClone(context.payload.comment));
     await handlePpuCommand({github, context, wait: async ms => waits.push(ms)});
   }
@@ -207,6 +219,7 @@ async function retryFixture(statuses, onSuccess = () => {}) {
     }
     return paginate(route, args);
   };
+  f.github.paginate.iterator = paginate.iterator;
   return f;
 }
 
@@ -215,7 +228,7 @@ test("PPU retry recovers from transient job list errors and restarts failed jobs
   await f.post("/rerun-failed-ci ppu");
   assert.deepEqual(f.waits, [1000, 2000, 4000]);
   assert.deepEqual(f.restarts, [["failed", f.run.id]]);
-  assert.deepEqual(f.replies, [`Retrying failed PPU jobs. ${f.run.html_url}`]);
+  assert.deepEqual(f.replies, [`Retrying failed PPU jobs. ${f.run.html_url}\n\n<!-- ppu-rerun 12 2 2 -->`]);
 });
 
 test("PPU retry reports unavailable job lists and never retries a permission error", async () => {
@@ -301,6 +314,37 @@ test("same-second edits cannot authorize the dispatcher", async () => {
   await f.post("/rerun-failed-ci");
   assert.deepEqual(f.restarts, [["all", 12]]);
   assert.match(f.replies.at(-1), /approve-ci/);
+});
+
+test("authorized PPU commands identify the exact retry for the cooldown exemption", async () => {
+  for (const command of ["/rerun-failed-ci", "/rerun-failed-ci ppu", "/approve-ci", "/tag-and-rerun-ci ppu"]) {
+    const f = commandFixture();
+    await f.post("/tag-and-rerun-ci ppu");
+    f.marker.conclusion = "skipped";
+    f.run.run_attempt = 4;
+    f.run.updated_at = new Date().toISOString();
+    await f.post(command, "other-writer");
+    const kind = command.startsWith("/rerun") ? "failed" : "all";
+    assert.deepEqual(f.restarts, [["all", 12], [kind, 12]], command);
+    assert.ok(f.replies.at(-1).endsWith("<!-- ppu-rerun 12 5 2 -->"), command);
+    assert.deepEqual(f.cancellations, []);
+  }
+});
+
+test("cooldown exemptions do not grant PPU command access", async () => {
+  for (const permission of ["none", "read", "triage", "write", "maintain", "admin"]) {
+    const f = commandFixture();
+    f.github.rest.repos.getCollaboratorPermissionLevel = async () => ({data: {permission}});
+    await f.post("/tag-and-rerun-ci ppu");
+    if (["write", "maintain", "admin"].includes(permission)) {
+      assert.deepEqual(f.restarts, [["all", 12]]);
+      assert.ok(f.replies.at(-1).endsWith("<!-- ppu-rerun 12 2 1 -->"));
+    } else {
+      assert.deepEqual(f.restarts, []);
+      assert.deepEqual(f.pr.labels, []);
+      assert.match(f.replies.at(-1), /write access/);
+    }
+  }
 });
 
 test("fresh approval fully restarts failed, cancelled and timed-out gates", async () => {
@@ -436,7 +480,7 @@ test("a skipped release gate needs a full restart even if the dispatcher passed"
   }
 });
 
-test("retry cannot approve a new head and requires a writer even with a valid approval", async () => {
+test("a retry cannot approve the head or grant a third party access", async () => {
   const f = commandFixture();
   f.pr.labels.push({name: "run-ci-ppu"});
   await f.post("/rerun-failed-ci");
@@ -446,6 +490,113 @@ test("retry cannot approve a new head and requires a writer even with a valid ap
   await f.post("\n\u200e/rerun-failed-ci ppu", "contributor");
   assert.match(f.replies.at(-1), /write access/);
   assert.deepEqual(f.restarts, [["all", 12]]);
+});
+
+test("PR authors may retry only failed jobs after approval, including on forks", async () => {
+  for (const command of ["/rerun-failed-ci", "/rerun-failed-ci ppu"]) {
+    for (const fork of [false, true]) {
+      const f = commandFixture();
+      if (fork) {
+        f.pr.head.repo = {id: 456, owner: {login: "author"}, name: "fork"};
+        f.run.head_repository = f.pr.head.repo;
+        f.github.request = async (_, args) => {
+          assert.equal(args.owner, "author");
+          assert.equal(args.repo, "fork");
+          return {data: [{after: head, ref: args.ref, timestamp: "2026-11-20T10:00:00Z"}]};
+        };
+      }
+      await f.post("/tag-and-rerun-ci ppu", "author");
+      await f.post("/approve-ci", "author");
+      await f.post(command, "author");
+      assert.deepEqual(f.pr.labels, []);
+      assert.deepEqual(f.restarts, []);
+      f.pr.labels.push({name: "run-ci-ppu"});
+      await f.post(command, "author");
+      assert.match(f.replies.at(-1), /approve-ci/);
+      await f.post("/approve-ci");
+      f.marker.conclusion = "skipped";
+      await f.post(command, "author");
+      assert.deepEqual(f.restarts, [["all", 12], ["failed", 12]]);
+      assert.ok(f.replies.at(-1).endsWith("<!-- ppu-rerun 12 2 6 -->"));
+      assert.deepEqual(f.cancellations, []);
+    }
+  }
+});
+
+test("author cooldown rejects both commands without a new attempt and writers bypass it", async () => {
+  const f = await retryFixture([]);
+  const now = Date.now();
+  f.run.run_started_at = new Date(now - 120_000).toISOString();
+  f.run.updated_at = new Date(now - 60_000).toISOString();
+  f.jobs.push({
+    started_at: f.run.run_started_at,
+    steps: [{name: "Run registered CPU tests", conclusion: "failure"}],
+  });
+  for (const command of ["/rerun-failed-ci ppu", "/rerun-failed-ci"]) {
+    await f.post(command, "author");
+    assert.match(f.replies.at(-1), /15 minutes after failure/);
+    assert.ok(f.replies.at(-1).includes(new Date(now + 14 * 60_000).toISOString()));
+    assert.deepEqual(f.restarts, []);
+    assert.deepEqual(f.cancellations, []);
+  }
+  await f.post("/rerun-failed-ci ppu", "other-writer");
+  assert.deepEqual(f.restarts, [["failed", 12]]);
+});
+
+test("transient history failures retry only reads and an unavailable history blocks the author", async () => {
+  for (const permanent of [false, true]) {
+    const f = await retryFixture([]);
+    f.run.run_started_at = new Date(Date.now() - 120_000).toISOString();
+    f.run.updated_at = new Date(Date.now() - 60_000).toISOString();
+    let reads = 0;
+    f.github.paginate.iterator = async function* () {
+      if (++reads === 1 || permanent) throw Object.assign(new Error("Bad Gateway"), {status: 502});
+      yield {data: []};
+    };
+    const request = f.post("/rerun-failed-ci ppu", "author");
+    if (permanent) {
+      await assert.rejects(request, {status: 502});
+      assert.deepEqual(f.waits, [1000, 2000, 4000]);
+      assert.deepEqual(f.restarts, []);
+      assert.match(f.replies.at(-1), /No jobs were restarted/);
+    } else {
+      await request;
+      assert.deepEqual(f.waits, [1000]);
+      assert.deepEqual(f.restarts, [["failed", 12]]);
+    }
+  }
+});
+
+test("author retries revalidate the live approval, attempt and unedited command", async () => {
+  for (const change of ["approval", "command", "label", "push", "attempt", "new run"]) {
+    const f = await retryFixture([502], current => {
+      if (change === "approval") current.comments[0].lastEditedAt = current.comments[0].created_at;
+      if (change === "command") current.comments.at(-1).lastEditedAt = current.comments.at(-1).created_at;
+      if (change === "label") current.pr.labels.length = 0;
+      if (change === "push") current.pr.head.sha = other;
+      if (change === "attempt") current.run.run_attempt++;
+      if (change === "new run") current.runs.push({...current.run, id: 14});
+    });
+    await f.post("/rerun-failed-ci ppu", "author");
+    assert.deepEqual(f.waits, [1000]);
+    assert.deepEqual(f.restarts, [], change);
+  }
+});
+
+test("an author cannot restart an active or green run, replace approval or retry a skipped gate", async () => {
+  for (const change of ["running", "success", "gate", "unknown author", "wrong identity"]) {
+    const f = await retryFixture([]);
+    if (change === "running") f.run.status = "in_progress";
+    if (change === "success") f.run.conclusion = "success";
+    if (change === "gate") f.marker.conclusion = "success";
+    if (change === "unknown author") delete f.pr.user;
+    if (change === "wrong identity") f.pr.user.id = 1234;
+    await f.post("/approve-ci", "author");
+    await f.post("/tag-and-rerun-ci ppu", "author");
+    await f.post("/rerun-failed-ci ppu", "author");
+    assert.deepEqual(f.restarts, [], change);
+    assert.deepEqual(f.cancellations, [], change);
+  }
 });
 
 test("the default dispatcher accepts a fresh maintainer approval on the v1 release", async () => {

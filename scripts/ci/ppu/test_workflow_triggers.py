@@ -1040,6 +1040,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     "run-ci-ppu-e2e-perf", branch=branch, plan=status, has_cases=cases
                 )
                 self.assertTrue(perf["plan"])
+                self.assertEqual(perf["run_name"], "PPU Performance for PR #589")
                 has_cases = status == "success" and cases == "true"
                 self.assertEqual(perf["v100"], branch == "release/v1.0.0" and has_cases)
                 self.assertFalse(perf["v0523"])

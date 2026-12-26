@@ -1,4 +1,7 @@
 name: Nightly Test (PPU)
+run-name: >-
+  ${{ github.event_name == 'pull_request_target' &&
+      format('PPU Nightly for PR #{0}', github.event.pull_request.number) || 'Nightly Test (PPU)' }}
 
 # GitHub Actions loads pull_request_target workflows from the default branch
 # (sail_ci_cd). Verify run-ci-ppu-nightly (and run-ci-ppu-multinode on
