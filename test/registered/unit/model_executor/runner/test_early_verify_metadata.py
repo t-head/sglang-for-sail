@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
 from sglang.srt.layers.attention.graph_variants import (
     DSV41_CANDIDATE_FILTERED,
     DSV41_CANDIDATE_UNFILTERED,
+    DSV41_PPU_EARLY_VERIFY_B64,
     Dsv41CandidateGraphVariants,
 )
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -25,10 +26,12 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
+from sglang.srt.model_executor.runner import decode_cuda_graph_runner as decode_runner
 from sglang.srt.model_executor.runner.early_verify_metadata import (
     STAGED_SLOTS,
     EarlyVerifyMetadata,
     VerifyInputSources,
+    is_full_ppu_verify_batch,
 )
 from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -38,6 +41,128 @@ register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 KEY = (2, "TARGET_VERIFY", "TARGET_VERIFY", DSV41_CANDIDATE_UNFILTERED)
 HEAD = object()  # the head's event the side stream waits for
+
+
+@pytest.mark.parametrize(
+    "local_bs,captured_bs,counts,expected",
+    [
+        (64, 64, [64] * 4, True),
+        (32, 32, [32] * 4, True),
+        (32, 32, [32, 32, 31, 32], False),
+        (32, 32, [32, 32, 32, 0], False),
+        (32, 32, [128] * 4, False),  # Verify has four token rows per request
+        (32, 64, [32] * 4, False),
+        (8, 8, [8] * 4, True),
+        (16, 16, [16] * 4, True),
+        (128, 128, [128] * 4, True),
+        (256, 256, [256] * 4, True),
+        (24, 24, [24] * 4, False),
+        (256, 256, [256, 256, 0, 256], False),
+        (64, 64, [64, 64, 64, 0], False),
+        (64, 64, [64, 64, 63, 64], False),
+        (64, 64, [256] * 4, False),  # token counts are not raw request counts
+        (64, 64, [64], False),
+        (64, 64, None, False),
+        (64, 128, [64] * 4, False),
+        (63, 64, [64] * 4, False),
+    ],
+)
+def test_ppu_early_verify_requires_full_batch_on_every_dp_rank(
+    local_bs, captured_bs, counts, expected
+):
+    assert (
+        is_full_ppu_verify_batch(
+            local_bs=local_bs, captured_bs=captured_bs, dp_size=4, request_counts=counts
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize("bs", [8, 16, 32, 64, 128, 256])
+def test_ppu_early_stage_and_replay_agree_on_the_fixed_bucket(monkeypatch, bs):
+    monkeypatch.setattr(
+        decode_runner, "get_parallel", lambda: SimpleNamespace(attn_dp_size=4)
+    )
+    runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+    runner.ppu_early_verify_bs = bs
+    runner.capture_bs = [bs]
+    counts = [bs] * 4
+    draft = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        seq_lens=torch.zeros(bs),
+        global_num_tokens=counts,
+        can_run_decode_cuda_graph=True,
+    )
+    verify = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        batch_size=bs,
+        original_global_num_tokens_cpu=counts,
+        can_run_decode_cuda_graph=True,
+        dp_spec_prefill_coordination_applied=False,
+    )
+    assert runner.want_ppu_full_verify_stage(draft)
+    assert runner._resolve_attention_variant(verify, bs) == DSV41_PPU_EARLY_VERIFY_B64
+    assert runner._resolve_attention_variant(verify, bs * 2) is None
+    for inactive_bs in (bs - 1, 0, bs * 4):
+        counts[-1] = inactive_bs
+        assert not runner.want_ppu_full_verify_stage(draft)
+        assert runner._resolve_attention_variant(verify, bs) is None
+
+
+def test_ppu_early_verify_stages_full_b16_b32_and_b64_in_one_runner(monkeypatch):
+    monkeypatch.setattr(
+        decode_runner, "get_parallel", lambda: SimpleNamespace(attn_dp_size=4)
+    )
+    calls = []
+    runner = _staging_runner(calls)
+    runner.capture_bs = [8, 16, 32, 64, 128, 256]
+    runner.ppu_early_verify_bs = 64
+    runner.captured_req_width = 4
+    runner.attention_graph_variants = None
+    mode = str(ForwardMode.TARGET_VERIFY)
+    for bs in (16, 32, 64, 16, 8, 128, 256):
+        counts = [bs] * 4
+        source = dict(
+            seq_lens=torch.zeros(bs),
+            req_pool_indices=torch.zeros(bs),
+            out_cache_loc=torch.zeros(bs * 4),
+            positions=torch.zeros(bs * 4),
+        )
+        draft = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=source["seq_lens"],
+            global_num_tokens=counts,
+            can_run_decode_cuda_graph=True,
+        )
+        verify = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=bs,
+            original_global_num_tokens_cpu=counts,
+            can_run_decode_cuda_graph=True,
+            dp_spec_prefill_coordination_applied=False,
+        )
+        expected = bs in (16, 32, 64)
+        assert runner.want_ppu_full_verify_stage(draft) is expected
+        variant = runner._resolve_attention_variant(verify, bs)
+        assert variant == (DSV41_PPU_EARLY_VERIFY_B64 if expected else None)
+        assert runner.stage_verify_metadata_early(
+            **source, max_seq_len=None, after=HEAD
+        ) is expected
+        if expected:
+            assert calls[-1] == (
+                "stage",
+                runner._glue_key(bs, mode, DSV41_PPU_EARLY_VERIFY_B64),
+                HEAD,
+            )
+            assert runner._resolve_attention_variant(verify, bs * 2) is None
+            counts[-1] = bs - 1
+            assert not runner.want_ppu_full_verify_stage(draft)
+            assert runner._resolve_attention_variant(verify, bs) is None
+        else:
+            assert calls[-1] == ("discard", None)
+    runner.ppu_early_verify_bs = 0
+    assert not any(runner._uses_ppu_early_verify_bucket(bs) for bs in runner.capture_bs)
+    assert not runner.want_ppu_full_verify_stage(SimpleNamespace())
 
 
 def _registry(device) -> CudaGraphBufferRegistry:

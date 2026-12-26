@@ -233,6 +233,7 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "input_top_logprobs_flat_null_prefix",
         "output_top_logprobs_val",
         "output_top_logprobs_idx",
+        "output_top_logprobs_packed",
         "input_token_ids_logprobs_val",
         "input_token_ids_logprobs_idx",
         "output_token_ids_logprobs_val",
