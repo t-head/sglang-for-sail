@@ -26,6 +26,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
     get_parallel,
     get_schedule,
 )
@@ -128,11 +129,17 @@ def update_deep_gemm_config(gpu_id: int):
 
     _IS_FIRST_RANK_ON_NODE = get_device().base_gpu_id == gpu_id
 
-    # Check if is the first rank on node.
-    # Default each rank will try compile all Ms to
-    # load all symbols at the launch stages.
-    # Avoid loading symbols at the serving stages.
-    _DO_COMPILE_ALL = _IS_FIRST_RANK_ON_NODE
+    # During online warmup a node leader walking all M values can leave
+    # the other ranks waiting inside the next MegaMoE collective. Compile
+    # only requested shapes on every rank, retaining the explicit offline pass.
+    online_mega_ep = (
+        _is_sail
+        and _device_sm == 90
+        and not _IN_PRECOMPILE_STAGE
+        and get_exec().moe.moe_a2a_backend == "megamoe"
+        and get_parallel().moe_ep_size > 1
+    )
+    _DO_COMPILE_ALL = _IS_FIRST_RANK_ON_NODE and not online_mega_ep
 
 
 class DeepGemmKernelType(IntEnum):
