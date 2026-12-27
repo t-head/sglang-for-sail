@@ -66,6 +66,7 @@ from recipe_report import legacy_result
 from recipe_report import main as report_recipe
 from recipe_retention import retain
 from recipe_runner import (
+    MODEL_SANITY_QUESTIONS,
     cached_model_path,
     check_one_batch_results,
     light_perf_worker_args,
@@ -80,6 +81,24 @@ from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
 CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
+
+
+def _chat_response(content, *, reasoning=None, finish="stop"):
+    choice = {
+        "message": {"content": content, "reasoning_content": reasoning},
+        "finish_reason": finish,
+    }
+    return io.BytesIO(json.dumps({"choices": [choice]}).encode())
+
+
+def _chat_stream(*, done=True):
+    stream = io.BytesIO(
+        b'data: {"choices":[{"delta":{"content":"Paris"},"finish_reason":"stop"}]}\n\n'
+        + (b"data: [DONE]\n\n" if done else b"")
+    )
+    stream.headers = Mock()
+    stream.headers.get_content_type.return_value = "text/event-stream"
+    return stream
 
 
 def _parse_github_output(path: Path) -> dict[str, str]:
@@ -379,7 +398,7 @@ class TestLightPerf(unittest.TestCase):
                         "model": "qwen3.8-27b-810e",
                         "ppu_count": 1,
                         "board": "OAM-810E",
-                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp1_prefill",
+                        "light_perf_case_ids": "qwen3_8_27b_bf16_tp1_prefill qwen3_8_27b_bf16_tp1_decode",
                     }
                 ]
             },
@@ -1281,12 +1300,11 @@ class RecipeContractTest(unittest.TestCase):
                     json.loads((results / "chat-probe-response.json").read_text()),
                     answer,
                 )
-                for fast, choice in (
-                    (True, dict(answer, finish_reason=None)),
-                    (True, dict(answer, message={"content": " "})),
-                    (False, answer),
+                for choice in (
+                    dict(answer, finish_reason=None),
+                    dict(answer, message={"content": " "}),
                 ):
-                    with self.subTest(fast=fast, choice=choice):
+                    with self.subTest(choice=choice):
                         response = io.BytesIO(
                             json.dumps({"choices": [choice]}).encode()
                         )
@@ -1294,7 +1312,119 @@ class RecipeContractTest(unittest.TestCase):
                             with self.assertRaisesRegex(
                                 ValueError, "non-streaming response"
                             ):
-                                probes(settings, fast=fast)
+                                probes(settings, fast=True)
+
+    def test_model_sanity_scores_ten_independent_answers_before_streaming(self):
+        policy = _load_yaml(DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-tp8.yaml")
+        stages = policy["tiers"]["model_sanity"]["stages"]
+        probe = next(stage["probe"] for stage in stages if stage["kind"] == "sanity")
+        prompts = [prompt for prompt, _ in MODEL_SANITY_QUESTIONS]
+        self.assertEqual(len(set(prompts)), 10)
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+        ):
+            results.mkdir()
+            for score in (5, 6, 10):
+                responses = [
+                    _chat_response(ans)
+                    for ans in (
+                        "PARIS.",
+                        "42",
+                        "Tokyo",
+                        "Mars",
+                        "Tuesday",
+                        "cold",
+                        "**Earth**",
+                        "January",
+                        "A",
+                        "blue",
+                    )
+                ]
+                if score < 10:
+                    # Neither of the former single questions is a hard gate.
+                    responses[:4] = [
+                        _chat_response("Parisian", reasoning="Paris"),
+                        _chat_response("12", reasoning="42"),
+                        _chat_response(None, reasoning="Tokyo", finish="length"),
+                        _chat_response("NotMars"),
+                    ]
+                    responses[4] = _chat_response(
+                        "TUESDAY." if score == 6 else "Monday"
+                    )
+                responses.append(_chat_stream())
+                with (
+                    self.subTest(score=score),
+                    patch("recipe_runner.request", side_effect=responses) as request,
+                ):
+                    if score < 6:
+                        with self.assertRaisesRegex(ValueError, "5/10 correct"):
+                            probes(probe, fast=False)
+                    else:
+                        probes(probe, fast=False)
+                    sent = [json.loads(call.args[1]) for call in request.call_args_list]
+                    self.assertEqual(
+                        [p["messages"] for p in sent if not p.get("stream")],
+                        [[{"role": "user", "content": q}] for q in prompts],
+                    )
+                    self.assertEqual(len(sent), 11 if score >= 6 else 10)
+                    if score >= 6:
+                        self.assertEqual(sent[-1], {**sent[0], "stream": True})
+                    report = json.loads(
+                        (results / "chat-probe-response.json").read_text()
+                    )
+                    self.assertEqual(report["correct"], score)
+                    self.assertEqual(report["required"], 6)
+                    self.assertEqual(report["total"], 10)
+                    self.assertEqual(len(report["answers"]), 10)
+
+    def test_model_sanity_scores_only_complete_final_answers(self):
+        # GLM can return the reasoning and final answer in the same content field.
+        responses = [
+            _chat_response("Choosing a city.</think>\n**Paris**"),
+            _chat_response("42", finish="length"),
+            _chat_response("<think>Tokyo</think>Osaka"),
+            _chat_response("Mars</think>"),
+            _chat_response("First draft</think>Rechecking</think>Tuesday."),
+            _chat_response(None, reasoning="cold"),
+            *[_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS[6:]],
+            _chat_stream(),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+            patch("recipe_runner.request", side_effect=responses),
+        ):
+            results.mkdir()
+            probes({"max_tokens": 128}, fast=False)
+            report = json.loads((results / "chat-probe-response.json").read_text())
+        self.assertEqual(report["correct"], 6)
+        self.assertEqual(
+            [item["correct"] for item in report["answers"][:6]],
+            [True, False, False, False, True, False],
+        )
+
+    def test_model_sanity_requires_complete_responses(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+        ):
+            results.mkdir()
+            responses = [_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS]
+            responses.append(_chat_stream(done=False))
+            with patch("recipe_runner.request", side_effect=responses):
+                with self.assertRaisesRegex(ValueError, "incomplete SSE"):
+                    probes({"max_tokens": 128}, fast=False)
+            for finish in (None, "abort", "tool_calls"):
+                responses = [_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS]
+                responses[-1] = _chat_response("blue", finish=finish)
+                responses.append(_chat_stream())
+                with (
+                    self.subTest(finish=finish),
+                    patch("recipe_runner.request", side_effect=responses),
+                    self.assertRaisesRegex(ValueError, "incomplete non-streaming"),
+                ):
+                    probes({"max_tokens": 128}, fast=False)
 
     def test_default_fast_selects_all_models(self):
         self.assertEqual(
@@ -1385,6 +1515,21 @@ class RecipeContractTest(unittest.TestCase):
             self.assertNotIn(flag, flags)
         with self.assertRaises(ValueError):
             select("model_sanity", model)
+
+    def test_deepseek_v41_810e_fast_uses_engram_all_reduce(self):
+        policy = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-810e-w8a8.yaml"
+        recipe = REPO_ROOT / _load_yaml(policy)["recipe"]
+        fast = resolve_recipe(recipe, policy_path=policy, tier="fast_sanity")
+        nightly = resolve_recipe(recipe, policy_path=policy, tier="model_sanity")
+
+        flags = fast["flags"]
+        self.assertTrue(fast["dummy_weights"])
+        self.assertEqual(flags.count("--engram-config"), 1)
+        self.assertEqual(
+            json.loads(flags[flags.index("--engram-config") + 1]),
+            {"lookup": "all_reduce"},
+        )
+        self.assertNotIn("--engram-config", nightly["flags"])
 
     def test_deepseek_v41_1017_uses_engram_snapshot_for_both_tiers(self):
         policy_path = DEFAULT_POLICY_ROOT / "models/deepseek-v4.1-flash-1017.yaml"
@@ -8283,13 +8428,13 @@ class PresetCatalogContractTest(unittest.TestCase):
             by_golden,
         )
 
-        # Explicit model_filter or include_all_810e=True exposes all 6 fast_sanity 810E policies.
+        # Explicit model_filter or include_all_810e=True exposes all 5 fast_sanity 810E policies.
         all_fast_810e = [
             item
             for item in select("fast_sanity", "", include_all_810e=True)["include"]
             if item.get("board") == "OAM-810E"
         ]
-        self.assertEqual(len(all_fast_810e), 6)
+        self.assertEqual(len(all_fast_810e), 5)
         self.assertEqual(
             select("fast_sanity", "deepseek-v4.1-flash-810e-w8a8"),
             {
@@ -8303,11 +8448,11 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
-        # Nightly/model_sanity runs all 20 policies (13 M890 + 7 810E).
+        # Nightly/model_sanity runs all 19 policies (13 M890 + 6 810E).
         all_nightly = select("model_sanity", "")["include"]
-        self.assertEqual(len(all_nightly), 20)
+        self.assertEqual(len(all_nightly), 19)
         self.assertEqual(
-            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 7
+            sum(1 for item in all_nightly if item.get("board") == "OAM-810E"), 6
         )
         self.assertEqual(sum(1 for item in all_nightly if "board" not in item), 13)
 
@@ -8326,7 +8471,7 @@ class PresetCatalogContractTest(unittest.TestCase):
             extra_doc = _load_yaml(extra)
             extra_doc["tiers"]["fast_sanity"]["pr_default"] = True
             extra.write_text(yaml.safe_dump(extra_doc, sort_keys=False))
-            fifth = root / "test/ppu/policy/models/deepseek-v4-pro-810e-w4a8.yaml"
+            fifth = root / "test/ppu/policy/models/deepseek-v4.1-flash-810e-w8a8.yaml"
             fifth_doc = _load_yaml(fifth)
             fifth_doc["tiers"]["fast_sanity"]["pr_default"] = True
             fifth.write_text(yaml.safe_dump(fifth_doc, sort_keys=False))
@@ -8528,7 +8673,6 @@ class PresetCatalogContractTest(unittest.TestCase):
         dsv4_recipe = REPO_ROOT / "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
         dsv4_810e_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash-810e-w8a8.yaml"
         dsv4_890p_pol = DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
-        qwen_810e_pol = DEFAULT_POLICY_ROOT / "models/qwen3.8-27b-810e-bf16.yaml"
 
         dsv4_810e_doc = _load_yaml(dsv4_810e_pol)
         self.assertEqual(sorted(dsv4_810e_doc["tiers"]), ["model_sanity"])
@@ -8564,18 +8708,24 @@ class PresetCatalogContractTest(unittest.TestCase):
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", nightly_810e["server_env"])
         self.assertNotIn("SGLANG_JIT_DEEPGEMM_PRECOMPILE", fast_890p["server_env"])
 
-        qwen_doc = _load_yaml(qwen_810e_pol)
-        self.assertEqual(
-            qwen_doc["tiers"]["fast_sanity"]["probe"],
-            {
-                "prompt": "Compute 6 * 7 and reply with the integer only.",
-                "max_tokens": 16,
-                "temperature": 1.0,
-                "top_p": 1.0,
-                "top_k": -1,
-                "seed": 42,
-            },
-        )
+        for model in ("qwen3.8-27b-810e-bf16", "qwen3.8-flash-next-810e-bf16"):
+            with self.subTest(model=model):
+                policy_path = DEFAULT_POLICY_ROOT / "models" / f"{model}.yaml"
+                tiers = _load_yaml(policy_path)["tiers"]
+                self.assertEqual(
+                    tiers["fast_sanity"]["probe"],
+                    {
+                        "prompt": "Compute 6 * 7 and reply with the integer only.",
+                        "max_tokens": 16,
+                        "temperature": 1.0,
+                        "top_p": 1.0,
+                        "top_k": -1,
+                        "seed": 42,
+                    },
+                )
+                self.assertEqual(
+                    tiers["model_sanity"]["stages"][0]["probe"]["temperature"], 0.0
+                )
 
     def test_oam_810e_whole_node_caps_memory_at_1600gi(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -10364,96 +10514,34 @@ class MultiNodeRecipeTest(unittest.TestCase):
             )
 
     def test_probes_respects_always_thinking_override_and_chat_template_kwargs(self):
-        from unittest import mock
-
-        import recipe_runner
-
-        captured = []
-
-        class FakeHeaders:
-            def __init__(self, ctype):
-                self._ctype = ctype
-
-            def get_content_type(self):
-                return self._ctype
-
-        class FakeResp:
-            def __init__(self, body, ctype):
-                self._lines = body
-                self.headers = FakeHeaders(ctype)
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return b"".join(self._lines)
-
-            def __iter__(self):
-                return iter(self._lines)
-
-        def fake_request(path, data=None, timeout=15):
-            payload = json.loads(data.decode())
-            captured.append(payload)
-            if payload.get("stream"):
-                return FakeResp(
-                    [
-                        b'data: {"choices":[{"delta":{"content":"42"},"finish_reason":"stop"}]}\n',
-                        b"data: [DONE]\n",
-                    ],
-                    "text/event-stream",
-                )
-            return FakeResp(
-                [
-                    json.dumps(
-                        {
-                            "choices": [
-                                {
-                                    "message": {
-                                        "content": "42",
-                                        "reasoning_content": "6 * 7 = 42",
-                                    },
-                                    "finish_reason": "stop",
-                                }
-                            ]
-                        }
-                    ).encode()
-                ],
-                "application/json",
-            )
-
-        with tempfile.TemporaryDirectory() as raw_root:
-            results_dir = Path(raw_root) / "art/results"
-            results_dir.mkdir(parents=True)
-            with (
-                mock.patch.object(recipe_runner, "RESULTS", results_dir),
-                mock.patch.object(recipe_runner, "request", side_effect=fake_request),
-            ):
-                recipe_runner.probes(
-                    {
-                        "prompt": "Compute 6 * 7",
-                        "expected_substring": "42",
-                        "max_tokens": 1024,
-                        "thinking": None,
-                        "chat_template_kwargs": {"reasoning_effort": "low"},
-                    },
-                    fast=False,
-                )
-                recipe_runner.probes(
-                    {
-                        "prompt": "Compute 6 * 7",
-                        "expected_substring": "42",
-                        "max_tokens": 128,
-                    },
-                    fast=False,
-                )
-        self.assertNotIn("thinking", captured[0])
-        self.assertEqual(
-            captured[0]["chat_template_kwargs"], {"reasoning_effort": "low"}
-        )
-        self.assertEqual(captured[2]["thinking"], {"type": "disabled"})
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
+        ):
+            results.mkdir()
+            for model in ("qwen3.8-2.4t-mxfp4", "deepseek-v4-flash-tp8"):
+                policy = _load_yaml(DEFAULT_POLICY_ROOT / f"models/{model}.yaml")
+                stages = policy["tiers"]["model_sanity"]["stages"]
+                probe = next(s["probe"] for s in stages if s["kind"] == "sanity")
+                responses = [_chat_response(ans) for _, ans in MODEL_SANITY_QUESTIONS]
+                responses.append(_chat_stream())
+                with (
+                    self.subTest(model=model),
+                    patch("recipe_runner.request", side_effect=responses) as request,
+                ):
+                    probes(probe, fast=False)
+                    for call in request.call_args_list:
+                        payload = json.loads(call.args[1])
+                        self.assertEqual(payload["max_tokens"], probe["max_tokens"])
+                        if model == "qwen3.8-2.4t-mxfp4":
+                            self.assertNotIn("thinking", payload)
+                            self.assertEqual(
+                                payload["chat_template_kwargs"],
+                                {"reasoning_effort": "low"},
+                            )
+                        else:
+                            self.assertEqual(payload["thinking"], {"type": "disabled"})
+                            self.assertNotIn("chat_template_kwargs", payload)
 
     def test_qwen38_24t_mxfp4_golden_baseline_matches_policy_contract(self):
         model = "qwen3.8-2.4t-mxfp4"
@@ -11494,10 +11582,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     for k in ("models", "models_810e", "multinode_models")
                 ]
 
-            # 1) Nightly label schedules 12 M890P + 7 OAM-810E single-node + 0 multi-node.
+            # 1) Nightly label schedules 12 M890P + 6 OAM-810E single-node + 0 multi-node.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 7, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 6, 0])
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -11514,7 +11602,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 7, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 6, 1])
 
             # 3) Prior run with active/completed single-node jobs suppresses duplicate single-node jobs.
             jobs_json.write_text(
@@ -11584,7 +11672,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 7, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 6, 1])
 
             # 6) Delegated sail_ci_cd runs prefix child job names with `release-v100 / `.
             runs_json.write_text(
@@ -11655,14 +11743,14 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 exp_nightly,
                 exp_noop,
             ) in (
-                ("in_progress", None, "queued", None, [0, 0, 0], [12, 7, 0], "true"),
+                ("in_progress", None, "queued", None, [0, 0, 0], [12, 6, 0], "true"),
                 (
                     "completed",
                     "failure",
                     "completed",
                     "success",
                     [0, 0, 0],
-                    [12, 7, 0],
+                    [12, 6, 0],
                     "true",
                 ),
                 (
@@ -11671,7 +11759,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "completed",
                     "failure",
                     [0, 0, 1],
-                    [12, 7, 1],
+                    [12, 6, 1],
                     "false",
                 ),
                 (
@@ -11680,7 +11768,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     "completed",
                     "timed_out",
                     [0, 0, 1],
-                    [12, 7, 1],
+                    [12, 6, 1],
                     "false",
                 ),
             ):
@@ -11858,7 +11946,7 @@ const policy = req('./ppu_approval.cjs');
                                 second_lbl, g2["run-ci-ppu-multinode"]["approved"]
                             )
                             self.assertEqual(
-                                [c1[i] + c2[i] for i in range(3)], [12, 7, 1]
+                                [c1[i] + c2[i] for i in range(3)], [12, 6, 1]
                             )
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
