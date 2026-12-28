@@ -19,6 +19,7 @@ on:
         options:
           - model_sanity
           - light_perf
+          - fast_sanity
           - cpu_unit_test
           - ppu_unit_test
       target_ref:
@@ -131,6 +132,12 @@ env:
 jobs:
   pr-gate:
     if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/Soda4542/rtc-fast-live-1228' &&
+      inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
+      inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
+      inputs.target_ref == 'release/v1.0.0' && !inputs.skip_wheel_build &&
+      inputs.wheel_artifact_run_id == '' && inputs.image_tag == '' && inputs.image_digest == '' &&
       github.repository == 't-head/sglang-for-sail' &&
       (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
@@ -146,7 +153,7 @@ jobs:
     with:
       label: ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' || (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && inputs.tier == 'fast_sanity' && inputs.target_ref == 'release/v1.0.0' }}
 
   pr-gate-multinode:
     if: >-
@@ -188,6 +195,8 @@ jobs:
   plan:
     needs: [pr-gate, pr-gate-multinode]
     if: >-
+      needs.pr-gate.outputs.protected_sha != '' &&
+      needs.pr-gate.outputs.protected_sha == needs.pr-gate.outputs.sha &&
       inputs.tier != 'cluster_preflight' &&
       needs.pr-gate.outputs.approved == 'true' &&
       (github.event_name != 'pull_request_target' ||
@@ -321,6 +330,9 @@ jobs:
           else
             all_models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           fi
+          jq -e '.include | length == 1 and .[0].model == "glm-5.3-flash" and
+            .[0].ppu_count == 2 and (.[0].nnodes // 1) == 1 and
+            (.[0].board // "ZW-M890P") == "ZW-M890P"' <<< "$all_models" >/dev/null
           rm -f "${changed_files_tmp:-}"
           models=$(jq -c '{include: [.include[] | select((.nnodes // 1) == 1)]}' <<< "$all_models")
           multinode_models=$(jq -c '{include: [.include[] | select((.nnodes // 1) > 1)]}' <<< "$all_models")
@@ -689,12 +701,12 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch operator cache component from the default branch
+      - name: Fetch pinned operator cache component from PR 1013
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: a4ffc4e751303b5ee05459086da2ef356698e176
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -953,12 +965,12 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch operator cache component from the default branch
+      - name: Fetch pinned operator cache component from PR 1013
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: a4ffc4e751303b5ee05459086da2ef356698e176
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1208,12 +1220,12 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch operator cache component from the default branch
+      - name: Fetch pinned operator cache component from PR 1013
         if: env.TIER == 'fast_sanity' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: a4ffc4e751303b5ee05459086da2ef356698e176
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1350,7 +1362,7 @@ jobs:
           if-no-files-found: error
 
   deepgemm-maintenance:
-    name: Publish checked operator cache deltas and clean attempt scratch
+    name: Publish checked RTC delta and clean attempt scratch
     needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
     if: >-
       always() && (vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '') &&
@@ -1367,6 +1379,8 @@ jobs:
       contents: read
       actions: read
     env:
+      # Keep both readers enabled. Restrict this experiment's write mount to RTC.
+      PPU_CI_OPERATOR_CACHES: 'rtc'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.protected-source-sha }}
       PPU_CI_EXTERNAL_WHEEL: ${{ needs.plan.outputs.input-run-id != github.run_id && needs.plan.outputs.input-artifact-id || '' }}
@@ -1381,7 +1395,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: a4ffc4e751303b5ee05459086da2ef356698e176
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false
@@ -1428,11 +1442,17 @@ jobs:
           job_suffix: dg-publish-${{ env.TIER }}
           image: ${{ steps.store.outputs.image }}
           source_dir: /workspace/source
-          command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py publish
+          command: cd /workspace/source && python3 -IB scripts/ci/ppu/rtc_live.py publish
           timeout_minutes: '40'
           host_volumes: ${{ steps.store.outputs.publish_mount }}
           dmesg_policy: never
           log_dir: ${{ steps.store.outputs.logs }}
+      - name: Read back approved RTC publication counts and checksums
+        if: always() && steps.publish.outputs.job_name != ''
+        env:
+          RTC_JOB: ${{ steps.publish.outputs.job_name }}
+          RTC_LOGS: ${{ steps.store.outputs.logs }}
+        run: python3 -IB scripts/ci/ppu/rtc_live.py report "$RTC_LOGS" "$RTC_JOB"
       - name: Remove only this tier's private directories even after cancellation
         id: clean
         if: always() && steps.store.outcome == 'success'

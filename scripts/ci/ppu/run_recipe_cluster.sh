@@ -799,6 +799,13 @@ PY
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
+        if [[ "$mode" == fast_sanity && "$MODEL_KEY" == glm-5.3-flash &&
+              "${GITHUB_REF:-}" == refs/heads/Soda4542/rtc-fast-live-1228 ]]; then
+            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared_update ]]
+            runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
+            mv "$runtime/worker.py" "$runtime/recipe_worker.py"
+            cp "$SCRIPT_DIR/rtc_live.py" "$runtime/worker.py"
+        fi
     fi
 
     if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
@@ -1220,6 +1227,10 @@ if [[ "$mode" == legacy ]]; then
     exit "$rc"
 fi
 
+if [[ "$mode" == fast_sanity && "$MODEL_KEY" == glm-5.3-flash &&
+      "${GITHUB_REF:-}" == refs/heads/Soda4542/rtc-fast-live-1228 ]]; then
+    python3 -IB "$SCRIPT_DIR/rtc_live.py" worker-report "$raw" >&3 || echo 'RTC metrics unavailable' >&3
+fi
 python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
 if [[ -f "$raw/public-candidate.json" ]] && jq -e '.private_retention == true' "$raw/public-candidate.json" >/dev/null 2>&1; then
     if ! write_archive_committed_marker || ( [[ "$cluster_clean_ok" == true ]] && ! purge_archived_local_logs ); then
