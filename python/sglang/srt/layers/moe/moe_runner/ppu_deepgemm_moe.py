@@ -35,6 +35,9 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatchOutput,
 )
 
+# PPU1.7 uses SM90; SM89 keeps the legacy PPU1.5 interfaces.
+_is_sail_sm90: bool = is_sail() and get_device_sm() == 90
+
 # Add for nvtx profiling
 SGLANG_PROFILE_NVTX = envs.SGLANG_PROFILE_NVTX.get()
 SGLANG_PROFILE_NVTX_PRINT_TOPID = envs.SGLANG_PROFILE_NVTX_PRINT_TOPID.get()
@@ -472,72 +475,6 @@ def grouped_gemm_nt_f4f4bf16_fused(
     return m_rows, inv_perm, expert_ids
 
 
-def grouped_gemm_nt_f8f4bf16_fused_fake(
-    A: torch.Tensor,
-    As: torch.Tensor,
-    B: torch.Tensor,
-    Bs: torch.Tensor,
-    C: torch.Tensor,
-    topk_ids: torch.Tensor,
-    inv_scale: float = 1.0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    numel = A.shape[0] * topk_ids.shape[1]
-    return (
-        torch.empty(B.shape[0], dtype=torch.int32, device=topk_ids.device),
-        torch.empty(numel, dtype=torch.int32, device=topk_ids.device),
-        torch.empty(numel, dtype=torch.int32, device=topk_ids.device),
-    )
-
-
-@register_custom_op(mutates_args=["C"], fake_impl=grouped_gemm_nt_f8f4bf16_fused_fake)
-def grouped_gemm_nt_f8f4bf16_fused(
-    A: torch.Tensor,
-    As: torch.Tensor,
-    B: torch.Tensor,
-    Bs: torch.Tensor,
-    C: torch.Tensor,
-    topk_ids: torch.Tensor,
-    inv_scale: float = 1.0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    (
-        config,
-        m_rows,
-        expert_ids_and_cumsum,
-        sorted_token_ids,
-        aligned_num_m_blocks,
-        inv_perm,
-        expert_ids,
-    ) = deep_gemm_wrapper.moe_align_block_size(A, B, topk_ids)
-    deep_gemm_wrapper.grouped_gemm_nt_f8f4bf16_fused(
-        (A, As),
-        (B, Bs),
-        C,
-        m_rows,
-        expert_ids_and_cumsum,
-        sorted_token_ids,
-        aligned_num_m_blocks,
-        config,
-        inv_scale=inv_scale,
-    )
-    return m_rows, inv_perm, expert_ids
-
-
-@register_custom_op(mutates_args=["C"])
-def grouped_gemm_nt_f8f4bf16_nopad(
-    A: torch.Tensor,
-    As: torch.Tensor,
-    B: torch.Tensor,
-    Bs: torch.Tensor,
-    C: torch.Tensor,
-    m_indices: torch.Tensor,
-    m_rows: torch.Tensor,
-    inv_scale: float = 1.0,
-) -> None:
-    deep_gemm_wrapper.grouped_gemm_nt_f8f4bf16_nopad(
-        (A, As), (B, Bs), C, m_indices, m_rows, inv_scale=inv_scale
-    )
-
-
 def round_up(x: int, y: int) -> int:
     return ((x + y - 1) // y) * y
 
@@ -688,7 +625,9 @@ def deepgemm_moe_permute(
                 (M_sum, scale_hidden), device=device, dtype=torch.float32
             )
 
-    expert_ids = torch.empty((M_sum), device=device, dtype=torch.int32)
+    # -1 marks rows the contiguous GEMM scheduler skips; with alignment the
+    # tail beyond the last expert is never written and must not be garbage.
+    expert_ids = torch.full((M_sum,), -1, device=device, dtype=torch.int32)
     inv_perm = torch.empty(topk_ids.shape, device=device, dtype=torch.int32)
 
     expert_num_tokens, expert_valid_num_tokens = count_expert_num_tokens(
@@ -786,11 +725,19 @@ def deep_moe_impl_fused(
         w1_scale = w1_scale.unsqueeze(-1) if w1_scale.ndim != w1.ndim else w1_scale
         w2_scale = w2_scale.unsqueeze(-1) if w2_scale.ndim != w2.ndim else w2_scale
 
-    # Hybrid fused path: requires DeepGemm commit 53ea8ff (refactor fused MoE API)
-    # W4A8-Int8 has no fused variant yet; always take the nopad path.
-    use_fused_path = envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get() and not use_int4_w4a8
+    # PPU1.7 bf16/FP8/FP4 always use dual fused; the TP switch controls legacy paths.
+    use_sm90_fused = _is_sail_sm90 and not (
+        use_int8 or use_int4_w4a8 or use_w4a16 or use_mxfp4_w4a8
+    )
+    use_fused_path = (
+        not (use_sm90_fused or use_int4_w4a8)
+        and envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.get()
+    )
 
-    # Only the FP8 block-wise path emits column-major activation scales.
+    # PPU DeepGEMM 1.7 reads the fp8 activation scales of both the nopad and
+    # the fused (gather-read) kernels as raw K-major per-token floats
+    # (gemm.hpp: `a.second.dim() == 2 and a.second.is_contiguous()`), so the
+    # column-major MN flavour used on Blackwell must not be emitted here.
     act_scale_col_major = False
 
     if use_mxfp4_w4a8:
@@ -816,15 +763,16 @@ def deep_moe_impl_fused(
             )
             block_n, block_k = block_shape[0], block_shape[1]
             hidden_states, hidden_states_scale = sglang_per_token_group_quant_fp8(
-                hidden_states, block_k, column_major_scales=True
+                hidden_states, block_k, column_major_scales=act_scale_col_major
             )
-            act_scale_col_major = True
     elif use_mxfp4:
         from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
 
         # hidden_states: torch.uint8, hidden_states_scale: torch.uint16
         hidden_states, hidden_states_scale = downcast_to_mxfp4(
-            hidden_states, axis=1, enable_fused_moe=use_fused_path
+            hidden_states,
+            axis=1,
+            enable_fused_moe=(_is_sail_sm90 or use_fused_path),
         )
         block_k = block_shape[1]
     else:
@@ -835,7 +783,46 @@ def deep_moe_impl_fused(
         (num_tokens_padded, N), device=hidden_states.device, dtype=torch.bfloat16
     )
 
-    if use_fused_path:
+    _nvtx_moe_pushed = False
+    if SGLANG_PROFILE_NVTX:
+        _moe_tag = (
+            f"M_{topk_ids.shape[0]}_E_{w1.shape[0]}_"
+            f"H_{w1.shape[2]}_In_{w1.shape[1]}_topk_{top_k}"
+        )
+        if torch.cuda.is_current_stream_capturing():
+            th_nvtx_range_push(f"D_MoE,{_moe_tag}")
+        else:
+            th_nvtx_range_push(f"P_MoE,{_moe_tag}")
+        _nvtx_moe_pushed = True
+
+    if use_sm90_fused:
+        # PPU1.7 bf16, FP8 and opted-in FP4 share one align and BM across both
+        # fused GEMMs.
+        if use_mxfp4:
+            fused_gemm = deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fused
+        elif use_fp8:
+            fused_gemm = deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_fused
+        else:
+            fused_gemm = deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused
+        (
+            block_m,
+            expert_ids_and_cumsum,
+            sorted_token_ids,
+            aligned_num_m_blocks,
+        ) = deep_gemm_wrapper.moe_align_block_size(hidden_states, w1, topk_ids)
+        inv_perm = None
+        fused_gemm(
+            (hidden_states, hidden_states_scale),
+            (w1, w1_scale),
+            out1,
+            sorted_token_ids,
+            expert_ids_and_cumsum,
+            aligned_num_m_blocks,
+            block_m=block_m,
+            topk=top_k,
+            bias=b1,
+        )
+    elif use_fused_path:
         # ── fused path: moe_align + GEMM1 fused (gather read) ──
 
         if use_mxfp4_w4a8:
@@ -903,43 +890,7 @@ def deep_moe_impl_fused(
         )
         assert a.size(0) == num_tokens_padded
 
-    _nvtx_moe_pushed = False
-    if SGLANG_PROFILE_NVTX:
-        _moe_tag = (
-            f"M_{topk_ids.shape[0]}_E_{w1.shape[0]}_"
-            f"H_{w1.shape[2]}_In_{w1.shape[1]}_topk_{top_k}"
-        )
-        if torch.cuda.is_current_stream_capturing():
-            th_nvtx_range_push(f"D_MoE,{_moe_tag}")
-        else:
-            th_nvtx_range_push(f"P_MoE,{_moe_tag}")
-        _nvtx_moe_pushed = True
-
-    # Copy top-k counts to the host only when detailed profiling is requested.
-    nvtx_pushed = False
-    if SGLANG_PROFILE_NVTX and SGLANG_PROFILE_NVTX_PRINT_TOPID:
-        if not torch.cuda.is_current_stream_capturing():
-            num_activated_experts = (num_recv_tokens_per_expert > 0).sum().item()
-            token_counts_list = num_recv_tokens_per_expert.flatten().cpu().tolist()
-            # shape param
-            M = hidden_states.shape[0]
-            E = w1.shape[0]
-            H = w1.shape[2]
-            In = w1.shape[1]
-            K = topk_ids.shape[1]
-            U = num_activated_experts
-
-            nvtx_tag = (
-                f"MoE,"
-                f"M_{M}_E_{E}_H_{H}_In_{In}_"
-                f"topk_{K}_"
-                f"topkids{token_counts_list}_"
-                f"unique_{U}"
-            )
-            nvtx_pushed = True
-            th_nvtx_range_push(nvtx_tag)
-
-    if not use_fused_path:
+    if not (use_fused_path or use_sm90_fused):
         if use_mxfp4_w4a8:
             grouped_gemm_nt_f8f4bf16_nopad(
                 a,
@@ -983,6 +934,30 @@ def deep_moe_impl_fused(
                 a, w1, out1, expert_ids, num_recv_tokens_per_expert
             )
 
+    # Keep optional expert-count annotations on the legacy PPU path.
+    nvtx_pushed = False
+    if SGLANG_PROFILE_NVTX and SGLANG_PROFILE_NVTX_PRINT_TOPID and not _is_sail_sm90:
+        if not torch.cuda.is_current_stream_capturing():
+            num_activated_experts = (num_recv_tokens_per_expert > 0).sum().item()
+            token_counts_list = num_recv_tokens_per_expert.flatten().cpu().tolist()
+            # shape param
+            M = hidden_states.shape[0]
+            E = w1.shape[0]
+            H = w1.shape[2]
+            In = w1.shape[1]
+            K = topk_ids.shape[1]
+            U = num_activated_experts
+
+            nvtx_tag = (
+                f"MoE,"
+                f"M_{M}_E_{E}_H_{H}_In_{In}_"
+                f"topk_{K}_"
+                f"topkids{token_counts_list}_"
+                f"unique_{U}"
+            )
+            nvtx_pushed = True
+            th_nvtx_range_push(nvtx_tag)
+
     if use_w4a16 and not use_fused_path:
         del a
 
@@ -1008,19 +983,65 @@ def deep_moe_impl_fused(
         if down_k_pad:
             a = torch.nn.functional.pad(a, (0, down_k_pad))
     elif (
+        _is_sail_sm90
+        and use_fp8
+        and activation == "silu"
+        and gemm1_alpha is None
+        and gemm1_limit is None
+    ):
+        import deep_gemm
+
+        assert block_k == 128, "DeepGEMM FP8 activation requires group size 128"
+        a, a_scale = deep_gemm.activation_and_mul(
+            deep_gemm.ActivationMode.SILU,
+            deep_gemm.QuantMode.FP8_BLOCK,
+            out1,
+            swiglu_limit=swiglu_limit,
+            route_ids=topk_ids,
+        )
+    elif (
         activation != "situ"
         and gemm1_alpha is None
         and gemm1_limit is None
         and use_mxfp4
     ):
-        from sglang.kernels.ops.activation.silu_mul_quant import (
-            silu_and_mul_post_quant_mxfp4,
-        )
+        if _is_sail_sm90:
+            import deep_gemm
 
-        a, a_scale = silu_and_mul_post_quant_mxfp4(
+            # GEMM2 gathers expanded route rows. Produce its K-major packed
+            # SFA directly rather than the native masked MX scale layout.
+            a, a_scale = deep_gemm.activation_and_mul(
+                deep_gemm.ActivationMode.SILU,
+                deep_gemm.QuantMode.MXFP4,
+                out1,
+                swiglu_limit=swiglu_limit,
+                scale_layout="k_major",
+                route_ids=topk_ids,
+            )
+        else:
+            from sglang.kernels.ops.activation.silu_mul_quant import (
+                silu_and_mul_post_quant_mxfp4,
+            )
+
+            a, a_scale = silu_and_mul_post_quant_mxfp4(out1, swiglu_limit=swiglu_limit)
+    elif (
+        _is_sail_sm90
+        and use_fp8
+        and not per_channel_quant
+        and block_k == 128
+        and not act_scale_col_major
+        and activation != "situ"
+        and gemm1_alpha is None
+        and gemm1_limit is not None
+    ):
+        import deep_gemm
+
+        a, a_scale = deep_gemm.activation_and_mul(
+            deep_gemm.ActivationMode.SILU_STEP,
+            deep_gemm.QuantMode.FP8_BLOCK,
             out1,
-            swiglu_limit=swiglu_limit,
-            expert_ids=expert_ids if use_fused_path else None,
+            swiglu_limit=gemm1_limit,
+            route_ids=topk_ids,
         )
     else:
         if activation == "situ":
@@ -1067,10 +1088,10 @@ def deep_moe_impl_fused(
                 a, a_scale = sglang_per_token_quant_fp8(out2)
             else:
                 a, a_scale = sglang_per_token_group_quant_fp8(
-                    out2, block_k, column_major_scales=True
+                    out2, block_k, column_major_scales=act_scale_col_major
                 )
         elif use_mxfp4:
-            a, a_scale = downcast_to_mxfp4(out2, axis=1)
+            a, a_scale = downcast_to_mxfp4(out2, axis=1, enable_fused_moe=_is_sail_sm90)
         else:
             a = out2
             a_scale = None
@@ -1082,7 +1103,19 @@ def deep_moe_impl_fused(
         (num_tokens_padded, K), device=hidden_states.device, dtype=torch.bfloat16
     )
 
-    if use_mxfp4_w4a8:
+    if use_sm90_fused:
+        fused_gemm(
+            (a, a_scale),
+            (w2, w2_scale),
+            out3,
+            sorted_token_ids,
+            expert_ids_and_cumsum,
+            aligned_num_m_blocks,
+            block_m=block_m,
+            topk=1,
+            bias=b2,
+        )
+    elif use_mxfp4_w4a8:
         grouped_gemm_nt_f8f4bf16_nopad(
             a,
             a_scale,
@@ -1125,15 +1158,26 @@ def deep_moe_impl_fused(
         input_tensor=out3,
         recv_topk_ids=topk_ids,
         recv_topk_weight=topk_weights,
+        # Route-order output uses token * top_k + slot directly when inv_perm is None.
         input_index=inv_perm,
         output_tensor=out_hidden_states,
         routed_scaling_factor=routed_scaling_factor,
+        valid_expert_count=E if _is_sail_sm90 else None,
     )
 
     if _nvtx_moe_pushed:
         th_nvtx_range_pop()
 
 
+if _is_sail_sm90:
+    # Keep host BM selection and routing workspace inside the custom op.
+    # The newer runner may write a separate output instead of hidden_states.
+    deep_moe_impl_fused = register_custom_op(
+        deep_moe_impl_fused, mutates_args=["hidden_states", "out_hidden_states"]
+    )
+
+
+@register_fused_func("none", "deep_gemm")
 def fused_experts_none_to_deep_gemm(
     dispatch_output: StandardDispatchOutput,
     quant_info: DeepGemmMoeQuantInfo,
@@ -1199,3 +1243,69 @@ def fused_experts_none_to_deep_gemm(
 
 if is_sail():
     register_fused_func("none", "deep_gemm")(fused_experts_none_to_deep_gemm)
+
+
+@register_custom_op(mutates_args=["C"])
+def grouped_gemm_nt_f8f4bf16_nopad(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    m_indices: torch.Tensor,
+    m_rows: torch.Tensor,
+    inv_scale: float = 1.0,
+) -> None:
+    deep_gemm_wrapper.grouped_gemm_nt_f8f4bf16_nopad(
+        (A, As), (B, Bs), C, m_indices, m_rows, inv_scale=inv_scale
+    )
+
+
+def grouped_gemm_nt_f8f4bf16_fused_fake(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    topk_ids: torch.Tensor,
+    inv_scale: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    numel = A.shape[0] * topk_ids.shape[1]
+    return (
+        torch.empty(B.shape[0], dtype=torch.int32, device=topk_ids.device),
+        torch.empty(numel, dtype=torch.int32, device=topk_ids.device),
+        torch.empty(numel, dtype=torch.int32, device=topk_ids.device),
+    )
+
+
+@register_custom_op(mutates_args=["C"], fake_impl=grouped_gemm_nt_f8f4bf16_fused_fake)
+def grouped_gemm_nt_f8f4bf16_fused(
+    A: torch.Tensor,
+    As: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    C: torch.Tensor,
+    topk_ids: torch.Tensor,
+    inv_scale: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    (
+        config,
+        m_rows,
+        expert_ids_and_cumsum,
+        sorted_token_ids,
+        aligned_num_m_blocks,
+        inv_perm,
+        expert_ids,
+    ) = deep_gemm_wrapper.moe_align_block_size(A, B, topk_ids)
+    deep_gemm_wrapper.grouped_gemm_nt_f8f4bf16_fused(
+        (A, As),
+        (B, Bs),
+        C,
+        m_rows,
+        expert_ids_and_cumsum,
+        sorted_token_ids,
+        aligned_num_m_blocks,
+        config,
+        inv_scale=inv_scale,
+    )
+    return m_rows, inv_perm, expert_ids

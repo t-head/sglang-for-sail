@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-# ruff: noqa: SIM117
 import collections
 import concurrent.futures
 import dataclasses
@@ -58,7 +57,9 @@ from sglang.srt.runtime_context import (
     get_server_args,
     get_spec,
 )
-from sglang.srt.utils import get_available_gpu_memory
+
+# ruff: noqa: SIM117
+from sglang.srt.utils import get_available_gpu_memory, get_device_sm, is_sail
 
 # Try to import accelerate (optional dependency)
 try:
@@ -251,6 +252,12 @@ def _get_quantization_config(
 
             quant_config.is_dsv4_fp4_experts = is_deepseek_v4(model_config.hf_config)
             quant_config.dequant_fp4_to_fp8 = envs.SGLANG_DSV4_FP4_DEQUANT.get()
+            quant_config.ppu_w4a8 = (
+                not quant_config.dequant_fp4_to_fp8
+                and is_sail()
+                and get_device_sm() == 90
+                and envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+            )
             # Handle hybrid NVFP4 moe (nvidia/DeepSeek-V4-Pro-NVFP4)
             nvfp4_meta = model_config.nvfp4_moe_meta
             if nvfp4_meta is not None:
@@ -557,7 +564,7 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns = ["*.bin"]
         elif load_format == LoadFormat.DUMMY:
             raise ValueError(
-                f"DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
+                "DUMMY load_format should use DummyModelLoader and not call _prepare_weights"
             )
         else:
             raise ValueError(f"Unknown load_format: {load_format}")

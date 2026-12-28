@@ -417,6 +417,23 @@ class ExpertLocationMetadata:
             else logical_to_all_physical_map_cpu.clone()
         )
 
+        # MegaGate consumes int32 maps. Keep the actual device tables in that
+        # format so both synchronous and async EPLB update the captured storage.
+        from sglang.srt.utils import is_sail
+
+        if (
+            is_sail()
+            and logical_to_all_physical_map_padded.is_cuda
+            and get_exec().moe.moe_a2a_backend == "megamoe"
+            and get_exec().moe.ep_dispatch_algorithm == "dynamic"
+        ):
+            logical_to_all_physical_map_padded = (
+                logical_to_all_physical_map_padded.int()
+            )
+            logical_to_all_physical_map_num_valid = (
+                logical_to_all_physical_map_num_valid.int()
+            )
+
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=physical_to_logical_map_cpu,
@@ -881,6 +898,18 @@ def compute_logical_to_rank_dispatch_physical_map(
             )
         )
 
+    # Keep static placement in MegaGate's native format across EPLB updates.
+    # Casting a layer slice inside the captured forward adds a kernel per layer.
+    from sglang.srt.utils import is_sail
+
+    if (
+        is_sail()
+        and logical_to_all_physical_map.is_cuda
+        and get_exec().moe.moe_a2a_backend == "megamoe"
+    ):
+        logical_to_rank_dispatch_physical_map = (
+            logical_to_rank_dispatch_physical_map.int()
+        )
     return _copy_to_device_if_needed(
         logical_to_rank_dispatch_physical_map, str(logical_to_all_physical_map.device)
     )

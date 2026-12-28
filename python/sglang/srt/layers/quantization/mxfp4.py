@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING, List, Optional
 
@@ -256,13 +256,9 @@ if _is_hip:
         dynamic_mxfp4_quant = e8m0_shuffle = err
 
 if is_sail():
-    try:
-        # necessary call for mxfp4 deepgemm usage
-        from deep_gemm import preprocess_mxfp4_scales
-    except ImportError as e:
-        from sglang.srt.utils import logger
-
-        logger.warning(f"Import deepgemm error for running mxfp4 on PPU! {e}")
+    # Unified entrypoint: uses deep_gemm.preprocess_mxfp4_scales when
+    # available, with a pure-PyTorch fallback otherwise.
+    from sglang.srt.layers.deep_gemm_wrapper import preprocess_mxfp4_scales
     from sglang.srt.layers.quantization.ppu_mxfp4_utils import downcast_to_mxfp4
 
 
@@ -297,6 +293,94 @@ def _dequant_mxfp4_to_bf16_torch(
         dq = torch.where((s == 0xFF).unsqueeze(-1), float("nan"), dq)
         out[start : start + rows_per_chunk] = dq.view(-1, k).to(torch.bfloat16)
     return out.view(*lead, k)
+
+
+def _pad_hopper_mxfp4_scale(scale, k_size):
+    # triton_kernels' HOPPER_SCALE branch (matmul_details/_matmul.py) loads the w
+    # scales unmasked over cdiv(k_size, 128) tiles; drop when that load is masked.
+    mxfp4_block = 32
+    want = round_up(k_size, 128) // mxfp4_block
+    if scale.shape[-1] >= want:
+        return scale
+    return torch.nn.functional.pad(scale, (0, want - scale.shape[-1]), value=_UE8M0_ONE)
+
+
+@lru_cache(maxsize=1)
+def _mx_block_kwargs():
+    # triton_kernels 3.8 rejects an mx scale without its block size; the field is
+    # absent in 3.7, which ROCm still ships, so probe before importing the value.
+    from triton_kernels.matmul import PrecisionConfig
+
+    if "b_microblock_size" not in {f.name for f in fields(PrecisionConfig)}:
+        return {}
+
+    from triton_kernels.numerics_details.mxfp import MXFP_BLOCK_SIZE
+
+    return {"b_microblock_size": int(MXFP_BLOCK_SIZE)}
+
+
+def _preprocess_ppu_mxfp4_weight_scales(
+    scales: torch.Tensor, logical_k: int
+) -> torch.Tensor:
+    """Prepare checkpoint E8M0 weights once, using the target PPU layout."""
+    sm = get_device_sm()
+    if sm == 89:
+        return preprocess_mxfp4_scales(scales)
+    assert sm == 90, f"PPU MXFP4 weight preprocessing needs SM89/SM90, got {sm}"
+    import deep_gemm
+
+    assert scales.dtype == torch.uint8
+    assert scales.ndim == 3
+    # Checkpoint bytes are biased exponents; decode powers of two exactly.
+    fp32_scales = (scales.to(torch.int32) << 23).view(torch.float32)
+    return deep_gemm.transform_sf_into_required_layout(
+        fp32_scales,
+        mn=scales.shape[-2],
+        k=logical_k,
+        recipe=(1, 32),
+        num_groups=scales.shape[0],
+        disable_ue8m0_cast=False,
+    )
+
+
+def _swizzle_mxfp4(quant_tensor, scale, num_warps):
+    """weight swizzle for mxfp4 moe, used for OAI mxfp4 kernel"""
+    import triton_kernels.matmul_details.opt_flags as opt_flags
+    from triton_kernels.numerics import InFlexData
+    from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
+    from triton_kernels.tensor_details import layout
+
+    value_layout = layout.make_default_matmul_mxfp4_w_layout(mx_axis=-2)
+    value_layout_opts = {}
+    scale_layout = layout.make_default_matmul_mxfp4_w_scale_layout(
+        mx_axis=-2, num_warps=num_warps
+    )
+    scale_layout_opts = {}
+    if get_platform().is_sm100:
+        constraints = {
+            "is_persistent": True,
+            "epilogue_subtile": 1,
+        }
+        opt_flags.update_opt_flags_constraints(constraints)
+    elif get_platform().is_sm90:
+        constraints = {
+            "split_k": 1,
+        }
+        opt_flags.update_opt_flags_constraints(constraints)
+        k_size = quant_tensor.shape[-1] * 2  # packed e2m1: 2 fp4 values per byte
+        scale = _pad_hopper_mxfp4_scale(scale=scale, k_size=k_size)
+    elif get_platform().is_cuda and get_platform().device_capability < (9, 0):
+        # No scale layout carries the warp count below Hopper, and the tile
+        # formula gives the batch-1 decode tile a single warp.
+        opt_flags.update_opt_flags_constraints({"num_warps": num_warps})
+    # transpose the tensor so that the quantization axis is on dim1
+    quant_tensor = quant_tensor.transpose(-2, -1)
+    scale = scale.transpose(-2, -1)
+    quant_tensor = convert_layout(
+        wrap_torch_tensor(quant_tensor, dtype=FP4), value_layout, **value_layout_opts
+    )
+    scale = convert_layout(wrap_torch_tensor(scale), scale_layout, **scale_layout_opts)
+    return quant_tensor, InFlexData(), scale
 
 
 def _dequant_mxfp4_to_bf16(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -672,7 +756,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         moe_runner_backend = get_moe_runner_backend()
         if moe_runner_backend.is_deep_gemm():
             assert _is_sail and get_device_sm() >= 89, (
-                f"Only ppu sm89 and above support mxfp4 deep_gemm, use other moe backend on current platform please."
+                "Only ppu sm89 and above support mxfp4 deep_gemm, use other moe backend on current platform please."
             )
             return True
         if moe_runner_backend.is_auto():
@@ -1075,7 +1159,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if self.use_deep_gemm or self.use_mega_moe:
-            # PPU DeepGEMM MoE uses FP4xFP4 (f4f4) with preprocess_mxfp4_scales.
+            # PPU DeepGEMM W4A4 uses SM89 legacy or SM90 native weight scales.
             # The SM100 path below assumes FP8 activations + FP4 weights via
             # recipe=(1,32) and f8f8 APIs that accept logical-K recipes; PPU's
             # nopad f8f8 kernel compares physical K and asserts
@@ -1089,23 +1173,54 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     import deep_gemm
 
                     mma_type = self._mega_moe_mma_type
-                    transform = deep_gemm.transform_weights_for_mega_moe
-                    if mma_type == "fp8xmxfp4":
-                        transform = deep_gemm.transform_weights_for_w4a8_mega_moe
-                    elif mma_type == "bf16xmxfp4":
-                        transform = deep_gemm.transform_weights_for_w4a16_mega_moe
+                    if get_device_sm() == 90:
+                        from sglang.srt.layers.moe.mega_moe import (
+                            _ppu_mega_moe_mma_type,
+                        )
 
-                    # PPU MegaMoE consumes raw uint8 scales, before preprocessing.
-                    l1_pair, l2_pair = transform(
-                        (
-                            layer.w13_weight.data,
-                            torch.stack(list(layer.w13_weight_scale)),
-                        ),
-                        (
-                            layer.w2_weight.data,
-                            torch.stack(list(layer.w2_weight_scale)),
-                        ),
-                    )
+                        mma_type = _ppu_mega_moe_mma_type(mma_type)
+                        transform = deep_gemm.ppu0017_transform_weights_for_mega_moe
+                        w13 = layer.w13_weight.data
+                        w2 = layer.w2_weight.data
+                        if w13.dtype not in (torch.int8, torch.uint8):
+                            w13 = w13.view(torch.int8)
+                        if w2.dtype not in (torch.int8, torch.uint8):
+                            w2 = w2.view(torch.int8)
+
+                        # The transform wants contiguous FP32 scales shaped
+                        # (E, N, K/32); the checkpoint stores UE8M0 bytes.
+                        def _scales_fp32(scales):
+                            sf = torch.stack(list(scales))
+                            if sf.dtype == torch.float32:
+                                return sf
+                            if sf.dtype == torch.uint8:
+                                sf = sf.view(torch.float8_e8m0fnu)
+                            return sf.to(torch.float32)
+
+                        l1_pair, l2_pair = transform(
+                            (w13, _scales_fp32(layer.w13_weight_scale)),
+                            (w2, _scales_fp32(layer.w2_weight_scale)),
+                            activation="swiglu",
+                            mma_type=mma_type,
+                        )
+                    else:
+                        transform = deep_gemm.transform_weights_for_mega_moe
+                        if mma_type == "fp8xmxfp4":
+                            transform = deep_gemm.transform_weights_for_w4a8_mega_moe
+                        elif mma_type == "bf16xmxfp4":
+                            transform = deep_gemm.transform_weights_for_w4a16_mega_moe
+
+                        # PPU MegaMoE consumes raw uint8 scales, before preprocessing.
+                        l1_pair, l2_pair = transform(
+                            (
+                                layer.w13_weight.data,
+                                torch.stack(list(layer.w13_weight_scale)),
+                            ),
+                            (
+                                layer.w2_weight.data,
+                                torch.stack(list(layer.w2_weight_scale)),
+                            ),
+                        )
                     layer.mega_l1_weights = l1_pair
                     layer.mega_l2_weights = l2_pair
                     layer.w13_weight.data = l1_pair[0]
@@ -1126,12 +1241,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     layer.w2_weight_bias = Parameter(
                         w2_weight_bias, requires_grad=False
                     )
-                w13_scale = preprocess_mxfp4_scales(
-                    torch.stack(list(layer.w13_weight_scale), dim=0)
+                w13_scale = _preprocess_ppu_mxfp4_weight_scales(
+                    layer.w13_weight_scale, layer.w13_weight.shape[-1] * 2
                 )
                 layer.w13_weight_scale = Parameter(w13_scale, requires_grad=False)
-                w2_scale = preprocess_mxfp4_scales(
-                    torch.stack(list(layer.w2_weight_scale), dim=0)
+                w2_scale = _preprocess_ppu_mxfp4_weight_scales(
+                    layer.w2_weight_scale, layer.w2_weight.shape[-1] * 2
                 )
                 layer.w2_weight_scale = Parameter(w2_scale, requires_grad=False)
                 layer._mxfp4_backend = "deep_gemm"
@@ -1582,18 +1697,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight_bias = Parameter(w13_weight_bias, requires_grad=False)
                 layer.w2_weight_bias = Parameter(w2_weight_bias, requires_grad=False)
 
-            w13_weight_scale = layer.w13_weight_scale
-            w2_weight_scale = layer.w2_weight_scale
-            processed_w13_scale = []
-            for idx, scale_uint8 in enumerate(w13_weight_scale):
-                processed_w13_scale.append(scale_uint8)
-            processed_w2_scale = []
-            for idx, scale_uint8 in enumerate(w2_weight_scale):
-                processed_w2_scale.append(scale_uint8)
-
-            w13_scale = preprocess_mxfp4_scales(torch.stack(processed_w13_scale, dim=0))
+            w13_scale = _preprocess_ppu_mxfp4_weight_scales(
+                layer.w13_weight_scale, layer.w13_weight.shape[-1] * 2
+            )
             layer.w13_weight_scale = Parameter(w13_scale, requires_grad=False)
-            w2_scale = preprocess_mxfp4_scales(torch.stack(processed_w2_scale, dim=0))
+            w2_scale = _preprocess_ppu_mxfp4_weight_scales(
+                layer.w2_weight_scale, layer.w2_weight.shape[-1] * 2
+            )
             layer.w2_weight_scale = Parameter(w2_scale, requires_grad=False)
         else:
             w13_weight = _dequant_mxfp4_to_bf16(

@@ -9,7 +9,9 @@ import torch
 from sglang.kernels.ops.moe.mega_gate import bf16_mega_gate
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.moe.topk import (
+    StandardTopKOutput,
     TopKConfig,
     _post_process_topk_ids,
     apply_routing_simulation,
@@ -23,6 +25,8 @@ from sglang.srt.utils.log_utils import print_info_once
 
 _is_sail = is_sail()
 _FALLBACK_MSG = "MegaGate fallback: the regular router keeps routing"
+# PPU17 launches multiple token blocks up to mega_gate_layout::kNumMaxTokens.
+_PPU17_MEGA_GATE_MAX_ROWS = 1 << 20
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
 
@@ -36,9 +40,7 @@ class MegaGateRouting(NamedTuple):
 
 @functools.lru_cache(maxsize=1)
 def _sail_mega_gate_available() -> bool:
-    # The checked PPU kernels dispatch architecture major 8; other SAIL devices
-    # retain the regular router until their library exposes a verified path.
-    if _device_sm < 89 or _device_sm // 10 != 8:
+    if _device_sm not in (89, 90):
         return False
     try:
         import deep_gemm
@@ -78,10 +80,76 @@ def _sail_mega_gate_available() -> bool:
     )
 
 
+def ppu_plain_gate(topk, weight, hidden_states):
+    """Fuse ungrouped BF16 routing only when no placement work is skipped."""
+    if not (_is_sail and _device_sm == 90 and envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()):
+        return None
+    from sglang.srt.layers.moe.topk import (
+        build_precomputed_topk_output,
+        precomputed_topk_postprocess_is_noop,
+    )
+
+    cfg = topk.topk_config
+    bias = cfg.correction_bias
+    if (
+        not _mega_gate_rows_supported(hidden_states.shape[0])
+        or get_exec().deterministic.enable_deterministic_inference
+        or get_exec().moe.enable_eplb
+        or topk.enable_waterfill
+        or not cfg.renormalize
+        or cfg.custom_routing_function is not None
+        or cfg.torch_native
+        or cfg.scoring_func not in ("sigmoid", "softmax")
+        or (cfg.scoring_func == "softmax" and bias is not None)
+        or (cfg.num_expert_group or 1) != 1
+        or (cfg.topk_group or 1) != 1
+        or not precomputed_topk_postprocess_is_noop(cfg)
+        or hidden_states.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not weight.is_contiguous()
+        or not hidden_states.is_contiguous()
+        or weight.shape[1] % 256
+        or weight.shape[0] % 4
+        or weight.shape[0] > 1024
+        or not 0 < cfg.top_k <= min(32, weight.shape[0])
+        or (
+            bias is not None
+            and (
+                bias.dtype != torch.float32
+                or not bias.is_contiguous()
+                or bias.shape != (weight.shape[0],)
+            )
+        )
+    ):
+        return None
+    weights, ids = bf16_mega_gate(
+        hidden_states,
+        weight,
+        cfg.top_k,
+        ep_rank=get_parallel().moe_ep_rank,
+        bias=bias,
+        scoring_func=cfg.scoring_func,
+        routed_scaling_factor=(
+            float(cfg.routed_scaling_factor)
+            if cfg.apply_routed_scaling_factor_on_output
+            and cfg.routed_scaling_factor is not None
+            else 1.0
+        ),
+    )
+    return build_precomputed_topk_output(weights, ids, cfg, topk.layer_id)
+
+
 def mega_gate_supported(moe) -> bool:
+    glm = (
+        _is_sail
+        and _device_sm == 90
+        and moe.config.model_type in ("glm_moe_dsa", "glm5_next_text")
+        and envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+        and not moe.is_hash
+    )
     if (
         (not _sail_mega_gate_available() if _is_sail else _device_sm // 10 != 10)
-        or moe.config.model_type != "deepseek_v41"
+        or (moe.config.model_type != "deepseek_v41" and not glm)
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
@@ -114,6 +182,17 @@ def mega_gate_supported(moe) -> bool:
             and moe.topk.topk == top_k
         )
     config = moe.topk.topk_config
+    if glm:
+        return (
+            config.scoring_func == "sigmoid"
+            and (config.num_expert_group or 1) == 1
+            and (config.topk_group or 1) == 1
+            and config.renormalize
+            and config.top_k == top_k
+            and config.num_shared_topk_slots == 0
+            and config.custom_routing_function is None
+            and not config.torch_native
+        )
     return (
         config.scoring_func == "sqrtsoftplus"
         and config.sqrtsoftplus_log1p
@@ -125,6 +204,11 @@ def mega_gate_supported(moe) -> bool:
         and config.custom_routing_function is None
         and not config.torch_native
     )
+
+
+def _mega_gate_rows_supported(rows: int) -> bool:
+    limit = _PPU17_MEGA_GATE_MAX_ROWS if _is_sail and _device_sm == 90 else 2048
+    return 0 < rows <= limit
 
 
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
@@ -146,7 +230,8 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     use_mega_gate = (
         supported_mode
         and moe.mega_gate_supported
-        and 0 < hidden_states.shape[0] <= max_rows
+        and hidden_states.shape[0] <= max_rows
+        and _mega_gate_rows_supported(hidden_states.shape[0])
         and not get_forward().sp_active
         and hidden_states.dtype == torch.bfloat16
         and hidden_states.is_contiguous()
@@ -279,6 +364,9 @@ def run_mega_gate(
             routed_scaling_factor if in_buffer or fused_in_topk else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
+        scoring_func="sqrtsoftplus"
+        if moe.is_hash
+        else moe.topk.topk_config.scoring_func,
         bias=moe.gate.e_score_correction_bias,
         image_bias=moe.gate.e_score_correction_bias_vl if image is not None else None,
         image_token_mask=image,
@@ -340,3 +428,41 @@ def run_mega_gate(
     return MegaGateRouting(
         weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
     )
+
+
+def maybe_mega_gate_topk(
+    moe,
+    hidden_states: torch.Tensor,
+    input_ids_global: Optional[torch.Tensor] = None,
+) -> Optional[StandardTopKOutput]:
+    """Fused gate + top-k for the regular MoE path (no MegaMoE buffer).
+
+    Returns None whenever the routing contract is not covered, so the caller
+    keeps the separate gate GEMM and top-k. The weights follow the
+    ``select_experts`` convention: already scaled only when the runner fuses
+    the routed scale into top-k."""
+    if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
+        return None
+    if (
+        not _is_sail
+        or not _mega_gate_rows_supported(hidden_states.shape[0])
+        or get_forward().sp_active
+    ):
+        return None
+    if not moe.mega_gate_supported:
+        print_info_once(_FALLBACK_MSG)
+        return None
+    if hidden_states.dtype != torch.bfloat16 or not hidden_states.is_contiguous():
+        print_info_once(_FALLBACK_MSG)
+        return None
+    # --moe-runner-backend auto resolves per quant method without rewriting the
+    # global flag, so read the backend the expert layer actually built.
+    runner = getattr(getattr(moe, "experts", None), "runner", None)
+    backend = getattr(runner, "runner_backend", None) or get_moe_runner_backend()
+    if not backend.is_deep_gemm():
+        print_info_once(_FALLBACK_MSG)
+        return None
+    routing = run_mega_gate(moe, hidden_states, input_ids_global)
+    if routing is None or routing.in_buffer or routing.topk_ids is None:
+        return None
+    return StandardTopKOutput(routing.topk_weights, routing.topk_ids, None)

@@ -12,6 +12,7 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import ExpertDistributionRecorder
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -848,6 +849,49 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             method.create_moe_runner(layer, cfg)
             self.assertIsNone(method.get_moe_runner_backend(layer))
 
+    def test_ppu17_block_budget_restores_and_never_expands(self):
+        for current, expected in ((142, 140), (128, 128)):
+            dg = MagicMock()
+            dg.get_num_sms.return_value = current
+            with (
+                patch.object(mega_moe, "_mega_moe_max_num_sms", return_value=142),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=142),
+                ),
+                self.assertRaisesRegex(RuntimeError, "launch"),
+                mega_moe._fp8_block_sm_budget(dg),
+            ):
+                raise RuntimeError("launch")
+            calls = [call(expected), call(current)] if expected != current else []
+            self.assertEqual(dg.set_num_sms.call_args_list, calls)
+
+    def test_ppu17_fp8_blockwise_dispatch(self):
+        from sglang.srt.layers.moe import mega_moe_ppu as ppu
+
+        pair = SimpleNamespace(weight=torch.zeros(1))
+        layer = SimpleNamespace(
+            w13_weight=torch.ones(1),
+            w2_weight=torch.ones(1),
+            w13_weight_scale_inv=torch.ones(1),
+            w2_weight_scale_inv=torch.ones(1),
+        )
+        dg = ModuleType("deep_gemm")
+        dg.ppu0017_transform_weights_for_fp8_mega_moe = MagicMock(
+            return_value=(pair, pair)
+        )
+        dg.ppu0017_fp8_fp8_mega_moe = MagicMock()
+        dg.ppu0017_mega_moe_pre_dispatch = MagicMock()
+        with patch.dict(sys.modules, {"deep_gemm": dg}):
+            ppu.build_ppu_block_fp8_mega_weights(layer)
+            ppu.build_ppu_block_fp8_mega_weights(layer)
+            self.assertTrue(ppu.is_ppu_mega_moe_available(layer))
+            self.assertFalse(ppu._supports_shared_api(dg, "fp8xfp8"))
+            dg.ppu0017_transform_weights_for_fp8_mega_moe.assert_called_once()
+            self.assertIs(layer.mega_l1_weights, pair)
+            self.assertEqual(layer._mega_moe_mma_type, "fp8xfp8")
+
     def test_ppu_channelwise_buffer_does_not_reuse_other_scale_layouts(self):
         self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
             side_effect=(object(), object(), object())
@@ -1305,6 +1349,57 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             )
             yield
 
+    def test_ppu_glm_sigmoid_requires_single_group(self):
+        rt = mega_gate_runtime
+        moe = self._mega_gate_moe()
+        cfg = moe.topk.topk_config
+        cfg.scoring_func = "sigmoid"
+        cfg.use_grouped_topk = True
+        cfg.topk_group = 1
+        with (
+            self._mega_gate_env(),
+            patch.object(rt, "_is_sail", True),
+            patch.object(rt, "_device_sm", 90),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
+        ):
+            for model in ("glm_moe_dsa", "glm5_next_text"):
+                moe.config.model_type = model
+                cfg.num_expert_group = 1
+                self.assertTrue(rt.mega_gate_supported(moe))
+                cfg.num_expert_group = 2
+                self.assertFalse(rt.mega_gate_supported(moe))
+
+    def test_ppu_plain_gate_routes_large_expert_sets(self):
+        rt = mega_gate_runtime
+        x = torch.ones(2, 256, dtype=torch.bfloat16)
+        with (
+            self._mega_gate_env(),
+            patch.object(rt, "_is_sail", True),
+            patch.object(rt, "_device_sm", 90),
+            patch.object(
+                rt, "get_parallel", return_value=SimpleNamespace(moe_ep_rank=0)
+            ),
+            patch.object(
+                topk_module, "precomputed_topk_postprocess_is_noop", return_value=True
+            ),
+            patch.object(
+                topk_module, "build_precomputed_topk_output", return_value="fused"
+            ),
+            patch.object(rt, "bf16_mega_gate", return_value=(None, None)) as gate,
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
+        ):
+            for experts, score in ((768, "softmax"), (896, "sigmoid")):
+                weight = torch.ones(experts, 256, dtype=x.dtype)
+                cfg = topk_module.TopKConfig(top_k=8, scoring_func=score)
+                router = SimpleNamespace(
+                    topk_config=cfg, enable_waterfill=False, layer_id=0
+                )
+                self.assertEqual(rt.ppu_plain_gate(router, weight, x), "fused")
+                self.assertEqual(gate.call_args.kwargs["scoring_func"], score)
+                cfg.num_expert_group = 2
+                self.assertIsNone(rt.ppu_plain_gate(router, weight, x))
+            self.assertEqual(gate.call_count, 2)
+
     def test_mega_gate_admission_falls_back_for_unsupported_routers(self):
         moe = self._mega_gate_moe()
         supported = mega_gate_runtime.mega_gate_supported
@@ -1345,6 +1440,27 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 ):
                     self.assertFalse(use(moe, hidden, decode))
                 self.assertFalse(use(moe, hidden, None))
+
+                with patch.multiple(mega_gate_runtime, _is_sail=True, _device_sm=90):
+                    prefill = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+                    for rows, admitted in (
+                        (0, False),
+                        (2048, True),
+                        (2049, True),
+                        (16384, True),
+                        (1 << 20, True),
+                        ((1 << 20) + 1, False),
+                    ):
+                        x = torch.empty(
+                            (rows, 256), dtype=torch.bfloat16, device="meta"
+                        )
+                        self.assertEqual(use(moe, x, prefill), admitted)
+                    for mode in (ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
+                        self.assertTrue(
+                            use(moe, hidden, SimpleNamespace(forward_mode=mode))
+                        )
+                    with patch.object(mega_gate_runtime, "_is_sail", False):
+                        self.assertFalse(use(moe, hidden, prefill))
 
     def test_mega_gate_routes_vision_hash_and_padding(self):
         for is_hash in (False, True):
@@ -1398,6 +1514,320 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             weights,
                             torch.tensor([[0.5 * scale] * 2] * 3 + [[0.0, 0.0]]),
                         )
+
+    def test_mega_gate_ppu17_row_limit(self):
+        with (
+            patch.object(mega_gate_runtime, "_is_sail", True),
+            patch.object(mega_gate_runtime, "_device_sm", 90),
+        ):
+            supported = mega_gate_runtime._mega_gate_rows_supported
+            self.assertFalse(supported(0))
+            self.assertTrue(supported(2049))
+            self.assertTrue(supported(1 << 20))
+            self.assertFalse(supported((1 << 20) + 1))
+            with patch.object(mega_gate_runtime, "_device_sm", 89):
+                self.assertFalse(supported(2049))
+
+    def test_ppu_shared_preparation_follows_megamoe_backend(self):
+        from sglang.srt.layers.moe import mega_moe_ppu as ppu
+
+        moe = SimpleNamespace(experts=SimpleNamespace(_mega_moe_weights_built=True))
+        with (
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(mega_moe, "_device_sm", 90),
+            patch.object(mega_moe, "get_moe_a2a_backend") as backend,
+            patch.object(mega_moe, "envs", SimpleNamespace()),
+            patch.object(ppu, "prepare_ppu_shared_experts") as prepare,
+        ):
+            backend.return_value.is_megamoe.return_value = True
+            mega_moe.prepare_mega_moe_shared_experts(moe)
+            prepare.assert_called_once_with(moe, mega_moe._mega_moe_buffer)
+            prepare.reset_mock()
+            backend.return_value.is_megamoe.return_value = False
+            mega_moe.prepare_mega_moe_shared_experts(moe)
+            backend.return_value.is_megamoe.return_value = True
+            moe.experts._mega_moe_weights_built = False
+            mega_moe.prepare_mega_moe_shared_experts(moe)
+            prepare.assert_not_called()
+
+    def test_ppu_shared_scale_contract(self):
+        from sglang.srt.layers.moe import mega_moe_ppu as ppu
+
+        linear = SimpleNamespace(
+            weight=torch.empty((64, 128), dtype=torch.float8_e4m3fn),
+            weight_scale_inv=torch.tensor([[1.0] * 4, [0.25] * 4]),
+        )
+        w, sf = ppu._shared_pair(linear, 64, 128)
+        self.assertEqual(w.data_ptr(), linear.weight.data_ptr())
+        self.assertEqual(sf.shape, (64, 4))
+        self.assertTrue((sf[:32] == 1).all() and (sf[32:] == 0.25).all())
+        for bad in (0, -1, 1.5, float("inf"), float("nan")):
+            linear.weight_scale_inv[0, 0] = bad
+            self.assertIsNone(ppu._shared_pair(linear, 64, 128))
+
+    def test_ppu_shared_routing(self):
+        from sglang.srt.layers.moe import mega_moe_ppu as ppu
+
+        dg = ModuleType("deep_gemm")
+        self.assertFalse(ppu._supports_shared_api(dg, "fp4xfp4"))
+        dg._C = SimpleNamespace(
+            QuantMode=SimpleNamespace(MXFP8=1),
+            ppu0017_mega_moe_pre_dispatch=MagicMock(),
+        )
+        dg.ppu0017_mega_moe_pre_dispatch = MagicMock()
+        dg.ppu0017_fp4_fp4_mega_moe = MagicMock()
+        dg.ppu0017_fp8_fp4_mega_moe = MagicMock()
+        dg.fp4_fp4_mega_moe = MagicMock()
+        for mma, n, dual in (
+            ("fp4xfp4", 5, True),
+            ("fp4xfp4", 5, False),
+            ("fp4xfp4", 0, False),
+            ("fp8xfp4", 5, False),
+        ):
+            with (
+                self.subTest(mma=mma, n=n, dual=dual),
+                patch.dict(sys.modules, {"deep_gemm": dg}),
+            ):
+                ext = dg._C.ppu0017_mega_moe_pre_dispatch
+                ext.reset_mock()
+                buf = SimpleNamespace(
+                    mma_type=mma,
+                    num_shared_experts=1,
+                    topk_idx=torch.ones((n, 2), dtype=torch.int64),
+                    topk_weights=torch.ones((n, 2)),
+                )
+                experts = SimpleNamespace(
+                    _mega_moe_mma_type=mma, mega_l1_weights=1, mega_l2_weights=2
+                )
+                rows = torch.zeros((n, 128), dtype=torch.bfloat16)
+                pair = (
+                    torch.empty((n, 128), dtype=torch.float8_e4m3fn),
+                    torch.empty((n, 1), dtype=torch.int32),
+                )
+                args = (experts, rows, None, None, buf, n)
+                with self.assertRaises(ValueError):
+                    ppu.run_ppu_mega_routed(*args, hidden_size=128)
+                y = ppu.run_ppu_mega_routed(
+                    *args,
+                    hidden_size=128,
+                    input_in_buffer=True,
+                    routing_in_buffer=True,
+                    shared_l1_weights=3,
+                    shared_l2_weights=4,
+                    shared_input=pair if dual else None,
+                )
+                self.assertEqual(y.shape, rows.shape)
+                kernel = ppu._ppu_mega_moe_kernel(dg, mma)
+                kwargs = kernel.call_args.kwargs
+                self.assertEqual(kwargs["shared_l1_weights"], 3)
+                self.assertEqual(kwargs["shared_l2_weights"], 4)
+                if dual:
+                    self.assertIs(kwargs["shared_input"], pair)
+                elif mma == "fp8xfp4":
+                    self.assertNotIn("shared_input", kwargs)
+                if mma == "fp4xfp4" and not dual and n:
+                    ext.assert_called_once()
+                    for src, dst in zip((1, 2), (5, 6)):
+                        a = ext.call_args.args
+                        self.assertNotEqual(a[src].data_ptr(), a[dst].data_ptr())
+                else:
+                    ext.assert_not_called()
+                dg.fp4_fp4_mega_moe.assert_not_called()
+                dg.ppu0017_mega_moe_pre_dispatch.assert_not_called()
+
+    def test_ppu_fused_shared_skips_external_add(self):
+        moe = SimpleNamespace(
+            alt_stream=None,
+            mega_shared_l1_weights=object(),
+            _forward_shared_experts=MagicMock(return_value=torch.ones(1, 128)),
+        )
+        rows = torch.zeros(1, 128)
+        with (
+            patch.object(mega_moe, "_use_amd_flydsl_mega_moe", return_value=False),
+            patch.object(mega_moe, "_run_mega_routed", return_value=rows.clone()),
+        ):
+            self.assertTrue(torch.equal(mega_moe.forward_mega_moe(moe, rows), rows))
+            moe._forward_shared_experts.assert_not_called()
+            moe.mega_shared_l1_weights = None
+            self.assertTrue((mega_moe.forward_mega_moe(moe, rows) == 1).all())
+            moe._forward_shared_experts.assert_called_once()
+
+    def test_mega_gate_ppu_fp4_direct_input_and_fallback(self):
+        backend = ModuleType("deep_gemm")
+        backend._C = SimpleNamespace()
+        buf = SimpleNamespace(
+            x=torch.empty((8, 2560), dtype=torch.int8),
+            x_sf=torch.empty((8, 40), dtype=torch.int32),
+        )
+        moe = SimpleNamespace(experts=object(), mega_shared_l1_weights=None)
+        rows = torch.empty((5, 5120), dtype=torch.bfloat16)
+        with (
+            patch.dict(sys.modules, {"deep_gemm": backend}),
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(mega_moe, "_device_sm", 90),
+            patch.object(mega_moe, "_mega_moe_mma_type", return_value="fp4xfp4"),
+            patch.object(mega_moe, "should_use_mega_moe", return_value=True),
+            patch.object(mega_moe, "_mega_moe_buffer", return_value=buf),
+        ):
+            target = mega_moe.mega_moe_input_target
+            self.assertIsNone(target(moe, rows, None))
+            backend._C.supports_ppu_mhc_mxfp4 = True
+            ready = target(moe, rows, None)
+            x, sf, shared, tile = ready.views()
+            self.assertEqual(x.data_ptr(), buf.x.data_ptr())
+            self.assertEqual(sf.data_ptr(), buf.x_sf.data_ptr())
+            self.assertEqual((shared, tile), (None, 0))
+            ready.mark(rows)
+            matches = mega_moe._mega_moe_input_in_buffer
+            self.assertTrue(matches(rows, buf, 5))
+            self.assertFalse(matches(rows, object(), 5))
+            self.assertFalse(matches(rows, buf, 4))
+            moe.mega_shared_l1_weights = object()
+            self.assertEqual(len(target(moe, rows, None).views()), 4)
+            backend._C.supports_ppu_mhc_dual_output = True
+            dual = target(moe, rows, None)
+            self.assertEqual(dual.shared_x.shape, rows.shape)
+            self.assertEqual(dual.shared_sf.shape, (5, 40))
+            dual.mark(rows)
+            tag = getattr(rows, mega_moe.MEGA_MOE_INPUT_TAG)
+            self.assertIs(tag[2][0], dual.shared_x)
+            self.assertIs(tag[2][1], dual.shared_sf)
+            buf.x_sf = buf.x_sf[:, :-1]
+            self.assertIsNone(target(moe, rows, None))
+
+    def test_mega_gate_buffer_routing_requires_matching_ppu_input(self):
+        """Only PPU inputs already quantized into this buffer skip pre-dispatch."""
+        for ppu, tagged in ((True, False), (True, True), (False, False)):
+            for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                with self.subTest(ppu=ppu, mode=mode, tagged=tagged):
+                    moe = self._mega_gate_moe()
+                    hidden = torch.ones((2, 256), dtype=torch.bfloat16)
+                    batch = SimpleNamespace(forward_mode=mode)
+                    buf = SimpleNamespace(
+                        topk_idx=torch.empty((2, 2), dtype=torch.int64),
+                        topk_weights=torch.empty((2, 2), dtype=torch.float32),
+                    )
+                    if tagged:
+                        setattr(hidden, mega_moe.MEGA_MOE_INPUT_TAG, (buf, 2))
+                    with (
+                        self._mega_gate_env(),
+                        envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
+                        get_forward().scoped(sp_active=False),
+                        patch.object(mega_moe, "_is_sail", ppu),
+                        patch.object(mega_gate_runtime, "_is_sail", ppu),
+                        patch.object(
+                            mega_gate_runtime, "_device_sm", 90 if ppu else 100
+                        ),
+                        patch.object(
+                            mega_moe, "_mega_moe_mma_type", return_value="fp8xfp4"
+                        ),
+                        patch.object(
+                            mega_moe, "_mega_moe_buffer", return_value=buf
+                        ) as get_buffer,
+                        patch.object(
+                            mega_moe,
+                            "run_mega_gate",
+                            wraps=mega_gate_runtime.run_mega_gate,
+                        ) as gate,
+                        patch.object(
+                            mega_moe,
+                            "_configure_mega_moe_deep_gemm_num_sms",
+                            return_value=nullcontext(),
+                        ),
+                        patch.object(
+                            mega_moe, "run_mega_routed_experts", return_value=hidden
+                        ) as run_experts,
+                    ):
+                        out = mega_moe._run_mega_routed(
+                            moe, hidden, batch, None, num_tokens=2
+                        )
+
+                    self.assertIs(out, hidden)
+                    gate.assert_called_once()
+                    run_experts.assert_called_once()
+                    direct = not ppu or tagged
+                    self.assertEqual(
+                        run_experts.call_args.kwargs["routing_in_buffer"], direct
+                    )
+                    self.assertEqual(
+                        run_experts.call_args.kwargs["routed_scaling_factor"],
+                        1.0,
+                    )
+                    ids, weights = run_experts.call_args.args[2:4]
+                    if not direct:
+                        get_buffer.assert_not_called()
+                        self.assertIsNone(gate.call_args.args[3])
+                        torch.testing.assert_close(ids, torch.tensor([[0, 1]] * 2))
+                        torch.testing.assert_close(weights, torch.ones((2, 2)))
+                    else:
+                        get_buffer.assert_called_once_with(moe)
+                        self.assertIs(gate.call_args.args[3], buf)
+                        self.assertIsNone(ids)
+                        self.assertIsNone(weights)
+                    moe.gate.assert_not_called()
+
+    def test_mega_gate_ppu_finalizes_eplb_once(self):
+        moe = self._mega_gate_moe()
+        hidden = torch.ones((2, 256), dtype=torch.bfloat16)
+        bound = torch.tensor([1])
+        info = ExpertLocationDispatchInfo(
+            "dynamic",
+            None,
+            torch.arange(7, -1, -1)[:, None],
+            torch.ones(8, dtype=torch.int32),
+            8,
+        )
+        for sm in (89, 90):
+            for simulate in (False, True):
+                buf = (
+                    SimpleNamespace(
+                        topk_idx=torch.empty((2, 2), dtype=torch.int64),
+                        topk_weights=torch.empty((2, 2)),
+                    )
+                    if sm == 90
+                    else None
+                )
+                with (
+                    self.subTest(sm=sm, simulate=simulate),
+                    self._mega_gate_env(),
+                    patch.object(mega_gate_runtime, "_device_sm", sm),
+                    patch.object(mega_gate_runtime, "_is_sail", True),
+                    patch.object(
+                        moe.topk, "routing_inputs", return_value=(bound, info)
+                    ),
+                    patch.object(
+                        mega_gate_runtime,
+                        "routing_simulation_enabled",
+                        return_value=simulate,
+                    ),
+                    patch.object(
+                        mega_gate_runtime, "apply_routing_simulation"
+                    ) as override,
+                    patch.object(mega_gate_runtime, "_post_process_topk_ids") as post,
+                ):
+                    routing = mega_gate_runtime.run_mega_gate(
+                        moe, hidden, None, buf, SimpleNamespace()
+                    )
+                post.assert_not_called()
+                self.assertEqual(routing.in_buffer, buf is not None)
+                self.assertEqual(routing.routed_scaling_factor, 1.0)
+                ids = buf.topk_idx if buf else routing.topk_ids
+                weights = buf.topk_weights if buf else routing.topk_weights
+                if simulate:
+                    override.assert_called_once()
+                    self.assertIs(override.call_args.kwargs["dispatch_info"], info)
+                    self.assertEqual(override.call_args.kwargs["weight_scale"], 2.0)
+                    for arg, output in zip(override.call_args.args, (ids, weights)):
+                        self.assertEqual(arg.data_ptr(), output.data_ptr())
+                else:
+                    override.assert_not_called()
+                # The mock leaves the gate output intact. Only the last writer
+                # should translate the logical pair to its physical placement.
+                expected = [0, 1] if simulate else [7, 6]
+                torch.testing.assert_close(ids, torch.tensor([expected, [-1, -1]]))
+                torch.testing.assert_close(
+                    weights, torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+                )
 
     def test_mega_gate_maps_eplb_in_kernel_and_records_from_buffer(self):
         moe = self._mega_gate_moe()
@@ -1679,10 +2109,53 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     else:
                         getattr(deep_gemm, name).assert_not_called()
 
+    def test_ppu_megamoe_startup_checks_device_abi(self):
+        from sglang.srt.arg_groups.mega_moe_hook import (
+            _require_ppu_mega_moe_deep_gemm_apis,
+        )
+
+        for sm, prefix in ((89, ""), (90, "ppu0017_")):
+            for w4a8, kernel in (
+                (False, "fp4_fp4_mega_moe"),
+                (True, "fp8_fp4_mega_moe"),
+            ):
+                dg = ModuleType("deep_gemm")
+                dg.get_symm_buffer_for_mega_moe = MagicMock()
+                for name in (
+                    "mega_moe_pre_dispatch",
+                    "transform_weights_for_mega_moe",
+                    kernel,
+                ):
+                    setattr(dg, prefix + name, MagicMock())
+                with (
+                    self.subTest(sm=sm, kernel=kernel),
+                    patch.dict(sys.modules, {"deep_gemm": dg}),
+                    envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(w4a8),
+                    envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(False),
+                    envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.override(False),
+                ):
+                    _require_ppu_mega_moe_deep_gemm_apis(sm)
+                    with self.assertRaisesRegex(ValueError, "mega_moe_pre_dispatch"):
+                        _require_ppu_mega_moe_deep_gemm_apis(89 if sm == 90 else 90)
+
     def test_ppu_experts_ready_from_sm89(self):
-        with patch.object(mega_moe, "_is_sail", True):
+        dg = ModuleType("deep_gemm")
+        dg.fp4_fp4_mega_moe = MagicMock()
+        dg.mega_moe_pre_dispatch = MagicMock()
+        experts = SimpleNamespace(
+            _mega_moe_weights_built=True, _mega_moe_mma_type="fp4xfp4"
+        )
+        with (
+            patch.object(mega_moe, "_is_sail", True),
+            patch.dict(sys.modules, {"deep_gemm": dg}),
+        ):
             for sm in (88, 89, 90):
                 with patch.object(mega_moe, "_device_sm", sm):
+                    if sm == 90:
+                        self.assertFalse(mega_moe.is_mega_moe_experts_ready(experts))
+                        dg.ppu0017_fp4_fp4_mega_moe = MagicMock()
+                        self.assertFalse(mega_moe.is_mega_moe_experts_ready(experts))
+                        dg.ppu0017_mega_moe_pre_dispatch = MagicMock()
                     self.assertEqual(
                         mega_moe.is_mega_moe_experts_ready(
                             SimpleNamespace(
