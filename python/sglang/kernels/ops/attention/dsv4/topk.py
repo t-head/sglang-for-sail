@@ -507,13 +507,48 @@ def topk_transform_packed_v2(
     )
 
 
+def _sparse_topk_fp32(
+    logits: torch.Tensor,
+    valid_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    out_indices: torch.Tensor,
+) -> None:
+    # Neither fused paging nor the small JIT kernel can rank FP32.
+    # V1 needs private scores and a tightly packed output.
+    from ..deep_select import _fallback_fp32_scores
+
+    k = out_indices.shape[1]
+    lens = valid_lens.reshape(-1).to(torch.int32).clamp(0, logits.shape[1])
+    if k > 2048:
+        # V1 stops at 2048. Stable sorting keeps valid -inf entries
+        # ahead of masked columns, including on short rows.
+        cols = torch.arange(logits.shape[1], device=logits.device)
+        masked = logits.masked_fill(cols >= lens[:, None], -torch.inf)
+        ids = masked.argsort(dim=1, descending=True, stable=True)[:, :k]
+        size = CANDIDATE_BLOCK_SIZE
+        slots = blocks.gather(1, ids // size) * size + ids % size
+        out_indices.fill_(-1)
+        out_indices[:, : ids.shape[1]].copy_(
+            slots.masked_fill(ids >= lens[:, None], -1)
+        )
+        return
+    out = out_indices
+    if not out.is_contiguous():
+        out = torch.empty_like(out_indices, memory_format=torch.contiguous_format)
+    topk_transform_paged(
+        _fallback_fp32_scores(logits), lens, blocks, out, CANDIDATE_BLOCK_SIZE
+    )
+    if out is not out_indices:
+        out_indices.copy_(out)
+
+
 def topk_transform_sparse(
     logits: torch.Tensor,
     valid_lens: torch.Tensor,
     blocks: torch.Tensor,
     out_indices: torch.Tensor,
 ) -> None:
-    """Top-``k`` (``k = out_indices.shape[1]``) of each row of the bf16 sparse
+    """Top-``k`` (``k = out_indices.shape[1]``) of each row of the sparse
     ``logits`` within its first ``valid_lens[b]`` columns, ``-1`` padded, unordered;
     column ``j`` is written as ``blocks[b, j // 8] * 8 + j % 8``: pool slots for the
     published blocks as pool slots / 8, compressed positions for logical ids."""
@@ -524,7 +559,9 @@ def topk_transform_sparse(
         )
 
         k = out_indices.shape[1]
-        if supports_v900_topk(k, paged=True):
+        if logits.dtype == torch.float32:
+            return _sparse_topk_fp32(logits, valid_lens, blocks, out_indices)
+        if logits.dtype == torch.bfloat16 and supports_v900_topk(k, paged=True):
             sail_topk_page_transform(
                 logits,
                 k,

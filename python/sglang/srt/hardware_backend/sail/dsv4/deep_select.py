@@ -112,8 +112,23 @@ def _wheel_topk(
         end = end.reshape(-1).to(torch.int32)
         if end.stride(0) != 1:
             end = end.contiguous()
-    # Let the wheel allocate: a caller buffer whose k is not a multiple of 8
-    # would be rejected by its row-stride contract.
+    # A padded view can meet the wheel's row alignment even when k does not.
+    # Preserve the temporary for incompatible layouts and aliased inputs.
+    output_alignment = _wheel_stride_requirement()[1]
+    direct = (
+        output_idx is not None
+        and output_idx.shape == (scores.shape[0], topk)
+        and output_idx.device == scores.device
+        and output_idx.dtype == torch.int32
+        and output_idx.stride(1) == 1
+        and output_idx.stride(0) >= topk
+        and output_idx.stride(0) * output_idx.element_size() % output_alignment == 0
+        and not any(
+            torch._C._overlaps(output_idx, src)
+            for src in (scores, end, output_idx_offset)
+            if src is not None
+        )
+    )
     values, indices = wheel_topk(
         scores,
         topk,
@@ -121,12 +136,12 @@ def _wheel_topk(
         end=end,
         indices_type=torch.int32,
         sorted_index=sorted_index,
-        output_idx=None,
+        output_idx=output_idx if direct else None,
         output_idx_offset=output_idx_offset,
         idx_oob_fill_value=idx_oob_fill_value,
         return_value=return_value,
     )
-    if output_idx is not None:
+    if output_idx is not None and not direct:
         output_idx.copy_(indices)
         indices = output_idx
     return values, indices
@@ -283,7 +298,9 @@ def sail_topk_page_transform(
 
         fused = getattr(wheel, "topk_page_transform", None)
         if callable(fused) and input.dtype == torch.bfloat16:
-            scores = _wheel_scores(input)
+            # Fused paging accepts arbitrary row strides and selects its own
+            # aligned or radix implementation. Only plain topk needs padding.
+            scores = input if input.stride(1) == 1 else input.contiguous()
             if end is not None:
                 end = end.reshape(-1).to(torch.int32).contiguous()
             return fused(

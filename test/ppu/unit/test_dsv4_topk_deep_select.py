@@ -275,9 +275,18 @@ def test_page_transform_matches_torch(k: int) -> None:
 
 
 @pytest.mark.parametrize("width", [4000, 4096])
-def test_page_transform_unaligned_row_stride(width: int) -> None:
-    # 4000 bf16 columns is not a multiple of the wheel's 1024 B run, so the
-    # dispatch materializes a padded copy before selecting.
+def test_page_transform_unaligned_row_stride(width: int, monkeypatch) -> None:
+    # Fused paging accepts 4000 BF16 columns without ordinary TopK row padding.
+    from deep_select import interface
+
+    fused = getattr(interface, "topk_page_transform", None)
+    if fused is not None:
+
+        def check_input(input, *args, **kwargs):
+            assert input is scores
+            return fused(input, *args, **kwargs)
+
+        monkeypatch.setattr(interface, "topk_page_transform", check_input)
     device, rows, k, page_size = torch.device("cuda"), 3, 128, 64
     scores = _distinct_bf16_rows(rows, width, device, seed=2)
     seq_lens = torch.tensor([width, width - 1, 7], dtype=torch.int32, device=device)
@@ -321,6 +330,46 @@ def test_page_transform_out_stride_and_custom_fill(
     assert got is out
     assert torch.all(storage[:, 100:] == -9)
     torch.testing.assert_close(got.sort(dim=-1).values, expected.sort(dim=-1).values)
+
+
+@pytest.mark.parametrize("k,stride", [(512, 512), (100, 104), (100, 100)])
+def test_topk_output_reuse(monkeypatch, k, stride):
+    """Reuse aligned rows even for odd-sized tiles, preserving padding."""
+    from deep_select import interface
+
+    scores = _distinct_bf16_rows(3, 1024, torch.device("cuda"))
+    storage = torch.full((3, stride), -9, device="cuda", dtype=torch.int32)
+    out = storage[:, :k]
+    original = interface.topk
+
+    def check_output(*args, **kwargs):
+        assert kwargs["output_idx"] is (out if stride % 8 == 0 else None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(interface, "topk", check_output)
+    _, indices = ds.topk(scores, k, output_idx=out)
+    assert indices is out
+    assert torch.all(storage[:, k:] == -9)
+    expected = scores.float().topk(k).indices.int()
+    torch.testing.assert_close(indices.sort().values, expected.sort().values)
+
+
+@pytest.mark.parametrize("k", [512, 3072])
+def test_sparse_fp32_preserves_near_ties(k):
+    """Scores distinct in FP32 can tie in BF16 across the selection boundary."""
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_sparse
+
+    scores = 1 + torch.arange(4096, device="cuda", dtype=torch.float32) * 5e-7
+    scores = scores.repeat(3, 1)
+    lens = torch.tensor([4096, 13, 0], dtype=torch.int32, device="cuda")
+    blocks = torch.arange(511, -1, -1, device="cuda", dtype=torch.int32).repeat(3, 1)
+    storage = torch.full((3, k + 8), -9, device="cuda", dtype=torch.int32)
+    expected = _reference_page(scores, lens, blocks, k, 8)
+    original = scores.clone()
+    topk_transform_sparse(scores, lens, blocks, storage[:, :k])
+    torch.testing.assert_close(storage[:, :k].sort().values, expected.sort().values)
+    assert torch.all(storage[:, k:] == -9)
+    torch.testing.assert_close(scores, original)
 
 
 def test_wheel_rejects_fp32_scores() -> None:
