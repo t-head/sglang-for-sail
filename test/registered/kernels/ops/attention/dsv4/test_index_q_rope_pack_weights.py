@@ -94,6 +94,23 @@ def _check_boundaries(heads):
 
 @unittest.skipUnless(is_sail() and torch.cuda.is_available(), "requires a PPU")
 class TestIndexQRoPEPackWeights(CustomTestCase):
+    def test_independent_half_warp_scales(self):
+        q, freqs, pos, weights, scale = make_index_q_inputs(5, 32, 8, torch.int64)
+        freqs.fill_(1 + 0j)
+        # 3.25 rounds to 3 and halves the second scale. 3.5 rounds to 4
+        # and keeps it. Exercise opposite decisions in each half warp.
+        blocks = q.unflatten(-1, (4, 32))
+        codes = q.new_tensor([0, -0.5, 1, -1.5, 2, -3, 0.5, -1])
+        blocks.copy_(codes.repeat(4))
+        blocks[..., -1] = q.new_tensor([3.25, 3.5, -3.5, -3.25])
+        # Mix floor and ordinary scales in one warp.
+        blocks[0, :, 0] *= 2**-16
+        blocks[1, :, 3] *= 2**-13
+        args = (q, freqs, pos, weights, scale)
+        _assert_bytes_equal(
+            run_fused_index_q(*args), run_split_index_q(*args), "half-warp scales"
+        )
+
     @unittest.skipUnless(
         is_sail() and torch.cuda.is_available() and get_device_sm() >= 89,
         "requires SAIL SM89+",

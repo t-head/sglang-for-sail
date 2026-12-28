@@ -46,7 +46,7 @@ struct IndexQParams {
   // Optional head-weight epilogue (kWeights): the raw `weights_proj` output for
   // the same (token, head) rows.
   const bf16_t* __restrict__ head_weights;  // [num_tokens * heads] bf16, or nullptr
-  WeightT* __restrict__ weights_out;  // [num_tokens * heads] bf16 or fp32, or nullptr
+  WeightT* __restrict__ weights_out;        // [num_tokens * heads] bf16 or fp32, or nullptr
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
@@ -140,6 +140,10 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
       cast<fp32x2_t>(cast<bf16x2_t>(fp32x2_t{tail.x * freq.x - tail.y * freq.y, tail.x * freq.y + tail.y * freq.x}));
   data[2] = rotated.x;
   data[3] = rotated.y;
+  IndexPacked out;
+#if defined(SGL_DSV4_INDEX_Q_PPU_E2M1) && SGL_CUDA_ARCH == 900
+  bool repack[2];
+#endif
 
   // The fake-quant result is already exact in bf16: e2m1 needs at most three
   // significant bits, and the power-of-two scales admitted by the amax floor fit bf16.
@@ -151,6 +155,22 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
 #ifdef SGL_DSV4_INDEX_Q_PPU_E2M1
     const auto code = index_q_pack_e2m1({__fmaf_rn(pair.x, inv_scale, 0.0f), __fmaf_rn(pair.y, inv_scale, 0.0f)});
 #if SGL_CUDA_ARCH == 900
+    // With a normal scale the largest rounded magnitude is 3, 4 or 6.
+    // Only 3 halves the pack scale. Keep the general path at the scale
+    // floor and where decoding to FP32 may overflow.
+    const uint32_t e = __float_as_uint(scale) >> 23;
+    repack[half] = !__all_sync(warp::kFullMask, e > 114 && e < 253);
+    if (!repack[half]) {
+      const uint32_t lo = code & 7u;
+      const uint32_t hi = (code >> 4) & 7u;
+      const auto large = __ballot_sync(warp::kFullMask, lo >= 6 || hi >= 6);
+      const bool halve = (large & (0xffffu << (threadIdx.x & 16))) == 0;
+      // Doubling the magnitude maps codes 0..5 to 0,2,4,5,6,7.
+      const auto delta = min(lo, 2u) | (min(hi, 2u) << 4);
+      out.payload[half] = clear_negative_zero(halve ? code + delta : code);
+      out.exponent[half] = e - halve;
+      continue;
+    }
     const fp32x2_t q{index_q_decode_e2m1(code) * scale, index_q_decode_e2m1(code >> 4) * scale};
 #else
     const fp32x2_t q{fp4::e2m1_value(code) * scale, fp4::e2m1_value(code >> 4) * scale};
@@ -164,9 +184,11 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
 
   // The packer's scale floor differs from fake quantization; keep both stages.
   // Each packed byte puts `.x` in the low nibble.
-  IndexPacked out;
 #pragma unroll
   for (uint32_t half = 0; half < 2; ++half) {
+#if defined(SGL_DSV4_INDEX_Q_PPU_E2M1) && SGL_CUDA_ARCH == 900
+    if (!repack[half]) continue;
+#endif
     const auto amax = warp::reduce_max<kHalfLanes>(fmaxf(fabsf(data[half * 2]), fabsf(data[half * 2 + 1])));
 #if defined(SGL_DSV4_INDEX_Q_PPU_E2M1) && SGL_CUDA_ARCH == 900
     // After fake quantization every positive normal value is 1 or 1.5
@@ -297,7 +319,8 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 /// Input heads are contiguous within each token. Row r uses token r / heads
 /// and head r % heads.
 template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights, typename WeightT>
-__global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams<WeightT> params) {
+__global__
+__launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams<WeightT> params) {
   using namespace device;
 
   constexpr uint32_t kPayloadBytes = kHeadDim / 2;
