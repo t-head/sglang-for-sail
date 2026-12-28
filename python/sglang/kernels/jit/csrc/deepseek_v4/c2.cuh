@@ -239,6 +239,12 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
   if constexpr (deepseek_v4::kv_encoding(kLayout) == KVLayout::V41_FP4) {
     // The fp4 cache takes the rotated bf16 value as is: its row quantizer is the fake quant, minus the dequant.
     const auto kv_row = Paged::row(params.kvcache, out_loc);
+#if defined(__HGGCCC__) && SGL_CUDA_ARCH == 900
+    if constexpr (kMode == C2Mode::Prefill) {
+      return deepseek_v4::v41::store_row_fp4<kVecSize, true>(
+          kv_row.data, kv_row.scale, tx, *reinterpret_cast<const float (*)[kVecSize]>(staged.data()));
+    }
+#endif
     return deepseek_v4::v41::store_row<kLayout>(kv_row.data, kv_row.scale, tx, staged);
   }
 
