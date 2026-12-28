@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from ppu_recipe import REPO_ROOT, _load_yaml
+import ppu_recipe
+import pr_model_sanity_rules
+import recipe_select
+import yaml
+from ppu_recipe import _load_yaml
 from pr_model_sanity import (
     PLAN,
     describe,
@@ -19,6 +25,171 @@ from pr_model_sanity_rules import (
     recipe_only,
     rule_cases,
 )
+
+
+def setUpModule():
+    """Exercise the trusted selector with a small catalog independent of release data."""
+    workspace = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(workspace.cleanup)
+    root = Path(workspace.name).resolve()
+    ppu = root / "test/ppu"
+    for module in (ppu_recipe, recipe_select, pr_model_sanity_rules):
+        bindings = patch.multiple(
+            module, REPO_ROOT=root, DEFAULT_POLICY_ROOT=ppu / "policy"
+        )
+        bindings.start()
+        unittest.addModuleCleanup(bindings.stop)
+    recipes = patch.object(ppu_recipe, "DEFAULT_RECIPES_ROOT", ppu / "recipes")
+    recipes.start()
+    unittest.addModuleCleanup(recipes.stop)
+    (root / ENVIRON).parent.mkdir(parents=True)
+    (root / ENVIRON).write_text("", encoding="utf-8")
+
+    def write(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    write(
+        ppu / "policy/datasets/gsm8k.yaml",
+        yaml.safe_load("""
+schema_version: ppu-dataset/v1
+id: gsm8k
+version: 2026-11
+dataset_asset: evalscope-gsm8k-offline
+subset_list: [main]
+few_shot_num: 4
+few_shot_random: false
+num_expected: 1319
+scoring: evalscope-default
+filters: {remove_until: "</think>"}
+"""),
+    )
+
+    def recipe(name, model_id, *, multi=False):
+        return {
+            "schema_version": "ppu-serving/v1",
+            "ppu": {
+                "framework": "sglang",
+                "visibility": "public",
+                "assets": {"model": name, "tokenizer": name},
+                "hf_model_id": f"fixture/{name}",
+                "topology": {
+                    "kind": "multi_node" if multi else "single_node",
+                    "nodes": 2 if multi else 1,
+                    "devices_per_node": 8,
+                },
+            },
+            "model": {
+                "model_id": model_id,
+                "base_args": ["--tp-size", "8"] + (["--pp-size", "2"] if multi else []),
+            },
+            "variants": {"default": {"precision": "bf16", "hardware": "zhenwu_m890"}},
+        }
+
+    def policy(key, doc, *, variant="default", preset=None):
+        model_id = doc["model"]["model_id"]
+        recipe_path = f"test/ppu/recipes/{model_id}.yaml"
+        write(root / recipe_path, doc)
+        # Explicit fields exercise the release selector that predates inheritance.
+        policy = yaml.safe_load("""
+schema_version: ppu-test-policy/v1
+accuracy_gate: {method: golden_band, golden_band_abs: 0.02, golden_source: framework_repo, save_per_question: true}
+tiers:
+  model_sanity:
+    stages:
+      - id: sanity
+        kind: sanity
+        cache: enabled
+        probe: {max_tokens: 128, temperature: 0, seed: 42}
+      - id: eval-gsm8k
+        kind: evalscope
+        cache: enabled
+        dataset: gsm8k@2026-11
+        limit: null
+        seed: 42
+        eval_batch_size: 128
+        generation: {temperature: 1, top_p: 1, max_tokens: 10240}
+      - id: bench-micro
+        kind: bench
+        cache: enabled
+        cache_mode: sanity_throughput_guard
+        engine: sglang_bench
+        input: {source: client_random, input_length: 4096, output_length: 512, range_ratio: 1}
+        concurrencies: [1, 16]
+        request_count_by_concurrency: {1: 8, 16: 32}
+        warmup_count_by_concurrency: {1: 2, 16: 8}
+""")
+        policy.update(
+            recipe=recipe_path,
+            model_id=model_id,
+            variant=variant,
+            hardware=doc["variants"][variant]["hardware"],
+        )
+        if preset:
+            for stage in policy["tiers"]["model_sanity"]["stages"]:
+                stage["preset"] = preset
+        write(ppu / f"policy/models/{key}.yaml", policy)
+
+    shared = recipe("shared", "deepseek-ai/DeepSeek-V4-Fixture")
+    shared["ppu"]["external_env"] = [
+        "DG_USE_MOE_DYNAMIC_TILE",
+        "NCCL_CUMEM_ENABLE",
+    ]
+    shared["ppu"]["default_features"] = ["deepep"]
+    shared["features"] = {"deepep": {"env": {"NCCL_CUMEM_ENABLE": "1"}}}
+    shared["variants"]["default"]["extra_env"] = {"DG_USE_MOE_DYNAMIC_TILE": "1"}
+    shared["variants"]["alt"] = {
+        "hardware": "zhenwu_810e",
+        "precision": "bf16",
+        "allow_shared_fields": list(ppu_recipe.VARIANT_ISOLATED_FIELDS),
+    }
+    shared["presets"] = {
+        "tp8": {
+            "hardware": "zhenwu_m890",
+            "variants": ["default"],
+            "select": {"features": {"deepep": False}},
+            "env": {"SGLANG_OPT_FLASHMLA_SPARSE_PREFILL": "0"},
+        },
+        "dp_ep_low_latency": {
+            "hardware": "zhenwu_810e",
+            "variants": ["alt"],
+            "select": {"features": {"deepep": False}},
+            "args": ["--attn-dp-size", "8"],
+            "env": {"SGLANG_FIXTURE_DP": "1"},
+        },
+        "light_perf_prefill": {
+            "hardware": "zhenwu_m890",
+            "variants": ["default"],
+            "env": {"SGLANG_FIXTURE_OTHER": "1"},
+        },
+    }
+    policy("fixture-baseline", shared)
+    policy("fixture-tp8", shared, preset="tp8")
+    policy("fixture-alt", shared, variant="alt", preset="dp_ep_low_latency")
+    policy("fixture-other", recipe("other", "deepseek-ai/DeepSeek-V4-Other"))
+    policy("fixture-glm", recipe("glm", "zai-org/GLM-5-Fixture"))
+    policy("fixture-kimi", recipe("kimi", "moonshotai/Kimi-K2-Fixture"))
+    policy("fixture-minimax", recipe("minimax", "MiniMaxAI/MiniMax-M3-Fixture"))
+    policy("fixture-multi", recipe("multi", "Qwen/Qwen3.8-Multi", multi=True))
+    single = recipe("single", "Qwen/Qwen3.8-Single")
+    single["presets"] = {
+        "decode": {
+            "hardware": "zhenwu_m890",
+            "variants": ["default"],
+            "env": {"SGLANG_FIXTURE_DECODE": "1"},
+        }
+    }
+    policy("fixture-base", single)
+    policy("fixture-decode", single, preset="decode")
+    env = recipe("env", "zai-org/GLM-5-Env")
+    env["variants"]["legacy"] = {
+        "hardware": "zhenwu_810e",
+        "precision": "bf16",
+        "allow_shared_fields": list(ppu_recipe.VARIANT_ISOLATED_FIELDS),
+        "extra_env": {"SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8": "1"},
+    }
+    policy("fixture-env", env)
+    policy("fixture-legacy", env, variant="legacy")
 
 
 class PRModelSanityTest(unittest.TestCase):
@@ -150,9 +321,9 @@ class PRModelSanityTest(unittest.TestCase):
 
     def test_real_selector_expands_both_boards_and_multinode(self):
         plan = {
-            "deepseek-v4-flash-tp8": "KV cache",
-            "deepseek-v4-flash-810e-w8a8": "Attention DP",
-            "qwen3.8-2.4t-mxfp4": "Multi-node topology",
+            "fixture-tp8": "KV cache",
+            "fixture-alt": "Attention DP",
+            "fixture-multi": "Multi-node topology",
         }
         comment = {**self.comment, "body": PLAN + json.dumps(plan)}
         matrix = select_matrix("head", [self.review], [comment], set(plan))
@@ -166,18 +337,23 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertTrue(all(row["source"] == "Copilot" for row in rows))
 
     def test_rules_survive_missing_stale_invalid_skip_and_probe_comments(self):
-        key = "deepseek-v4-flash-tp8"
+        key = "fixture-tp8"
         rules = {key: "Changed recipe"}
-        catalog = {key, "minimax-m3"}
+        catalog = {key, "fixture-minimax"}
         for comments in (
             [],
             [{**self.comment, "body": PLAN + '{"skip":"docs"}'}],
             [{**self.comment, "body": PLAN + '{"unknown":"bad"}'}],
-            [{**self.comment, "body": 'PPU_SANITY_PROBE_V1={"minimax-m3":"probe"}'}],
             [
                 {
                     **self.comment,
-                    "body": PLAN + '{"minimax-m3":"old"}',
+                    "body": 'PPU_SANITY_PROBE_V1={"fixture-minimax":"probe"}',
+                }
+            ],
+            [
+                {
+                    **self.comment,
+                    "body": PLAN + '{"fixture-minimax":"old"}',
                     "original_commit_id": "old",
                 }
             ],
@@ -190,7 +366,7 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertEqual(select_matrix("head", [], [], catalog, rules)["include"], rows)
 
     def test_rules_first_then_all_distinct_suggestions(self):
-        keys = ["minimax-m3", "deepseek-v4-flash-tp8", "glm-5.3", "kimi-k2.6"]
+        keys = ["fixture-minimax", "fixture-tp8", "fixture-glm", "fixture-kimi"]
         rules = {keys[0]: "Policy", keys[1]: "Recipe"}
         advice = {keys[1]: "TP8", keys[2]: "Attention", keys[3]: "Cache"}
         comments = [{**self.comment, "body": PLAN + json.dumps(advice)}]
@@ -205,12 +381,10 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertEqual(rows[1]["reason"], "Recipe | Copilot: TP8")
 
     def test_full_catalog_from_rules_or_one_long_copilot_marker(self):
-        from recipe_select import select
-
-        keys = [row["model"] for row in select("model_sanity")["include"]]
+        keys = [row["model"] for row in recipe_select.select("model_sanity")["include"]]
         catalog = set(keys)
         plan = {
-            key: f"Cover {key} " + "in the changed execution path. " * 4 for key in keys
+            key: f"Cover {key} " + "in the changed execution path. " * 5 for key in keys
         }
         marker = PLAN + json.dumps(plan)
         self.assertGreater(len(marker), 2048)
@@ -224,7 +398,7 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertEqual(describe([marker], self.catalog), "Reason too long")
 
     def test_copilot_cannot_restore_unaffected_presets_on_recipe_only_pr(self):
-        tp8, other = "deepseek-v4-flash-tp8", "deepseek-v4-flash-810e-w8a8"
+        tp8, other = "fixture-tp8", "fixture-alt"
         catalog = {tp8, other}
         rules = {tp8: "TP8 config changed"}
         comment = {**self.comment, "body": PLAN + json.dumps({other: "DP", tp8: "TP"})}
@@ -273,10 +447,10 @@ class PRModelSanityTest(unittest.TestCase):
 
     def test_resource_summary_groups_each_board_and_topology_after_deduplication(self):
         keys = [
-            "deepseek-v4-flash-tp8",
-            "qwen3.8-flash-next",
-            "deepseek-v4-flash-810e-w8a8",
-            "qwen3.8-2.4t-mxfp4",
+            "fixture-tp8",
+            "fixture-decode",
+            "fixture-alt",
+            "fixture-multi",
         ]
         plan = dict.fromkeys(keys, "Changed configuration")
         comment = {**self.comment, "body": PLAN + json.dumps(plan)}
@@ -294,14 +468,14 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertEqual(empty["matrix"], "[]")
         self.assertEqual(empty["count"], "0")
         self.assertEqual(empty["multinode_reasons"], "{}")
-        plan = {"qwen3.8-2.4t-mxfp4": "Never include this review text in the dispatch"}
+        plan = {"fixture-multi": "Never include this review text in the dispatch"}
         matrix = select_matrix("head", [], [], set(plan), plan)
         outputs = dispatch_outputs("head", matrix)
         self.assertEqual(
             json.loads(outputs["matrix"]),
             [
                 {
-                    "model": "qwen3.8-2.4t-mxfp4",
+                    "model": "fixture-multi",
                     "board": "ZW-M890P",
                     "nnodes": 2,
                     "ppu_count": 8,
@@ -311,13 +485,13 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertEqual(outputs["source"], "head")
         self.assertEqual(
             json.loads(outputs["multinode_reasons"]),
-            {"qwen3.8-2.4t-mxfp4": {"source": "Rules", "rule": ""}},
+            {"fixture-multi": {"source": "Rules", "rule": ""}},
         )
         self.assertNotIn("review text", json.dumps(outputs))
 
     def test_multi_node_notice_keeps_rules_separate_from_copilot_prose(self):
-        model = "qwen3.8-2.4t-mxfp4"
-        rules = {model: "Communication changed", "qwen3.8-flash-next": "Model change"}
+        model = "fixture-multi"
+        rules = {model: "Communication changed", "fixture-decode": "Model change"}
         comment = {
             **self.comment,
             "body": PLAN + json.dumps({model: "Private review text"}),
@@ -333,16 +507,16 @@ class PRModelSanityTest(unittest.TestCase):
 
 
 class ChangedFileRulesTest(unittest.TestCase):
-    recipe = "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
-    tp8 = "deepseek-v4-flash-tp8"
-    dp = "deepseek-v4-flash-810e-w8a8"
-    baseline = "deepseek-v4-flash"
+    recipe = "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Fixture.yaml"
+    tp8 = "fixture-tp8"
+    dp = "fixture-alt"
+    baseline = "fixture-baseline"
 
     @classmethod
     def setUpClass(cls):
-        from recipe_select import select
-
-        cls.catalog = {r["model"] for r in select("model_sanity")["include"]}
+        cls.catalog = {
+            r["model"] for r in recipe_select.select("model_sanity")["include"]
+        }
 
     def test_communication_selects_a_real_tp_pp_topology(self):
         for change in (
@@ -353,25 +527,34 @@ class ChangedFileRulesTest(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 rules = rule_cases(["python/sglang/" + change], self.catalog)
-                self.assertIn("qwen3.8-2.4t-mxfp4", rules)
-                self.assertNotIn("qwen3.8-flash-next", rules)
+                self.assertIn("fixture-multi", rules)
+                self.assertNotIn("fixture-decode", rules)
 
     def test_model_module_prefers_decode_and_respects_runnable_catalog(self):
         changed = ["python/sglang/srt/models/qwen4_exp_mtp.py"]
-        self.assertEqual(
-            list(rule_cases(changed, self.catalog)), ["qwen3.8-flash-next"]
-        )
-        self.assertEqual(rule_cases(changed, {"minimax-m3"}), {})
+        self.assertEqual(list(rule_cases(changed, self.catalog)), ["fixture-decode"])
+        self.assertEqual(rule_cases(changed, {"fixture-minimax"}), {})
+
+    def test_family_uses_resolved_id_for_inherited_policies(self):
+        def inherited(path):
+            raw = _load_yaml(path)
+            del raw["model_id"], raw["hardware"]
+            return raw
+
+        with patch("pr_model_sanity_rules._load_yaml", side_effect=inherited):
+            paths = ["python/sglang/srt/models/deepseek_v4.py"]
+            keys = {self.baseline, "fixture-minimax"}
+            self.assertEqual(list(rule_cases(paths, keys)), [self.baseline])
 
     def test_policy_precedes_recipe_and_ignores_unrelated_paths(self):
         changed = [
-            "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml",
-            "test/ppu/policy/models/minimax-m3.yaml",
+            "test/ppu/recipes/deepseek-ai/DeepSeek-V4-Fixture.yaml",
+            "test/ppu/policy/models/fixture-minimax.yaml",
         ]
         keys = list(rule_cases(changed, self.catalog))
-        self.assertEqual(keys[0], "minimax-m3")
-        self.assertIn("deepseek-v4-flash-tp8", keys)
-        self.assertNotIn("deepseek-v4-pro", keys)
+        self.assertEqual(keys[0], "fixture-minimax")
+        self.assertIn("fixture-tp8", keys)
+        self.assertNotIn("fixture-other", keys)
         self.assertEqual(keys, list(rule_cases(reversed(changed), self.catalog)))
         self.assertFalse(
             rule_cases(
@@ -395,16 +578,16 @@ class ChangedFileRulesTest(unittest.TestCase):
         ]
         for changed in (paths, paths[:1], paths[1:2]):
             self.assertEqual(
-                list(rule_cases(changed, self.catalog)), ["qwen3.8-flash-next"]
+                list(rule_cases(changed, self.catalog)), ["fixture-decode"]
             )
 
     def test_shared_model_files_select_each_consumer_once(self):
-        shared = {self.baseline, "glm-5.3", "kimi-k2.6"}
-        catalog = shared | {"minimax-m3", "qwen3.8-flash-next"}
+        shared = {self.baseline, "fixture-glm", "fixture-kimi"}
+        catalog = shared | {"fixture-minimax", "fixture-decode"}
         attention = "deepseek_common/attention_forward_methods/"
         for files, expected in (
             (["deepseek_v2.py"], shared),
-            (["deepseek_common/__init__.py"], shared | {"minimax-m3"}),
+            (["deepseek_common/__init__.py"], shared | {"fixture-minimax"}),
             (["deepseek_common/attention_backend_handler.py"], shared),
             ([attention + "__init__.py"], shared),
             ([attention + "forward_methods.py"], shared),
@@ -417,11 +600,11 @@ class ChangedFileRulesTest(unittest.TestCase):
             ([attention + "forward_mla_fused_rope_cpu.py"], set()),
             (["deepseek_common/amd/deepseek_v4_hip.py"], set()),
             (["deepseek_common/deepseek_weight_loader.py"], shared),
-            (["deepseek_common/utils.py"], shared | {"minimax-m3"}),
-            (["minimax_common/minimax_weight_loader.py"], {"minimax-m3"}),
+            (["deepseek_common/utils.py"], shared | {"fixture-minimax"}),
+            (["minimax_common/minimax_weight_loader.py"], {"fixture-minimax"}),
             (
                 ["deepseek_v2.py", "deepseek_common/utils.py", "glm5_next.py"],
-                shared | {"minimax-m3"},
+                shared | {"fixture-minimax"},
             ),
             (["other/utils.py", "other/minimax_weight_loader.py"], set()),
         ):
@@ -429,7 +612,9 @@ class ChangedFileRulesTest(unittest.TestCase):
                 paths = ["python/sglang/srt/models/" + name for name in files]
                 self.assertEqual(set(rule_cases(paths, catalog)), expected)
         override = "python/sglang/srt/arg_groups/model_overrides/deepseek_v2.py"
-        self.assertEqual(set(rule_cases([override], catalog)), {"glm-5.3", "kimi-k2.6"})
+        self.assertEqual(
+            set(rule_cases([override], catalog)), {"fixture-glm", "fixture-kimi"}
+        )
         self.assertEqual(
             set(
                 rule_cases(
@@ -496,15 +681,15 @@ raise RuntimeError("must not execute")
     @patch("pr_model_sanity_rules._run_git")
     def test_retiring_an_alias_keeps_its_unchanged_consumer(self, git):
         flag = "SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8"
-        key = "glm-5.3-flash-810e-w8a8"
-        catalog = {key, "glm-5.3-flash"}
+        key = "fixture-legacy"
+        catalog = {key, "fixture-env"}
         git.return_value.returncode = 0
         git.return_value.stdout = (
             f'flag = EnvBoolWithAlias(True, deprecated_name="{flag}")'.encode()
         )
         rules = rule_cases([ENVIRON], catalog, base_ref="parent")
         git.assert_called_once_with(
-            REPO_ROOT, "show", "--end-of-options", f"parent:{ENVIRON}"
+            ppu_recipe.REPO_ROOT, "show", "--end-of-options", f"parent:{ENVIRON}"
         )
         self.assertEqual(list(rules), [key])
         self.assertIn(flag, rules[key])
@@ -523,7 +708,7 @@ raise RuntimeError("must not execute")
         return rules
 
     def test_one_or_two_effective_presets(self):
-        base = _load_yaml(REPO_ROOT / self.recipe)
+        base = _load_yaml(ppu_recipe.REPO_ROOT / self.recipe)
         base["presets"]["tp8"]["env"]["SGLANG_OPT_FLASHMLA_SPARSE_PREFILL"] = "1"
         rules = self._compare_recipe(base)
         self.assertEqual(list(rules), [self.tp8])
@@ -532,7 +717,7 @@ raise RuntimeError("must not execute")
         self.assertEqual(set(self._compare_recipe(base)), {self.tp8, self.dp})
 
     def test_recipe_refs_match_git_paths_and_share_one_baseline(self):
-        base = _load_yaml(REPO_ROOT / self.recipe)
+        base = _load_yaml(ppu_recipe.REPO_ROOT / self.recipe)
         base["presets"]["tp8"]["env"]["SGLANG_OPT_FLASHMLA_SPARSE_PREFILL"] = "1"
         for ref in (
             "./" + self.recipe,
@@ -555,7 +740,7 @@ raise RuntimeError("must not execute")
                 self.assertEqual(list(self._compare_recipe(base)), [self.tp8])
 
     def test_unchanged_sibling_cannot_reenter_through_alias_rule(self):
-        base = _load_yaml(REPO_ROOT / self.recipe)
+        base = _load_yaml(ppu_recipe.REPO_ROOT / self.recipe)
         base["presets"]["dp_ep_low_latency"]["env"].clear()
         with patch(
             "pr_model_sanity_rules.deprecated_names",
@@ -564,14 +749,14 @@ raise RuntimeError("must not execute")
             self.assertEqual(list(self._compare_recipe(base)), [self.dp])
 
     def test_shared_variant_and_disabled_features(self):
-        base = _load_yaml(REPO_ROOT / self.recipe)
+        base = _load_yaml(ppu_recipe.REPO_ROOT / self.recipe)
         base["features"]["deepep"]["env"]["NCCL_CUMEM_ENABLE"] = "0"
         self.assertEqual(list(self._compare_recipe(base)), [self.baseline])
         base["variants"]["default"]["extra_env"]["DG_USE_MOE_DYNAMIC_TILE"] = "0"
         self.assertEqual(set(self._compare_recipe(base)), {self.baseline, self.tp8})
 
     def test_unused_preset_and_notes_do_not_select_sanity(self):
-        base = _load_yaml(REPO_ROOT / self.recipe)
+        base = _load_yaml(ppu_recipe.REPO_ROOT / self.recipe)
         base["notes"] = "Previous notes"
         del base["presets"]["light_perf_prefill"]
         self.assertEqual(self._compare_recipe(base), {})
@@ -585,7 +770,7 @@ raise RuntimeError("must not execute")
         self.assertEqual(
             set(self._compare_recipe(None)), {self.baseline, self.tp8, self.dp}
         )
-        base = _load_yaml(REPO_ROOT / self.recipe)
+        base = _load_yaml(ppu_recipe.REPO_ROOT / self.recipe)
         del base["presets"]["tp8"]
         rules = self._compare_recipe(base)
         self.assertEqual(list(rules), [self.tp8])
@@ -597,7 +782,7 @@ raise RuntimeError("must not execute")
         git.return_value.stdout = b"presets: {tp8: {}}"
         self.assertEqual(_base_recipe("HEAD^1", self.recipe), {"presets": {"tp8": {}}})
         git.assert_called_once_with(
-            REPO_ROOT, "show", "--end-of-options", f"HEAD^1:{self.recipe}"
+            ppu_recipe.REPO_ROOT, "show", "--end-of-options", f"HEAD^1:{self.recipe}"
         )
         git.return_value.stdout = b"malformed: ["
         self.assertIsNone(_base_recipe("HEAD^1", self.recipe))
@@ -609,12 +794,12 @@ raise RuntimeError("must not execute")
         return_value={"SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8"},
     )
     def test_only_effective_model_sanity_env_gets_priority(self, _):
-        policy = "test/ppu/policy/models/deepseek-v4-flash.yaml"
+        policy = "test/ppu/policy/models/fixture-baseline.yaml"
         changed = [policy, ENVIRON]
-        key = "glm-5.3-flash-810e-w8a8"
-        catalog = {key, "glm-5.3-flash", "deepseek-v4-flash"}
+        key = "fixture-legacy"
+        catalog = {key, "fixture-env", "fixture-baseline"}
         rules = rule_cases(changed, catalog)
         self.assertEqual(next(iter(rules)), key)
         self.assertIn("deprecated", rules[key])
-        self.assertNotIn("glm-5.3-flash", rules)
+        self.assertNotIn("fixture-env", rules)
         self.assertNotIn(key, rule_cases([policy], catalog))
