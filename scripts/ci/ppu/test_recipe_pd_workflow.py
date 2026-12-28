@@ -377,11 +377,33 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         lane == "e2e-perf",
                     )
 
+    def test_sail_triggers_include_only_the_intended_sail_branch(self):
+        branch = "sail/v1.0.1"
+        for trigger in (
+            self.pr["on"]["push"],
+            self.pr["on"]["pull_request_target"],
+            self.nightly["on"]["pull_request_target"],
+            workflow("ppu-linux-build.yml")["on"]["push"],
+        ):
+            self.assertIn(branch, trigger["branches"])
+            self.assertFalse(
+                any(
+                    fnmatch.fnmatchcase("sail/other", pat)
+                    for pat in trigger["branches"]
+                )
+            )
+        self.assertEqual(
+            self.nightly["jobs"]["notify-summary"]["steps"][-1]["env"][
+                "NOTIFY_VERSION"
+            ],
+            "v1.0.1",
+        )
+
     def test_release_push_checks_only_changes_in_that_push(self):
         jobs = self.pr["jobs"]
         inputs = step(jobs["check-changes"], "filter")["with"]
         filters = yaml.safe_load(inputs["filters"])
-        release = "refs/heads/release/v1.0.0"
+        release = "refs/heads/sail/v1.0.1"
         for path, ref, protected, expected in (
             ("sgl-kernel/csrc/example.cu", release, True, True),
             ("python/sglang/srt/model_executor/model_runner.py", release, True, True),
@@ -416,6 +438,9 @@ class PerformanceWorkflowTest(unittest.TestCase):
         gate = self.nightly["jobs"]["pr-gate"]
         finish = "pr-test-ppu-finish"
         for ref, protected, expected in (
+            ("refs/heads/sail/v1.0.1", True, True),
+            ("refs/heads/sail/v1.0.1", False, False),
+            ("refs/heads/sail/v1.0.10", True, False),
             ("refs/heads/release/v1.0.0", True, True),
             ("refs/heads/release/v1.0.0", False, False),
             ("refs/heads/main", True, False),

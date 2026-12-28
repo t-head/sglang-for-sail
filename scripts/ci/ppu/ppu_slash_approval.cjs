@@ -17,7 +17,7 @@ async function unedited(github, comment) {
 }
 
 async function hasSlashApproval(github, repo, pr, label, timeline, lastLabel, pushedAt, canWrite) {
-  if (label !== "run-ci-ppu" || (pr.stack?.base?.ref ?? pr.base.ref) !== "release/v1.0.0") return false;
+  if (label !== "run-ci-ppu" || !["release/v1.0.0", "sail/v1.0.1"].includes(pr.stack != null ? pr.stack.base?.ref : pr.base.ref)) return false;
   const removed = timeline.findLast(item => item.event === "unlabeled" && item.label?.name === label);
   const earliest = Math.max(pushedAt, removed ? Date.parse(removed.created_at) : 0);
   if (!Number.isFinite(earliest)) return false;

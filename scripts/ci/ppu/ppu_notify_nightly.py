@@ -66,10 +66,10 @@ def collect(root):
     ):
         raise ValueError("Invalid model selection")
 
-    # The scheduled caller names its reusable workflow job "release-v100";
+    # The scheduled caller names its reusable workflow job "sail-v101";
     # direct dispatch exposes the inner job name without that prefix.
     workflow = os.environ.get("GITHUB_WORKFLOW_REF", "")
-    prefix = "release-v100 / " if "/nightly-dispatch-ppu.yml@" in workflow else ""
+    prefix = "sail-v101 / " if "/nightly-dispatch-ppu.yml@" in workflow else ""
     names = {
         (
             f"{prefix}Model Sanity ({item['model']}, {item['nnodes']}x{item.get('ppu_count', 8)})"
