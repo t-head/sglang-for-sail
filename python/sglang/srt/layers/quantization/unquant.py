@@ -299,6 +299,16 @@ def _ppu_decode_router_gemm_nt_bf16(
     deep_gemm.bf16_gemm_nt(A, B, C)
 
 
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_engram_wkv_gemm_nt_bf16(
+    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
+) -> None:
+    # The native SAIL operator compiles only the rows actually requested.
+    import deep_gemm
+
+    deep_gemm.bf16_gemm_nt(A, B, C)
+
+
 # Counters used as evidence for the DeepGEMM bf16 dense route:
 #   hit      - the DeepGEMM kernel was called successfully
 #   fallback - the switch is on but the shape/dtype gate did not match; every
@@ -327,7 +337,11 @@ def _ppu_bf16_dense_stats():
 
 
 def _ppu_bf16_dense_linear(
-    x: torch.Tensor, weight: torch.Tensor, *, decode_only: bool = False
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    decode_only: bool = False,
+    engram_wkv: bool = False,
 ) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
@@ -343,6 +357,8 @@ def _ppu_bf16_dense_linear(
     try:
         if decode_only:
             _ppu_decode_router_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        elif engram_wkv:
+            _ppu_engram_wkv_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
         else:
             _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
     except Exception as exc:  # noqa: BLE001
@@ -1225,6 +1241,22 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         return F.embedding(input_, layer.weight)
+
+
+def try_ppu_engram_wkv_bf16(
+    layer: torch.nn.Module, x: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Use the default SAIL BF16 GEMM for an eligible Engram WKV projection."""
+    if (
+        _PPU_BF16_DENSE_DEVICE_SM == 89
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and isinstance(layer.quant_method, UnquantizedLinearMethod)
+        and _is_k_major_bf16_dense(x, layer.weight, layer.bias)
+    ):
+        return _ppu_bf16_dense_linear(x, layer.weight, engram_wkv=True)
+    return None
 
 
 class UnquantizedLinearMethod(LinearMethodBase):
