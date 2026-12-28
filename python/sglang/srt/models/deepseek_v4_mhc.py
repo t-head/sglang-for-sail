@@ -29,6 +29,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.layernorm.mhc_mega import (
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
@@ -706,9 +707,17 @@ def _combine(
         and (0 < x.shape[0] <= 96 or 4096 <= x.shape[0] <= 65536)
         and not is_batch_invariant_mode_enabled()
     )
+    sail_fused = (
+        get_platform().is_sail
+        and get_platform().device_sm >= 89
+        and not quantize
+        and x.shape[0] > 0
+        and not is_batch_invariant_mode_enabled()
+        and get_fused_op_backend() is None
+    )
     if (
         x.is_cuda
-        and (get_platform().is_blackwell or hopper_fused)
+        and (get_platform().is_blackwell or hopper_fused or sail_fused)
         and x.dtype == torch.bfloat16
         and apply_pre.stride(1) == 1
         and cfg.mult == 4
