@@ -30,4 +30,6 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, KeyError):
-        raise SystemExit("Unable to prepare DeepGEMM maintenance runtime") from None
+        raise SystemExit(
+            "Unable to prepare operator cache maintenance runtime"
+        ) from None
