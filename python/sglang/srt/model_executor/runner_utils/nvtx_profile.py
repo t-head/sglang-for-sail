@@ -1,12 +1,14 @@
 """Optional shape-rich NVTX ranges and model_prof iteration bookkeeping."""
 
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import wraps
 
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 
 _ENABLED = envs.SGLANG_PROFILE_NVTX.get()
+_BATCH_ACTIVE = ContextVar("sglang_nvtx_batch_active", default=False)
 _prof_iter = None
 if _ENABLED:
     try:
@@ -31,12 +33,33 @@ def _range(label):
 
 def _profile_iteration(iteration):
     if _prof_iter is not None and not get_is_capture_mode():
-        # model_prof swaps the top range; keep it within a range we own.
-        range_push("model_prof_iteration")
+        _prof_iter(iteration)
+
+
+def batch_iteration_enabled():
+    return _ENABLED and _prof_iter is not None
+
+
+def profile_batch_iteration(fn):
+    if not batch_iteration_enabled():
+        return fn
+
+    @wraps(fn)
+    def wrapped(self, batch, *args, **kwargs):
+        if get_is_capture_mode() or _BATCH_ACTIVE.get():
+            return fn(self, batch, *args, **kwargs)
+
+        token = _BATCH_ACTIVE.set(True)
         try:
-            _prof_iter(iteration)
+            # Skip counting only when the entire DP group is known to be idle.
+            # Still run the batch with the reentry guard in place.
+            if batch.nvtx_has_global_work is not False:
+                self.tp_worker.model_runner.nvtx_profiler.before_forward()
+            return fn(self, batch, *args, **kwargs)
         finally:
-            range_pop()
+            _BATCH_ACTIVE.reset(token)
+
+    return wrapped
 
 
 def profile_mtp_stage(name, *, draft_decode=False):
@@ -46,14 +69,8 @@ def profile_mtp_stage(name, *, draft_decode=False):
             if not _ENABLED:
                 return fn(self, *args, **kwargs)
             profiler = self.target_worker.model_runner.nvtx_profiler
-            iteration = profiler.iteration - (not draft_decode)
             with profiler.range(name):
-                if get_is_capture_mode() or _prof_iter is None:
-                    return fn(self, *args, **kwargs)
-                with profiler.range(f"[prof_range]: iter {iteration}"):
-                    if draft_decode:
-                        _profile_iteration(iteration)
-                    return fn(self, *args, **kwargs)
+                return fn(self, *args, **kwargs)
 
         return wrapped
 
