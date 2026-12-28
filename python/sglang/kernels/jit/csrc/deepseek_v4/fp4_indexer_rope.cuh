@@ -37,6 +37,7 @@ struct IndexKParams {
 ///
 /// Each (token, head) row uses its token's own position, without RMSNorm
 /// or a ratio mask.
+template <typename WeightT>
 struct IndexQParams {
   const bf16_t* __restrict__ input;     // [num_tokens, heads, kHeadDim] bf16
   const float* __restrict__ freqs_cis;  // [max_pos, kRopeDim] fp32, real/imag interleaved
@@ -46,7 +47,7 @@ struct IndexQParams {
   // Optional head-weight epilogue (kWeights): the raw `weights_proj` output for
   // the same (token, head) rows.
   const bf16_t* __restrict__ head_weights;  // [num_tokens * heads] bf16, or nullptr
-  float* __restrict__ weights_out;          // [num_tokens * heads] fp32, or nullptr
+  WeightT* __restrict__ weights_out;        // [num_tokens * heads] bf16 or fp32, or nullptr
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
@@ -283,8 +284,9 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 ///
 /// Input heads are contiguous within each token. Row r uses token r / heads
 /// and head r % heads.
-template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
-__global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams params) {
+template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights, typename WeightT>
+__global__
+__launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams<WeightT> params) {
   using namespace device;
 
   constexpr uint32_t kPayloadBytes = kHeadDim / 2;
@@ -331,7 +333,7 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
     // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
     if (lane == 0) {
       const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
-      params.weights_out[row] = cast<float>(cast<bf16_t>(w));
+      params.weights_out[row] = cast<WeightT>(cast<bf16_t>(w));
     }
   }
 }
@@ -376,8 +378,8 @@ SGL_DEVICE uint32_t index_pack_exponent_grid(float amax) {
 /// computes the same bytes with no shuffles. Warps 0-3 of a CTA take the head
 /// blocks of its 64 rows and warps 4-7 the RoPE blocks, so the RoPE branch is
 /// warp-uniform; each thread issues all of its loads before any math.
-template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
-__global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(const IndexQParams params) {
+template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights, typename WeightT>
+__global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(const IndexQParams<WeightT> params) {
   using namespace device;
   namespace fp4 = deepseek_v4::fp4;
 
@@ -473,7 +475,7 @@ __global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(cons
     // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
     if (blk == 0) {
       const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
-      params.weights_out[row] = cast<float>(cast<bf16_t>(w));
+      params.weights_out[row] = cast<WeightT>(cast<bf16_t>(w));
     }
   }
 }
@@ -540,15 +542,15 @@ struct IndexKKernel {
 };
 
 /// \brief Host side of `index_q_kernel`.
-template <int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL>
+template <int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL, typename WeightT = float>
 struct IndexQKernel {
   static constexpr uint32_t kBlockSize = kFp4RopeWarpsPerCTA * device::kWarpThreads;
 
   template <typename PosT, bool kWeights>
-  static constexpr auto kernel = index_q_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
+  static constexpr auto kernel = index_q_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights, WeightT>;
 #if !defined(USE_ROCM) && !defined(__HGGCCC__)
   template <typename PosT, bool kWeights>
-  static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
+  static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights, WeightT>;
   /// (token, head) rows from which SM100-family GPUs take `index_q_block_kernel`:
   /// prefill chunks, and decode / verify batches that reach it (e.g. 64 requests x
   /// 4-token verify x 32 heads). Smaller batches keep the warp-per-row kernel.
@@ -562,8 +564,8 @@ struct IndexQKernel {
   /// \param scale `[num_tokens * heads]` int32, the four ue8m0 block exponents
   ///        packed little-endian.
   /// \param head_weights `[num_tokens, heads]` bf16, the raw `weights_proj(x)`.
-  /// \param weights_out `[num_tokens, heads]` fp32, receives
-  ///        `float(bf16(head_weights * weight_scale))`, i.e. `head_weights(x).float()`.
+  /// \param weights_out `[num_tokens, heads]` bf16 or fp32, receives
+  ///        `bf16(head_weights * weight_scale)`, optionally widened to fp32.
   /// \param weight_scale `softmax_scale * heads^-0.5`, applied in fp32.
   static void run_index_q_weights(
       const tvm::ffi::TensorView input,
@@ -621,7 +623,7 @@ struct IndexQKernel {
     RuntimeCheck(weights == weights_out.has_value(), "head_weights and weights_out come together");
     if (weights) {
       TensorMatcher({N, H}).with_dtype<bf16_t>().with_device(device_).verify(*head_weights);
-      TensorMatcher({N, H}).with_dtype<fp32_t>().with_device(device_).verify(*weights_out);
+      TensorMatcher({N, H}).with_dtype<WeightT>().with_device(device_).verify(*weights_out);
     }
     RuntimeCheck(
         R.unwrap() == N.unwrap() * H.unwrap(),
@@ -636,14 +638,14 @@ struct IndexQKernel {
     const auto num_rows = static_cast<uint32_t>(R.unwrap());
     if (num_rows == 0) return;
 
-    const auto params = IndexQParams{
+    const auto params = IndexQParams<WeightT>{
         .input = static_cast<const bf16_t*>(input.data_ptr()),
         .freqs_cis = static_cast<const float*>(freqs_cis.data_ptr()),
         .positions = positions.data_ptr(),
         .payload = static_cast<int8_t*>(payload.data_ptr()),
         .scale = static_cast<int32_t*>(scale.data_ptr()),
         .head_weights = weights ? static_cast<const bf16_t*>(head_weights->data_ptr()) : nullptr,
-        .weights_out = weights ? static_cast<float*>(weights_out->data_ptr()) : nullptr,
+        .weights_out = weights ? static_cast<WeightT*>(weights_out->data_ptr()) : nullptr,
         .weight_scale = weight_scale,
         .num_rows = num_rows,
         .heads = static_cast<uint32_t>(H.unwrap()),

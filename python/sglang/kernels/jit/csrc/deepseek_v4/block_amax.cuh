@@ -46,6 +46,11 @@ struct BlockAmaxParams {
   const InT* __restrict__ scores;
   OutT* __restrict__ amax_scores;
   const int32_t* __restrict__ seq_len;
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  int32_t* nblocks;
+  int32_t* valid_lens;
+  uint32_t keep;
+#endif
   int64_t stride_scores;       // in elements
   int64_t stride_amax_scores;  // in elements
   uint32_t topk;               // rows with <= topk blocks are skipped, 0 = never skip
@@ -66,7 +71,16 @@ __global__ __launch_bounds__(BlockAmaxConfig<InT, OutT>::kBlockSize, BlockAmaxCo
   PDLWaitPrimary<kUsePDL>();  // seq_len and scores are the previous kernels' outputs
   const auto seq_len = static_cast<uint32_t>(params.seq_len[bx]);
   const auto num_keys = (seq_len + C::kBlockTokens - 1) / C::kBlockTokens;
-  if (num_keys <= params.topk || by * C::kKeysPerCTA >= num_keys) {
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  // Write once per row, including empty rows. DeepSelect still reads all live keys.
+  if (params.nblocks && by == 0 && tx == 0) {
+    params.nblocks[bx] = num_keys;
+    const auto dropped = num_keys > params.keep ? num_keys - params.keep : 0u;
+    params.valid_lens[bx] = seq_len - dropped * C::kBlockTokens;
+  }
+#endif
+  const auto first_key = by * C::kKeysPerCTA;
+  if (num_keys <= params.topk || first_key >= num_keys) {
     return PDLTriggerSecondary<kUsePDL>();
   }
   const auto* __restrict__ in = params.scores + bx * params.stride_scores;
@@ -147,6 +161,30 @@ struct BlockAmaxKernel {
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::TensorView amax_scores,
       const uint32_t topk) {
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+    launch(scores, seq_lens, amax_scores, topk, nullptr, nullptr, 0);
+  }
+
+  static void with_lens(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::TensorView amax_scores,
+      const tvm::ffi::TensorView nblocks,
+      const tvm::ffi::TensorView valid_lens,
+      const uint32_t keep) {
+    launch(scores, seq_lens, amax_scores, 0, &nblocks, &valid_lens, keep);
+  }
+
+ private:
+  static void launch(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::TensorView amax_scores,
+      const uint32_t topk,
+      const tvm::ffi::TensorView* nblocks,
+      const tvm::ffi::TensorView* valid_lens,
+      const uint32_t keep) {
+#endif
     using namespace host;
     using C = BlockAmaxConfig<InT, OutT>;
     auto B = SymbolicSize{"batch_size"};
@@ -169,11 +207,23 @@ struct BlockAmaxKernel {
         .with_dtype<typename C::KeyT>()
         .with_device(device_)
         .verify(amax_scores);
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+    if (nblocks) {
+      RuntimeCheck(keep > 0, "keep must be positive");
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(*nblocks);
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(*valid_lens);
+    }
+#endif
     const auto max_keys = K.unwrap();  // ceil(longest row / 8), sized by the caller
     const auto params = BlockAmaxParams<InT, OutT>{
         .scores = static_cast<const InT*>(scores.data_ptr()),
         .amax_scores = static_cast<OutT*>(amax_scores.data_ptr()),
         .seq_len = static_cast<const int32_t*>(seq_lens.data_ptr()),
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+        .nblocks = nblocks ? static_cast<int32_t*>(nblocks->data_ptr()) : nullptr,
+        .valid_lens = valid_lens ? static_cast<int32_t*>(valid_lens->data_ptr()) : nullptr,
+        .keep = keep,
+#endif
         .stride_scores = scores.stride(0),
         .stride_amax_scores = amax_scores.stride(0),
         .topk = topk,

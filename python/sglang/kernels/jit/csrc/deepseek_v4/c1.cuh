@@ -113,7 +113,12 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
     }
 
     __shared__ float s_warp_sum[kRowWarps];
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+    const auto warp_sum = warp::reduce_sum(local_sqrsum);
+    if (tx % kWarpThreads == 0) s_warp_sum[tx / kWarpThreads] = warp_sum;
+#else
     s_warp_sum[tx / kWarpThreads] = warp::reduce_sum(local_sqrsum);
+#endif
     __syncthreads();
     float sqrsum = 0.0f;
 #pragma unroll
@@ -134,6 +139,11 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
 
   latent.store(params.kv_output + row * kHeadDim, tx);
   PDLTriggerSecondary<kUsePDL>();
+
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  // Padded rows still publish the latent, but have no main-KV consumer.
+  if (out_loc <= 0) return;
+#endif
 
   // Match finish()'s bf16 rounding before the main-KV RoPE.
 #pragma unroll

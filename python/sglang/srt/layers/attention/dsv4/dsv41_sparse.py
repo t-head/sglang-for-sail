@@ -21,11 +21,12 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_fp4,
 )
 from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
+from sglang.srt.layers.deep_gemm_wrapper import try_deepgemm_bf16_linear
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
-from sglang.srt.utils import is_gfx95_supported, is_sail
+from sglang.srt.utils import is_gfx95_supported
 
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
@@ -75,6 +76,20 @@ class RMSNorm(nn.Module):
         return (self.weight * x).to(dtype)
 
 
+def _repeat_requests(
+    req: torch.Tensor, repeats: torch.Tensor, num_tokens
+) -> torch.Tensor:
+    idx = torch.repeat_interleave(req, repeats)
+    if num_tokens is None or idx.shape[0] == num_tokens:
+        return idx
+    if idx.shape[0] < num_tokens:
+        # MLP-sync token padding (attn_tp alignment) appends rows that belong to
+        # no request; attribute them to the last request so row-aligned consumers
+        # still work. Their outputs are masked by num_token_non_padded.
+        return torch.cat([idx, idx[-1:].expand(num_tokens - idx.shape[0])])
+    return idx[:num_tokens]
+
+
 def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     req = forward_batch.req_pool_indices.to(torch.int64)
     if forward_batch.forward_mode.is_decode():
@@ -95,8 +110,8 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
-    return torch.repeat_interleave(
-        req, forward_batch.extend_seq_lens.to(torch.int64), output_size=num_tokens
+    return _repeat_requests(
+        req, forward_batch.extend_seq_lens.to(torch.int64), num_tokens
     )
 
 
@@ -118,8 +133,6 @@ def fused_low_ratio_compress_supported() -> bool:
     (`wkv_gate`, or `wkv` plus `wgate`)."""
     if not torch.cuda.is_available():
         return False
-    if is_sail():
-        return torch.cuda.get_device_capability() == (8, 9)
     if torch.version.hip is not None:
         return is_gfx95_supported()
     return torch.cuda.get_device_capability()[0] >= 9
@@ -165,7 +178,8 @@ class DeepseekV41Compressor(nn.Module):
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
-            return self.wkv(x), None
+            kv = try_deepgemm_bf16_linear(x, self.wkv.weight)
+            return (self.wkv(x) if kv is None else kv), None
         if self.use_fused_gate:
             fused = self.project_fused(x)
             head_dim = fused.shape[-1] // 2

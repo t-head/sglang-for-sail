@@ -12,6 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_sail, is_xpu
 
@@ -79,7 +80,7 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
         ("topk_transform_kpool_ragged", f"{kernel}::transform_kpool_ragged"),
     ]
     return load_jit(
-        make_name("topk_v2"),
+        make_name("topk_v1"),
         *args,
         f"mode{mode}"
         + ("_bf16" if bf16_scores else "")
@@ -569,10 +570,40 @@ def topk_transform_sparse(
     blocks: torch.Tensor,
     out_indices: torch.Tensor,
 ) -> None:
-    """Top-``k`` (``k = out_indices.shape[1]``) of each row of the bf16 sparse
+    """Top-``k`` (``k = out_indices.shape[1]``) of each row of the sparse
     ``logits`` within its first ``valid_lens[b]`` columns, ``-1`` padded, unordered;
     column ``j`` is written as ``blocks[b, j // 8] * 8 + j % 8``: pool slots for the
     published blocks as pool slots / 8, compressed positions for logical ids."""
+    if is_sail_runtime():
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+            sail_topk_page_transform,
+            supports_v900_topk,
+        )
+
+        k = out_indices.shape[1]
+        if logits.dtype == torch.float32:
+            from ..deep_select import _paged_fp32
+
+            _paged_fp32(
+                logits,
+                k,
+                page_table=blocks,
+                page_size=CANDIDATE_BLOCK_SIZE,
+                end=valid_lens.clamp(0, logits.shape[1]),
+                output_idx=out_indices,
+                idx_oob_fill_value=-1,
+            )
+            return
+        if logits.dtype == torch.bfloat16 and supports_v900_topk(k, paged=True):
+            sail_topk_page_transform(
+                logits,
+                k,
+                end=valid_lens,
+                page_table=blocks,
+                page_size=CANDIDATE_BLOCK_SIZE,
+                output_idx=out_indices,
+            )
+            return
     topk_transform_bf16_small(
         logits, valid_lens, blocks, out_indices, CANDIDATE_BLOCK_SIZE
     )

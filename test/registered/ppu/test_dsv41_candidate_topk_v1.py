@@ -90,6 +90,7 @@ class TestCandidateTopkV1(unittest.TestCase):
                         ),
                     ),
                     "is_hip_runtime": lambda: False,
+                    "is_sail_runtime": lambda: False,
                     "is_xpu": lambda: False,
                     "_jit_topk_v1_module": Mock(
                         return_value=SimpleNamespace(topk_transform=kernel)

@@ -12,6 +12,8 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip, is_npu
 
 _is_npu = is_npu()
+from sglang.srt.environ import envs
+from sglang.srt.utils import get_device_sm, is_sail
 
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
@@ -23,6 +25,66 @@ def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
             f"got {key_groups.shape}"
         )
     return key_groups.float().mean(dim=1).to(key_groups.dtype)
+
+
+# Older wheels reject non-aligned rows in their host argument checks.
+_unaligned_rejected_by = None
+
+
+def qsa_relative_prefill_topk(
+    logits: torch.Tensor, lengths: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """Rank initialized request-relative rows without allocating zero starts.
+
+    Decode callers must score short rows too: FP32 checks valid NaNs.
+    """
+    global _unaligned_rejected_by
+    fast_k512 = topk == 512 and not is_batch_invariant_mode_enabled()
+    if (
+        fast_k512
+        and is_sail()
+        and logits.dtype == torch.float32
+        and get_device_sm() == 90
+    ):
+        import deep_select
+
+        # V900P requires aligned row strides and width < MAX_VOCAB_SIZE.
+        alignment = deep_select.get_stride_requirement()[0]
+        width = logits.shape[1]
+        aligned = logits.stride(0) * logits.element_size() % alignment == 0
+        # This overload allocates fresh indices and consumes a separate
+        # lengths tensor. No packing or padding kernel is needed.
+        if (
+            logits.stride(1) == 1
+            and width < (1 << 23)
+            and (
+                aligned
+                or (
+                    envs.SGLANG_SAIL_QSA_UNALIGNED_TOPK.get()
+                    and _unaligned_rejected_by is not deep_select.topk
+                    and 513 <= width <= 131072
+                    and logits.stride(0) >= width
+                )
+            )
+        ):
+            try:
+                return deep_select.topk(
+                    logits,
+                    topk,
+                    end=lengths.to(torch.int32).contiguous(),
+                    indices_type=torch.int32,
+                    idx_oob_fill_value=-1,
+                    return_value=False,
+                )[1]
+            except RuntimeError as exc:
+                if aligned or not str(exc).startswith("input.stride(0) (currently "):
+                    raise
+                _unaligned_rejected_by = deep_select.topk
+    if fast_k512 and logits.is_cuda:
+        from sglang.kernels.ops.attention.fast_topk import fast_topk
+
+        return fast_topk(logits, lengths.to(torch.int32), topk=topk, row_starts=None)
+    return qsa_fast_topk(logits, torch.zeros_like(lengths), lengths, topk)
 
 
 def qsa_fast_topk(

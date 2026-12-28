@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import dataclass, field, fields
+from dataclasses import InitVar, dataclass, field, fields
 from typing import Any, Iterator, List, Optional
 
 import torch
@@ -199,6 +199,7 @@ class PagedIndexerMetadata:
     request_indices: Optional[torch.Tensor] = None
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     build_paged_mqa_logits_metadata: bool = True
+    planner_indices: InitVar[Optional[torch.Tensor]] = None
     deep_gemm_metadata: Any = field(init=False, repr=False)
     # The request of each query row of a chunk (all rows if unchunked) when the
     # schedule is varlen, else None; a shorter last chunk takes its prefix.
@@ -216,7 +217,7 @@ class PagedIndexerMetadata:
         init=False, repr=False, default=None
     )
 
-    def __post_init__(self):
+    def __post_init__(self, planner_indices=None):
         if is_sail():
             # Build PPU schedules once per forward/chunk, shared by all layers.
             # Preserve the target's optional q_dtype API; legacy callers default
@@ -253,13 +254,20 @@ class PagedIndexerMetadata:
                     head_dim *= 2  # Packed MXFP4 storage width -> logical D.
                     if self.request_indices is not None:
                         indices = self.request_indices[rows]
+                # Chunk-local dummy ids start at -1 again for every chunk.
+                prepared = (
+                    indices is not None
+                    and planner_indices is not None
+                    and self.rows_per_chunk is None
+                )
                 return sail_paged_mqa_metadata(
                     self.compressed_seq_lens[rows],
                     self.compressed_page_size,
                     self.q_fp8_shape[2],
                     head_dim,
                     q_dtype,
-                    indices,
+                    planner_indices if prepared else indices,
+                    indices_prepared=prepared,
                 )
 
             if self.rows_per_chunk is not None:
@@ -469,6 +477,7 @@ class PagedIndexerMetadata:
             "mqa_logits_budget_bytes",
             "topk_metadata_chunks",
         ]
+        assert (self.request_indices is None) == (other.request_indices is None)
         copy_metadata(
             src=other,
             dst=self,

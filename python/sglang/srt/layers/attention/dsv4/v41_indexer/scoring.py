@@ -4,7 +4,9 @@ a selection back into pool slots."""
 
 from __future__ import annotations
 
+import functools
 import itertools
+import logging
 from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple, Union
 
 import msgspec
@@ -26,6 +28,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
+    topk_transform_candidates,
     topk_transform_paged_v2,
 )
 from sglang.srt.environ import envs
@@ -42,6 +45,8 @@ if TYPE_CHECKING:
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
 _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
+
+logger = logging.getLogger(__name__)
 
 
 def _deep_gemm_score_budget_bytes() -> int:
@@ -374,12 +379,24 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
         return None
     starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
     starts_dev = async_h2d(starts, dtype=torch.int32, device=device)
+    # MLP-sync token padding (attn_tp alignment) appends rows that belong to
+    # no request; give them the last request's start (their compress_lens is
+    # 0, so they select nothing).
+    request_starts = torch.repeat_interleave(
+        starts_dev,
+        inputs.rows_per_request_device.to(torch.int64),
+        # Use the host counts to avoid synchronizing on the device sum.
+        output_size=sum(inputs.rows_per_request),
+    )
+    if request_starts.shape[0] < num_tokens:
+        request_starts = torch.cat(
+            [
+                request_starts,
+                request_starts[-1:].expand(num_tokens - request_starts.shape[0]),
+            ]
+        )
     return PrefillIndexPlan(
-        request_starts=torch.repeat_interleave(
-            starts_dev,
-            inputs.rows_per_request_device.to(torch.int64),
-            output_size=num_tokens,
-        ),
+        request_starts=request_starts,
         lens_per_request=lens_per_request,
         compress_lens=((pos + 1) // ratio).to(torch.int32),
     )
@@ -410,11 +427,19 @@ def get_deep_gemm_prefill_data(
         positions=inputs.positions,
         weights_dtype=weights_dtype,
     )
+    num_tokens = inputs.positions.shape[0]
+    # MLP-sync token padding (attn_tp alignment) appends rows that belong to no
+    # request. Give them a trailing pseudo-request so every rows_per_request
+    # consumer that zips against lens_per_request still walks only real
+    # requests; their compress_lens is 0, so they select nothing.
+    rows_per_request = list(inputs.rows_per_request)
+    if sum(rows_per_request) < num_tokens:
+        rows_per_request.append(num_tokens - sum(rows_per_request))
     return DeepGEMMPrefillData(
         k_slots=inputs.k_slots,
         request_starts=plan.request_starts,
         lens_per_request=plan.lens_per_request,
-        rows_per_request=inputs.rows_per_request,
+        rows_per_request=rows_per_request,
         compress_lens=plan.compress_lens,
         q_fp4=q_fp4,
         q_sf=q_sf,
@@ -441,6 +466,42 @@ def score_tiles(
     )
 
 
+def _deep_select_bf16(logits, k, *, lens, offsets=None, out=None):
+    """DeepSelect top-k of bf16 scores. The wheel's <=6-row, >=512K-column
+    dispatch wants a 16-CTA cluster the PPU cannot run, so pad those rows to
+    seven -- the ordinary kernel then serves them, graph capture included."""
+    from sglang.kernels.ops.attention.deep_select import topk
+
+    rows = logits.shape[0]
+    padded = is_sail() and rows <= 6 and logits.shape[1] >= 512 * 1024
+    if padded:
+        scores = torch.zeros(
+            (7, logits.stride(0)), dtype=logits.dtype, device=logits.device
+        )
+        scores[:rows, : logits.shape[1]].copy_(logits)
+        logits = scores[:, : logits.shape[1]]
+        ends = torch.zeros(7, dtype=torch.int32, device=lens.device)
+        ends[:rows].copy_(lens.reshape(-1))
+        lens = ends
+        if offsets is not None:
+            padded_offsets = torch.zeros_like(ends)
+            padded_offsets[:rows].copy_(offsets)
+            offsets = padded_offsets
+    _, indices = topk(
+        logits,
+        k,
+        end=lens,
+        output_idx=None if padded else out,
+        output_idx_offset=offsets,
+        idx_oob_fill_value=-1,
+        return_value=False,
+    )
+    indices = indices[:rows]
+    if out is not None and padded:
+        out.copy_(indices)
+    return indices
+
+
 def topk_ragged(
     logits: torch.Tensor,
     lens: torch.Tensor,
@@ -451,16 +512,10 @@ def topk_ragged(
     """Top-k of each row's first ``lens`` columns plus ``offsets`` into ``out``,
     ``-1`` padded, unordered: DeepSelect for bf16 logits, top-k v2 for fp32."""
     if logits.dtype == torch.bfloat16:
-        from sglang.kernels.ops.attention.deep_select import topk
-
-        topk(
-            logits,
-            out.shape[1],
-            end=lens,
-            output_idx=out,
-            output_idx_offset=offsets,
-            idx_oob_fill_value=-1,
-        )
+        # An empty top-k would still launch the selector; nothing to write.
+        if out.shape[1] == 0:
+            return
+        _deep_select_bf16(logits, out.shape[1], lens=lens, offsets=offsets, out=out)
         return
     from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
 
@@ -498,7 +553,6 @@ def dense_prefill_topk(
     because nothing is published: the block window is ``k + 1`` (one slot reserves the newest block), so the
     second level reads ``(k + 1) * 8`` of the row's columns instead of all of them.
     """
-    from sglang.kernels.ops.attention.dsv4 import topk_transform_candidates
 
     # Score columns are request-relative, so a zero offset emits request-local positions.
     zero_offsets = torch.zeros_like(data.request_starts)
@@ -612,8 +666,12 @@ def prefill_requests(
                 inputs.rows_per_request, dtype=torch.int32, device=pos.device
             )
         req = torch.repeat_interleave(
-            inputs.req_pool_indices, repeats, output_size=pos.numel()
+            inputs.req_pool_indices, repeats, output_size=sum(inputs.rows_per_request)
         )
+        if req.shape[0] < pos.numel():
+            # MLP-sync padding rows belong to no request; the last request's
+            # scores are discarded by num_token_non_padded.
+            req = torch.cat([req, req[-1:].expand(pos.numel() - req.shape[0])])
     assert inputs.seq_lens_cpu is not None
     # First flattened-K column of each request row, as inputs.k_slots lays them out.
     k_starts = dict(
@@ -773,6 +831,30 @@ class PagedDecodeScores(msgspec.Struct, frozen=True):
     has_candidate_mask: bool
 
 
+@functools.cache
+def _decode_logits_by_deep_gemm() -> bool:
+    """DeepGEMM's paged fp4 logits unless ``SGLANG_SAIL_DSV41_DECODE_INDEXER``
+    asks for the in-tree Triton paged kernel instead, which needs the SM100+
+    paged fp4 op; on the PPU the paged op of this fork's SM90 build, which the
+    platform's SM90 probe (CUDA only) does not see."""
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_SAIL_DSV41_DECODE_INDEXER.get().strip().lower() == "triton":
+        from sglang.srt.runtime_context import get_parallel
+
+        if get_parallel().attn_cp_size > 1:
+            raise RuntimeError(
+                "SGLANG_SAIL_DSV41_DECODE_INDEXER=triton cannot score a context "
+                "parallel rank's row-local queries; keep DeepGEMM under CP"
+            )
+        logger.info(
+            "SGLANG_SAIL_DSV41_DECODE_INDEXER=triton: scoring decode index "
+            "logits with the in-tree Triton paged kernel"
+        )
+        return False
+    return True
+
+
 def decode_score_chunks(
     *,
     inputs: DecodeInputs,
@@ -787,6 +869,7 @@ def decode_score_chunks(
     indexer = inputs.indexer
     req, pos = inputs.req_rows, inputs.positions
     paged = get_platform().is_sm90 and not is_sail()
+    use_deep_gemm = _decode_logits_by_deep_gemm()
     bs = req.shape[0]
     assert pos.shape[0] == bs, (
         f"decode expects one token per request, {pos.shape=} {bs=}"
@@ -836,7 +919,12 @@ def decode_score_chunks(
         return
 
     j = torch.arange(lmax, device=pos.device)
-    if not is_sail():
+    if not is_sail() or not use_deep_gemm:
+        if is_sail() and indexer.use_int8:
+            raise RuntimeError(
+                "SGLANG_SAIL_DSV41_DECODE_INDEXER=triton does not support the "
+                "int8 indexer"
+            )
         valid = j[None, :] < lens[:, None]
         slots = (
             req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
@@ -950,3 +1038,29 @@ def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> No
     inputs.out_page_indices[rows, :k] = torch.where(reach, selected_slots, -1).to(
         torch.int32
     )
+
+
+def topk_paged_bf16(
+    logits: torch.Tensor,
+    lens: torch.Tensor,
+    page_table: torch.Tensor,
+    page_size: int,
+    out: torch.Tensor,
+    raw: Optional[torch.Tensor] = None,
+) -> None:
+    """Select BF16 scores and translate logical positions to pool slots."""
+    if out.shape[0] == 0 or out.shape[1] == 0:
+        return
+    if logits.shape[1] == 0:
+        out.fill_(-1)
+        if raw is not None:
+            raw.fill_(-1)
+        return
+    indices = _deep_select_bf16(logits, out.shape[1], lens=lens)
+    valid = indices >= 0
+    safe = indices.clamp_min(0).to(torch.int64)
+    pages = page_table.gather(1, torch.div(safe, page_size, rounding_mode="floor"))
+    slots = pages * page_size + safe.remainder(page_size)
+    out.copy_(torch.where(valid, slots, -1))
+    if raw is not None:
+        raw.copy_(indices)

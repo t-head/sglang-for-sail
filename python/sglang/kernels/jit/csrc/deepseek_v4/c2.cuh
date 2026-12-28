@@ -183,7 +183,11 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
     staged[i * 2 + 1] = y;
   }
   const auto warp_sum = warp::reduce_sum(local_sqrsum);
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  if (tx % kWarpThreads == 0) s_warp_sum[tx / kWarpThreads] = warp_sum;
+#else
   s_warp_sum[tx / kWarpThreads] = warp_sum;
+#endif
   __syncthreads();
 
   float sqrsum = 0.0f;

@@ -449,6 +449,11 @@ class SparseTableBackend:
 
     def _get_request_ids(self, inputs: DecodeInputs, rows: int, device: torch.device):
         if inputs.is_verify:
+            # SAIL already expands owners for the full verify batch, even when
+            # logits are chunked. Per-chunk planner IDs may contain dummy IDs.
+            owners = inputs.paged_metadata.request_indices
+            if owners is not None and owners.numel() == rows:
+                return owners
             return inputs.req_rows[:rows].to(torch.int32).contiguous()
         buf = self._cached_row_ids
         if buf is None or buf.numel() < rows:

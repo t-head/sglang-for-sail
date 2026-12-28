@@ -21,6 +21,42 @@ def _inputs_on_cuda(*args, **kwargs) -> bool:
     raise AssertionError("kernel dispatch requires at least one tensor argument")
 
 
+@triton.jit
+def _expand_uniform_rows(
+    lens,
+    requests,
+    causal,
+    repeated,
+    end_lens,
+    rows,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = row < rows
+    req = row // WIDTH
+    col = row % WIDTH
+    end = tl.load(lens + req, live, other=0)
+    if end_lens is not None:
+        # Target verify starts with prefix lengths. Draft already has end lengths.
+        end += WIDTH
+        tl.store(end_lens + req, end, live & (col == 0))
+    tl.store(causal + row, end - WIDTH + 1 + col, live)
+    tl.store(repeated + row, tl.load(requests + req, live, other=0), live)
+
+
+def expand_uniform_rows(seq_lens, req_pool_indices, width: int, *, verify: bool):
+    """Expand fixed-width target/draft rows in request-major order."""
+    rows = seq_lens.numel() * width
+    causal = seq_lens.new_empty(rows)
+    repeated = req_pool_indices.new_empty(rows)
+    ends = torch.empty_like(seq_lens) if verify else None
+    _expand_uniform_rows[(triton.cdiv(rows, 128),)](
+        seq_lens, req_pool_indices, causal, repeated, ends, rows, width, 128
+    )
+    return causal, repeated, ends
+
+
 class ExpandPrefillCausallyResult(msgspec.Struct):
     seq_lens_casual: torch.Tensor
     req_pool_indices_repeated: torch.Tensor
@@ -645,6 +681,97 @@ def build_causal_swa_page_indices_triton(
 
 
 @triton.jit
+def _expand_index_page_table_kernel(
+    pt_ptr,
+    out_ptr,
+    n_pages,
+    pt_stride,
+    BPP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    p = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = p < n_pages
+    page = tl.load(pt_ptr + row * pt_stride + p, mask=m, other=0)
+    base = page.to(tl.int64) * BPP
+    k = tl.arange(0, BPP)
+    expanded = base[:, None] + k[None, :]
+    tl.store(
+        out_ptr + row * (n_pages * BPP) + p[:, None] * BPP + k[None, :],
+        expanded.to(tl.int32),
+        mask=m[:, None],
+    )
+
+
+def expand_index_page_table(
+    page_table: torch.Tensor, blocks_per_page: int
+) -> torch.Tensor:
+    """(page_table.to(int64) * bpp).unsqueeze(-1) + arange(bpp) reshaped to
+    [bs, n * bpp] int32: the block table of a low-ratio indexer-K pool that
+    pages at a fraction of a FULL page (candidate_indexer.expand_index_page_table)."""
+    if blocks_per_page == 1:
+        return page_table
+    assert blocks_per_page & (blocks_per_page - 1) == 0, blocks_per_page
+    assert page_table.dim() == 2 and page_table.stride(1) == 1
+    bs, n = page_table.shape
+    out = torch.empty(
+        (bs, n * blocks_per_page), dtype=torch.int32, device=page_table.device
+    )
+    if bs == 0 or n == 0:
+        return out
+    block = 256
+    _expand_index_page_table_kernel[(bs, triton.cdiv(n, block))](
+        page_table,
+        out,
+        n,
+        page_table.stride(0),
+        BPP=blocks_per_page,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _prepare_indexer_rows(
+    REQS, L1, L2, OWNERS, LEN1, LEN2, PLAN1, PLAN2, ROWS, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = row < ROWS
+    owner = tl.load(REQS + row, mask, 0).to(tl.int32)
+    a = tl.where(owner < 0, 0, tl.load(L1 + row, mask, 0))
+    b = tl.where(owner < 0, 0, tl.load(L2 + row, mask, 0))
+    tl.store(OWNERS + row, owner, mask)
+    tl.store(LEN1 + row, a, mask)
+    tl.store(LEN2 + row, b, mask)
+    # Dummy ids are planner-only. Keep real owners for the logits kernels.
+    tl.store(PLAN1 + row, tl.where(a == 0, -1 - row, owner), mask)
+    tl.store(PLAN2 + row, tl.where(b == 0, -1 - row, owner), mask)
+
+
+def prepare_indexer_rows(reqs, c1, c2):
+    """Return (owners, masked lengths, unchunked planner ids) per ratio."""
+    rows = reqs.numel()
+    if (
+        not reqs.is_cuda
+        or not rows
+        or reqs.dtype not in (torch.int32, torch.int64)
+        or c1.dtype != torch.int32
+        or c2.dtype != torch.int32
+        or any(
+            t.device != reqs.device or t.shape != (rows,) or not t.is_contiguous()
+            for t in (reqs, c1, c2)
+        )
+    ):
+        return {}
+    owners, a, b, p1, p2 = [torch.empty_like(c1) for _ in range(5)]
+    _prepare_indexer_rows[(triton.cdiv(rows, 128),)](
+        reqs, c1, c2, owners, a, b, p1, p2, rows, 128
+    )
+    return {1: (owners, a, p1), 2: (owners, b, p2)}
+
+
+@triton.jit
 def _small_page_table(
     REQ_TO_TOKEN,
     REQS,
@@ -658,13 +785,15 @@ def _small_page_table(
     PAGE_SIZE: tl.constexpr,
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
+    GROUP: tl.constexpr,
 ):
-    row, tile = tl.program_id(0), tl.program_id(1)
+    row, tile = tl.program_id(0) * GROUP, tl.program_id(1)
     if tile == 0:
-        length = tl.load(LENS + row).to(tl.int32)
-        tl.store(OUT_LENS + row, length)
-        tl.store(POS + row, length - 1)
-        tl.store(SWA + row, tl.minimum(length, WINDOW))
+        for i in tl.static_range(GROUP):
+            length = tl.load(LENS + row + i).to(tl.int32)
+            tl.store(OUT_LENS + row + i, length)
+            tl.store(POS + row + i, length - 1)
+            tl.store(SWA + row + i, tl.minimum(length, WINDOW))
     req = tl.load(REQS + row).to(tl.int64)
     p = tile * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(
@@ -672,7 +801,10 @@ def _small_page_table(
         mask=p < NUM_PAGES,
         other=0,
     ).to(tl.int32)
-    tl.store(PAGES + row * NUM_PAGES + p, slot // PAGE_SIZE, mask=p < NUM_PAGES)
+    for i in tl.static_range(GROUP):
+        tl.store(
+            PAGES + (row + i) * NUM_PAGES + p, slot // PAGE_SIZE, mask=p < NUM_PAGES
+        )
 
 
 def build_page_table_positions_small(
@@ -683,6 +815,7 @@ def build_page_table_positions_small(
     max_seq_len,
     page_size,
     swa_window,
+    rows_per_request=1,
 ):
     assert page_size > 0 and page_size & (page_size - 1) == 0
     rows = seq_lens_casual.numel()
@@ -690,7 +823,8 @@ def build_page_table_positions_small(
     kw = dict(device=seq_lens_casual.device, dtype=torch.int32)
     lengths, positions, swa = [torch.empty(rows, **kw) for _ in range(3)]
     table = torch.empty((rows, pages), **kw)
-    _small_page_table[(rows, triton.cdiv(pages, 256))](
+    assert rows_per_request > 0 and rows % rows_per_request == 0
+    _small_page_table[(rows // rows_per_request, triton.cdiv(pages, 256))](
         req_to_token,
         req_pool_indices_repeated,
         seq_lens_casual,
@@ -703,6 +837,7 @@ def build_page_table_positions_small(
         page_size,
         swa_window,
         256,
+        rows_per_request,
     )
     return PageTablePositionsResult(
         seq_lens_casual=lengths,

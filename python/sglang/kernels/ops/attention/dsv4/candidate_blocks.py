@@ -16,9 +16,11 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
+from sglang.srt.environ import envs
 
-from .candidate_table import CANDIDATE_BLOCK_SIZE
-from .topk import topk_transform_paged
+from .candidate_table import CANDIDATE_BLOCK_SIZE, sort_candidate_blocks
+from .topk import plan_topk_v2, topk_transform_paged, topk_transform_paged_v2
 from .utils import make_name
 
 
@@ -82,11 +84,14 @@ def candidate_row_lens(
 @cache_once
 def _jit_block_amax_module(in_dtype: torch.dtype, out_dtype: torch.dtype):
     args = make_cpp_args(is_arch_support_pdl(), in_dtype, out_dtype)
+    wrappers = [("amax8_varlen", f"BlockAmaxKernel<{args}>::amax8_varlen")]
+    if is_sail_runtime():
+        wrappers.append(("with_lens", f"BlockAmaxKernel<{args}>::with_lens"))
     return load_jit(
         make_name("block_amax"),
         *args,
         cuda_files=["deepseek_v4/block_amax.cuh"],
-        cuda_wrappers=[("amax8_varlen", f"BlockAmaxKernel<{args}>::amax8_varlen")],
+        cuda_wrappers=wrappers,
     )
 
 
@@ -119,6 +124,22 @@ def amax8_varlen(
     return out
 
 
+@triton.jit
+def _keep_newest_block_kernel(
+    IDS, COUNTS, STRIDE: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0)
+    count = tl.load(COUNTS + row)
+    if count > K:
+        base = IDS + row * STRIDE
+        offsets = tl.arange(0, BLOCK)
+        ids = tl.load(base + offsets, mask=offsets < K, other=-1)
+        # The newest key is +inf. It can only lose a tie to K other
+        # infinities, so in that case any selected entry is replaceable.
+        if tl.max(ids, 0) < count - 1:
+            tl.store(base, count - 1)
+
+
 def amax_topk_blocks(
     logits: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -134,15 +155,98 @@ def amax_topk_blocks(
     block = CANDIDATE_BLOCK_SIZE
     if max_seq_len is None:
         max_seq_len = logits.shape[1]
-    # block maxima, the newest block +inf; the top-k reads each row up to nblocks
-    # only, so nothing past a row's keys is initialised (pad for vectorized loads)
-    keys = logits.new_empty(
-        rows, -(-max_seq_len // (4 * block)) * 4, dtype=torch.float32
-    )
-    amax8_varlen(logits, seq_lens, out=keys)
-    blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=logits.device)
-    topk_transform_paged(keys, nblocks, None, blocks, 1)
+    sail = is_sail_runtime()
+    if sail:
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+            aligned_bf16_width,
+            sail_topk,
+            supports_v900_topk,
+        )
+
+    if sail and logits.dtype == torch.bfloat16 and supports_v900_topk(topk_blocks):
+        width = (max_seq_len + block - 1) // block
+        keys = logits.new_empty(rows, aligned_bf16_width(width))
+        amax8_varlen(logits, seq_lens, out=keys)
+        _, blocks = sail_topk(
+            keys,
+            topk_blocks,
+            end=nblocks,
+            indices_type=torch.int32,
+            idx_oob_fill_value=-1,
+            return_value=False,
+        )
+    else:
+        # Match the SAIL V1 default locally. Plan V2 before amax for PDL.
+        use_v2 = (
+            sail
+            and envs.SGLANG_OPT_USE_TOPK_V2.is_set()
+            and envs.SGLANG_OPT_USE_TOPK_V2.get()
+        )
+        plan = plan_topk_v2(nblocks) if use_v2 else None
+        keys = logits.new_empty(
+            rows, -(-max_seq_len // (4 * block)) * 4, dtype=torch.float32
+        )
+        amax8_varlen(logits, seq_lens, out=keys)
+        blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=logits.device)
+        if use_v2:
+            topk_transform_paged_v2(keys, nblocks, None, blocks, 1, plan)
+        else:
+            topk_transform_paged(keys, nblocks, None, blocks, 1)
+
+    # Either selector can omit the newest block on a tie at +inf.
+    if (
+        sail
+        and rows
+        and topk_blocks > 0
+        and max_seq_len > topk_blocks * block
+        and torch.cuda.get_device_capability() == (9, 0)
+    ):
+        _keep_newest_block_kernel[(rows,)](
+            blocks,
+            nblocks.contiguous(),
+            blocks.stride(0),
+            topk_blocks,
+            triton.next_power_of_2(topk_blocks),
+            num_warps=4,
+        )
     return blocks
+
+
+def select_decode_blocks(logits, seq_lens, topk_blocks, page_table, page_size):
+    """Build logical and physical block tables plus sparse lengths for one chunk."""
+    if is_sail_runtime() and logits.dtype == torch.bfloat16 and logits.numel():
+        from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+            aligned_bf16_width,
+            sail_topk,
+            supports_v900_topk,
+        )
+
+        if supports_v900_topk(topk_blocks):
+            rows, width = logits.shape
+            width = triton.cdiv(width, CANDIDATE_BLOCK_SIZE)
+            keys = logits.new_empty(rows, aligned_bf16_width(width))
+            nblocks = torch.empty_like(seq_lens)
+            valid = torch.empty_like(seq_lens)
+            _jit_block_amax_module(logits.dtype, keys.dtype).with_lens(
+                logits, seq_lens, keys, nblocks, valid, topk_blocks
+            )
+            _, blocks = sail_topk(
+                keys,
+                topk_blocks,
+                end=nblocks,
+                indices_type=torch.int32,
+                idx_oob_fill_value=-1,
+                return_value=False,
+            )
+            physical = sort_candidate_blocks(
+                blocks, seq_lens, page_table, page_size, keep_newest=True
+            )
+            return blocks, physical, valid
+
+    nblocks, valid = candidate_row_lens(seq_lens, topk_blocks)
+    blocks = amax_topk_blocks(logits, seq_lens, nblocks, topk_blocks)
+    physical = sort_candidate_blocks(blocks, seq_lens, page_table, page_size)
+    return blocks, physical, valid
 
 
 def candidate_block_ids(

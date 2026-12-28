@@ -796,6 +796,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                     "get_index_k_cache": Mock(return_value=tensor),
                 }
                 load_function(scoring_path, "_call_indexer_queries", namespace)
+                namespace["_decode_logits_by_deep_gemm"] = lambda: True
                 decode = load_function(scoring_path, "decode_score_chunks", namespace)
                 with patch.dict(
                     sys.modules,

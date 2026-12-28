@@ -75,7 +75,11 @@ struct CandidateBlockTableParams {
 };
 
 /// One CTA per row.
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+template <bool kUsePDL, uint32_t kWords, bool kKeepNewest>
+#else
 template <bool kUsePDL, uint32_t kWords>
+#endif
 __global__
 __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockTableConfig<kWords>::kOccupancy)  //
     void sort_blocks_transform(const __grid_constant__ CandidateBlockTableParams params) {
@@ -104,6 +108,25 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
     pages[rank] = C::kPad;
   };
 
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  // A +inf tie may exclude the last block. Match the standalone repair
+  // exactly by replacing the first selected id before computing any ranks.
+  const auto repair_newest = [&]() {
+    if constexpr (kKeepNewest) {
+      if (tx == 0) {
+        const uint32_t last = nblocks - 1;
+        const uint32_t mask = 1u << (last & 31);
+        if (!(smem.bitmap[last >> 5] & mask)) {
+          const auto first = indices[0];
+          if (first >= 0) smem.bitmap[first >> 5] &= ~(1u << (first & 31));
+          smem.bitmap[last >> 5] |= mask;
+        }
+      }
+      __syncthreads();
+    }
+  };
+#endif
+
   if (nblocks <= params.topk) {  // every block is selected: the identity table
     for (uint32_t t = tx; t < params.topk; t += C::kBlockSize) {
       if (t < nblocks) {
@@ -114,6 +137,39 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
     }
     return PDLTriggerSecondary<kUsePDL>();
   }
+
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  // A padded 2M-token table may serve a 128K request. Up to 256K live
+  // tokens, each thread owns one word and can emit it without a work queue.
+  if (nblocks <= 32 * C::kBlockSize) {
+    smem.bitmap[tx] = 0;
+    __syncthreads();
+    for (uint32_t t = tx; t < params.topk; t += C::kBlockSize) {
+      const auto id = indices[t];
+      if (id >= 0 && static_cast<uint32_t>(id) < nblocks) {
+        atomicOr(&smem.bitmap[id >> 5], 1u << (id & 31));
+      }
+    }
+    __syncthreads();
+    repair_newest();
+    uint32_t bits = smem.bitmap[tx];
+    const uint32_t count = __popc(bits);
+    const auto inc = warp::inclusive_sum(count, lane_id);
+    if (lane_id == kWarpThreads - 1) smem.warp_sum[warp_id] = inc;
+    __syncthreads();
+    const auto peer = smem.warp_sum[lane_id];
+    uint32_t rank = warp::reduce_sum(lane_id < warp_id ? peer : 0u) + inc - count;
+    const auto total = warp::reduce_sum(peer);
+    PDLTriggerSecondary<kUsePDL>();
+    while (bits) {
+      emit(rank++, tx * 32 + __ffs(bits) - 1);
+      bits &= bits - 1;
+    }
+    for (uint32_t t = total + tx; t < params.topk; t += C::kBlockSize)
+      pad(t);
+    return;
+  }
+#endif
 
   // 1. the selected blocks as a bitmap
   auto* __restrict__ bitmap = smem.bitmap + tx * C::kWordsPerThread;
@@ -130,6 +186,10 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
     if (id >= 0) atomicOr(&smem.bitmap[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
+
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+  repair_newest();
+#endif
 
   // 2. rank of every word's first bit: block-wide exclusive scan of the popcounts
   uint32_t words[C::kWordsPerThread];
@@ -186,7 +246,11 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
 
 /// Host entry: `indices` is rewritten in place; `page_size` is the index pool's,
 /// a power of two >= 8, and the row's page table must cover its length.
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+template <bool kPDL, bool kKeepNewest = false>
+#else
 template <bool kPDL>
+#endif
 struct CandidateBlockTableKernel {
   static void transform(
       const tvm::ffi::TensorView indices,
@@ -244,7 +308,11 @@ struct CandidateBlockTableKernel {
     };
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+        .launch(sort_blocks_transform<kPDL, kWords, kKeepNewest>, params);
+#else
         .launch(sort_blocks_transform<kPDL, kWords>, params);
+#endif
   }
 };
 

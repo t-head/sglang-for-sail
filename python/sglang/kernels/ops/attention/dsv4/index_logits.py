@@ -5,7 +5,7 @@ memory budget), the paged pool, or the published blocks of a sparse table."""
 from __future__ import annotations
 
 import functools
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, Tuple
 
 import torch
 
@@ -216,16 +216,17 @@ def deep_gemm_fp4_paged_mqa_logits(
     page_table: torch.Tensor,
     deep_gemm_metadata,
     max_seq_len: int,
-    indices: Optional[torch.Tensor] = None,
+    *,
+    bf16: bool = False,
+    indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """DeepGEMM paged fp4/int8 logits; no hadamard, the reference does not apply one.
+    """DeepGEMM paged fp4 logits; no hadamard, the reference does not apply one.
+    ``bf16`` rounds the PPU rows down for its bf16 DeepSelect; the schedule keeps
+    the fp32 block maxima readable through the upcasting amax kernel."""
+    from deep_gemm import fp8_fp4_paged_mqa_logits
 
-    With ``indices`` (the request of each query row, see
-    :func:`deep_gemm_paged_varlen`) the rows are varlen tokens with per-row
-    ``seq_lens`` / ``page_table`` and ``deep_gemm_metadata`` was built with the
-    same ``indices``; without, the 0.2.3-style call."""
     if is_sail():
-        return sail_paged_mqa_logits(
+        logits = sail_paged_mqa_logits(
             q_fp4,
             k_cache,
             weights.to(index_weights_dtype()),
@@ -235,8 +236,7 @@ def deep_gemm_fp4_paged_mqa_logits(
             max_seq_len,
             indices=indices,
         )
-    from deep_gemm import fp8_fp4_paged_mqa_logits
-
+        return logits.to(torch.bfloat16) if bf16 else logits
     sl = seq_lens.to(torch.int32)
     if sl.dim() == 1:
         sl = sl.unsqueeze(-1)
@@ -291,4 +291,32 @@ def sparse_logits(
         schedule,
         topk_blocks,
         CANDIDATE_BLOCK_SIZE,
+    )
+
+
+def sparse_logits_flat(
+    q_fp4: torch.Tensor,
+    q_sf: torch.Tensor,
+    kv: Tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    schedule: torch.Tensor,
+    topk_blocks: int,
+) -> torch.Tensor:
+    """bf16 logits ``[rows, topk_blocks * 8]`` of the contiguous (flattened-K)
+    sparse blocks: ``q_fp4`` ``[rows, heads, 64]`` int8 with ``q_sf``
+    ``[rows, heads]`` int32, ``kv`` the compact K rows (int8 ``[n, 64]``, int32
+    ``[n]``) as ``get_low_ratio_index_k_fp4`` gathers them, ``weights``
+    ``[rows, heads]`` bf16, ``schedule`` the
+    ``build_sparse_indexer_schedule_flat`` of the ``topk_blocks`` ids. Column
+    ``j`` scores compact token ``abs_blocks[row, j // 8] * 8 + j % 8``."""
+    import deep_gemm
+
+    return deep_gemm.fp8_fp4_sparse_mqa_logits(
+        (q_fp4, q_sf),
+        kv,
+        weights,
+        schedule,
+        topk_blocks,
+        CANDIDATE_BLOCK_SIZE,
+        True,
     )
