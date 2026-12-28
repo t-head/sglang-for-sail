@@ -19,7 +19,7 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
 )
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils import is_hip, is_npu, is_sail
 
 try:
     from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
@@ -856,6 +856,26 @@ def gather_row_bonus_triton(*, table: torch.Tensor, idx: torch.Tensor) -> torch.
     grid = (triton.cdiv(bs, BLOCK),)
     _gather_row_bonus_kernel[grid](table, idx, out, cols, bs, BLOCK=BLOCK)
     return out
+
+
+def _row_argmax(logits: torch.Tensor, fused: bool = False) -> torch.Tensor:
+    if fused and logits.is_cuda and logits.ndim == 2 and logits.dtype == torch.float32:
+        rows, vocab = logits.shape
+        if is_sail():
+            # The second grid dimension indexes 4096-column tiles.
+            if rows > 0 and 4096 <= vocab <= 65535 * 4096:
+                from sglang.kernels.ops.speculative.row_argmax import _medium_row_argmax
+
+                return _medium_row_argmax(logits, sail_wide=True)
+        elif (
+            logits.stride(1) == 1
+            and vocab >= 4096
+            and (rows <= 64 or (rows <= 384 and vocab >= 65536))
+        ):
+            from sglang.kernels.ops.speculative.row_argmax import row_argmax
+
+            return row_argmax(logits)
+    return torch.argmax(logits, dim=-1)
 
 
 def accept_greedy_triton(

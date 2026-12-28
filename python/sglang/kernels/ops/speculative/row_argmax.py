@@ -91,28 +91,66 @@ def div_argmax(
     )
 
 
-def _medium_row_argmax(x, divisor=None, divisor_min=None, ignore_nan=False):
+@triton.jit
+def _wide_argmax_partial_kernel(
+    X,
+    PV,
+    PI,
+    N: tl.constexpr,
+    SX,
+    SY: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row, part = tl.program_id(0), tl.program_id(1)
+    col = part * BLOCK + tl.arange(0, BLOCK)
+    base = X + row.to(tl.int64) * SX
+    offset = col if SY == 1 else col.to(tl.int64) * SY
+    x = tl.load(base + offset, col < N, float("-inf"))
+    nan = x != x
+    value = tl.max(tl.where(nan, -float("inf"), x), 0)
+    # NaNs win, followed by maxima in column order. Masked -inf lanes are
+    # after all valid lanes, including when the entire tile is -inf.
+    key = tl.min(tl.where(nan, col, tl.where(x == value, N + col, 3 * N)), 0)
+    idx = tl.where(key < N, key, key - N)
+    slot = row.to(tl.int64) * SPLITS + part
+    tl.store(PV + slot, tl.where(key < N, float("nan"), value))
+    tl.store(PI + slot, idx)
+
+
+def _medium_row_argmax(
+    x, divisor=None, divisor_min=None, ignore_nan=False, *, sail_wide=False
+):
     rows, n = x.shape
     block = 4096 if rows <= 256 else 8192
     splits = triton.cdiv(n, block)
     values = torch.empty((rows, splits), dtype=torch.float32, device=x.device)
     indices = torch.empty((rows, splits), dtype=torch.int32, device=x.device)
     out = torch.empty(rows, dtype=torch.int64, device=x.device)
-    _medium_argmax_partial_kernel[(rows, splits)](
-        x,
-        values,
-        indices,
-        n,
-        x.stride(0),
-        splits,
-        block,
-        DIVISOR=divisor,
-        SD=divisor.stride(0) if divisor is not None else 0,
-        DIVISOR_MIN=divisor_min,
-        IGNORE_NAN=ignore_nan,
-        num_warps=4,
-    )
+    if sail_wide:
+        _wide_argmax_partial_kernel[(rows, splits)](
+            x, values, indices, n, x.stride(0), x.stride(1), splits, block, num_warps=4
+        )
+    else:
+        _medium_argmax_partial_kernel[(rows, splits)](
+            x,
+            values,
+            indices,
+            n,
+            x.stride(0),
+            splits,
+            block,
+            DIVISOR=divisor,
+            SD=divisor.stride(0) if divisor is not None else 0,
+            DIVISOR_MIN=divisor_min,
+            IGNORE_NAN=ignore_nan,
+            num_warps=4,
+        )
     _medium_argmax_final_kernel[(rows,)](
         values, indices, out, splits, triton.next_power_of_2(splits), num_warps=1
     )
     return out
+
+
+def row_argmax(x: torch.Tensor) -> torch.Tensor:
+    return _medium_row_argmax(x)
