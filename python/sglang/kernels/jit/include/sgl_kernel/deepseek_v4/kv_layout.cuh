@@ -212,7 +212,7 @@ SGL_DEVICE void store_row_fp8(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
 /// `scale_row` its 32 scale bytes. Scale `e4m3(clamp(amax / 6, 2^-9, 448))` rounded to
 /// nearest even; codes `cvt.rn.satfinite.e2m1x2` of `x / scale` (ties to even, saturating
 /// at 6, the sign kept for a value that rounds to zero), the even element in the low nibble.
-template <uint32_t kVecSize>
+template <uint32_t kVecSize, bool kTC03Pack = false>
 SGL_DEVICE void store_row_fp4(uint8_t* data_row, uint8_t* scale_row, uint32_t tx, const float (&v)[kVecSize]) {
   using namespace device;
   constexpr uint32_t kTileLanes = KVLayoutTraits<KVLayout::V41_FP4>::kTileSize / kVecSize;
@@ -226,7 +226,17 @@ SGL_DEVICE void store_row_fp4(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
 #elif defined(SGL_SAIL) || defined(__HGGCCC__)
   // SAIL's scalar e4m3 conversion rounds ties toward zero; round to the grid in software
   // first, after which the conversion of the on-grid value is exact.
-  const float scale = fp4::e4m3_round_rn(fminf(fmaxf(__fdiv_rn(amax, 6.0f), 0x1p-9f), 448.0f));
+  const float raw = fminf(fmaxf(__fdiv_rn(amax, 6.0f), 0x1p-9f), 448.0f);
+  float scale;
+  if constexpr (kTC03Pack) {
+    // Drop 20 mantissa bits, rounding ties to even. Below 2^-6 E4M3
+    // has a fixed step of 2^-9, equal to one FP32 ulp at 2^14.
+    const auto bits = __float_as_uint(raw);
+    const auto rounded = (bits + 0x7ffffu + ((bits >> 20) & 1u)) & 0xfff00000u;
+    scale = raw < 0x1p-6f ? __fadd_rn(raw, 0x1p14f) - 0x1p14f : __uint_as_float(rounded);
+  } else {
+    scale = fp4::e4m3_round_rn(raw);
+  }
   const uint8_t scale_bits = __nv_fp8_e4m3{scale}.__x;
 #else
   const __nv_fp8_e4m3 scale_e4m3{fminf(fmaxf(__fdiv_rn(amax, 6.0f), 0x1p-9f), 448.0f)};
@@ -238,6 +248,18 @@ SGL_DEVICE void store_row_fp4(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
   for (uint32_t i = 0; i < kVecSize / 2; ++i) {
     // IEEE division by the rounded scale, as the reference does; a reciprocal multiply could cross an e2m1 tie.
 #ifdef SGL_SOFTWARE_E2M1
+#if defined(__HGGCCC__) && SGL_CUDA_ARCH == 900
+    if constexpr (kTC03Pack) {
+      float x = __fdiv_rn(v[2 * i], scale);
+      float y = __fdiv_rn(v[2 * i + 1], scale);
+      x = isnan(x) ? copysignf(6.0f, x) : x;
+      y = isnan(y) ? copysignf(6.0f, y) : y;
+      uint32_t packed;
+      asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }" : "=r"(packed) : "f"(x), "f"(y));
+      out[i] = static_cast<uint8_t>(packed);
+      continue;
+    }
+#endif
     out[i] = static_cast<uint8_t>(fp4::e2m1x2_code({__fdiv_rn(v[2 * i], scale), __fdiv_rn(v[2 * i + 1], scale)}));
 #else
     out[i] = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
