@@ -133,7 +133,7 @@ function commandFixture() {
   github.rest.actions = {
     cancelWorkflowRun: ({run_id}) => cancellations.push(run_id),
     getWorkflowRun: () => ({data: {...run}}),
-    listWorkflowRuns: Symbol("runs"),
+    listWorkflowRuns: async () => ({data: {workflow_runs: []}}),
     listJobsForWorkflowRunAttempt: Symbol("attempt-jobs"),
     listJobsForWorkflowRun: Symbol("jobs"),
     reRunWorkflow: ({run_id}) => restarts.push(["all", run_id]),
@@ -142,6 +142,7 @@ function commandFixture() {
   const run = {
     event: "pull_request_target", path: ".github/workflows/pr-test-ppu.yml", head_sha: head, run_attempt: 1,
     id: 12, display_title: "PPU CI for PR #268", head_repository: pr.head.repo,
+    actor: {login: "author"}, created_at: "2026-11-20T10:02:01Z",
     run_started_at: "2026-11-20T10:02:01Z", updated_at: "2026-11-20T10:03:00Z",
     status: "completed", conclusion: "failure", html_url: "https://example.org/run/12",
   };
@@ -152,8 +153,6 @@ function commandFixture() {
   github.paginate = async (route, args) => {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
-      if (args.workflow_id === "nightly-test-ppu.yml") return [];
-      if (!args.created) return [run];
       assert.equal(args.branch, pr.head.ref);
       return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
     }
@@ -539,6 +538,7 @@ test("both author commands respect the personal interval and writers bypass it",
   const f = await retryFixture([]);
   const now = Date.now();
   f.run.run_started_at = new Date(now - 120_000).toISOString();
+  f.run.created_at = f.run.run_started_at;
   f.run.updated_at = new Date(now - 60_000).toISOString();
   f.jobs.push({
     started_at: f.run.run_started_at,
@@ -549,14 +549,20 @@ test("both author commands respect the personal interval and writers bypass it",
     else permissions.author = {cooldown_interval_minutes: minutes};
     for (const command of ["/rerun-failed-ci ppu", "/rerun-failed-ci"]) {
       await f.post(command, "author");
-      assert.ok(f.replies.at(-1).includes(`${minutes} minutes after failure`));
-      assert.ok(f.replies.at(-1).includes(new Date(now + (minutes - 1) * 60_000).toISOString()));
+      assert.ok(f.replies.at(-1).includes(`${minutes} minutes across PRs`));
+      assert.ok(f.replies.at(-1).includes(new Date(now + (minutes - 2) * 60_000).toISOString()));
       assert.deepEqual(f.restarts, []);
       assert.deepEqual(f.cancellations, []);
     }
   }
   await f.post("/rerun-failed-ci ppu", "other-writer");
   assert.deepEqual(f.restarts, [["failed", 12]]);
+  permissions.author = {cooldown_interval_minutes: 0};
+  await f.post("/approve-ci", "author");
+  await f.post("/tag-and-rerun-ci ppu", "author");
+  assert.deepEqual(f.restarts, [["failed", 12]]);
+  await f.post("/rerun-failed-ci ppu", "author");
+  assert.deepEqual(f.restarts, [["failed", 12], ["failed", 12]]);
 });
 
 test("transient history failures retry only reads and an unavailable history blocks the author", async () => {
@@ -564,6 +570,7 @@ test("transient history failures retry only reads and an unavailable history blo
     const f = await retryFixture([]);
     f.run.run_started_at = new Date(Date.now() - 120_000).toISOString();
     f.run.updated_at = new Date(Date.now() - 60_000).toISOString();
+    f.run.created_at = f.run.run_started_at;
     let reads = 0;
     f.github.paginate.iterator = async function* () {
       if (++reads === 1 || permanent) throw Object.assign(new Error("Bad Gateway"), {status: 502});

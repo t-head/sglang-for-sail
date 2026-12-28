@@ -6,13 +6,14 @@ const {findCooldown} = require("./history.cjs");
 const permissions = require("../../CI_PERMISSIONS.json");
 
 const repo = {owner: "t-head", repo: "sglang-for-sail"};
-const pr = {number: 42, head: {sha: "a".repeat(40), repo: {id: 123}}};
+const pr = {number: 42, user: {login: "author"}, head: {sha: "a".repeat(40), repo: {id: 123}}};
 const time = minutes => Date.UTC(2026, 11, 22, 12, minutes);
 const iso = minutes => new Date(time(minutes)).toISOString();
 
-function attempt(n, end, fields = {}) {
+function attempt(n, start, fields = {}) {
   return {
-    id: 7, run_attempt: n, run_started_at: iso(end - 5), updated_at: iso(end),
+    id: 7, run_attempt: n, created_at: iso(start), run_started_at: iso(start), updated_at: iso(start + 5),
+    actor: {login: "author"}, triggering_actor: {login: "author"},
     conclusion: "failure", head_sha: pr.head.sha, head_repository: pr.head.repo,
     display_title: "PPU CI for PR #42", ...fields,
   };
@@ -23,25 +24,27 @@ function fixture(attempts, others = []) {
   const comments = [];
   const actions = {
     getWorkflowRun: async () => ({data: run}),
-    listWorkflowRuns: Symbol("runs"),
+    listWorkflowRuns: async args => {
+      assert.equal(args.event, "pull_request_target");
+      assert.equal(args.per_page, 100);
+      assert.equal(args.head_sha, undefined);
+      return {data: {workflow_runs: [run, ...others].filter(item =>
+        (item.workflow || "pr-test-ppu.yml") === args.workflow_id
+      )}};
+    },
     listJobsForWorkflowRunAttempt: Symbol("jobs"),
     getWorkflowRunAttempt: async ({attempt_number, run_id}) => {
-      const prior = attempts.find(item => item.run_attempt === attempt_number && item.id === run_id);
+      const prior = [...attempts, ...others].find(item => item.run_attempt === attempt_number && item.id === run_id);
       assert.ok(prior);
       return {data: prior};
     },
   };
   const github = {
-    rest: {actions, repos: {}, issues: {listComments: Symbol("comments")}},
+    rest: {actions, repos: {getCollaboratorPermissionLevel: async () => ({data: {permission: "read"}})}, issues: {listComments: Symbol("comments")}},
     paginate: async (route, args) => {
-      if (route === github.rest.issues.listComments) {
-        assert.deepEqual(args, {...repo, issue_number: pr.number, per_page: 100});
-        return [...comments];
-      }
-      assert.equal(route, actions.listWorkflowRuns);
-      assert.equal(args.event, "pull_request_target");
-      assert.equal(args.head_sha, pr.head.sha);
-      return args.workflow_id === "pr-test-ppu.yml" ? [run, ...others] : [];
+      assert.equal(route, github.rest.issues.listComments);
+      assert.equal(args.per_page, 100);
+      return comments.filter(c => (c.issue_number || pr.number) === args.issue_number);
     },
   };
   const inspected = [];
@@ -59,7 +62,7 @@ function fixture(attempts, others = []) {
   const context = {repo, runId: run.id, payload: {pull_request: pr}};
   return {
     github, inspected, comments,
-    history: (at, requester) => findCooldown({github, repo, pr, run, at, requester}),
+    history: (at, requester = "author") => findCooldown({github, repo, run, at, requester}),
     manual: () => checkAttempt({github, context, attempt: run.run_attempt}),
   };
 }
@@ -67,11 +70,11 @@ function fixture(attempts, others = []) {
 test("the requester's interval is fixed across failures and expires at the exact boundary", async t => {
   const login = "ppu-test-requester";
   t.after(() => delete permissions[login]);
-  for (const value of [undefined, 0, 15, 30, 60, "15", -1, 45, 180]) {
+  for (const value of [undefined, 15, 30, 60, "15", -1, 45, 180]) {
     permissions[login] = {cooldown_interval_minutes: value};
-    const minutes = [15, 30, 60].includes(value) ? value : 120;
+    const minutes = [15, 30, 45, 60].includes(value) ? value : 120;
     for (const count of [1, 2, 5]) {
-      const attempts = Array.from({length: count}, (_, i) => attempt(i + 1, (i + 1 - count) * 6));
+      const attempts = Array.from({length: count}, (_, i) => attempt(i + 1, (i + 1 - count) * 6, {actor: {login}}));
       const f = fixture(attempts);
       assert.match(await f.history(time(minutes) - 1, login), new RegExp(minutes + " minutes"));
       assert.equal(await f.history(time(minutes), login), undefined);
@@ -80,15 +83,48 @@ test("the requester's interval is fixed across failures and expires at the exact
   }
 });
 
-test("a new SHA, different PR or different fork cannot throttle this PR", async () => {
-  const f = fixture([attempt(1, 1, {conclusion: null})], [
-    attempt(1, -1, {id: 1, head_sha: "b".repeat(40)}),
-    attempt(1, -1, {id: 2, display_title: "PPU CI for PR #43", pull_requests: [{number: 42}]}),
-    attempt(1, -1, {id: 3, head_repository: {id: 456}}),
-  ]);
+test("a configured zero skips the wait and does not inspect history", async t => {
+  const login = "ppu-test-zero";
+  permissions[login] = {cooldown_interval_minutes: 0};
+  t.after(() => delete permissions[login]);
+  const f = fixture([attempt(1, 0), attempt(2, 1, {triggering_actor: {login}})]);
+  f.github.rest.actions.listWorkflowRuns = () => assert.fail("unexpected history read");
+  assert.equal(await f.history(time(2), login), undefined);
   assert.equal(await f.manual(), undefined);
-  assert.equal(await f.history(time(2)), undefined);
-  assert.deepEqual(f.inspected, []);
+});
+
+test("successful work on another PR, commit or fork counts only for the same user", async () => {
+  for (const fields of [
+    {head_sha: "b".repeat(40)},
+    {display_title: "PPU CI for PR #43", head_repository: {id: 456}},
+    {display_title: "PPU Nightly for PR #44", workflow: "nightly-test-ppu.yml"},
+  ]) {
+    const current = attempt(1, 20, {conclusion: null, jobs: []});
+    const previous = attempt(1, 0, {...fields, id: 9, conclusion: "success",
+      run_started_at: iso(3), updated_at: iso(8),
+      jobs: [{started_at: iso(4), steps: [{name: "Run registered CPU tests", conclusion: "success"}]}],
+    });
+    const f = fixture([current], [previous]);
+    assert.match(await f.manual(), /120 minutes.*14:00:00/);
+    assert.equal(await f.history(time(21), "unrelated"), undefined);
+    assert.deepEqual(f.inspected, [[9, 1]]);
+  }
+});
+
+test("a verified comment on another PR attributes the bot attempt to its requester", async () => {
+  const other = attempt(2, 0, {
+    id: 9, display_title: "PPU CI for PR #43", actor: {login: "somebody"},
+    triggering_actor: {login: "github-actions[bot]"},
+  });
+  const f = fixture([attempt(1, 2, {jobs: []})], [other]);
+  f.comments.push(
+    {issue_number: 43, id: 3, node_id: "cmd", user: {login: "author"}, body: "/rerun-failed-ci"},
+    {issue_number: 43, node_id: "receipt", user: {login: "github-actions[bot]"}, body: "<!-- ppu-rerun 9 2 3 -->"},
+  );
+  f.github.graphql = async (_, {id}) => ({node: {
+    body: f.comments.find(c => c.node_id === id).body, lastEditedAt: null,
+  }});
+  assert.match(await f.manual(), /120 minutes.*14:00:00/);
 });
 
 test("approval-only failure does not delay the first approved run, even on attempt two", async () => {
@@ -103,9 +139,9 @@ test("manual failed-job retries use attempt start even if the queue outlasts coo
   assert.deepEqual(f.inspected, [[7, 1]]);
 });
 
-test("only the current requester's repository permission can exempt a retry", async () => {
+test("the current requester's repository role controls the writer exemption", async () => {
   for (const permission of ["write", "maintain", "admin", "read", "triage", "none", "404"]) {
-    const f = fixture([attempt(1, 0), attempt(2, 6, {
+    const f = fixture([attempt(1, 0, {triggering_actor: {login: "requester"}}), attempt(2, 6, {
       actor: {login: "original"}, triggering_actor: {login: "requester"}, conclusion: null,
     })]);
     f.github.rest.repos.getCollaboratorPermissionLevel = async args => {
@@ -127,7 +163,7 @@ test("manual reruns use the triggering actor's interval, never the original acto
   permissions[login] = {cooldown_interval_minutes: 30};
   t.after(() => delete permissions[login]);
   for (const requester of [login, "unlisted"]) {
-    const f = fixture([attempt(1, 0), attempt(2, 6, {
+    const f = fixture([attempt(1, 0, {triggering_actor: {login: requester}}), attempt(2, 6, {
       actor: {login}, triggering_actor: {login: requester}, conclusion: null,
     })]);
     f.github.rest.repos.getCollaboratorPermissionLevel = async () => ({data: {permission: "read"}});
@@ -141,7 +177,7 @@ test("bot retries need an unedited receipt to use the commenter's interval or ex
   for (const scenario of ["valid", "revoked", "wrong run", "old attempt", "forged",
     "edited receipt", "edited command", "missing command", "unrelated comment", "no receipt"]) {
     const bot = "github-actions[bot]";
-    const f = fixture([attempt(1, 0), attempt(2, 6, {triggering_actor: {login: bot}, conclusion: null})]);
+    const f = fixture([attempt(1, 0, {triggering_actor: {login: "ppu-test-writer"}}), attempt(2, 6, {triggering_actor: {login: bot}, conclusion: null})]);
     const command = {id: 21, node_id: "command", user: {login: "ppu-test-writer"}, body: "/rerun-failed-ci ppu"};
     if (scenario === "unrelated comment") command.body = "Looks good";
     const receipt = {
@@ -155,8 +191,7 @@ test("bot retries need an unedited receipt to use the commenter's interval or ex
       lastEditedAt: scenario === "edited " + id ? iso(0) : null,
     }});
     f.github.rest.repos.getCollaboratorPermissionLevel = async ({username}) => {
-      assert.equal(username, "ppu-test-writer");
-      return {data: {permission: scenario === "revoked" ? "read" : "write"}};
+      return {data: {permission: username === "ppu-test-writer" && scenario !== "revoked" ? "write" : "read"}};
     };
     if (scenario === "valid") assert.equal(await f.manual(), undefined);
     else assert.match(await f.manual(), scenario === "revoked" ? /60 minutes/ : /120 minutes/, scenario);
@@ -166,7 +201,7 @@ test("bot retries need an unedited receipt to use the commenter's interval or ex
 test("denials, cancellations and carried-over green jobs never move the deadline", async () => {
   const f = fixture([
     attempt(1, 0),
-    attempt(2, 6, {conclusion: "cancelled"}),
+    attempt(2, 6, {conclusion: "cancelled", jobs: []}),
     attempt(3, 13, {jobs: [
       {started_at: iso(-4), steps: [{name: "Build native SAIL wheels", conclusion: "success"}]},
       {started_at: iso(9), steps: [
@@ -177,27 +212,43 @@ test("denials, cancellations and carried-over green jobs never move the deadline
   ]);
   assert.match(await f.history(time(119)), /120 minutes.*14:00:00/);
   assert.equal(await f.history(time(120)), undefined);
-  assert.ok(f.inspected.every(([, n]) => n !== 2));
+  assert.deepEqual(f.inspected.slice(0, 3), [[7, 3], [7, 2], [7, 1]]);
 });
 
-test("relabeling and rerunning older runs share failed attempts in completion order", async () => {
+test("relabeling and rerunning older runs use the most recent start", async () => {
   const f = fixture([
     attempt(1, -45), attempt(2, 10, {conclusion: null}),
   ], [attempt(1, 0, {id: 3, jobs: [
-    {started_at: iso(-4), steps: [{name: "Orchestrate PPU Pod with private logs", conclusion: "failure"}]},
+    {started_at: iso(1), steps: [{name: "Orchestrate PPU Pod with private logs", conclusion: "failure"}]},
   ]})]);
   assert.match(await f.manual(), /120 minutes.*14:00:00/);
   assert.deepEqual(f.inspected, [[3, 1]]);
 });
 
-test("a stale manual run cannot use a different revision's history", async () => {
+test("a stale workflow event cannot select an unrelated PR head", async () => {
   const f = fixture([attempt(1, 0, {head_sha: "b".repeat(40)})]);
   await assert.rejects(f.manual(), /no longer matches/);
 });
 
+test("exclude only the current ID and attempt, even when the same run has five attempts", async () => {
+  const current = attempt(5, 40, {conclusion: null});
+  const f = fixture([
+    attempt(1, 0),
+    attempt(2, 10),
+    attempt(3, 20, {jobs: []}),
+    attempt(4, 30, {jobs: []}),
+    current,
+  ]);
+  assert.match(await f.manual(), /120 minutes.*14:10:00/);
+  assert.deepEqual(f.inspected, [[7, 4], [7, 3], [7, 2]]);
+  // Unlike a running guard, a comment checks the last attempt itself.
+  current.conclusion = "failure";
+  assert.match(await f.history(time(46)), /120 minutes.*14:40:00/);
+});
+
 test("one timed-out attempt with multiple test shards counts once", async () => {
   const job = {
-    started_at: iso(-3), conclusion: "timed_out",
+    started_at: iso(1), conclusion: "timed_out",
     steps: [{name: "Run registered CPU tests", conclusion: "cancelled"}],
   };
   const f = fixture([attempt(1, 0, {conclusion: "timed_out", jobs: [job, job]})]);

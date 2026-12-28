@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
+const {retryCommenter} = require("../../../scripts/ci/ppu/ppu_slash_approval.cjs");
 const DEFAULT_MINUTES = 120;
 const MINUTE = 60_000;
 
 function cooldownMinutes(requester) {
-  if (!requester) return DEFAULT_MINUTES;
   // Both entry points load this module from sail_ci_cd. Resolve the policy
   // alongside it, never from the candidate checkout or a fork.
   try {
     const permissions = require("../../CI_PERMISSIONS.json");
     const minutes = permissions[requester]?.cooldown_interval_minutes;
-    // Only the live repository permission check can grant a PPU exemption.
-    return [15, 30, 60].includes(minutes) ? minutes : DEFAULT_MINUTES;
+    return Number.isFinite(minutes) && minutes >= 0 ? Math.min(DEFAULT_MINUTES, minutes) : DEFAULT_MINUTES;
   } catch {
     console.warn("Could not read CI_PERMISSIONS.json. Using the default PPU cooldown.");
     return DEFAULT_MINUTES;
@@ -41,7 +40,7 @@ async function ranWork(github, target, attempt) {
       if (!(Date.parse(job.started_at) >= started)) continue;
       for (const step of job.steps || []) {
         if (!WORK_STEPS.has(step.name)) continue;
-        if (["success", "failure", "timed_out"].includes(step.conclusion)) return true;
+        if (["success", "failure", "timed_out", "action_required"].includes(step.conclusion)) return true;
         if (job.conclusion === "timed_out" && step.conclusion === "cancelled") return true;
       }
     }
@@ -49,46 +48,52 @@ async function ranWork(github, target, attempt) {
   return false;
 }
 
-async function findCooldown({github, repo, pr, run, requester, at = Date.now(), running = false}) {
+async function requestedBy(github, repo, item, requester) {
+  if (item.actor?.login === requester || item.triggering_actor?.login === requester) return true;
+  if (item.triggering_actor?.login !== "github-actions[bot]" || item.run_attempt === 1) return false;
+  // Comment retries run under GITHUB_TOKEN. A fork can have no API association.
+  const match = /^PPU (?:CI|Performance|Nightly) for PR #(\d+)$/.exec(item.display_title);
+  const number = match ? Number(match[1]) : item.pull_requests?.[0]?.number;
+  return number && await retryCommenter(github, repo, number, item) === requester;
+}
+
+async function findCooldown({github, repo, run, requester, at = Date.now(), running = false}) {
   if (!Number.isFinite(at)) throw new Error("Missing PPU retry time");
+  if (!requester) throw new Error("Missing PPU requester");
   const minutes = cooldownMinutes(requester);
+  if (minutes === 0) return;
+
+  // As in pr-gate, inspect the user's recent runs across PRs and commits,
+  // including successful work. GitHub lists only the latest attempt per run.
   const actions = github.rest.actions;
   const runs = new Map();
-  // Reapplying a label creates a new run ID. Scope history to the actual
-  // PR head, never the base SHA or the mutable pull_requests[].head.sha.
   for (const workflow_id of ["pr-test-ppu.yml", "nightly-test-ppu.yml"]) {
-    const history = await github.paginate(actions.listWorkflowRuns, {
-      ...repo, workflow_id, event: "pull_request_target", head_sha: pr.head.sha, per_page: 100,
+    const {data} = await actions.listWorkflowRuns({
+      ...repo, workflow_id, event: "pull_request_target", per_page: 100,
     });
-    for (const item of history) {
-      if (item.head_sha !== pr.head.sha || item.head_repository?.id !== pr.head.repo.id) continue;
-      // Fork runs can have an empty pull_requests array. Prefer the trusted
-      // dispatcher title, with the API association for older workflows.
-      const match = /^PPU (?:CI|Performance|Nightly) for PR #(\d+)$/.exec(item.display_title);
-      if (match ? Number(match[1]) === pr.number : item.pull_requests?.some(p => p.number === pr.number)) {
-        runs.set(item.id, item);
-      }
-    }
+    for (const item of data.workflow_runs) runs.set(String(item.id), item);
   }
-  // The list endpoint may lag behind a manual retry or a cancellation.
-  runs.set(run.id, run);
-  // Only the newest qualifying failure matters, regardless of retry count.
+  // The list endpoint can lag behind the current attempt.
+  runs.set(String(run.id), run);
   const pending = [...runs.values()];
+  const start = item => Date.parse(item.run_attempt === 1 ? item.created_at : item.run_started_at);
   while (pending.length) {
-    pending.sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at));
+    pending.sort((a, b) => start(a) - start(b));
     const item = pending.pop();
-    const end = Date.parse(item.updated_at);
-    if (!Number.isFinite(end)) throw new Error("Missing PPU attempt update time");
-    const until = end + minutes * MINUTE;
+    const started = start(item);
+    if (!Number.isFinite(started)) throw new Error("Missing PPU run time");
+    const until = started + minutes * MINUTE;
     if (until <= at) return;
     const target = {...repo, run_id: item.id, attempt_number: item.run_attempt};
-    const current = running && item.id === run.id && item.run_attempt === run.run_attempt;
-    if (!current && end <= at && ["failure", "timed_out"].includes(item.conclusion) &&
+    // Reruns reuse a run ID. Skip only the attempt executing this guard.
+    // A comment is checked before starting a retry, so nothing is excluded.
+    const current = running && String(item.id) === String(run.id) && item.run_attempt === run.run_attempt;
+    if (!current && started <= at && await requestedBy(github, repo, item, requester) &&
         await ranWork(github, target, item)) {
       const remaining = Math.ceil((until - Date.now()) / MINUTE);
       const wait = remaining > 0 ? ` (${remaining} min remaining)` : "";
-      return `PPU CI cooldown for ${pr.head.sha.slice(0, 12)}: ${minutes} minutes after failure. ` +
-        `Retry at or after ${new Date(until).toISOString()}${wait} or push a new commit.`;
+      return `PPU CI cooldown for @${requester}: ${minutes} minutes across PRs. ` +
+        `Retry at or after ${new Date(until).toISOString()}${wait}.`;
     }
     if (item.run_attempt > 1) {
       const {data} = await actions.getWorkflowRunAttempt({

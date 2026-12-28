@@ -3,15 +3,7 @@ const {setTimeout: delay} = require("node:timers/promises");
 const approval = require("../../scripts/ci/ppu/ppu_approval.cjs");
 const {findCooldown} = require("../actions/ppu-rerun-cooldown/history.cjs");
 
-const {targets, supportsModelSanity} = require("../../scripts/ci/ppu/ppu_targets.cjs");
-const {firstLine, unedited} = require("../../scripts/ci/ppu/ppu_slash_approval.cjs");
-
-function routeCommand(body) {
-  const command = firstLine(body);
-  if (command === "/rerun-failed-ci") return "both";
-  if (["/rerun-failed-ci ppu", "/approve-ci", "/tag-and-rerun-ci ppu"].includes(command)) return "ppu";
-  return "generic";
-}
+const {firstLine, unedited, routeCommand} = require("../../scripts/ci/ppu/ppu_slash_approval.cjs");
 
 async function retryRead(read, wait) {
   // Both attempt history and job pages can return 502. Never retry the rerun request.
@@ -116,7 +108,7 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
       try {
         if (!writer) {
           const cooldown = await retryRead(() => findCooldown({
-            github, repo, pr, run, requester: comment.user.login,
+            github, repo, run, requester: comment.user.login,
           }), wait);
           if (cooldown) return reply(`${cooldown} ${run.html_url}`);
         }
@@ -212,23 +204,6 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
   return reply("No matching PPU CI run was found. Check that the release workflow supports slash approvals, then post a new command.");
 }
 
-// GITHUB_TOKEN retries identify only the bot. Bind the accepted retry to
-// the unedited command on this PR before checking the commenter's access.
-async function retryCommenter(github, repo, number, run) {
-  if (run.run_attempt === 1) return;
-  const comments = await github.paginate(github.rest.issues.listComments, {
-    ...repo, issue_number: number, per_page: 100,
-  });
-  for (const receipt of comments.reverse()) {
-    if (receipt.user?.login !== "github-actions[bot]") continue;
-    const match = /^<!-- ppu-rerun (\d+) (\d+) (\d+) -->$/.exec(receipt.body?.split("\n").at(-1));
-    if (!match || Number(match[1]) !== run.id || Number(match[2]) !== run.run_attempt) continue;
-    const command = comments.find(item => String(item.id) === match[3]);
-    if (!command || routeCommand(command.body) === "generic") continue;
-    if (await unedited(github, receipt) && await unedited(github, command)) return command.user?.login;
-  }
-}
-
 // Only a bot receipt for this exact attempt can resume a pending command.
 // Reuse the live command and gate checks, including edit and permission checks.
 async function resumePending({github, context}) {
@@ -255,6 +230,5 @@ async function resumePending({github, context}) {
 }
 
 module.exports = handlePpuCommand;
-module.exports.retryCommenter = retryCommenter;
 module.exports.resumePending = resumePending;
 module.exports.routeCommand = routeCommand;
