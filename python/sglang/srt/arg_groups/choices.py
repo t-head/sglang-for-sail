@@ -196,6 +196,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "triton",
     "cutedsl",
     "flashinfer",
+    "flashqla",
     "flashkda",
     "nvidia_kda",
     "ptx_kda",

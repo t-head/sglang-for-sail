@@ -344,6 +344,26 @@ def handle_linear_attn_backend(server_args: Any):
             "(FlashKDA stays on prefill)."
         )
 
+    # PLA FlashQLA is a GDN prefill-only kernel but shares the backend choice
+    # list, so guard it from decode selection the same way as FlashKDA.
+    if decode == "flashqla":
+        if cfg.linear_attn_decode_backend == "flashqla":
+            raise ValueError(
+                "--linear-attn-decode-backend flashqla is not supported: "
+                "PLA FlashQLA is prefill-only. Use "
+                "--linear-attn-prefill-backend flashqla (decode stays on triton)."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            linear_attn_decode_backend="triton",
+        )
+        decode = "triton"
+        logger.info(
+            "PLA FlashQLA is prefill-only; using triton for GDN decode "
+            "(FlashQLA stays on prefill)."
+        )
+
     if (
         decode == "flashinfer"
         and cfg.mamba_ssm_dtype != "bfloat16"

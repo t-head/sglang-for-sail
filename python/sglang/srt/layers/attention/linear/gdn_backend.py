@@ -29,6 +29,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_parallel,
     get_schedule,
     max_speculative_num_draft_tokens,
 )
@@ -37,6 +38,7 @@ from sglang.srt.utils.common import (
     get_cuda_graph_max_batch_size,
     get_pla_op,
     is_pin_memory_available,
+    is_sail_v900p,
     rank0_log,
 )
 
@@ -253,6 +255,94 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     return "flashinfer"
 
 
+def ppu_pla_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
+    """This runner's PPU prefill default: the SAIL PLA FlashQLA kernel for GDN.
+
+    Returned as a *per-runner default* (fed into
+    ``resolve_linear_attn_backends(prefill_default=...)``) rather than written
+    into the process-wide ``--linear-attn-prefill-backend`` value, because a
+    target and its speculative draft coexist in one process and only the GDN
+    runner has a FlashQLA prefill kernel. An explicit
+    ``--linear-attn-prefill-backend`` still wins over this default.
+
+    GDN is PLA's "gated delta rule" family (``pla.prefill.flashqla``); the
+    ``pla.prefill.flashkdapro`` entry is KDA-only. Everything outside the PLA
+    dispatch domain keeps Triton.
+    """
+    if not is_sail():
+        return None
+    if get_exec().mamba.linear_attn_prefill_backend is not None:
+        return None
+    if get_exec().mamba.linear_attn_backend != "triton":
+        # The base backend picks the decode/verify family; only the Triton
+        # base (with its triton fallback available) is a validated pairing.
+        return None
+    if get_exec().deterministic.enable_deterministic_inference:
+        return None
+    if get_exec().features.enable_mis:
+        # Multi-item scoring drives segment-level extends with
+        # inplace_update=False, which the Triton path owns exclusively.
+        return None
+    if get_memory().enable_page_major_kv_layout:
+        # PLA writes the indexed state pool in place; page-major keeps the pool
+        # strided and only works through the gather/scatter round-trip, which
+        # is not part of this backend's validated domain yet.
+        return None
+
+    from sglang.srt.layers.attention.linear.kernels.gdn_flashqla import (
+        PLA_HEAD_DIM,
+        SUPPORTED_HEAD_GROUPS,
+    )
+
+    config = hybrid_gdn_config(model_runner.model_config)
+    if config is None:
+        return None
+    if (
+        getattr(config, "linear_key_head_dim", None) != PLA_HEAD_DIM
+        or getattr(config, "linear_value_head_dim", None) != PLA_HEAD_DIM
+    ):
+        return None
+
+    num_v_heads = getattr(config, "linear_num_value_heads", None)
+    num_k_heads = getattr(config, "linear_num_key_heads", None)
+    if not isinstance(num_v_heads, int) or not isinstance(num_k_heads, int):
+        return None
+    try:
+        tp_size = int(get_parallel().attn_tp_size)
+    except Exception:  # noqa: BLE001 - resolution must not fail on this probe
+        return None
+    if (
+        tp_size <= 0
+        or num_v_heads % tp_size
+        or num_k_heads % tp_size
+        or (num_v_heads // tp_size, num_k_heads // tp_size) not in SUPPORTED_HEAD_GROUPS
+    ):
+        return None
+
+    # Some wheels export the Python entry but load the TC03 extension
+    # lazily. Probe it before selecting PLA, never after a state update.
+    try:
+        op = get_pla_op("pla.prefill.flashqla", "chunk_gated_delta_rule_fwd")
+        if op is None:
+            return None
+        if (
+            is_sail_v900p()
+            and get_pla_op("pla.prefill.flashqla._tc03", "_forward") is None
+        ):
+            return None
+    except (ImportError, OSError) as exc:
+        rank0_log(f"PLA FlashQLA extension unavailable, using Triton: {exc}")
+        return None
+    except RuntimeError as exc:
+        if "facade does not support" not in str(exc):
+            raise
+        rank0_log(f"PLA FlashQLA architecture unsupported, using Triton: {exc}")
+        return None
+
+    rank0_log("Defaulting PPU GDN prefill backend to PLA FlashQLA.")
+    return "flashqla"
+
+
 def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
     if (
         get_exec().deterministic.enable_deterministic_inference
@@ -260,6 +350,15 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
     ):
         raise ValueError(
             "FlashInfer GDN prefill is not supported with "
+            "--enable-deterministic-inference. Use "
+            "--linear-attn-prefill-backend triton."
+        )
+    if (
+        get_exec().deterministic.enable_deterministic_inference
+        and backends.prefill.is_flashqla()
+    ):
+        raise ValueError(
+            "PLA FlashQLA GDN prefill is not supported with "
             "--enable-deterministic-inference. Use "
             "--linear-attn-prefill-backend triton."
         )
@@ -293,6 +392,8 @@ class GDNKernelDispatcher:
         triton_kernel = TritonGDNKernel()
         self.pla_mega_fusion = _get_gdn_mega_fusion_api()
         self.tree_verify_kernel = triton_kernel
+        self.triton_kernel = triton_kernel
+        self.extend_prefill_backend = prefill_backend
 
         cutedsl_kernel = None
         if decode_backend.is_triton():
@@ -371,6 +472,14 @@ class GDNKernelDispatcher:
 
                 flashinfer_kernel = FlashInferGDNKernel()
                 self.extend_kernel = flashinfer_kernel
+        elif prefill_backend.is_flashqla():
+            if not is_sail():
+                raise ValueError("PLA FlashQLA GDN prefill requires PPU")
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashqla import (
+                FlashQLAGDNKernel,
+            )
+
+            self.extend_kernel = FlashQLAGDNKernel()
         elif prefill_backend.is_helion():
             raise ValueError(
                 "The Helion linear-attention backend supports KDA only, not GDN."
@@ -483,9 +592,19 @@ class GDNKernelDispatcher:
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        require_chunk_states: bool = False,
         **kwargs,
     ) -> tuple:
-        return self.extend_kernel.extend(
+        kernel = self.extend_kernel
+        if self.extend_prefill_backend.is_flashqla() and (
+            require_chunk_states
+            or kwargs.get("state_checkpoint_cu_starts") is not None
+            or kwargs.get("num_state_checkpoints", 0) > 0
+        ):
+            # PLA flashqla emits no per-chunk states and has no checkpoint
+            # output, so the batches that consume them stay on Triton.
+            kernel = self.triton_kernel
+        return kernel.extend(
             q,
             k,
             v,
@@ -1407,6 +1526,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 state_cache_indices,
             )
 
+        if (
+            not is_target_verify
+            and self.kernel_dispatcher.extend_prefill_backend.is_flashqla()
+            and not needs_state_gather
+            and not forward_metadata.has_mamba_track_mask
+            and forward_metadata.state_checkpoint_cu_starts is None
+            and not forward_metadata.num_state_checkpoints
+        ):
+            packed = self.kernel_dispatcher.extend_kernel.try_packed(
+                layer, mixed_qkv, a, b, ssm_states, cache_indices, query_start_loc
+            )
+            if packed is not None:
+                return packed
+
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
         if (
@@ -1528,6 +1661,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 output=kwargs.get("linear_attn_output"),
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
+                require_chunk_states=forward_metadata.has_mamba_track_mask,
                 track_state=h_track_buf,
                 track_chunk_idx=(
                     forward_metadata.track_chunk_idx
