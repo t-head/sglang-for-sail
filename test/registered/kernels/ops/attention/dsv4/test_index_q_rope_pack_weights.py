@@ -110,6 +110,68 @@ class TestIndexQRoPEPackWeights(CustomTestCase):
             "index-Q with joint projection stride",
         )
 
+    def test_warp_token_matches_stock_at_boundaries(self):
+        # Compare one warp-dispatched call with two stock-sized calls on
+        # identical rows. Include signed NaNs without using a NaN-sensitive
+        # PyTorch reduction as the oracle.
+        torch.manual_seed(1710)
+        for dtype in (torch.int32, torch.int64):
+            q, freqs, pos, weights, scale = make_index_q_inputs(1024, 32, 64, dtype)
+            freqs.fill_(1 + 0j)
+            values = q.new_tensor(
+                [0.0, -0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0]
+            )
+            blocks = q.unflatten(-1, (4, 32))
+            blocks[..., :10] = values
+            blocks[..., 10:20] = -values
+            blocks[..., 20:] = 0
+            for i, factor in enumerate((0.0, 2**-130, 2**-16, 2**-13, 1.0, 2**8)):
+                q[i::6].mul_(factor)
+            q.view(torch.int16)[0, 0, 0] = 0x7FC1
+            q.view(torch.int16)[-1, -1, 31] = -63  # BF16 0xFFC1
+            args = (q, freqs, pos, weights, scale)
+            parts = [
+                run_fused_index_q(q[r], freqs, pos[r], weights[r], scale)
+                for r in (slice(0, 512), slice(512, 1024))
+            ]
+            expected = tuple(torch.cat(pair) for pair in zip(*parts))
+            _assert_bytes_equal(run_fused_index_q(*args), expected, "warp vs stock")
+
+    def test_warp_token_prefill(self):
+        torch.manual_seed(1708)
+        for tokens in (280, 511, 512, 513, 2048, 4096, 16384, 1023, 1024, 1025):
+            for dtype in (torch.int32, torch.int64):
+                with self.subTest(tokens=tokens, positions=dtype):
+                    q, freqs, pos, weights, scale = make_index_q_inputs(
+                        tokens, 32, 8192, dtype
+                    )
+                    pos[:3] = pos.new_tensor([8191, 0, 8191])
+                    args = (q, freqs, pos, weights, scale * math.sqrt(2))
+                    _assert_bytes_equal(
+                        run_fused_index_q(*args), run_split_index_q(*args), "prefill"
+                    )
+
+    @unittest.skipUnless(
+        is_sail() and torch.cuda.is_available() and get_device_sm() >= 89,
+        "requires SAIL SM89+",
+    )
+    def test_token_stride_and_base_alignment(self):
+        torch.manual_seed(1709)
+        for dtype in (torch.int32, torch.int64):
+            q, freqs, pos, weights, scale = make_index_q_inputs(1025, 32, 64, dtype)
+            ref = run_split_index_q(q, freqs, pos, weights, scale)
+            # Aligned stride, then a 4-byte-only stride and a 4-byte-only base.
+            for pad, offset in ((8, 0), (2, 0), (8, 2)):
+                with self.subTest(pad=pad, offset=offset, positions=dtype):
+                    store = q.new_full((1025, 4096 + pad), float("nan"))
+                    view = store[:, offset : offset + 4096].view_as(q)
+                    view.copy_(q)
+                    _assert_bytes_equal(
+                        run_fused_index_q(view, freqs, pos, weights, scale),
+                        ref,
+                        "index-Q alignment",
+                    )
+
     def test_shapes_and_position_dtypes(self):
         torch.manual_seed(1234)
         # Exercise empty dispatch, CTA tails and power-of-two/non-power-of-two

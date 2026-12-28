@@ -256,6 +256,185 @@ __global__ void index_q_token_kernel(IndexQParams p) {
     p.weights_out[row] = cast<float>(cast<bf16_t>(cast<float>(p.head_weights[row]) * p.weight_scale));
   }
 }
+
+// A warp transposes 16 heads at a time. Lane h and lane h+16 process
+// adjacent quantization blocks of the same head, first plain, then rotary.
+SGL_DEVICE int index_q_input_slot(int h, int col) {
+  return h * 16 + (col ^ (h & 7));
+}
+
+SGL_DEVICE int index_q_output_slot(int h, int block) {
+  return h * 4 + (block ^ ((h >> 1) & 3));
+}
+
+SGL_DEVICE uint32_t index_q_rotate(uint32_t bits, float2 freq) {
+  const float x = __uint_as_float(bits << 16);
+  const float y = __uint_as_float(bits & 0xffff0000u);
+  float ys, yc;
+  asm("{ .reg .b64 a, b, c; ppu.mov.b64 a, {%2,%2}; ppu.mov.b64 b, {%3,%4}; "
+      "ppu.mul.rtte.f32x2 c, a, b; ppu.mov.b64 {%0,%1}, c; }"
+      : "=f"(ys), "=f"(yc) : "f"(y), "f"(freq.y), "f"(freq.x));
+  // The split SAIL chain contracts only the real component.
+  const float re = __fmaf_rn(x, freq.x, -ys);
+  const float im = __fadd_rn(__fmul_rn(x, freq.y), yc);
+  uint32_t out;
+  asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(re), "f"(im));
+  return out;
+}
+
+SGL_DEVICE uint32_t index_q_pack_word(uint4 v, float inv) {
+  const uint32_t pairs[] = {v.x, v.y, v.z, v.w};
+  int acc = 0;
+  // Each conversion shifts the previous bytes up. Pair zero must end up low.
+#pragma unroll
+  for (int i = 3; i >= 0; --i) {
+    const float x = __uint_as_float(pairs[i] << 16);
+    const float y = __uint_as_float(pairs[i] & 0xffff0000u);
+    float a = 0.f, b = 0.f;
+    asm("{ .reg .b64 v, s, z, r; ppu.mov.b64 v, {%2,%3}; ppu.mov.b64 s, {%4,%4}; "
+        "ppu.mov.b64 z, {%0,%1}; ppu.fma.rtte.f32x2 r, v, s, z; ppu.mov.b64 {%0,%1}, r; }"
+        : "+f"(a), "+f"(b) : "f"(x), "f"(y), "f"(inv));
+    a = isnan(a) ? copysignf(6.f, a) : a;
+    b = isnan(b) ? copysignf(6.f, b) : b;
+    acc = __ppu_f322f4_rtte(a, b, acc, 0);
+  }
+  return clear_negative_zero(static_cast<uint32_t>(acc));
+}
+
+SGL_DEVICE uint32_t index_q_rescale_word(uint32_t word, float scale, uint32_t exp, bool twice) {
+  uint32_t result = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t byte = (word >> (8 * i)) & 255u;
+    uint32_t packed;
+    if (twice) {
+      // Double the E2M1 magnitude, saturating at 6.
+      constexpr uint32_t lut = 0x77765420u;
+      packed = (byte & 0x88u) | ((lut >> ((byte & 7u) * 4)) & 7u) |
+               (((lut >> (((byte >> 4) & 7u) * 4)) & 7u) << 4);
+    } else {
+      const auto inv = deepseek_v4::fp8::inv_scale_ue8m0(static_cast<int32_t>(exp));
+      const float x = deepseek_v4::fp4::e2m1_value(byte) * scale;
+      const float y = deepseek_v4::fp4::e2m1_value(byte >> 4) * scale;
+      packed = index_q_pack_e2m1({x * inv, y * inv});
+    }
+    result |= packed << (8 * i);
+  }
+  return clear_negative_zero(result);
+}
+
+// Parallel maximum of eight unsigned E2M1 magnitudes. Each nibble's
+// guard bit prevents a borrow from crossing into the next nibble.
+// The guard survives iff |a| >= |b|. Expand it to a 3-bit select mask.
+SGL_DEVICE uint32_t index_q_max8(uint32_t a, uint32_t b) {
+  constexpr uint32_t guard = 0x88888888u;
+  const uint32_t ge = ((a | guard) - (b & ~guard)) & guard;
+  const uint32_t pick_a = ge - (ge >> 3);
+  return (a & pick_a) | (b & (~guard ^ pick_a));
+}
+
+SGL_DEVICE uint32_t index_q_peak(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+  auto v = index_q_max8(index_q_max8(a, b), index_q_max8(c, d));
+  v = index_q_max8(v, v >> 16);
+  v = index_q_max8(v, v >> 8);
+  return max(v & 7u, (v >> 4) & 7u);
+}
+
+template <bool kRotate>
+SGL_DEVICE uint4 index_q_quant_block(const uint4* tile, int h, int half_block, const float2* freq, uint32_t& exp) {
+  namespace fp4 = deepseek_v4::fp4;
+  uint4 v[4];
+  uint32_t even = 0, odd = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    auto x = tile[index_q_input_slot(h, (kRotate ? 8 : 0) + half_block * 4 + i)];
+    if constexpr (kRotate) {
+      x.x = index_q_rotate(x.x, freq[i * 4]);
+      x.y = index_q_rotate(x.y, freq[i * 4 + 1]);
+      x.z = index_q_rotate(x.z, freq[i * 4 + 2]);
+      x.w = index_q_rotate(x.w, freq[i * 4 + 3]);
+    }
+    v[i] = x;
+    asm("max.bf16x2 %0, %0, %1;" : "+r"(even) : "r"(x.x & 0x7fff7fffu));
+    asm("max.bf16x2 %0, %0, %1;" : "+r"(odd) : "r"(x.y & 0x7fff7fffu));
+    asm("max.bf16x2 %0, %0, %1;" : "+r"(even) : "r"(x.z & 0x7fff7fffu));
+    asm("max.bf16x2 %0, %0, %1;" : "+r"(odd) : "r"(x.w & 0x7fff7fffu));
+  }
+  asm("max.bf16x2 %0, %0, %1;" : "+r"(even) : "r"(odd));
+  const float amax = fmaxf(__uint_as_float(even << 16), __uint_as_float(even & 0xffff0000u));
+  const auto [scale, inv] = fp4::block_scale(amax);
+  uint32_t words[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    words[i] = index_q_pack_word(v[i], inv);
+  }
+  // Reduce the actual post-rounding codes, including saturated NaNs.
+  const auto peak = index_q_peak(words[0], words[1], words[2], words[3]);
+  exp = index_pack_exponent(fp4::e2m1_value(peak) * scale);
+  const uint32_t first = __float_as_uint(scale) >> 23;
+  if (first != exp) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      words[i] = index_q_rescale_word(words[i], scale, exp, first == exp + 1u);
+    }
+  }
+  return uint4{words[0], words[1], words[2], words[3]};
+}
+
+template <typename PosT, bool kUsePDL>
+__global__ __launch_bounds__(32) void index_q_warp_token_kernel(IndexQParams p) {
+  using namespace device;
+  const size_t tok = blockIdx.x;
+  const int lane = threadIdx.x;
+  const int h = lane & 15;
+  const int half_block = lane >> 4;
+  const auto pos = static_cast<const PosT*>(p.positions)[tok];
+  // The two 16-head groups reuse the same 32 frequency pairs. The first
+  // tile barrier also publishes these loads before the rotary reads.
+  __shared__ float2 freq_sm[32];
+  freq_sm[lane] = reinterpret_cast<const float2*>(p.freqs_cis + int64_t(pos) * 64)[lane];
+  const float2* freq = freq_sm + half_block * 16;
+  const auto* input = reinterpret_cast<const uint4*>(p.input + tok * (4096 + p.input_token_padding));
+  auto* output = reinterpret_cast<uint4*>(p.payload) + tok * 128;
+  __shared__ uint4 tile[256];
+  PDLWaitPrimary<kUsePDL>();
+#pragma unroll 1
+  for (int group = 0; group < 2; ++group) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      uint4 v;
+      asm volatile("ppu.ld.global.rt.v4.b32 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                   : "l"(input + group * 256 + i * 32 + lane) : "memory");
+      tile[index_q_input_slot(i * 2 + half_block, h)] = v;
+    }
+    __syncwarp();
+    uint32_t a, b;
+    const auto plain = index_q_quant_block<false>(tile, h, half_block, freq, a);
+    const auto rotary = index_q_quant_block<true>(tile, h, half_block, freq, b);
+    const uint32_t own = a | (b << 16);
+    const uint32_t other = __shfl_xor_sync(0xffffffffu, own, 16);
+    if (half_block == 0) {
+      asm volatile("st.global.wt.b32 [%0], %1;" ::
+                       "l"(p.scale + tok * 32 + group * 16 + h), "r"(own | (other << 8)) : "memory");
+    }
+    // All input reads must finish before reusing the same 4 KiB for output.
+    __syncwarp();
+    tile[index_q_output_slot(h, half_block)] = plain;
+    tile[index_q_output_slot(h, half_block + 2)] = rotary;
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const auto q = tile[index_q_output_slot(i * 8 + lane / 4, lane % 4)];
+      asm volatile("st.global.wt.v4.b32 [%0], {%1,%2,%3,%4};" ::
+                       "l"(output + group * 64 + i * 32 + lane), "r"(q.x), "r"(q.y), "r"(q.z), "r"(q.w) : "memory");
+    }
+    __syncwarp();
+  }
+  // Only the weighted H32 dispatch reaches this kernel.
+  const auto row = tok * 32 + lane;
+  p.weights_out[row] = cast<float>(cast<bf16_t>(cast<float>(p.head_weights[row]) * p.weight_scale));
+}
 #endif
 
 #undef SGL_DSV4_INDEX_Q_PPU_E2M1
@@ -746,13 +925,24 @@ struct IndexQKernel {
     }
 #endif
 #if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH >= 890
-    if (weights && params.heads == 32 && params.input_token_padding == 0 &&
+    if (weights && params.heads == 32 && params.input_token_padding % 8 == 0 &&
         (reinterpret_cast<uintptr_t>(params.input) & 15) == 0 &&
         (reinterpret_cast<uintptr_t>(params.payload) & 15) == 0 &&
         (reinterpret_cast<uintptr_t>(params.freqs_cis) & 7) == 0) {
-      const auto impl = i32 ? index_q_token_kernel<int32_t, kUsePDL> : index_q_token_kernel<int64_t, kUsePDL>;
-      LaunchKernel(num_rows / 32, 128, device_.unwrap()).enable_pdl(kUsePDL)(impl, params);
-      return;
+      const auto num_tokens = num_rows / 32;
+      // Keep four warps per token for short batches (e.g. YoCo tails).
+      if (num_tokens >= 1024) {
+        const auto impl =
+            i32 ? index_q_warp_token_kernel<int32_t, kUsePDL> : index_q_warp_token_kernel<int64_t, kUsePDL>;
+        LaunchKernel(num_tokens, 32, device_.unwrap()).enable_pdl(kUsePDL)(impl, params);
+        return;
+      }
+      // The original token kernel requires contiguous token rows.
+      if (params.input_token_padding == 0) {
+        const auto impl = i32 ? index_q_token_kernel<int32_t, kUsePDL> : index_q_token_kernel<int64_t, kUsePDL>;
+        LaunchKernel(num_tokens, 128, device_.unwrap()).enable_pdl(kUsePDL)(impl, params);
+        return;
+      }
     }
 #endif
     const auto k = weights ? (i32 ? kernel<int32_t, true> : kernel<int64_t, true>)
