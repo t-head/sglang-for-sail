@@ -197,9 +197,8 @@ def rule_cases(changed, catalog, *, base_ref=None):
         # Git reports canonical paths even when policies spell them differently.
         recipe = (REPO_ROOT / doc["recipe"]).resolve().relative_to(REPO_ROOT).as_posix()
         recipe_changed = recipe in paths and key not in policies
-        family = next((f for f in families if doc["model_id"].startswith(f)), None)
         inspect_env = aliases and (ENVIRON in paths or key in policies)
-        if not (recipe_changed or inspect_env or communication or family):
+        if not (recipe_changed or inspect_env or communication or families):
             continue
         plan = resolve_recipe(
             REPO_ROOT / recipe, policy_path=policy_path, tier="model_sanity"
@@ -224,6 +223,8 @@ def rule_cases(changed, catalog, *, base_ref=None):
             and plan["pp_size"] > 1
         ):
             topology[key] = "Communication changed. Cover multi-node TP and PP together"
+        # The serving recipe can supply the model ID when the policy omits it.
+        family = next((f for f in families if plan["model_id"].startswith(f)), None)
         if family:
             # Prefer single-node decode with the default weights, then a stable key.
             rank = (
