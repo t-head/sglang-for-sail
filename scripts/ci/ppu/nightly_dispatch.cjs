@@ -2,7 +2,8 @@
 
 const v0523 = "release/v0.5.23";
 const v100 = "release/v1.0.0";
-const supported = [v0523, v100];
+const v101 = "sail/v1.0.1";
+const supported = {v0523, v100, v101};
 const schedulePoolByCron = Object.freeze({
   "0 16 * * *": "zhenwu_m890",
   "5 16 * * *": "zhenwu_810e",
@@ -113,24 +114,25 @@ async function headOrNull(getHead, branch) {
 }
 
 async function selectRefs({event, activeRefs, target, getHead}) {
+  const selected = {v0523: "", v100: "", v101: ""};
   if (event === "schedule") {
-    const refs = (activeRefs || `${v0523},${v100}`).split(",").map(ref => ref.trim());
-    if (refs.some(ref => !supported.includes(ref)) || new Set(refs).size !== refs.length) {
+    const refs = (activeRefs || Object.values(supported).join(",")).split(",").map(ref => ref.trim());
+    if (refs.some(ref => !Object.values(supported).includes(ref)) || new Set(refs).size !== refs.length) {
       throw new Error("PPU_NIGHTLY_ACTIVE_REFS must select at most one branch per supported version");
     }
-    return {v0523: refs.includes(v0523) ? v0523 : "", v100: refs.find(ref => ref !== v0523) || ""};
+    for (const [key, branch] of Object.entries(supported)) {
+      if (refs.includes(branch)) selected[key] = branch;
+    }
+    return selected;
   }
 
   if (event !== "workflow_dispatch") throw new Error("Unsupported Nightly dispatch event");
   const requested = target || v100;
-  if (supported.includes(requested)) {
-    return requested === v0523 ? {v0523: requested, v100: ""} : {v0523: "", v100: requested};
-  }
-
-  if (/^[0-9a-f]{40}$/.test(requested)) {
-    if (await headOrNull(getHead, v0523) === requested) return {v0523: requested, v100: ""};
-    if (await headOrNull(getHead, v100) === requested) {
-      return {v0523: "", v100: requested};
+  const sha = /^[0-9a-f]{40}$/.test(requested);
+  for (const [key, branch] of Object.entries(supported)) {
+    if (branch === requested || (sha && await headOrNull(getHead, branch) === requested)) {
+      selected[key] = requested;
+      return selected;
     }
   }
   throw new Error("target_ref must identify a supported Nightly branch or its current head SHA");

@@ -85,7 +85,7 @@ function reportedRunIds(body) {
   return match ? match[1].split(",").map(Number) : [];
 }
 
-const PPU_TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
+const PPU_TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0", "sail/v1.0.1"]);
 
 function isPpuTargetPr(pr) {
   const effectiveBase = pr?.stack != null ? pr.stack.base?.ref : pr?.base?.ref;

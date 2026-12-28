@@ -19,7 +19,7 @@ const base = "release/v0.5.23";
 
 function expectedPrApproval(targetBranch, label) {
   const expected = {approved: true, sha: head, targetBranch};
-  if (targetBranch === "release/v1.0.0" && label === "run-ci-ppu") expected.pushId = "101";
+  if (["release/v1.0.0", "sail/v1.0.1"].includes(targetBranch) && label === "run-ci-ppu") expected.pushId = "101";
   return expected;
 }
 
@@ -64,7 +64,7 @@ function fixture(label = "run-ci-ppu") {
         getBranch: async ({branch}) => ({
           data: {
             name: branch,
-            protected: branch === base || branch === "release/v1.0.0",
+            protected: [base, "release/v1.0.0", "sail/v1.0.1"].includes(branch),
             commit: {sha: branch === "release/v1.0.0" ? v100Sha : head},
           },
         }),
@@ -563,8 +563,8 @@ test("maintainer-approved fork PRs work for both label workflows and stay SHA-pi
   }
 });
 
-test("unrequested and revoked PRs stay required on both release branches; retired yuhe/v1.0.0 is denied", async () => {
-  for (const branch of [base, "release/v1.0.0"]) {
+test("unrequested and revoked PRs stay required on all supported branches; retired yuhe/v1.0.0 is denied", async () => {
+  for (const branch of [base, "release/v1.0.0", "sail/v1.0.1"]) {
     const f = fixture();
     f.pr.base.ref = f.context.payload.pull_request.base.ref = branch;
     f.pr.labels = f.context.payload.pull_request.labels = [];
@@ -601,7 +601,7 @@ test("finish can skip PPU only for documentation changes without an explicit req
   const f = fixture("run-ci-ppu-nightly");
   const decision = await approved.resolve({...f, label: "run-ci-ppu", includeReason: true});
   const gate = {result: "success", outputs: {approved: String(decision.approved), reason: decision.reason}};
-  f.needs = {"pr-gate": gate, "release-v0523": {result: "skipped"}, "release-v100": {result: "skipped"}};
+  f.needs = {"pr-gate": gate, "release-v0523": {result: "skipped"}, "release-v100": {result: "skipped"}, "sail-v101": {result: "skipped"}};
   // Both revisions are local. Run the same merge-base and diff commands as CI.
   const skip = () => approved.canSkipPpu(f, (cmd, ...args) => cmd === "fetch" ? "" : git(cmd, ...args));
   const event = f.context.payload.pull_request;
@@ -625,7 +625,7 @@ test("finish can skip PPU only for documentation changes without an explicit req
   await check({"intro.MD": "follow-up"}, true);
   f.pr.base.sha = docsBase;
   assert.equal(f.context.payload.action, "synchronize");
-  for (const branch of [base, "release/v1.0.0"]) {
+  for (const branch of [base, "release/v1.0.0", "sail/v1.0.1"]) {
     f.pr.base.ref = event.base.ref = branch;
     assert.equal(await skip(), true, branch);
   }
@@ -667,7 +667,7 @@ test("finish can skip PPU only for documentation changes without an explicit req
 
 function fastSanityFixture(branch = base, lane = "fast_sanity") {
   const f = fixture(lane === "e2e-perf" ? "run-ci-ppu-e2e-perf" : "run-ci-ppu");
-  const target = branch === base ? "release-v0523" : "release-v100";
+  const target = branch === base ? "release-v0523" : branch === "sail/v1.0.1" ? "sail-v101" : "release-v100";
   f.pr.base.ref = f.context.payload.pull_request.base.ref = branch;
   f.context.runId = 821;
   const child = lane === "e2e-perf" ? "ppu-e2e-perf" : "ppu-fast-sanity";
@@ -679,6 +679,7 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
     }));
   jobs[2].steps = ["Fetch exact candidate bundle", "Upload checked public evidence"]
     .map(name => ({name, conclusion: "success"}));
+  if (target === "sail-v101") jobs[2].steps.push({name: "Check candidate download", conclusion: "success"});
   jobs[3].steps = [{name: "Upload PPU wheels", conclusion: "success"}];
   const artifacts = [{name: "ppu-wheels-821-1-" + head, expired: false, size_in_bytes: 2048}];
   const attemptCalls = [];
@@ -719,7 +720,7 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
   if (lane === "e2e-perf") {
     f.needs["plan-performance"] = {result: "success", outputs: {has_cases: "true"}};
   }
-  if (target === "release-v100" && lane === "fast_sanity") {
+  if (target !== "release-v0523" && lane === "fast_sanity") {
     f.needs["pr-gate"].outputs.push_id = "101";
     f.needs["plan-model-sanity"] = {result: "success", outputs: {
       source: head, push_id: "101", attempt: "1", count: "0", matrix: "[]",
@@ -728,8 +729,8 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
   return {...f, lane, jobs, artifacts, target, calls};
 }
 
-test("both target branches require successful PPU execution on the approved head", async () => {
-  for (const branch of [base, "release/v1.0.0"]) {
+test("all target branches require successful PPU execution on the approved head", async () => {
+  for (const branch of [base, "release/v1.0.0", "sail/v1.0.1"]) {
     await requireFastSanity(fastSanityFixture(branch));
   }
 });
@@ -1425,7 +1426,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
 });
 
 test("PPU approval works with workload label alone, supports run-ci-ppu-multinode, and rejects obsolete yuhe/v1.0.0 PRs", async () => {
-  for (const branch of [base, "release/v1.0.0"]) {
+  for (const branch of [base, "release/v1.0.0", "sail/v1.0.1"]) {
     for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]) {
       const single = fixture(label);
       single.pr.base.ref = single.context.payload.pull_request.base.ref = branch;
@@ -1590,7 +1591,7 @@ test("requireFastSanity and formatDenialMessage emit actionable messages and san
 });
 
 test("requireFastSanity surfaces approval revocation reason when delegated workflow skips", async () => {
-  for (const branch of [base, "release/v1.0.0"]) {
+  for (const branch of [base, "release/v1.0.0", "sail/v1.0.1"]) {
     // Counterexample: top-level gate approved, then labeler permission downgraded to read so release gate skipped.
     const revoked = fastSanityFixture(branch);
     revoked.jobs.length = 0;
@@ -1689,13 +1690,13 @@ test("performance completion explains live revocation even when delegated jobs a
 });
 
 
-function selectedFixture() {
-  const f = fastSanityFixture("release/v1.0.0");
+function selectedFixture(branch = "release/v1.0.0") {
+  const f = fastSanityFixture(branch);
   const rows = [
     {model: "qwen3.8-flash-next", board: "ZW-M890P", nnodes: 1, ppu_count: 8},
     {model: "glm-5.3-flash-810e-w8a8", board: "OAM-810E", nnodes: 1, ppu_count: 8},
   ];
-  const prefix = "release-v100 / ppu-model-sanity / ";
+  const prefix = f.target + " / ppu-model-sanity / ";
   Object.assign(f.needs["plan-model-sanity"].outputs, {count: "2", matrix: JSON.stringify(rows)});
   f.needs[f.target].outputs = {"model-sanity-result": "success"};
   const plan = {...f.jobs[1], name: prefix + "plan",
@@ -1863,4 +1864,45 @@ test("one bot notice tracks approved multi-node plans without copying PR markup"
   await notify([multi]);
   assert.deepEqual(writes, ["create", "update"]);
   assert.equal(f.comments[0].body, marker);
+});
+
+test("sail/v1.0.1 uses only its own approved PR evidence, including retried downloads", async () => {
+  const branch = "sail/v1.0.1";
+  const f = selectedFixture(branch);
+  await requireFastSanity(f);
+  await requireFastSanity(fastSanityFixture(branch, "e2e-perf"));
+  const model = f.cases[0];
+  model.steps = [
+    {name: "Retry fetching the exact candidate bundle", conclusion: "success"},
+    {name: "Upload checked public evidence", conclusion: "success"},
+  ];
+  await assert.rejects(requireFastSanity(f), /Missing passing Model Sanity/);
+  model.steps.push({name: "Check candidate download", conclusion: "success"});
+  await requireFastSanity(f);
+  model.name = model.name.replace("sail-v101", "release-v100");
+  await assert.rejects(requireFastSanity(f), /Missing passing Model Sanity/);
+  const stale = selectedFixture(branch);
+  stale.change.id++;
+  await assert.rejects(requireFastSanity(stale), /previous push/);
+  const stacked = fixture();
+  stacked.pr.stack = {base: {ref: branch}};
+  assert.deepEqual(await approved.resolve(stacked), expectedPrApproval(branch, stacked.label));
+  stacked.github.rest.repos.getBranch = async () => ({data: {name: branch, protected: false, commit: {sha: head}}});
+  assert.equal((await approved.resolve({...stacked, includeReason: true})).reason, "unprotected_target");
+  stacked.pr.stack.base.ref = "sail/other";
+  assert.equal(await approved(stacked), false);
+});
+
+test("sail/v1.0.1 commands ignore the skipped v1.0.0 sibling and recheck their own gate", async () => {
+  const f = commandFixture();
+  f.pr.base.ref = "sail/v1.0.1";
+  await f.post("/tag-and-rerun-ci ppu");
+  f.marker.conclusion = "skipped";
+  f.jobs.push({name: "release-v100", conclusion: "skipped"});
+  await f.post("/rerun-failed-ci ppu");
+  assert.deepEqual(f.restarts, [["all", 12], ["failed", 12]]);
+  f.jobs.push({name: "sail-v101 / check-changes", conclusion: "skipped"});
+  await f.post("/rerun-failed-ci ppu");
+  assert.match(f.replies.at(-1), /approve-ci/);
+  assert.equal(f.restarts.length, 2);
 });

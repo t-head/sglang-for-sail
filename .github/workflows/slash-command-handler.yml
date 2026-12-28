@@ -81,7 +81,7 @@ jobs:
                 ...context.repo, pull_number: context.issue.number,
               });
               const approval = require('./scripts/ci/ppu/ppu_approval.cjs');
-              if (approval.resolveTargetBranch(pr) === 'release/v1.0.0') {
+              if (approval.supportsModelSanity(approval.resolveTargetBranch(pr))) {
                 route = routeCommand(context.payload.comment?.body);
               }
             }

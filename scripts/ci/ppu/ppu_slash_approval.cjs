@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+const {supportsModelSanity} = require("./ppu_targets.cjs");
+
 function firstLine(body) {
   return (body || "").replace(/\p{Cf}/gu, "").trim().split("\n", 1)[0].trim();
 }
@@ -17,7 +19,7 @@ async function unedited(github, comment) {
 }
 
 async function hasSlashApproval(github, repo, pr, label, timeline, lastLabel, pushedAt, canWrite) {
-  if (label !== "run-ci-ppu" || (pr.stack?.base?.ref ?? pr.base.ref) !== "release/v1.0.0") return false;
+  if (label !== "run-ci-ppu" || !supportsModelSanity(pr.stack != null ? pr.stack.base?.ref : pr.base.ref)) return false;
   const removed = timeline.findLast(item => item.event === "unlabeled" && item.label?.name === label);
   const earliest = Math.max(pushedAt, removed ? Date.parse(removed.created_at) : 0);
   if (!Number.isFinite(earliest)) return false;

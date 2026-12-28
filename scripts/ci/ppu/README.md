@@ -8,9 +8,10 @@ board and node configurations. The PPU total in each row assumes the cases
 start together. The execution pools limit parallelism to four 890P jobs, two
 810E jobs and one multi-node job. The plan has no case limit.
 
-After a maintainer approves the current `release/v1.0.0` PR head with
-`run-ci-ppu`, the `sail_ci_cd` dispatcher selects cases before starting
-the release workflow. The planner reads
+For PRs targeting `release/v1.0.0` or `sail/v1.0.1`, a maintainer can approve
+the latest push with `run-ci-ppu`, `/tag-and-rerun-ci ppu` or `/approve-ci`.
+Use `/rerun-failed-ci ppu` to retry failures on that same approved push.
+The `sail_ci_cd` dispatcher selects cases before starting the target workflow. The planner reads
 the complete Git delta from the merge base to the approved head, including
 both sides of renames. It reads the candidate policy, recipe and environment
 data with the trusted release resolver. It never imports candidate scripts.
@@ -47,7 +48,8 @@ the model mapping and tie breaks. The report labels each case **Rules**,
 ### Copilot suggestions
 
 An isolated GitHub-hosted job requests Copilot review when a same-repository
-PR targeting `release/v1.0.0` opens or receives a new push. It never checks out candidate code. It
+PR targeting `release/v1.0.0` or `sail/v1.0.1` opens or receives a new push.
+It never checks out candidate code. It
 skips repeated requests on reruns and retries review conflicts for up to
 20 minutes. Forks need native auto-review or a manual request.
 
@@ -98,7 +100,7 @@ environment variable alone does not trigger every model.
   complete workflow. The build must be at least as recent as the plan,
   including when no Model Sanity cases were selected.
 
-Deploy the release workflow with its optional `pr_model_matrix` input and
+Deploy the target branch workflow with its optional `pr_model_matrix` input and
 `model-sanity-result` output before enabling this dispatcher. For rollback,
 revert the dispatcher first. The executor is idle without a matrix.
 
@@ -106,8 +108,8 @@ revert the dispatcher first. The executor is idle without a matrix.
 
 Run **Nightly Test (PPU)** or **Nightly Dispatch (PPU)** with **Use workflow
 from** set to `sail_ci_cd`. Both forms use the same Model Sanity dispatcher.
-Set `target_ref` to `release/v0.5.23`, `release/v1.0.0` (default) or the
-current head SHA of either branch. Select the hardware with `hardware_filter`.
+Set `target_ref` to `release/v0.5.23`, `release/v1.0.0` (default), `sail/v1.0.1`
+or the current head SHA of one of these branches. Select the hardware with `hardware_filter`.
 To test the packages already installed in an approved image, use
 `skip_wheel_build=true`. Omit it to build and install the target wheels.
 
@@ -125,6 +127,12 @@ using it. Nightly Test also accepts `wheel_artifact_run_id` with
 `skip_wheel_build=true` to install wheels from a previous run. Selecting a
 release directly under **Use workflow from** loads that release's own form,
 which still accepts only the original tag and digest inputs.
+
+When scheduled runs are enabled, `PPU_NIGHTLY_ACTIVE_REFS` selects a
+comma-separated subset of the three branches. By default both hardware
+pools run all three branches in order. Set `PPU_NIGHTLY_IMAGE_TAG_V101` to
+override the scheduled v1.0.1 image tag. The separate performance schedule
+uses the v1.0.1 workflow when `PPU_NIGHTLY_TARGET_REF` is `sail/v1.0.1`.
 
 ## Runner configuration
 

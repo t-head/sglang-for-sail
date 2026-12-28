@@ -2,6 +2,7 @@
 const {setTimeout: delay} = require("node:timers/promises");
 const approval = require("../../scripts/ci/ppu/ppu_approval.cjs");
 
+const {targets, supportsModelSanity} = require("../../scripts/ci/ppu/ppu_targets.cjs");
 const {firstLine, unedited} = require("../../scripts/ci/ppu/ppu_slash_approval.cjs");
 
 function routeCommand(body) {
@@ -44,8 +45,10 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
   const denyCommand = () => reply("PPU CI commands require repository write access.");
   if (!await canRunCommand()) return denyCommand();
 
-  if (approval.resolveTargetBranch(pr) !== "release/v1.0.0" || pr.state !== "open" || pr.draft || !pr.head.repo) {
-    return reply("PPU CI requires an open, ready-for-review PR targeting `release/v1.0.0`.");
+  const branch = approval.resolveTargetBranch(pr);
+  const executor = targets.get(branch);
+  if (!supportsModelSanity(branch) || pr.state !== "open" || pr.draft || !pr.head.repo) {
+    return reply("PPU CI requires an open, ready-for-review PR targeting `release/v1.0.0` or `sail/v1.0.1`.");
   }
   if (completedRun && (completedRun.head_sha !== pr.head.sha || !hasLabel(pr))) return;
   if (!initial && !hasLabel(pr)) return reply("Start PPU CI with `/tag-and-rerun-ci ppu` first.");
@@ -79,6 +82,7 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     const current = await getPr();
     if (current.head.sha !== sha || current.head.repo?.id !== pr.head.repo.id ||
         current.head.ref !== ref || current.base.ref !== pr.base.ref ||
+        approval.resolveTargetBranch(current) !== branch ||
         current.state !== "open" || current.draft || !hasLabel(current)) {
       return reply("The PR head or PPU opt-in changed. No run was restarted.");
     }
@@ -132,15 +136,15 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     if (retry && (run.run_attempt !== checkedAttempt || run.status !== "completed")) {
       return reply(`The PPU run changed while checking jobs. No jobs were restarted. ${run.html_url}`);
     }
-    if (!live.approved || live.sha !== sha || live.targetBranch !== "release/v1.0.0") {
+    if (!live.approved || live.sha !== sha || live.targetBranch !== branch) {
       return reply("This commit still needs PPU CI approval. Post `/approve-ci`.");
     }
     if (retry) {
       const gate = jobs.find(job => job.name === "pr-gate / approval");
       if (gate?.conclusion !== "success" ||
           gate.steps?.some(step => step.name === "PPU approval missing" && step.conclusion === "success") ||
-          jobs.some(job => ["release-v100", "release-v100 / check-changes"].includes(job.name) && job.conclusion === "skipped") ||
-          jobs.some(job => job.name === "release-v100 / pr-gate / approval" && job.conclusion !== "success")) {
+          jobs.some(job => [executor, executor + " / check-changes"].includes(job.name) && job.conclusion === "skipped") ||
+          jobs.some(job => job.name === executor + " / pr-gate / approval" && job.conclusion !== "success")) {
         return reply("The PPU gates did not pass. Post `/approve-ci` for a full run.");
       }
       await github.rest.actions.reRunWorkflowFailedJobs(target);

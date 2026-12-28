@@ -14,7 +14,7 @@ on:
       sha:
         value: ${{ jobs.approval.outputs.sha }}
       push_id:
-        description: Repository activity ID for an approved release/v1.0.0 routine PR push
+        description: Repository activity ID for an approved routine PR push for Model Sanity
         value: ${{ jobs.approval.outputs.push_id }}
       target_branch:
         description: "Resolved target branch for PR dispatch (direct base or stack root)"
