@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.jit.utils.common import is_sail_runtime
+
 
 @triton.jit
 def _engram_gate_kernel(
@@ -23,6 +25,7 @@ def _engram_gate_kernel(
     CLAMP: tl.constexpr,
     B: tl.constexpr,
     HAS_IDS: tl.constexpr,
+    PREFETCH_VALUE: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     token = row // HC
@@ -37,12 +40,17 @@ def _engram_gate_kernel(
     else:
         k_weight = tl.load(KW + hc * D + col, mask, 0).to(tl.float32)
         weight = q_weight * k_weight
+    value_ptr = KV + token * (HC + 1) * D + HC * D + col
+    # Issue the independent value read ahead of the three FP32 reductions.
+    if PREFETCH_VALUE:
+        value = tl.load(value_ptr, mask, 0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, 0) / D + EPS) * tl.rsqrt(
         tl.sum(key * key, 0) / D + EPS
     )
     dot = tl.sum((x * weight) * key, 0) * rstd * (D**-0.5)
     gate = tl.sigmoid(libdevice.copysign(tl.sqrt(tl.maximum(tl.abs(dot), CLAMP)), dot))
-    value = tl.load(KV + token * (HC + 1) * D + HC * D + col, mask, 0).to(tl.float32)
+    if not PREFETCH_VALUE:
+        value = tl.load(value_ptr, mask, 0).to(tl.float32)
     out = x + gate * value
     if HAS_IDS:
         out = tl.where(tl.load(IDS + token) == IMAGE_ID, x, out)
@@ -96,6 +104,13 @@ def fused_engram_gate(
             clamp_value,
             triton.next_power_of_2(d),
             input_ids is not None,
+            PREFETCH_VALUE=(
+                t >= 2048
+                and hc == 4
+                and d == 5120
+                and is_sail_runtime()
+                and torch.cuda.get_device_capability(x.device) == (9, 0)
+            ),
             num_warps=4,
             enable_fp_fusion=False,
         )
