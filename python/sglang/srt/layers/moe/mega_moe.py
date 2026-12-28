@@ -111,6 +111,25 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         deep_gemm.set_num_sms(current_num_sms)
 
 
+@contextmanager
+def _fp8_block_sm_budget(deep_gemm):
+    # PPU hooks default to zero reserved SMs. The K128 whole-grid kernel
+    # stalled at 142/142 on V900P. Leave one cluster free, including during
+    # workspace sizing, and preserve any tighter outer communication budget.
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+        current = deep_gemm.get_num_sms()
+        physical = torch.cuda.get_device_properties("cuda").multi_processor_count
+        target = min(current, max(2, physical - 2)) & ~1
+        if target == current:
+            yield
+            return
+        deep_gemm.set_num_sms(target)
+        try:
+            yield
+        finally:
+            deep_gemm.set_num_sms(current)
+
+
 def check_mega_moe_shapes(hidden: int, intermediate: int, mma_type: str) -> None:
     # SGLang's pre-dispatch requires 16-byte input SF rows (hidden % 512).
     # The pinned DeepGEMM FP8/FP4 path copies intermediate scales separately
@@ -151,7 +170,12 @@ def _get_mega_moe_symm_buffer(
 ) -> SymmBuffer:
     import deep_gemm
 
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    configure = (
+        _fp8_block_sm_budget
+        if _is_sail and _device_sm == 90 and mma_type == "fp8xfp8"
+        else _configure_mega_moe_deep_gemm_num_sms
+    )
+    with configure(deep_gemm):
         key = (
             id(group),
             num_max_tokens_per_rank,
@@ -167,11 +191,9 @@ def _get_mega_moe_symm_buffer(
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
-            # The PPU fp8xfp8 producer currently accepts channelwise only.
-            # DeepGEMM blockwise uses the same MMA type; adding that path also
-            # requires explicit quantization in this API/cache key and dispatch.
+            # PPU1.7 uses the checkpoint's 128x128 block scales.
             buffer_kwargs = (
-                {"quantization": "channelwise"}
+                {"quantization": "blockwise" if _device_sm == 90 else "channelwise"}
                 if _is_sail and mma_type == "fp8xfp8"
                 else {}
             )
@@ -265,6 +287,16 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         max_tokens_per_rank = hidden_states.shape[0]
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     ret = max_tokens_per_rank <= cap
+    if (
+        not ret
+        and _is_sail
+        and _device_sm == 90
+        and _mega_moe_mma_type(moe.experts) == "fp8xfp8"
+    ):
+        raise RuntimeError(
+            "Repacked PPU FP8 experts require batches within MegaMoE capacity. "
+            "Reduce the prefill chunk or raise the per-rank token budget."
+        )
     if not ret and getattr(moe.experts, "_ppu_mega_panels", False):
         raise RuntimeError(
             "MegaMoE panel weights require batches within the workspace capacity. "
@@ -629,7 +661,15 @@ def run_mega_routed_experts(
         assert ppu_input_ready if _is_sail else mma_type == "fp8xfp4"
         topk_ids_in = topk_weights_in = None
     elif num_tokens > 0:
-        topk_ids_in = topk_ids.to(topk_ids_dtype)
+        # K128 pre-dispatch accepts both ID widths. Avoid a cast-only launch.
+        topk_ids_in = (
+            topk_ids
+            if _is_sail
+            and _device_sm == 90
+            and mma_type == "fp8xfp8"
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            else topk_ids.to(topk_ids_dtype)
+        )
         topk_weights_in = topk_weights.to(torch.float32)
     else:
         topk_ids_in = hidden_states.new_empty((0, top_k), dtype=topk_ids_dtype)

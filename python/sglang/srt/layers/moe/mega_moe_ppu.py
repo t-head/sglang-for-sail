@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """PPU Mega-MoE backend built on DeepGEMM PPU1.7 kernels.
 
-Both native MXFP4 x MXFP4 (``fp4xfp4``, W4A4) and MXFP8 x MXFP4
+Blockwise FP8 x FP8 (K128), native MXFP4 x MXFP4 (``fp4xfp4``, W4A4) and MXFP8 x MXFP4
 (``fp8xfp4``, W4A8) are supported. The quant layer picks the family and packs
 the expert weights accordingly; ``SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8`` selects
 W4A8, and unset selects the native W4A4 kernel. The workspace's ``mma_type``
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import inspect
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Optional
 
@@ -27,6 +27,7 @@ _DEFAULT_MMA_TYPE = "fp8xfp4"
 
 # mega_moe.py enters this backend only on SAIL SM90. Never mix the two ABIs.
 _PPU_MEGA_MOE_KERNELS = {
+    "fp8xfp8": "ppu0017_fp8_fp8_mega_moe",
     "fp4xfp4": "ppu0017_fp4_fp4_mega_moe",
     "fp8xfp4": "ppu0017_fp8_fp4_mega_moe",
 }
@@ -61,7 +62,7 @@ def _ppu_mega_moe_mma_type(experts) -> Optional[str]:
 
 def _supports_shared_api(deep_gemm, mma_type):
     # The unprefixed functions in multi-arch wheels have different ABIs.
-    if mma_type not in _PPU_MEGA_MOE_KERNELS:
+    if mma_type not in ("fp4xfp4", "fp8xfp4"):
         return False
     if mma_type == "fp4xfp4":
         ext = getattr(deep_gemm, "_C", None)
@@ -236,6 +237,29 @@ def _ppu_mega_moe_kernel(deep_gemm, mma_type: str):
     return getattr(deep_gemm, name, None) if name else None
 
 
+def build_ppu_block_fp8_mega_weights(experts):
+    """Keep DeepGEMM's tagged pairs and release the original gate/up storage."""
+    if getattr(experts, "_mega_moe_weights_built", False):
+        return
+    import deep_gemm
+
+    if not _has_ppu_mega_moe_api(deep_gemm, "fp8xfp8") or not callable(
+        getattr(deep_gemm, "ppu0017_transform_weights_for_fp8_mega_moe", None)
+    ):
+        raise RuntimeError(
+            "PPU1.7 FP8 MegaMoE requires K128 pre-dispatch, weight transform and FP8 forward"
+        )
+    l1, l2 = deep_gemm.ppu0017_transform_weights_for_fp8_mega_moe(
+        (experts.w13_weight.data, experts.w13_weight_scale_inv.data),
+        (experts.w2_weight.data, experts.w2_weight_scale_inv.data),
+        recipe=(128, 128, 128),
+    )
+    experts.w13_weight.data = l1.weight
+    experts.mega_l1_weights, experts.mega_l2_weights = l1, l2
+    experts._mega_moe_mma_type = experts.mega_moe_mma_type = "fp8xfp8"
+    experts._mega_moe_weights_built = True
+
+
 def is_ppu_mega_moe_available(experts) -> bool:
     mma_type = _ppu_mega_moe_mma_type(experts)
     if _PPU_MEGA_MOE_KERNELS.get(mma_type) is None:
@@ -244,6 +268,10 @@ def is_ppu_mega_moe_available(experts) -> bool:
         import deep_gemm
     except ImportError:
         return False
+    return _has_ppu_mega_moe_api(deep_gemm, mma_type)
+
+
+def _has_ppu_mega_moe_api(deep_gemm, mma_type):
     return callable(_ppu_mega_moe_kernel(deep_gemm, mma_type)) and callable(
         getattr(deep_gemm, "ppu0017_mega_moe_pre_dispatch", None)
     )
@@ -342,11 +370,12 @@ def run_ppu_mega_routed(
                 buf.topk_idx,
                 buf.topk_weights,
                 num_tokens,
-                group_size=32,
+                group_size=128 if mma_type == "fp8xfp8" else 32,
                 mma_type=mma_type,
             )
+    output_rows = num_tokens if shared or mma_type == "fp8xfp8" else max(num_tokens, 1)
     y = torch.empty(
-        (num_tokens if shared else max(num_tokens, 1), hidden_size),
+        (output_rows, hidden_size),
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
@@ -356,7 +385,9 @@ def run_ppu_mega_routed(
     }
     if mma_type != "fp4xfp4":
         # The native MXFP4 kernel takes no recipe/fast_math knobs.
-        kernel_kwargs["recipe"] = (1, 1, 32)
+        kernel_kwargs["recipe"] = (
+            (128, 128, 128) if mma_type == "fp8xfp8" else (1, 1, 32)
+        )
         kernel_kwargs["fast_math"] = True
     if shared:
         kernel_kwargs.update(
@@ -406,11 +437,19 @@ def run_ppu_mega_routed(
     barrier = _warmup_barrier.get()
     if barrier is not None:
         barrier()
-    kernel(
-        y,
-        experts.mega_l1_weights,
-        experts.mega_l2_weights,
-        buf,
-        **kernel_kwargs,
-    )
+    # PPU17 returns before the common launch scope. Keep blockwise FP8
+    # under the same SM budget as its symmetric workspace allocation.
+    budget = nullcontext()
+    if mma_type == "fp8xfp8":
+        from sglang.srt.layers.moe.mega_moe import _fp8_block_sm_budget
+
+        budget = _fp8_block_sm_budget(deep_gemm)
+    with budget:
+        kernel(
+            y,
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            buf,
+            **kernel_kwargs,
+        )
     return y[:num_tokens]

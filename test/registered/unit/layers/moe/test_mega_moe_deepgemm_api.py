@@ -774,6 +774,49 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             method.create_moe_runner(layer, cfg)
             self.assertIsNone(method.get_moe_runner_backend(layer))
 
+    def test_ppu17_block_budget_restores_and_never_expands(self):
+        for current, expected in ((142, 140), (128, 128)):
+            dg = MagicMock()
+            dg.get_num_sms.return_value = current
+            with (
+                patch.object(mega_moe, "_mega_moe_max_num_sms", return_value=142),
+                patch.object(
+                    torch.cuda,
+                    "get_device_properties",
+                    return_value=SimpleNamespace(multi_processor_count=142),
+                ),
+                self.assertRaisesRegex(RuntimeError, "launch"),
+                mega_moe._fp8_block_sm_budget(dg),
+            ):
+                raise RuntimeError("launch")
+            calls = [call(expected), call(current)] if expected != current else []
+            self.assertEqual(dg.set_num_sms.call_args_list, calls)
+
+    def test_ppu17_fp8_blockwise_dispatch(self):
+        from sglang.srt.layers.moe import mega_moe_ppu as ppu
+
+        pair = SimpleNamespace(weight=torch.zeros(1))
+        layer = SimpleNamespace(
+            w13_weight=torch.ones(1),
+            w2_weight=torch.ones(1),
+            w13_weight_scale_inv=torch.ones(1),
+            w2_weight_scale_inv=torch.ones(1),
+        )
+        dg = ModuleType("deep_gemm")
+        dg.ppu0017_transform_weights_for_fp8_mega_moe = MagicMock(
+            return_value=(pair, pair)
+        )
+        dg.ppu0017_fp8_fp8_mega_moe = MagicMock()
+        dg.ppu0017_mega_moe_pre_dispatch = MagicMock()
+        with patch.dict(sys.modules, {"deep_gemm": dg}):
+            ppu.build_ppu_block_fp8_mega_weights(layer)
+            ppu.build_ppu_block_fp8_mega_weights(layer)
+            self.assertTrue(ppu.is_ppu_mega_moe_available(layer))
+            self.assertFalse(ppu._supports_shared_api(dg, "fp8xfp8"))
+            dg.ppu0017_transform_weights_for_fp8_mega_moe.assert_called_once()
+            self.assertIs(layer.mega_l1_weights, pair)
+            self.assertEqual(layer._mega_moe_mma_type, "fp8xfp8")
+
     def test_ppu_fp8_buffer_does_not_reuse_w4a8_workspace(self):
         self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
             side_effect=(object(), object())

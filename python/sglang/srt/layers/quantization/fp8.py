@@ -2374,6 +2374,18 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     layer.w2_weight_scale_inv.format_ue8m0 = True
 
             if get_moe_a2a_backend().is_megamoe() and get_platform().is_sm90:
+                if _is_sail and not self.is_fp4_expert:
+                    from sglang.srt.layers.moe.mega_moe_ppu import (
+                        build_ppu_block_fp8_mega_weights,
+                    )
+
+                    if tuple(self.quant_config.weight_block_size or ()) != (128, 128):
+                        raise ValueError(
+                            "PPU1.7 FP8 MegaMoE requires 128x128 weight blocks"
+                        )
+                    build_ppu_block_fp8_mega_weights(layer)
+                    return
+
                 from sglang.srt.layers.moe.mega_moe_sm90 import (
                     build_sm90_mega_moe_experts_weights,
                 )
