@@ -75,13 +75,25 @@ class SailPagedMQAMetadata:
 
 
 def sail_paged_mqa_metadata(
-    context_lens, page_size, heads, head_dim, qk_dtype, indices=None
+    context_lens,
+    page_size,
+    heads,
+    head_dim,
+    qk_dtype,
+    indices=None,
+    prepared_indices=None,
 ):
     """Use logical D and torch.dtype in the hint; weighted next_n is fixed at 1."""
     import deep_gemm
 
     context_lens = context_lens.to(torch.int32).reshape(-1, 1).contiguous()
-    if indices is not None:
+    if prepared_indices is not None:
+        indices = prepared_indices.to(
+            device=context_lens.device, dtype=torch.int32
+        ).contiguous()
+        if indices.ndim != 1 or indices.numel() != context_lens.shape[0]:
+            raise ValueError("request indices must contain one owner per query row")
+    elif indices is not None:
         indices = indices.to(device=context_lens.device, dtype=torch.int32).contiguous()
         if indices.ndim != 1 or indices.numel() != context_lens.shape[0]:
             raise ValueError("request indices must contain one owner per query row")
