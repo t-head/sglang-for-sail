@@ -1338,7 +1338,7 @@ class Envs:
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
     # PPU: produce the wq_b input quant inside the q_a RMSNorm launch instead
-    # of running a separate per-token quant kernel on its bf16 output. The
+    # of running separate per-token or Block32 quant on its bf16 output. The
     # fused launch saves one pass over the activation, but its variance
     # reduction does not match flashinfer's kernel bit for bit (~1e-6 of the
     # bf16 rows differ by one ulp), which the DSA indexer's top-k can amplify
@@ -1790,6 +1790,7 @@ class Envs:
     # equal torch.topk's; the default on every platform), 2 exact with the same
     # selected set on every run.
     SGLANG_TOPK_V2_MODE = EnvInt(1)
+    # V900: compile DeepSeek V4 TopK v2 with --no-simt.
 
     # ===================================================================
     # Kernel selection and fused backends
@@ -2251,6 +2252,8 @@ class Envs:
     # Opt-in SAIL DeepGEMM route for eligible Engram BF16 WKV projections.
     # Disabled by default; set to 1 to enable.
     SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM = EnvBool(False)
+    # Precompute gate weights for static checkpoints at model load.
+    SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2297,6 +2300,10 @@ class Envs:
     # candidate structure (block maxima, then only the kept blocks) instead of a
     # full-width pass. 0 restores the dense top-k for A/B.
     SGLANG_OPT_DSV41_TOPK_CANDIDATES = EnvBool(True)
+    # DeepSeek-V4.1 ratio-1/2 decode index logits kernel: "deepgemm" (default)
+    # scores with DeepGEMM's paged fp4 logits, "triton" with the in-tree Triton
+    # paged kernel. Any other value keeps the DeepGEMM default.
+    SGLANG_SAIL_DSV41_DECODE_INDEXER = EnvStr("deepgemm")
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.
@@ -2320,9 +2327,25 @@ class Envs:
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
 
     # cache, GEMM, and distributed
+    # V900 V4.1: prefer FP8 einsum for regular attention and K32 MegaAttention.
+    # With the switch off or no K32 support, MegaAttention keeps grouped GEMM.
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
     # CUDA: fuse inverse RoPE into the UE8M0 FP8 wo_a activation quantization.
     # Off by default; requires the FP8 wo_a path.
+    # Opt-in MegaAttention CP prefill: requires PPU SM90, DeepSeek-V4.1, an
+    # explicit sparse prefill opt-in, and the FlashMLA fused prefill binding.
+    SGLANG_OPT_SAIL_DSV41_CP_MEGA_PREFILL = EnvBool(False)
+    # Legacy per-mode opt-ins for regular attention when FP8_WO_A_GEMM=0.
+    SGLANG_SAIL_OPT_DSV41_FP8_WO_A_PREFILL = EnvBool(False)
+    SGLANG_SAIL_OPT_DSV41_FP8_WO_A_DECODE = EnvBool(False)
+    # Fuse WO_A with the WO_B input quantizer on EP8 target verify graphs.
+    SGLANG_SAIL_DSV41_EP8_FUSED_WO = EnvBool(False)
+    # Alternative FlashMLA WO_A layouts are incompatible with native WO.
+    SGLANG_OPT_DSV41_WO_A_DIRECT_256 = EnvBool(False)
+    SGLANG_OPT_DSV41_WO_A_PACK_256 = EnvBool(False)
+    # ROCm gfx950: fuse inverse-RoPE into the wo_a mxfp8 quant (aiter
+    # inverse_rope_group_quant) instead of a separate fused_rope_inplace + Triton
+    # quant. Off by default; requires SGLANG_OPT_FP8_WO_A_GEMM and the aiter op.
     SGLANG_OPT_FP8_WO_A_FUSED_INVROPE = EnvBool(False)
     # DSv4.1 on SAIL SM89 with MegaAttention, attention TP=1 and DeepGEMM v41f_qkv_lora.
     # Enabled by default on SAIL; set to 0 to opt out. The fused QKV projection
@@ -2829,8 +2852,14 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16 = EnvBool(False)
     # Opt into the direct MXFP4 W4A16 MMA weight layout instead of VALU.  # codespell:ignore
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
-    # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
-    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # Opt into MXFP4 W4A8 (fp8xfp4) MoE/MegaMoE; unset selects the native
+    # MXFP4 x MXFP4 (fp4xfp4) PPU path. Replaces the retired
+    # SGLANG_PPU_DSV4_W4A8 selector.
+    SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_PPU_DSV4_W4A8"
+    )
+    # Offline FP4 panels for static EP8 workers within the MegaMoE token cap.
+    SGLANG_SAIL_MEGAMOE_ROUTED_PANELS = EnvBool(False)
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)
@@ -2862,6 +2891,11 @@ class Envs:
     # Opt in to full causal attention for Qwen4 QSA models on SAIL. Requires
     # FA3 for both prefill and decode; this changes the model's sparse mask.
     SGLANG_SAIL_QSA_FA3_DENSE_ATTN = EnvBool(False)
+    # Requires V900P DeepSelect with unaligned FP32 index-only K512.
+    SGLANG_SAIL_QSA_UNALIGNED_TOPK = EnvBool(False)
+    SGLANG_SAIL_QSA_DEEPSELECT_DECODE = EnvBool(False)
+    SGLANG_SAIL_DSA_DEEPSELECT_PAGED = EnvBool(False)
+    SGLANG_SAIL_GLM5_MEGA_MHC = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)

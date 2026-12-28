@@ -34,6 +34,7 @@ _SAIL_GPU_ARCHS = (
     "all-vm",
     "ppu_10",
     "ppu_15",
+    "ppu_17",
     "vm_10",
     "vm_15",
 )

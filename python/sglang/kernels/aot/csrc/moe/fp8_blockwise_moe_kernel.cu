@@ -340,7 +340,10 @@ void sm100_fp8_blockwise_group_mm_dispatch_shape(
   torch::Tensor scales_b_t = scales_b.transpose(1, 2);
 
   if (a.size(0) <= 2048 && a.size(1) >= 2048) {
-    run_get_group_gemm_starts<MmaConfig1::LayoutSFA, MmaConfig1::LayoutSFB, MmaConfig1::ScaleConfig>(
+    run_get_group_gemm_starts<
+        typename MmaConfig1::LayoutSFA,
+        typename MmaConfig1::LayoutSFB,
+        typename MmaConfig1::ScaleConfig>(
         expert_offsets,
         a_ptrs,
         b_ptrs,
@@ -373,7 +376,10 @@ void sm100_fp8_blockwise_group_mm_dispatch_shape(
         workspace);
     output = output_t.t();
   } else if (a.size(0) > 2048 && a.size(1) >= 2048) {
-    run_get_group_gemm_starts<MmaConfig2::LayoutSFA, MmaConfig2::LayoutSFB, MmaConfig2::ScaleConfig>(
+    run_get_group_gemm_starts<
+        typename MmaConfig2::LayoutSFA,
+        typename MmaConfig2::LayoutSFB,
+        typename MmaConfig2::ScaleConfig>(
         expert_offsets,
         a_ptrs,
         b_ptrs,
@@ -404,7 +410,10 @@ void sm100_fp8_blockwise_group_mm_dispatch_shape(
         expert_offsets,
         workspace);
   } else {
-    run_get_group_gemm_starts<MmaConfig3::LayoutSFA, MmaConfig3::LayoutSFB, MmaConfig3::ScaleConfig>(
+    run_get_group_gemm_starts<
+        typename MmaConfig3::LayoutSFA,
+        typename MmaConfig3::LayoutSFB,
+        typename MmaConfig3::ScaleConfig>(
         expert_offsets,
         a_ptrs,
         b_ptrs,
@@ -508,7 +517,10 @@ void sm90_fp8_blockwise_group_mm_dispatch_shape(
   bool is_h20_device = std::string(at::cuda::getCurrentDeviceProperties()->name) == H20_device_type_str;
 
   if (a.size(0) <= 2048) {
-    run_get_group_gemm_starts<MmaConfigSmallM::LayoutSFA, MmaConfigSmallM::LayoutSFB, MmaConfigSmallM::ScaleConfig>(
+    run_get_group_gemm_starts<
+        typename MmaConfigSmallM::LayoutSFA,
+        typename MmaConfigSmallM::LayoutSFB,
+        typename MmaConfigSmallM::ScaleConfig>(
         expert_offsets,
         a_ptrs,
         b_ptrs,
@@ -544,9 +556,9 @@ void sm90_fp8_blockwise_group_mm_dispatch_shape(
     if (is_h20_device && a.size(1) > 128) {
       // For H20 with K > 128, use Pingpong Schedule
       run_get_group_gemm_starts<
-          MmaConfigH20LargeK::LayoutSFA,
-          MmaConfigH20LargeK::LayoutSFB,
-          MmaConfigH20LargeK::ScaleConfig>(
+          typename MmaConfigH20LargeK::LayoutSFA,
+          typename MmaConfigH20LargeK::LayoutSFB,
+          typename MmaConfigH20LargeK::ScaleConfig>(
           expert_offsets,
           a_ptrs,
           b_ptrs,
@@ -579,9 +591,9 @@ void sm90_fp8_blockwise_group_mm_dispatch_shape(
     } else {
       // For H20 with K <= 128, and H100 & H200 & H800, use Cooperative Schedule
       run_get_group_gemm_starts<
-          MmaConfigHx00AndH20SmallK::LayoutSFA,
-          MmaConfigHx00AndH20SmallK::LayoutSFB,
-          MmaConfigHx00AndH20SmallK::ScaleConfig>(
+          typename MmaConfigHx00AndH20SmallK::LayoutSFA,
+          typename MmaConfigHx00AndH20SmallK::LayoutSFB,
+          typename MmaConfigHx00AndH20SmallK::ScaleConfig>(
           expert_offsets,
           a_ptrs,
           b_ptrs,

@@ -56,6 +56,9 @@ __all__ = [
     "is_musa",
     "is_mps",
     "is_sail",
+    "is_sail_v900p",
+    "get_pla_op",
+    "ppu_mega_packed_scales",
     "is_float4_e2m1fn_x2",
     "get_cuda_version",
     "device_context",
@@ -1591,3 +1594,43 @@ def init_cublas():
     b = torch.ones((16, 16), dtype=dtype, device=device)
     c = a @ b
     return c
+
+
+@lru_cache(maxsize=1)
+def is_sail_v900p() -> bool:
+    return is_sail() and torch.cuda.get_device_name() == "ZW-V900P"
+
+
+@lru_cache(maxsize=None)
+def _load_pla_module(module: str):
+    # Wheels can ship only a subset of the extensions. Cache failed imports
+    # too, so a missing binary isn't probed once per layer per token.
+    try:
+        if module == "pla.decode.kda_mtp_sglang":
+            from pla.decode import kda_mtp_sglang
+
+            return kda_mtp_sglang
+        return importlib.import_module(module)
+    except (ImportError, OSError, AttributeError) as exc:
+        logger.warning("Cannot load %s, using fallback kernels: %s", module, exc)
+        return None
+
+
+def get_pla_op(module: str, name: str):
+    """Resolve an optional PPU kernel before any in-place state update."""
+    if not envs.SGLANG_SAIL_PLA_CUDA.get() or not is_sail():
+        return None
+    op = getattr(_load_pla_module(module), name, None)
+    return op if callable(op) else None
+
+
+@lru_cache(maxsize=1)
+def ppu_mega_packed_scales() -> bool:
+    """PPU SM90 MegaAttention emits packed per-32 UE8M0 scales.
+
+    Single source of truth shared by the MegaAttention producer
+    (``flash_mla_interface._channelwise_mega``) and consumer
+    (``MQA *._mega_core`` -> ``project_wo_a``) so the two never disagree.
+    Match the SM90 DeepGEMM ABI, independent of the CUDA version string.
+    """
+    return is_sail() and torch.cuda.get_device_capability() == (9, 0)
