@@ -4,11 +4,12 @@ import unittest
 
 from sglang.benchmark.stream_metrics import BatchStreamRecorder
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestOneBatchStreamMetrics(unittest.TestCase):
+class TestOneBatchStreamMetrics(CustomTestCase):
     @staticmethod
     def finish(recorder, index, tokens, **counts):
         recorder.record_chunk(
