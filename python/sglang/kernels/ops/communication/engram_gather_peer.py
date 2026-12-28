@@ -29,6 +29,7 @@ def _engram_gather_peer_kernel(
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
     DECODE_E4M3_BYTES: tl.constexpr,
+    LOAD_SCALE_TILES: tl.constexpr = False,
 ):
     tok = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
@@ -55,6 +56,7 @@ def _engram_gather_peer_kernel(
         E8M0_ZERO,
         MXFP4,
         DECODE_E4M3_BYTES,
+        LOAD_SCALE_TILES=LOAD_SCALE_TILES,
     )
     # -0 becomes +0, as the zero-fill + sum of the sharded lookup leaves it, so the
     # two lookups agree bit for bit.
@@ -91,6 +93,14 @@ def engram_gather_peer(
     t, c = ids.shape
     if t and c:
         rows = 8
+        # On V900P load eight FP8 scale bytes per row and broadcast per tile.
+        load_scale_tiles = (
+            not mxfp4
+            and t >= 2048
+            and (world, dim, block_size) == (4, 256, 32)
+            and is_sail()
+            and get_device_sm() == 90
+        )
         _engram_gather_peer_kernel[(t, triton.cdiv(c, rows))](
             ids,
             ids.stride(0),
@@ -106,6 +116,7 @@ def engram_gather_peer(
             E8M0_ZERO=_E8M0_ZERO,
             MXFP4=mxfp4,
             DECODE_E4M3_BYTES=is_sail() and get_device_sm() < 89,
-            num_warps=4,
+            LOAD_SCALE_TILES=load_scale_tiles,
+            num_warps=2 if load_scale_tiles else 4,
         )
     return out

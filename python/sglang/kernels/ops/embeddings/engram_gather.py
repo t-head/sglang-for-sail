@@ -47,6 +47,7 @@ def _dequant_rows(
     DECODE_E4M3_BYTES: tl.constexpr,
     PER_ROW_SCALE: tl.constexpr = False,
     INT8_PAYLOAD: tl.constexpr = False,
+    LOAD_SCALE_TILES: tl.constexpr = False,
 ):
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
     # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
@@ -87,8 +88,12 @@ def _dequant_rows(
             s_base.to(tl.pointer_type(tl.float32)) + row, mask=mask, other=0.0
         )
         return vals * scale
+    if LOAD_SCALE_TILES:
+        scale_cols = tl.arange(0, DIM // BLK)[None, :]
+    else:
+        scale_cols = offs // BLK
     exps = tl.load(
-        s_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // BLK) + offs // BLK,
+        s_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // BLK) + scale_cols,
         mask=mask,
         other=0,
     ).to(tl.int32)
@@ -96,6 +101,9 @@ def _dequant_rows(
     scale = (exps << 23).to(tl.float32, bitcast=True)
     scale = tl.where(exps == 0, E8M0_ZERO, scale)
     scale = tl.where(exps == 255, float("nan"), scale)
+    if LOAD_SCALE_TILES:
+        tiles = tl.reshape(vals, (vals.shape[0], DIM // BLK, BLK))
+        return tl.reshape(tiles * scale[:, :, None], (vals.shape[0], DIM))
     return vals * scale
 
 
