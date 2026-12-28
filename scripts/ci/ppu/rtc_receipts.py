@@ -45,7 +45,8 @@ def scan(stream, found, counters):
 def one(fd, run, sha):
     found = {"miss": defaultdict(set), "save": defaultdict(set)}
     counts = Counter()
-    prefix = f"{run}/{sha}/fast_sanity/glm-5.3-flash/results"
+    # retain() stores single-node server logs by basename in the model directory.
+    prefix = f"{run}/{sha}/fast_sanity/glm-5.3-flash"
     for suffix in ("2l", "full"):
         try:
             stream = retained._open_safe_relative_regular_file(
@@ -112,5 +113,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
-        sys.exit("Could not confirm both retained RTC receipts.")
+    except Exception as exc:
+        sys.exit(
+            f"Could not confirm both retained RTC receipts ({type(exc).__name__})."
+        )
