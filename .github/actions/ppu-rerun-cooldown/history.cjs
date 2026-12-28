@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-const MINUTES = [15, 30, 60];
+const DEFAULT_MINUTES = 120;
 const MINUTE = 60_000;
+
+function cooldownMinutes(requester) {
+  if (!requester) return DEFAULT_MINUTES;
+  // Both entry points load this module from sail_ci_cd. Resolve the policy
+  // alongside it, never from the candidate checkout or a fork.
+  try {
+    const permissions = require("../../CI_PERMISSIONS.json");
+    const minutes = permissions[requester]?.cooldown_interval_minutes;
+    // Only the live repository permission check can grant a PPU exemption.
+    return [15, 30, 60].includes(minutes) ? minutes : DEFAULT_MINUTES;
+  } catch {
+    console.warn("Could not read CI_PERMISSIONS.json. Using the default PPU cooldown.");
+    return DEFAULT_MINUTES;
+  }
+}
 
 // Only steps from the trusted release workflows qualify. A failed approval,
 // finish-only retry or cooldown rejection must never start another cooldown.
@@ -34,8 +49,9 @@ async function ranWork(github, target, attempt) {
   return false;
 }
 
-async function findCooldown({github, repo, pr, run, at = Date.now(), running = false}) {
+async function findCooldown({github, repo, pr, run, requester, at = Date.now(), running = false}) {
   if (!Number.isFinite(at)) throw new Error("Missing PPU retry time");
+  const minutes = cooldownMinutes(requester);
   const actions = github.rest.actions;
   const runs = new Map();
   // Reapplying a label creates a new run ID. Scope history to the actual
@@ -56,39 +72,31 @@ async function findCooldown({github, repo, pr, run, at = Date.now(), running = f
   }
   // The list endpoint may lag behind a manual retry or a cancellation.
   runs.set(run.id, run);
-  let failures = 0;
-  let lastFailure = 0;
-  // Inspect the newest attempt of each run first. Fetch older attempts
-  // only until we have the three most recent real failures.
+  // Only the newest qualifying failure matters, regardless of retry count.
   const pending = [...runs.values()];
-  while (pending.length && failures < MINUTES.length) {
+  while (pending.length) {
     pending.sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at));
     const item = pending.pop();
     const end = Date.parse(item.updated_at);
     if (!Number.isFinite(end)) throw new Error("Missing PPU attempt update time");
-    if (!failures && end + MINUTES.at(-1) * MINUTE <= at) break;
+    const until = end + minutes * MINUTE;
+    if (until <= at) return;
     const target = {...repo, run_id: item.id, attempt_number: item.run_attempt};
     const current = running && item.id === run.id && item.run_attempt === run.run_attempt;
     if (!current && end <= at && ["failure", "timed_out"].includes(item.conclusion) &&
         await ranWork(github, target, item)) {
-      lastFailure ||= end;
-      failures++;
+      const remaining = Math.ceil((until - Date.now()) / MINUTE);
+      const wait = remaining > 0 ? ` (${remaining} min remaining)` : "";
+      return `PPU CI cooldown for ${pr.head.sha.slice(0, 12)}: ${minutes} minutes after failure. ` +
+        `Retry at or after ${new Date(until).toISOString()}${wait} or push a new commit.`;
     }
-    if (item.run_attempt > 1 && failures < MINUTES.length) {
+    if (item.run_attempt > 1) {
       const {data} = await actions.getWorkflowRunAttempt({
         ...target, attempt_number: item.run_attempt - 1,
       });
       pending.push(data);
     }
   }
-  if (!failures) return;
-  const minutes = MINUTES[failures - 1];
-  const until = lastFailure + minutes * MINUTE;
-  if (until <= at) return;
-  const remaining = Math.ceil((until - Date.now()) / MINUTE);
-  const wait = remaining > 0 ? ` (${remaining} min remaining)` : "";
-  return `PPU CI cooldown for ${pr.head.sha.slice(0, 12)}: ${minutes} minutes after failure. ` +
-    `Retry at or after ${new Date(until).toISOString()}${wait} or push a new commit.`;
 }
 
 module.exports = {findCooldown};

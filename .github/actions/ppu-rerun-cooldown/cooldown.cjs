@@ -16,7 +16,9 @@ async function checkAttempt({github, context, attempt}) {
     : actor;
   if (await canWrite(github, context.repo, requester)) return;
   // Decide at the time of the click, even when different shards queue for hours.
-  return findCooldown({github, repo: context.repo, pr, run, running: true, at: Date.parse(run.run_started_at)});
+  return findCooldown({
+    github, repo: context.repo, pr, run, requester, running: true, at: Date.parse(run.run_started_at),
+  });
 }
 
 module.exports = {checkAttempt};

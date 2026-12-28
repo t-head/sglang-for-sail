@@ -529,7 +529,13 @@ test("PR authors may retry only failed jobs after approval, including on forks",
   }
 });
 
-test("author cooldown rejects both commands without a new attempt and writers bypass it", async () => {
+test("both author commands respect the personal interval and writers bypass it", async t => {
+  const permissions = require("../../../.github/CI_PERMISSIONS.json");
+  const original = permissions.author;
+  t.after(() => {
+    if (original) permissions.author = original;
+    else delete permissions.author;
+  });
   const f = await retryFixture([]);
   const now = Date.now();
   f.run.run_started_at = new Date(now - 120_000).toISOString();
@@ -538,12 +544,16 @@ test("author cooldown rejects both commands without a new attempt and writers by
     started_at: f.run.run_started_at,
     steps: [{name: "Run registered CPU tests", conclusion: "failure"}],
   });
-  for (const command of ["/rerun-failed-ci ppu", "/rerun-failed-ci"]) {
-    await f.post(command, "author");
-    assert.match(f.replies.at(-1), /15 minutes after failure/);
-    assert.ok(f.replies.at(-1).includes(new Date(now + 14 * 60_000).toISOString()));
-    assert.deepEqual(f.restarts, []);
-    assert.deepEqual(f.cancellations, []);
+  for (const minutes of [120, 15, 30, 60]) {
+    if (minutes === 120) delete permissions.author;
+    else permissions.author = {cooldown_interval_minutes: minutes};
+    for (const command of ["/rerun-failed-ci ppu", "/rerun-failed-ci"]) {
+      await f.post(command, "author");
+      assert.ok(f.replies.at(-1).includes(`${minutes} minutes after failure`));
+      assert.ok(f.replies.at(-1).includes(new Date(now + (minutes - 1) * 60_000).toISOString()));
+      assert.deepEqual(f.restarts, []);
+      assert.deepEqual(f.cancellations, []);
+    }
   }
   await f.post("/rerun-failed-ci ppu", "other-writer");
   assert.deepEqual(f.restarts, [["failed", 12]]);

@@ -115,7 +115,9 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
       checkedAttempt = run.run_attempt;
       try {
         if (!writer) {
-          const cooldown = await retryRead(() => findCooldown({github, repo, pr, run}), wait);
+          const cooldown = await retryRead(() => findCooldown({
+            github, repo, pr, run, requester: comment.user.login,
+          }), wait);
           if (cooldown) return reply(`${cooldown} ${run.html_url}`);
         }
         jobs = await retryRead(() => github.paginate(
