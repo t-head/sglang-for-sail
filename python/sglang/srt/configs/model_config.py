@@ -824,6 +824,7 @@ class ModelConfig:
             self.nvfp4_moe_meta = {
                 "group_size": int(hybrid_quant_cfg["group_size"]),
                 "exclude_modules": list(hybrid_quant_cfg.get("ignore") or []),
+                "quantized_layers": hybrid_quant_cfg.get("quantized_layers") or {},
             }
             logger.info(
                 "Auto-detected hybrid FP8+NVFP4 checkpoint "

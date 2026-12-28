@@ -352,6 +352,10 @@ class DeepGemmMoeQuantInfo(MoeQuantInfo):
     # tensors. Setting this also means the activation scales are UE8M0 (powers
     # of two) in fp32 row-major form.
     act_gran_k: Optional[int] = None
+    # Local [inverse input scales, gate/up alphas] and global down alphas.
+    nvfp4_scales: Optional[torch.Tensor] = None
+    nvfp4_combine_scales: Optional[torch.Tensor] = None
+    nvfp4_expert_offset: int = 0
 
     def __post_init__(self):
         if self.use_mxfp8:
@@ -517,7 +521,11 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     th_nvtx_range_push(nvtx_tag)
                     topkid_pushed = True
 
-            if not runner_input.use_masked_gemm:
+            if quant_info.nvfp4_scales is not None:
+                hidden_states = self._run_sail_fp4(
+                    runner_input, quant_info, running_state
+                )
+            elif not runner_input.use_masked_gemm:
                 if weight_dtype == torch.bfloat16:
                     hidden_states = self._run_bf16_contiguous_gemm(
                         runner_input, quant_info, running_state
@@ -597,6 +605,44 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 th_nvtx_range_pop()
 
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
+
+    def _run_sail_fp4(self, inputs, info, state):
+        import deep_gemm
+        from sglang.kernels.ops.moe.ep_moe_kernels import nvfp4_ep_quant
+
+        x = inputs.hidden_states
+        masked = inputs.use_masked_gemm
+        layout = inputs.masked_m if masked else inputs.m_indices
+        alphas = info.nvfp4_combine_scales
+        if not masked:
+            # Normal gathers on the receiver with local ids. LL combines
+            # on the sender, where ids index the global scale vector.
+            start = info.nvfp4_expert_offset
+            alphas = alphas[start : start + info.w2_weight.shape[0]]
+        routing = (state["topk_ids"], state["topk_weights"], alphas)
+
+        def project(a, w, sf):
+            y = x.new_empty((*x.shape[:-1], w.shape[1]))
+            if masked:
+                deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked(
+                    a, (w, sf), y, layout, max(1, inputs.expected_m), recipe=(1, 1, 16)
+                )
+            elif x.shape[0]:
+                deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                    a, (w, sf), y, layout, recipe=(1, 1, 16)
+                )
+            return y
+
+        a, state["topk_weights"] = nvfp4_ep_quant(
+            x, info.nvfp4_scales, layout, routing=routing
+        )
+        gate_up = project(a, info.w13_weight, info.w13_scale)
+        del a
+        down, _ = nvfp4_ep_quant(
+            gate_up, info.nvfp4_scales, layout, limit=self.swiglu_limit
+        )
+        del gate_up
+        return project(down, info.w2_weight, info.w2_scale)
 
     def _run_w4a8_contiguous_gemm(
         self,
@@ -3223,6 +3269,12 @@ def pre_permute_deepep_normal_to_deep_gemm(
             use_fused=True,
         )
 
+    if quant_info.nvfp4_scales is not None:
+        # DeepEP on PPU returns unpadded counts. Grouped GEMM needs
+        # expert-aligned tiles. ep_scatter marks the padded rows with -1.
+        num_recv_tokens_per_expert = [
+            ceil_div(count, 128) * 128 for count in num_recv_tokens_per_expert
+        ]
     all_tokens = sum(num_recv_tokens_per_expert)
     running_state["all_tokens"] = all_tokens
 
@@ -3253,7 +3305,9 @@ def pre_permute_deepep_normal_to_deep_gemm(
     )
     block_k = 128
     is_block_wise = quant_info.block_shape is not None
-    if quant_info.use_mxfp4_w4a8:
+    if quant_info.nvfp4_scales is not None:
+        input_tensor_scale = None  # BF16 dispatch, quantized after scatter.
+    elif quant_info.use_mxfp4_w4a8:
         block_k = K
         is_block_wise = False
         assert hidden_states.dtype == torch.float8_e4m3fn
@@ -3306,6 +3360,8 @@ def pre_permute_deepep_normal_to_deep_gemm(
     m_indices = buffer_init(all_tokens, device=hidden_states.device, dtype=torch.int32)
     output_index = torch.empty_like(topk_ids)
 
+    if quant_info.nvfp4_scales is not None:
+        num_recv_tokens_per_expert += dispatch_output.num_recv_tokens_per_expert
     if get_offloader().forbid_copy_engine_usage:
         num_recv_tokens_per_expert_gpu = copy_list_to_gpu_no_ce(
             num_recv_tokens_per_expert
@@ -3317,6 +3373,9 @@ def pre_permute_deepep_normal_to_deep_gemm(
             pin_memory=True,
             device="cpu",
         ).cuda(non_blocking=True)
+    valid_counts = num_recv_tokens_per_expert_gpu
+    if quant_info.nvfp4_scales is not None:
+        num_recv_tokens_per_expert_gpu, valid_counts = valid_counts.chunk(2)
     expert_start_loc = torch.empty_like(num_recv_tokens_per_expert_gpu)
 
     if _is_sail:
@@ -3330,10 +3389,10 @@ def pre_permute_deepep_normal_to_deep_gemm(
             output_index,
             hidden_states_scale,
             input_tensor_scale,
-            BLOCK_E=1,
+            BLOCK_E=128 if quant_info.nvfp4_scales is not None else 1,
             BLOCK_D=block_k,
             is_block_wise=is_block_wise,
-            num_valid_tokens_per_expert=num_recv_tokens_per_expert_gpu,
+            num_valid_tokens_per_expert=valid_counts,
         )
     else:
         ep_scatter(

@@ -1543,8 +1543,13 @@ class FusedMoE(torch.nn.Module):
         ):
             return
 
-        # Case input scale: input_scale loading is only supported for fp8
         if "input_scale" in weight_name:
+            if getattr(method, "use_sail_fp4", False):
+                # Preserve both gate/up scales until the joint K16 quantizer is prepared.
+                self._load_per_tensor_weight_scale(
+                    shard_id, param, loaded_weight, expert_id
+                )
+                return
             # INT4-FP8 (INT4 MoE Weight, FP8 Compute): Adjust input_scale for e4m3fnuz (AMD)
             if _is_hip and get_bool_env_var("SGLANG_INT4_WEIGHT"):
                 loaded_weight = loaded_weight * 2.0

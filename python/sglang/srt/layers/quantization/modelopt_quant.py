@@ -66,10 +66,12 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_exec, get_platform
 from sglang.srt.utils.common import (
     get_device_capability,
+    get_device_sm,
     is_cuda,
+    is_sail,
     round_up,
     set_weight_attrs,
 )
@@ -1729,7 +1731,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
 
 
 class HybridFp8NvFp4Config(Fp8Config):
-    """FP8 (linear/attention/MTP MoE) + NVFP4 (FusedMoE) hybrid quantization.
+    """FP8 (linear/attention) + NVFP4 (declared MoE experts) hybrid quantization.
 
     For checkpoints like nvidia/DeepSeek-V4-Pro-NVFP4 where
     config.json:quantization_config declares quant_method=fp8 and
@@ -1738,11 +1740,33 @@ class HybridFp8NvFp4Config(Fp8Config):
     delegate to the inherited Fp8Config dispatch.
     """
 
-    def __init__(self, fp8_config: Fp8Config, nvfp4_config: ModelOptFp4Config):
+    def __init__(
+        self,
+        fp8_config: Fp8Config,
+        nvfp4_config: ModelOptFp4Config,
+        quantized_layers: Optional[dict] = None,
+    ):
         # Inherit all of fp8_config's state without re-running its
         # validation / logging (already happened at fp8_config build time).
         self.__dict__.update(fp8_config.__dict__)
         self.nvfp4_config = nvfp4_config
+        self.nvfp4_draft_experts = set()
+        if isinstance(quantized_layers, dict):
+            for name, spec in quantized_layers.items():
+                stage = re.fullmatch(r"mtp\.([0-9]+)\.ffn\.experts", name)
+                if not stage or not isinstance(spec, dict):
+                    continue
+                if str(spec.get("quant_algo", "")).upper() != "NVFP4":
+                    continue
+                group_size = nvfp4_config.group_size
+                if spec.get("group_size", group_size) != group_size:
+                    raise ValueError(f"Incompatible NVFP4 group size for {name}")
+                self.nvfp4_draft_experts.add(f"stages.{stage[1]}.mlp.experts")
+
+    def _uses_nvfp4(self, prefix: str) -> bool:
+        if prefix.startswith("stages.") and prefix not in self.nvfp4_draft_experts:
+            return False
+        return not self.nvfp4_config.is_layer_excluded(prefix)
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
@@ -1750,7 +1774,7 @@ class HybridFp8NvFp4Config(Fp8Config):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
-            if not self.nvfp4_config.is_layer_excluded(prefix):
+            if self._uses_nvfp4(prefix):
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
             # Fall back to MXFP4 for MTP MoE layers
             if self.is_fp4_experts:
@@ -2366,6 +2390,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
+    use_sail_fp4 = False
+
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
@@ -2379,7 +2405,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        self.use_sail_fp4 = (
+            moe_runner_backend.is_deep_gemm()
+            and is_sail()
+            and get_device_sm() == 90
+            and get_moe_a2a_backend().is_deepep()
+        )
+        if self.use_sail_fp4:
+            self._check_sail_fp4_config()
+        elif not get_platform().is_blackwell and not use_marlin_fallback:
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "
@@ -2409,6 +2443,38 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe import get_moe_runner_backend
 
         return get_moe_runner_backend().is_flashinfer_cutedsl()
+
+    def _check_sail_fp4_config(self):
+        import deep_gemm
+
+        config = self.quant_config
+        if (
+            not config.is_checkpoint_nvfp4_serialized
+            or config.group_size != 16
+            or config.use_per_token_activation
+            or config.is_w4a16
+        ):
+            raise ValueError(
+                "PPU DeepEP NVFP4 requires a serialized K16 W4A4 checkpoint with static input scales"
+            )
+        moe = get_exec().moe
+        if (
+            moe.deepep_dispatcher_output_dtype not in ("auto", "bf16")
+            or moe.enable_eplb
+        ):
+            raise ValueError(
+                "PPU NVFP4 needs BF16 DeepEP dispatch and fixed EP ownership"
+            )
+        for name in (
+            "prepare_ppu0017_nvfp4_masked_sfa",
+            "transform_sf_into_required_layout",
+            "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked",
+            "m_grouped_fp8_fp4_gemm_nt_contiguous",
+        ):
+            if not callable(getattr(deep_gemm, name, None)):
+                raise RuntimeError(
+                    f"DeepGEMM lacks {name}. Install the PPU1.7 NVFP4 EP build."
+                )
 
     # ----- CuteDSL v1 vs v2 path helpers -----
     #
@@ -2600,10 +2666,19 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w13_weight_scale_2", w13_weight_scale_2)
 
+        # LL combines on the sender with global expert ids. Only replicate
+        # the final scalar per expert, never the block scales or weights.
         w2_weight_scale_2 = PerTensorScaleParameter(
-            data=torch.empty(layer.num_local_experts, dtype=torch.float32),
+            data=torch.empty(
+                layer.num_experts if self.use_sail_fp4 else layer.num_local_experts,
+                dtype=torch.float32,
+            ),
             weight_loader=weight_loader,
         )
+        if self.use_sail_fp4:
+            w13_weight_scale_2.data.fill_(float("nan"))
+            w2_weight_scale_2._sglang_require_global_experts = True
+            w2_weight_scale_2.data.fill_(float("nan"))
         layer.register_parameter("w2_weight_scale_2", w2_weight_scale_2)
 
         if self._uses_serialized_fp8_source():
@@ -2631,6 +2706,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # nvfp4_online installs per-token activation scales after loading;
         # per-tensor paths default to 1.0 here.
         input_scale_fill = 1.0 if not is_nvfp4_online else None
+        if self.use_sail_fp4:
+            input_scale_fill = float("nan")
         w13_input_scale = _make_per_tensor_scale_parameter(
             (layer.num_experts, num_shards),
             weight_loader=weight_loader,
@@ -2646,6 +2723,64 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
+
+    def _prepare_sail_fp4(self, layer):
+        import deep_gemm
+
+        local = layer.num_local_experts
+        if (
+            layer.moe_runner_config.activation != "silu"
+            or not layer.moe_runner_config.is_gated
+            or layer.num_experts != local * layer.moe_ep_size
+        ):
+            raise ValueError("PPU NVFP4 requires evenly sharded gated SiLU experts")
+        scales = torch.cat(
+            [
+                x.flatten()
+                for x in (
+                    layer.w13_input_scale,
+                    layer.w2_input_scale,
+                    layer.w13_weight_scale_2,
+                    layer.w2_weight_scale_2,
+                )
+            ]
+        )
+        if not (torch.isfinite(scales) & (scales > 0)).all().item():
+            raise ValueError("Missing or invalid NVFP4 expert input/weight scales")
+
+        # Preserve the original loader parameters. Only cache the permuted
+        # E4M3 scales, updating existing storage for captured graphs on reload.
+        for prefix in ("w13", "w2"):
+            weight = getattr(layer, prefix + "_weight")
+            sf = getattr(layer, prefix + "_weight_scale")
+            e, n, half_k = weight.shape
+            if e != local or n % 128 or half_k % 64 or sf.shape != (e, n, half_k // 8):
+                raise ValueError(
+                    f"Invalid PPU NVFP4 {prefix} weight or K16 scale shape"
+                )
+            packed = deep_gemm.transform_sf_into_required_layout(
+                sf, n, half_k * 2, (1, 16), e
+            )
+            name = prefix + "_nvfp4_sf"
+            if hasattr(layer, name):
+                getattr(layer, name).copy_(packed)
+            else:
+                layer.register_buffer(name, packed, persistent=False)
+
+        start = layer.moe_ep_rank * local
+        s1 = layer.w13_input_scale[start : start + local].amax(dim=-1)
+        s2 = layer.w2_input_scale[start : start + local]
+        gate, up = _compute_gemm1_alphas(layer.w13_weight_scale_2, s1, True)
+        # One row per local expert. The first two columns normalize BF16
+        # activations, the last two restore the gate and up projections.
+        copy_or_rebind_param(
+            layer,
+            "nvfp4_scales",
+            torch.stack((s1.reciprocal(), s2.reciprocal(), gate, up), dim=1),
+        )
+        copy_or_rebind_param(
+            layer, "g2_alphas", layer.w2_input_scale * layer.w2_weight_scale_2
+        )
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         assert not self.use_flashinfer_trtllm_weight_layout, (
@@ -2762,6 +2897,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 w13_weight_scale_2.contiguous(),
             )
             prepare_moe_nvfp4_layer_for_marlin(layer)
+            return
+
+        if self.use_sail_fp4:
+            self._prepare_sail_fp4(layer)
             return
 
         # Calculate input scales based on strategy
@@ -3186,6 +3325,22 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer: FusedMoE,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
+        if self.use_sail_fp4:
+            from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
+
+            return self.runner.run(
+                dispatch_output,
+                DeepGemmMoeQuantInfo(
+                    w13_weight=layer.w13_weight.view(torch.int8),
+                    w2_weight=layer.w2_weight.view(torch.int8),
+                    w13_scale=layer.w13_nvfp4_sf,
+                    w2_scale=layer.w2_nvfp4_sf,
+                    nvfp4_scales=layer.nvfp4_scales,
+                    nvfp4_combine_scales=layer.g2_alphas,
+                    nvfp4_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
+                ),
+            )
+
         if layer._mega_moe_nvfp4:
             raise RuntimeError(
                 "NVFP4 MegaMoE experts cannot fall back to the fused MoE path; "
