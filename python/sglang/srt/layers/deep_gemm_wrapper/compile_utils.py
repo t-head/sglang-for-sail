@@ -173,6 +173,10 @@ class DeepGemmKernelType(IntEnum):
     GROUPED_GEMM_NT_I8I4BF16_MASKED = auto()
     GROUPED_GEMM_NT_I8I4BF16_NOPAD = auto()
 
+    # Channelwise batched FP8 einsum (e.g. DSv4.1 SAIL wo_a). Appended last to
+    # preserve all existing IntEnum values.
+    EINSUM_F8F8BF16_CHANNEL = auto()
+
 
 # Legacy keys are (kind, N, K, E); W4A8 appends its dispatch layout.
 _INITIALIZATION_DICT: Dict[Tuple, bool] = dict()
@@ -326,6 +330,19 @@ def _compile_deep_gemm_one_type_all(
             )
             m_list = [m for m in m_list if m <= max_m]
 
+        has_compile_mode_api = hasattr(deep_gemm, "get_compile_mode") and hasattr(
+            deep_gemm, "set_compile_mode"
+        )
+        if (
+            kernel_type == DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL
+            and not has_compile_mode_api
+        ):
+            logger.warning(
+                "Skipping EINSUM_F8F8BF16_CHANNEL warmup: "
+                "deep_gemm compile-only API unavailable."
+            )
+            return
+
         # Need some methods to estimate needed memory for warmup
         executor = _BaseWarmupExecutor.create(
             kernel_type,
@@ -336,18 +353,17 @@ def _compile_deep_gemm_one_type_all(
             **executor_kwargs,
         )
 
-        has_compile_mode_api = hasattr(deep_gemm, "get_compile_mode") and hasattr(
-            deep_gemm, "set_compile_mode"
-        )
         if has_compile_mode_api:
             old_compile_mode = deep_gemm.get_compile_mode()
             deep_gemm.set_compile_mode(1)
 
-        # TODO can use multi thread
-        for m in tqdm(m_list, desc="DeepGEMM warmup"):
-            executor.execute(m=m)
-        if has_compile_mode_api:
-            deep_gemm.set_compile_mode(old_compile_mode)
+        try:
+            # TODO can use multi thread
+            for m in tqdm(m_list, desc="DeepGEMM warmup"):
+                executor.execute(m=m)
+        finally:
+            if has_compile_mode_api:
+                deep_gemm.set_compile_mode(old_compile_mode)
 
         # clean up input buffers
         torch.cuda.current_stream().synchronize()
@@ -461,6 +477,7 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_NOPAD: _GroupedNopadWarmupExecutor_w4a8,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_MASKED: _GroupedMaskedWarmupExecutor_w4a8,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F4BF16_FUSED: _GroupedFusedWarmupExecutor_w4a8,
+            DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL: _EinsumWarmupExecutor_channel,
         }[kernel_type](**kwargs)
 
     @staticmethod
@@ -540,6 +557,8 @@ class _BaseWarmupExecutor(metaclass=_BaseWarmupExecutorMeta):
             DeepGemmKernelType.GEMM_NT_I8I8BF16,
         ):
             return (max_m * (k + 4 + n * 2) + n * (k + 4)) / _GB
+        elif kernel_type == DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL:
+            return (num_groups * (max_m * (k + 4 + n * 2) + n * (k + 4))) / _GB
         elif kernel_type in (
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG_CHANNEL,
             DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_CONTIG,
@@ -1254,6 +1273,37 @@ class _NormalWarmupExecutor_channel(_BaseWarmupExecutor):
             (self.lhs_q[:m], self.lhs_s[:m]),
             (self.rhs_q, self.rhs_s),
             self.out[:m],
+        )
+
+
+class _EinsumWarmupExecutor_channel(_BaseWarmupExecutor):
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+        super().__init__(max_m, n, k, num_groups)
+        # Preserve the effective allocation cap from the base retry loop, and
+        # skip all launches cleanly if every allocation attempt failed.
+        if hasattr(self, "lhs_q"):
+            self.max_m += 1
+        else:
+            self.max_m = 0
+
+    def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
+        # Keep partial allocations off the executor so OOM retries can free them.
+        lhs_q, lhs_s = _empty_token_fp8_channel((max_m, num_groups, k))
+        rhs_q, rhs_s = _empty_block_fp8_channel((num_groups, n, k))
+        out = torch.empty((max_m, num_groups, n), device="cuda", dtype=torch.bfloat16)
+
+        self.k = k
+        self.lhs_q, self.lhs_s = lhs_q, lhs_s
+        self.rhs_q, self.rhs_s = rhs_q, rhs_s
+        self.out = out
+
+    def execute(self, m):
+        deep_gemm.fp8_einsum(
+            "bhr,hdr->bhd",
+            (self.lhs_q[:m], self.lhs_s[:m]),
+            (self.rhs_q, self.rhs_s),
+            self.out[:m],
+            recipe=(1, 1, self.k),
         )
 
 

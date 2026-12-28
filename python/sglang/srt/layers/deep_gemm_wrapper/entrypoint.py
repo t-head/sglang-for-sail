@@ -366,6 +366,46 @@ def gemm_nt_f8f8bf16(
         )
 
 
+def fp8_einsum(
+    expr: str,
+    lhs: Tuple[torch.Tensor, torch.Tensor],
+    rhs: Tuple[torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    recipe: Optional[Tuple[int, int, int]] = None,
+):
+    _sanity_check_input(lhs)
+    _sanity_check_input(rhs)
+
+    kwargs = {"recipe": recipe} if recipe is not None else {}
+    if not ENABLE_JIT_DEEPGEMM:
+        import deep_gemm as raw_deep_gemm
+
+        raw_deep_gemm.fp8_einsum(expr, lhs, rhs, out, **kwargs)
+        return
+
+    if (
+        _is_sail
+        and expr == "bhr,hdr->bhd"
+        and lhs[0].ndim == 3
+        and rhs[0].ndim == 3
+        and lhs[1].shape[-1] == 1
+        and rhs[1].shape[-1] == 1
+        and recipe == (1, 1, lhs[0].shape[-1])
+    ):
+        m, num_groups, k = lhs[0].shape
+        _, n, _ = rhs[0].shape
+        with compile_utils.deep_gemm_execution_hook(
+            m,
+            n,
+            k,
+            num_groups,
+            compile_utils.DeepGemmKernelType.EINSUM_F8F8BF16_CHANNEL,
+        ):
+            deep_gemm.fp8_einsum(expr, lhs, rhs, out, **kwargs)
+    else:
+        deep_gemm.fp8_einsum(expr, lhs, rhs, out, **kwargs)
+
+
 def gemm_nt_mxfp8_f8f8bf16(
     lhs: Tuple[torch.Tensor, torch.Tensor],
     rhs: Tuple[torch.Tensor, torch.Tensor],
