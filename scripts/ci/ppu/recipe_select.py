@@ -84,10 +84,12 @@ def cluster_allocation(policy_path, tier):
 
 
 def _allowed_cluster_widths(
-    max_devices: int | None, *, hardware: str | None = None
+    max_devices: int | None, *, hardware: str | None = None, tier: str | None = None
 ) -> frozenset[int]:
     if hardware == "zhenwu_810e":
         base = SINGLE_NODE_WIDTHS_BY_HARDWARE["zhenwu_810e"]
+        if tier == "model_sanity":
+            base = base | {2}
     elif hardware == "zhenwu_m890":
         base = (
             frozenset({2, 4, 8, 16})
@@ -142,7 +144,7 @@ def cluster_topology(
     kind = topology["kind"]
     nodes = topology["nodes"]
     devices_per_node = topology["devices_per_node"]
-    allowed_widths = _allowed_cluster_widths(max_devices, hardware=hw)
+    allowed_widths = _allowed_cluster_widths(max_devices, hardware=hw, tier=tier)
     if (
         kind == "single_node"
         and nodes == 1
@@ -452,7 +454,7 @@ def select(
             if max_devices is not None
             else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(res_hw)
         )
-        allowed_widths = _allowed_cluster_widths(eff_max, hardware=res_hw)
+        allowed_widths = _allowed_cluster_widths(eff_max, hardware=res_hw, tier=tier)
         if eff_max is not None and width > eff_max:
             continue
         if topo["devices_per_node"] != width or width not in allowed_widths:
