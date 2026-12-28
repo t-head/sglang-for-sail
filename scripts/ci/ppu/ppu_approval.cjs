@@ -113,7 +113,8 @@ async function approvedPullRequest(github, context, label, ref) {
   if (!manual && !await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushedAt, canWrite)) {
     return DENIED;
   }
-  if (label === "run-ci-ppu" && !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
+  if ((label === "run-ci-ppu" || label === "run-ci-ppu-multinode") &&
+      !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
     return DENIED;
   }
   const targetBranch = pr.stack != null ? (pr.stack.base?.ref || "") : pr.base.ref;

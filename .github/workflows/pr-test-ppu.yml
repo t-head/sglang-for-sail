@@ -39,7 +39,19 @@ on:
         type: boolean
         default: false
   workflow_call:
+    outputs:
+      model-sanity-result:
+        description: Success, failure or cancellation for requested cases, empty for an omitted or empty matrix
+        # Planning can fail before the nested summary job ever runs.
+        value: >-
+          ${{ inputs.pr_model_matrix != '' && jobs.lane-validation.outputs.model-requested != 'false' &&
+            (jobs.ppu-model-sanity.outputs.sanity-result ||
+             (jobs.ppu-model-sanity.result == 'cancelled' && 'cancelled' || 'failure')) || '' }}
     inputs:
+      pr_model_matrix:
+        description: Optional JSON array of model, board, nnodes and ppu_count from the PR dispatcher
+        type: string
+        default: ''
       ppu_lane:
         description: "PPU approval lane: fast_sanity or e2e-perf"
         type: string
@@ -99,6 +111,8 @@ jobs:
   lane-validation:
     runs-on: ubuntu-latest
     permissions: {}
+    outputs:
+      model-requested: ${{ steps.matrix.outputs.requested }}
     steps:
       - name: Validate the requested approval lane
         env:
@@ -118,6 +132,23 @@ jobs:
           if [[ -n "$PPU_LANE" && "$PPU_LANE" != "$label_lane" ]]; then
             printf '%s\n' '::error::Explicit ppu_lane contradicts the triggering approval label.'
             exit 1
+          fi
+      - name: Check for a nonempty PR Model Sanity matrix
+        id: matrix
+        env:
+          PR_MODEL_MATRIX: ${{ inputs.pr_model_matrix }}
+        run: |
+          set -euo pipefail
+          # Slurp to reject missing or multiple JSON documents. The executor
+          # validates every row against the trusted policy catalog.
+          count=$(jq -es '
+            if length == 1 and (.[0] | type == "array") then .[0] | length
+            else error("Expected one PR Model Sanity array") end
+          ' <<< "${PR_MODEL_MATRIX:-[]}")
+          if (( count > 0 )); then
+            echo 'requested=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'requested=false' >> "$GITHUB_OUTPUT"
           fi
 
   check-changes:
@@ -536,6 +567,32 @@ jobs:
           name: legacy-sanity-${{ matrix.board }}-${{ github.run_attempt }}
           path: ppu-public/legacy.json
           if-no-files-found: error
+
+  ppu-model-sanity:
+    needs: [lane-validation, check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request_target' &&
+      inputs.run_legacy_sanity != true && inputs.ppu_lane != 'e2e-perf' &&
+      needs.lane-validation.result == 'success' && needs.lane-validation.outputs.model-requested == 'true' &&
+      needs.pr-gate.outputs.approved == 'true' && needs.check-changes.outputs.ppu == 'true' &&
+      needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha &&
+      needs.ppu-build.result == 'success' && needs.ppu-build.outputs.wheel-artifact-id != '' &&
+      needs.ppu-cluster-config.result == 'success'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      ref: ${{ needs.check-changes.outputs.source-sha }}
+      tier: model_sanity
+      pr_model_matrix: ${{ inputs.pr_model_matrix }}
+      skip_wheel_build: true
+      wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   ppu-fast-sanity:
     needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
