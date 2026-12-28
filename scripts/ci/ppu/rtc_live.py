@@ -13,7 +13,18 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+SCOPE = "rtc-check-1085-ae5a7190"
 COUNTS = {
+    "precreated",
+    "private_roots",
+    "fallback_roots",
+    "mkdir_errors",
+    "mkdir_exists",
+    "inaccessible",
+    "not_writable",
+    "paired_keys",
+    "saved_new_match",
+    "revision",
     "root_before",
     "v1_before",
     "parent_readable",
@@ -43,6 +54,22 @@ HASHES = {
     "delta_sha",
     "sdk_sha",
 }
+
+
+def isolate():
+    root = os.environ.get("PPU_CI_OPERATOR_CACHE_ROOT")
+    if not root:
+        legacy = Path(os.environ["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"])
+        if legacy.name != "deepgemm":
+            raise ValueError("Unexpected parent")
+        root = str(legacy.parent)
+    if not re.fullmatch(r"/[A-Za-z0-9_-][A-Za-z0-9._/-]*", root) or ".." in root:
+        raise ValueError("Unexpected operator root")
+    target = Path(root) / SCOPE
+    print(f"::add-mask::{target}")
+    with open(os.environ["GITHUB_ENV"], "a") as stream:
+        print(f"PPU_CI_OPERATOR_CACHE_ROOT={target}", file=stream)
+        print(f"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT={target}/deepgemm", file=stream)
 
 
 def signature(files):
@@ -117,16 +144,26 @@ def observed(fd, watches):
         os.close(fd)
 
 
-def sdk_logs(out, private):
+def sdk_logs(out, private, added):
     missing, saved, other = set(), set(), set()
+    roots = fallback = errors = exists = denied = unwritable = 0
     seen = False
     for path in (out / "results").glob("sglang_serve_*.log"):
         with path.open(errors="replace") as stream:
             for line in stream:
                 if "offline_cache.hpp" not in line:
                     continue
-                if "Use root dir:" in line and str(private) in line:
-                    seen = True
+                if "Use root dir:" in line:
+                    if str(private) in line:
+                        roots += 1
+                        seen = True
+                    else:
+                        fallback += 1
+                if "mkdir: cannot create directory" in line:
+                    errors += 1
+                    exists += int("File exists" in line)
+                denied += int("The set dir is not access" in line)
+                unwritable += int("The dir is not writable" in line)
                 match = re.search(
                     r"(No cache file exist|Saved_file): ([^ \r\n]+?\.bin)", line
                 )
@@ -138,6 +175,14 @@ def sdk_logs(out, private):
                         other.add(record)
                     (saved if match[1] == "Saved_file" else missing).add(record)
     return dict(
+        private_roots=roots,
+        fallback_roots=fallback,
+        mkdir_errors=errors,
+        mkdir_exists=exists,
+        inaccessible=denied,
+        not_writable=unwritable,
+        paired_keys=len(missing & saved),
+        saved_new_match=int(saved == {str(private / key) for key in added}),
         sdk_misses=len(missing),
         sdk_saves=len(saved),
         private_path_seen=int(seen),
@@ -157,6 +202,10 @@ def worker():
     private = work / "rtc/cache"
     build = work / "baseline/rtc/BUILD"
     row = dict(
+        precreated=sum(
+            existing(private / name) and os.access(private / name, os.W_OK | os.X_OK)
+            for name in ("PPU0010", "PPU0015", "PPU0017", "PPU0020")
+        ),
         root_before=existing(root),
         v1_before=existing(root / "v1"),
         parent_readable=int(os.access(root.parent, os.R_OK | os.X_OK)),
@@ -196,7 +245,7 @@ def worker():
                 pass
         after = inventory()
         row.update(new=len(after.keys() - before.keys()), after_sha=signature(after))
-        row.update(sdk_logs(out, private))
+        row.update(sdk_logs(out, private, after.keys() - before.keys()))
         audit.write_text(json.dumps(row))
 
 
@@ -214,6 +263,8 @@ def publisher():
         raise ValueError("expected one approved RTC case")
     base = pod.run_path(plan["root"], plan["run"], plan["tier"])
     root = pod.stores(plan)[snap.RTC]
+    if root.parent.name != SCOPE:
+        raise ValueError("unexpected test scope")
     emit(
         dict(
             root_after=existing(root), v1_writable=int(os.access(root / "v1", os.W_OK))
@@ -221,13 +272,17 @@ def publisher():
     )
     pod.publish(plan)
     delta = base / "ZW-M890P/glm-5.3-flash/exports/rank-0/rtc"
-    if not (delta / "BUILD").exists():
-        emit(dict(exported=0))
-        return
-    build = snap.regular(delta / "BUILD").read_text()
+    if (delta / "BUILD").exists():
+        build = snap.regular(delta / "BUILD").read_text()
+        incoming = writer.inspect_input(delta, snap.RTC)
+    else:
+        # Read back the only SDK in the isolated namespace on a no-op publish.
+        (sdk,) = list(snap.directory(root / "v1").iterdir())
+        build = snap.directory(sdk).name + "\n"
+        incoming = {}
     store = cache.store_for(root, build, "ZW-M890P", snap.RTC)
-    incoming = writer.inspect_input(delta, snap.RTC)
-    folder, entries = snap.manifest(store, snap.current(store), snap.RTC)
+    revision = snap.current(store)
+    folder, entries = snap.manifest(store, revision, snap.RTC)
     writer.verify(folder, entries, snap.RTC)
 
     def flatten(records):
@@ -236,6 +291,7 @@ def publisher():
     matched = sum(entries.get(k) == v for k, v in incoming.items())
     emit(
         dict(
+            revision=int(revision[1:]),
             exported=len(incoming),
             verified_export=matched,
             published_total=len(entries),
@@ -262,6 +318,8 @@ def report(logs, job):
 if __name__ == "__main__":
     if Path(__file__).name == "worker.py":
         worker()
+    elif sys.argv[1] == "isolate":
+        isolate()
     elif sys.argv[1] == "publish":
         publisher()
     elif sys.argv[1] == "report":

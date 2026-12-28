@@ -92,7 +92,7 @@ class NightlyCacheTest(unittest.TestCase):
                     if s.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
                 ]
                 self.assertEqual(
-                    component["with"]["ref"], "a4ffc4e751303b5ee05459086da2ef356698e176"
+                    component["with"]["ref"], "ae5a7190aea52ed9c4a1dd75c3b72c06bf71e477"
                 )
                 self.assertIn("env.TIER == 'model_sanity'", component["if"])
                 if name == "recipe-sanity-multinode":
@@ -142,7 +142,7 @@ class NightlyCacheTest(unittest.TestCase):
             [x["ref"] for x in checkouts],
             [
                 "${{ job.workflow_sha }}",
-                "a4ffc4e751303b5ee05459086da2ef356698e176",
+                "ae5a7190aea52ed9c4a1dd75c3b72c06bf71e477",
                 NAS_BACKEND_SHA,
             ],
         )
