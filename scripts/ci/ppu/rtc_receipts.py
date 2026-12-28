@@ -30,6 +30,16 @@ def scan(stream, found, counters):
         if b"offline_cache.hpp" not in line:
             continue
         text = line.decode(errors="replace")
+        if "mkdir: cannot create directory" in text and "/rtc/cache/" in text:
+            counters["private_mkdir_errors"] += 1
+            if "File exists" in text:
+                counters["private_mkdir_exists"] += 1
+                for chip in re.findall(r"/rtc/cache/(PPU[0-9]{4})", text):
+                    found["miss"]["racing_chips"].add(chip)
+            if "Permission denied" in text or "Read-only file system" in text:
+                counters["private_mkdir_denied"] += 1
+        if "The dir is not writable" in text and "/rtc/cache/" in text:
+            counters["private_not_writable"] += 1
         if "Use root dir: " in text:
             counters["roots_" + category(text.split("Use root dir: ")[1])] += 1
         if "The set dir is not access" in text:
@@ -68,6 +78,11 @@ def one(fd, run, sha):
             groups["private"] & (groups["sdk"] | groups["other"])
         )
     counts["paired_keys"] = len(found["miss"]["all"] & found["save"]["all"])
+    counts["distinct_racing_chips"] = len(found["miss"]["racing_chips"])
+    counts["sdk_saved_on_racing_chip"] = sum(
+        key.split("/")[0] in found["miss"]["racing_chips"]
+        for key in found["save"]["sdk"]
+    )
     return counts, found
 
 
