@@ -81,6 +81,24 @@ for _mod, _fn in _TRITON_KERNELS:
     _register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+for _fn in (
+    "sail_uniform_verify_layout",
+    "sail_prepare_indexer_rows",
+    "sail_repeat_indices",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.dsv4.sail_verify_meta:{_fn}",
+            # Mirrors the backend dispatch gate: SAIL with SM >= 8.9 only.
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(8, 9), require_sail=True)}
+            ),
+        )
+    )
+del _fn
+
 register_kernel(
     KernelSpec(
         op="attention.gdn_chunk_kkt_solve_wu",
