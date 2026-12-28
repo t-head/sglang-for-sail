@@ -167,6 +167,37 @@ def test_ppu_flashmla_sparse_quantized_kernel_is_inventoried():
         assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
+@pytest.mark.parametrize(
+    "op",
+    [
+        "attention.sail_uniform_verify_layout",
+        "attention.sail_prepare_indexer_rows",
+        "attention.sail_repeat_indices",
+    ],
+)
+def test_sail_verify_meta_helpers_require_sail_sm89(op):
+    spec = K.registry.get_backend(op, KernelBackend.TRITON)
+    fn = op.split(".", 1)[1]
+    assert spec.target == f"sglang.kernels.ops.attention.dsv4.sail_verify_meta:{fn}"
+    module, name = spec.target.split(":", 1)
+    assert name in _module_level_names(module)
+    assert spec.is_available(_SM89_SAIL)
+    assert spec.is_available(
+        PlatformInfo(
+            device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0, is_sail=True
+        )
+    )
+    assert not spec.is_available(_SM89)
+    assert not spec.is_available(_SM90)
+    assert not spec.is_available(
+        PlatformInfo(
+            device_type="cuda", cuda_arch_major=8, cuda_arch_minor=0, is_sail=True
+        )
+    )
+    assert not spec.is_available(_CPU)
+    assert not spec.is_available(_HIP)
+
+
 def test_unknown_op_or_backend_raises():
     with pytest.raises(KeyError):
         K.select_kernel("does_not.exist")
