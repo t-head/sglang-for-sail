@@ -20,6 +20,16 @@ def workflow(name):
 class NightlyCacheTest(unittest.TestCase):
     def test_snapshot_root_comes_from_the_actions_variable(self):
         nightly = workflow("nightly-test-ppu.yml")
+        self.assertEqual(nightly["env"]["PPU_CI_OPERATOR_CACHES"], "deepgemm,rtc")
+        self.assertEqual(
+            nightly["env"]["PPU_CI_OPERATOR_CACHE_ROOT"],
+            "${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}",
+        )
+        maintenance = nightly["jobs"]["deepgemm-maintenance"]
+        self.assertIn(
+            "vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != ''",
+            maintenance["if"],
+        )
         key = "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"
         self.assertEqual(
             nightly["env"][key], "${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}"
@@ -37,6 +47,8 @@ class NightlyCacheTest(unittest.TestCase):
             config = directory / "config.json"
             for key in (
                 "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT",
+                "PPU_CI_OPERATOR_CACHE_ROOT",
+                "PPU_CI_OPERATOR_CACHES",
                 "PPU_CI_DEEPGEMM_SDK",
                 "PPU_CI_DEEPGEMM_VERSION",
             ):

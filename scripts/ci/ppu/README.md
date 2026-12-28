@@ -383,38 +383,34 @@ The local collective GID stays separate from Mooncake. Before starting any serve
 
 Each worker tries its best local device group for a common address family. The first choice maximizes the minimum NIC count across workers, then total NIC count, with IPv6 preferred on a tie. Each Prefill worker writes a byte to each Decode worker using Mooncake. Every prefill-to-decode transfer must be verified before model loading. A failed probe retries the other common family if available. Check the `multinode_network` phase and per-rank `runtime.log` for candidates and selected settings. The server uses the verified `MC_GID_INDEX`, `MC_IB_PORT` and device list.
 
-### DeepGEMM caches for Recipe jobs
+### Operator caches for Recipe jobs
 
-The cache component is maintained on `sail_ci_cd` under
-`scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
-trusted runner directory, then stages the worker files from that checkout into
-the Pod source bundle. The runner uses that same checkout to publish after
-result validation.
+The trusted component on `sail_ci_cd` lives under `scripts/ci/ppu/deepgemm/`.
+The release workflow selects `deepgemm,rtc` for Fast Sanity, Light Perf,
+Model Sanity and E2E Perf. Each eligible job stages worker code from the
+default branch. The publisher uses a separate trusted checkout.
 
 #### Shared snapshots
 
-Under **Settings → Secrets and variables → Actions → Variables**, create the
-repository variable `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` with the absolute store
-path. The release workflow `nightly-test-ppu.yml` reads it for both PR and
-Nightly jobs. Leave it unset to keep the per-branch cache. Changing this
-variable requires no change to the private Cluster Run settings or their
-SHA256 digest. Actions variables can appear in logs.
+Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to the absolute NAS
+directory containing `deepgemm/` and `rtc/`. An existing
+`PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` ending in `/deepgemm` also works. Its parent
+is used when the generic root is unset. Leave both unset to retain the
+per-branch DeepGEMM cache. No private Cluster Run settings or configuration
+digest changes are required. Actions variables may appear in logs.
 
-The CPU runner only prepares mount instructions and validates recipe
-evidence. It does not need the snapshot filesystem. Its existing configuration
-and evidence mounts remain in use. The Nightly workflow pins Cluster Run
-with read-only NAS roots. Each compute Pod receives a writable scratch
-subdirectory for its own job. A trusted publisher Pod can write only the
-versioned snapshot subtree. A separate cleanup Pod removes the current
-attempt's tier under `.ci-runs`, including failed and cancelled cases.
+The CPU runner only prepares mounts and validates evidence. Compute Pods
+read snapshots from the read-only NAS root. They write to separate private
+directories under `deepgemm/.ci-runs` for each attempt, tier, model, rank
+and Light Perf case. Only a trusted publisher Pod may write `deepgemm/v1`
+and `rtc/v1`. A separate cleanup Pod removes this attempt's scratch for
+the tier, including failed and cancelled cases.
 
-Fast Sanity, Light Perf, Nightly Model Sanity and E2E Perf detect the exact
-SDK and DeepGEMM builds inside the Pod. A new image can restore an existing
-compatible snapshot on its first run. Each worker reads the snapshot for
-its builds and board into a private JIT directory. Missing or writable
-storage, unreadable versions and corrupt snapshots cause a private run
-without export. Successful protected pushes can bootstrap an empty store
-and publish only the new keys.
+The worker resolves the SDK release and board at runtime. DeepGEMM also
+uses the installed library build. RTC keeps each chip directory and native
+binary filename intact. Each operator has its own snapshot history, integrity
+checks and rollback. A failed restore disables export for that operator.
+Successful protected pushes can populate an empty store and add missing keys.
 
 Scheduled and manual jobs can also publish when the approval gate identifies
 the tested SHA as protected. A protected dispatcher alone is insufficient.

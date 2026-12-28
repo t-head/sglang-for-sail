@@ -124,6 +124,10 @@ concurrency:
 
 env:
   PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+  # The default-branch component resolves the SDK and library inside each worker.
+  # Keep the existing DeepGEMM root as a fallback for an incremental rollout.
+  PPU_CI_OPERATOR_CACHES: 'deepgemm,rtc'
+  PPU_CI_OPERATOR_CACHE_ROOT: ${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}
   PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}
   GIT_CONFIG_NOSYSTEM: '1'
   TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
@@ -850,7 +854,7 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
+      - name: Fetch operator cache component from the default branch
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
         uses: actions/checkout@v4
         with:
@@ -1118,7 +1122,7 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
+      - name: Fetch operator cache component from the default branch
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
         uses: actions/checkout@v4
         with:
@@ -1381,7 +1385,7 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
+      - name: Fetch operator cache component from the default branch
         if: env.TIER == 'fast_sanity' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
         uses: actions/checkout@v4
         with:
@@ -1525,10 +1529,10 @@ jobs:
           if-no-files-found: error
 
   deepgemm-maintenance:
-    name: Publish checked DeepGEMM deltas and clean attempt scratch
+    name: Publish checked operator cache deltas and clean attempt scratch
     needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
     if: >-
-      always() && vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '' &&
+      always() && (vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '') &&
       needs.plan.result == 'success' && needs.plan.outputs.deduped-noop != 'true' &&
       contains(fromJSON('["fast_sanity","model_sanity","light_perf","e2e_perf"]'), needs.plan.outputs.tier) &&
       (needs.recipe-sanity.result != 'skipped' || needs.recipe-sanity-810e.result != 'skipped' ||

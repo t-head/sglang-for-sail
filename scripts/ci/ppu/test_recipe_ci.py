@@ -13487,7 +13487,9 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             store = root / "unmounted" / "deepgemm"
             env.update(
                 GITHUB_EVENT_NAME="workflow_dispatch",
-                PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(store),
+                PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(root / "old/deepgemm"),
+                PPU_CI_OPERATOR_CACHE_ROOT=str(store.parent),
+                PPU_CI_OPERATOR_CACHES="deepgemm,rtc",
                 PPU_CI_DEEPGEMM_PODS="true",
                 PPU_CI_DEEPGEMM_PROTECTED_SHA=env["PPU_CI_SOURCE_SHA"],
             )
@@ -13511,8 +13513,20 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             self.assertTrue(
                 evidence.endswith(":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw")
             )
-            self.assertFalse(store.exists())
+            self.assertFalse(store.parent.exists())
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/OPERATORS").read_text().strip(),
+                "deepgemm,rtc",
+            )
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/ROOT").read_text().strip(), str(store)
+            )
+            self.assertTrue((ws / ".ppu-deepgemm-runtime/operator_cache.py").is_file())
+            self.assertFalse(
+                (ws / ".ppu-deepgemm-runtime/publish_operator_snapshot.py").exists()
+            )
             self.assertNotIn(str(store / "v1"), fields["host_volumes"])
+            self.assertNotIn(str(store.parent / "rtc"), fields["host_volumes"])
 
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
