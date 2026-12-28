@@ -29,15 +29,19 @@ def load_symbol(path, name, namespace, *, stop_after=None):
         node.decorator_list = []
         if stop_after is not None:
             # Isolate metadata construction without unrelated compressor initialization.
-            stop = next(
-                i
-                for i, stmt in enumerate(node.body)
-                if isinstance(stmt, ast.Assign)
-                and any(
-                    isinstance(target, ast.Name) and target.id == stop_after
-                    for target in stmt.targets
-                )
-            )
+            def _assigns_target(stmt):
+                if isinstance(stmt, ast.Assign):
+                    return any(
+                        isinstance(target, ast.Name) and target.id == stop_after
+                        for target in stmt.targets
+                    )
+                if isinstance(stmt, ast.If):
+                    return any(_assigns_target(s) for s in stmt.body) or any(
+                        _assigns_target(s) for s in stmt.orelse
+                    )
+                return False
+
+            stop = max(i for i, stmt in enumerate(node.body) if _assigns_target(stmt))
             node.body = node.body[: stop + 1] + [
                 ast.Return(value=ast.Name(id=stop_after, ctx=ast.Load()))
             ]
@@ -701,6 +705,124 @@ class TestIndexerAPI(unittest.TestCase):
         namespace["iter_row_chunks"].assert_not_called()
         self.assertEqual(self.dg.get_paged_mqa_logits_metadata.call_count, 2)
 
+    def test_prepared_indices_selected_without_raw_indices(self):
+        self.dg.get_paged_mqa_logits_metadata.side_effect = (
+            lambda lens, *args, **kwargs: lens.clone()
+        )
+        lens = torch.tensor([3, 0, 7, 0], dtype=torch.int32)
+        # Zero-length rows keep their prepared dummy ids (-9), which differ
+        # from the positional dummies (-2, -4) the raw path would rebuild.
+        prepared = torch.tensor([7, -9, 12, -9], dtype=torch.int64)
+        plan = self.api.sail_paged_mqa_metadata(
+            lens, 64, 32, 128, torch.int8, prepared_indices=prepared
+        )
+        indices = self.dg.get_paged_mqa_logits_metadata.call_args.kwargs["indices"]
+        self.assertEqual(indices.tolist(), [7, -9, 12, -9])
+        self.assertEqual(indices.dtype, torch.int32)
+        self.assertIs(plan.indices, indices)
+        raw = torch.tensor([1, 1, 2, 2], dtype=torch.int32)
+        self.api.sail_paged_mqa_metadata(
+            lens, 64, 32, 128, torch.int8, raw, prepared_indices=prepared
+        )
+        self.assertEqual(
+            self.dg.get_paged_mqa_logits_metadata.call_args.kwargs["indices"].tolist(),
+            [7, -9, 12, -9],
+        )
+        with self.assertRaisesRegex(ValueError, "one owner per query row"):
+            self.api.sail_paged_mqa_metadata(
+                lens, 64, 32, 128, torch.int8, prepared_indices=prepared[:2]
+            )
+
+    def test_mxfp4_schedule_indices_refresh_copies_once_and_rebases_chunks(self):
+        from dataclasses import dataclass, field, fields
+
+        def load(chunk_rows):
+            namespace = {
+                "torch": torch,
+                "dataclass": dataclass,
+                "field": field,
+                "fields": fields,
+                "is_sail": lambda: True,
+                "is_hip": lambda: False,
+                "plan_indexer_row_chunks": lambda **kwargs: chunk_rows,
+                "sail_paged_mqa_metadata": self.api.sail_paged_mqa_metadata,
+            }
+            path = ATTENTION / "dsv4/metadata.py"
+            load_symbol(path, "iter_row_chunks", namespace)
+            load_symbol(path, "copy_metadata", namespace)
+            return load_symbol(path, "PagedIndexerMetadata", namespace)
+
+        self.dg.get_paged_mqa_logits_metadata.side_effect = (
+            lambda lens, *args, **kwargs: lens.clone()
+        )
+
+        def make(cls, lens, prepared):
+            return cls(
+                page_size=256,
+                compressed_page_size=64,
+                page_table=torch.zeros(len(lens), 2, dtype=torch.int32),
+                compressed_seq_lens=torch.tensor(lens, dtype=torch.int32),
+                request_indices=torch.tensor([7, 7, 12, 12], dtype=torch.int32),
+                sail_schedule_indices=torch.tensor(prepared, dtype=torch.int32),
+                q_fp8_shape=torch.Size((len(lens), 1, 32, 64)),
+                q_dtype=torch.int8,
+                use_topk_v2=False,
+            )
+
+        # Unchunked: the schedule's indices view shares the
+        # sail_schedule_indices storage, so one refresh must issue exactly
+        # one in-place copy, not two.
+        unchunked = load(None)
+        captured = make(unchunked, [3, 5, 7, 0], [7, 7, 12, -4])
+        replay = make(unchunked, [9, 0, 13, 0], [7, -2, 12, -4])
+        schedule = captured.deep_gemm_metadata
+        self.assertEqual(
+            schedule.indices.data_ptr(), captured.sail_schedule_indices.data_ptr()
+        )
+        copies = []
+        for tensor in (schedule.indices, captured.sail_schedule_indices):
+            original = tensor.copy_
+
+            def spy(src, _original=original):
+                copies.append(1)
+                return _original(src)
+
+            tensor.copy_ = spy
+        pointer = schedule.indices.data_ptr()
+        captured.copy_(replay)
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(schedule.indices.data_ptr(), pointer)
+        self.assertEqual(schedule.indices.tolist(), [7, -2, 12, -4])
+        self.assertIs(captured.sail_schedule_indices, replay.sail_schedule_indices)
+
+        # Chunked: prepared global dummy ids are rebased to chunk-local rows
+        # and the per-chunk schedule list is rebound on refresh.
+        chunked = load(2)
+        captured = make(chunked, [3, 5, 7, 0], [7, 7, 12, -4])
+        plans = captured.deep_gemm_metadata
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(plans[0].indices.tolist(), [7, 7])
+        self.assertEqual(plans[1].indices.tolist(), [12, -2])
+        replay = make(chunked, [9, 0, 13, 0], [7, -2, 12, -4])
+        captured.copy_(replay)
+        self.assertIs(captured.deep_gemm_metadata, replay.deep_gemm_metadata)
+        self.assertIs(captured.sail_schedule_indices, replay.sail_schedule_indices)
+
+    def test_prepare_indexer_rows_rejects_owner_count_mismatch(self):
+        path = ROOT / "python/sglang/kernels/ops/attention/dsv4/sail_verify_meta.py"
+        prepare = load_symbol(path, "sail_prepare_indexer_rows", {"torch": torch})
+        lens = torch.tensor([3, 0, 7, 0], dtype=torch.int32)
+        with self.assertRaisesRegex(ValueError, "one owner per query row"):
+            prepare(
+                compressed_seq_lens=lens,
+                request_indices=torch.tensor([7, -2, 12], dtype=torch.int32),
+            )
+        with self.assertRaisesRegex(ValueError, "one owner per query row"):
+            prepare(
+                compressed_seq_lens=lens,
+                request_indices=torch.tensor([7, -2, 12, -4, 9], dtype=torch.int32),
+            )
+
     def test_true_int8_forward_metadata_does_not_normalize_owners(self):
         from dataclasses import dataclass, field
 
@@ -967,6 +1089,566 @@ class TestIndexerAPI(unittest.TestCase):
         self.assertEqual(ordinary.q_fp8_shape[-1], 128)
         self.assertEqual(ordinary.q_dtype, torch.int8)
         self.assertIsNone(ordinary.request_indices)
+
+    def test_sail_fused_indexer_rows_skip_cpu_tensors(self):
+        from sglang.srt.environ import envs
+
+        path = ATTENTION / "deepseek_v4_backend.py"
+        namespace = {
+            "torch": torch,
+            "is_sail": lambda: True,
+            "get_platform": lambda: SimpleNamespace(
+                is_sail=True, device_sm=89, is_sm120=False
+            ),
+            "use_dsv41_int8_indexer": lambda: False,
+            "use_sail_dsv4_int8_indexer": lambda: False,
+            "_is_xpu": False,
+            "PagedIndexerMetadata": lambda **kwargs: SimpleNamespace(**kwargs),
+        }
+        init_indexer = load_symbol(path, "init_forward_metadata_indexer", namespace)
+        lengths = torch.tensor([5, 4, 3, 8], dtype=torch.int32)
+        owners = torch.tensor([7, -1, 9, 11], dtype=torch.int32)
+        core = SimpleNamespace(
+            page_table=torch.zeros((4, 2), dtype=torch.int32),
+            c4_topk_lengths_raw=lengths,
+        )
+        model = SimpleNamespace(
+            has_c4=True,
+            index_head_dim=128,
+            index_n_heads=32,
+            enable_deepseek_v4_fp4_indexer=True,
+            page_size=256,
+            token_to_kv_pool=SimpleNamespace(request_window=None),
+            dsa_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: False),
+        )
+        with envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.override(True):
+            metadata = init_indexer(model, core, request_indices=owners)
+        self.assertEqual(metadata.request_indices.dtype, torch.int32)
+        self.assertEqual(metadata.request_indices.tolist(), [7, -1, 9, 11])
+        self.assertEqual(metadata.compressed_seq_lens.tolist(), [5, 0, 3, 8])
+        self.assertIsNone(metadata.sail_schedule_indices)
+
+    def test_sail_fused_verify_layout_skips_cpu_tensors(self):
+        import functools
+
+        path = ATTENTION / "deepseek_v4_backend.py"
+        namespace = {
+            "torch": torch,
+            "functools": functools,
+            "is_sail": lambda: True,
+            "is_cp_active": lambda batch: False,
+            "get_platform": lambda: SimpleNamespace(
+                is_sail=True, device_sm=89, is_sm120=False
+            ),
+            "envs": SimpleNamespace(
+                SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE=SimpleNamespace(get=lambda: True)
+            ),
+            "create_paged_compressor_data": Mock(),
+            "DSV4Metadata": lambda core, indexer, **kwargs: SimpleNamespace(
+                core_attn_metadata=core, indexer_metadata=indexer, **kwargs
+            ),
+        }
+        method = load_symbol(path, "make_forward_metadata_from_raw_verify", namespace)
+        seq_casual = torch.tensor([14, 15, 16, 17, 24, 25, 26, 27], dtype=torch.int32)
+        req_repeated = torch.tensor([7, 7, 7, 7, 12, 12, 12, 12], dtype=torch.int32)
+        core = SimpleNamespace(low_ratios=())
+        model = SimpleNamespace(
+            speculative_num_draft_tokens=4,
+            MAX_SEQ_LEN_FOR_CAPTURE=128,
+            req_to_token=torch.zeros((16, 16), dtype=torch.int32),
+            token_to_kv_pool=SimpleNamespace(),
+            has_c4=False,
+            has_c128=False,
+            expand_extend_with_same_length=Mock(
+                return_value=(seq_casual, req_repeated)
+            ),
+            make_core_attn_metadata=Mock(return_value=core),
+            init_forward_metadata_indexer=Mock(),
+        )
+        raw = SimpleNamespace(
+            req_pool_indices=torch.tensor([7, 12], dtype=torch.int32),
+            seq_lens=torch.tensor([10, 20], dtype=torch.int32),
+            out_cache_loc=torch.zeros(8, dtype=torch.int32),
+            extend_seq_lens=torch.tensor([2, 4], dtype=torch.int32),
+            verify_lens=None,
+            c128_compress_metadata=None,
+            extend_start_loc=torch.zeros(2, dtype=torch.int32),
+        )
+        metadata = method(model, raw)
+        model.expand_extend_with_same_length.assert_called_once()
+        call = model.make_core_attn_metadata.call_args.kwargs
+        self.assertTrue(torch.equal(call["seq_lens_casual"], seq_casual))
+        self.assertTrue(torch.equal(call["req_pool_indices_repeated"], req_repeated))
+        self.assertIs(metadata.core_attn_metadata, core)
+        self.assertIsNone(metadata.indexer_metadata)
+
+
+def _ref_uniform_verify_layout(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    qo_len: int,
+    draft_tokens: int,
+    num_tokens: int,
+    total_rows: int,
+):
+    bs = seq_lens.numel()
+    device = seq_lens.device
+    seq_ext = seq_lens + draft_tokens
+    seq_casual = (
+        seq_ext[:, None]
+        + torch.arange(-qo_len + 1, 1, dtype=torch.int32, device=device)
+    ).flatten()
+    idx_to_req = torch.arange(bs, dtype=torch.int32, device=device).repeat_interleave(
+        qo_len
+    )
+    req_rep = req_pool_indices[idx_to_req]
+    pad = total_rows - num_tokens
+    if pad:
+        seq_casual = torch.nn.functional.pad(seq_casual, (0, pad), value=1)
+        req_rep = torch.cat((req_rep, req_rep[-1:].expand(pad)))
+    row_ids = torch.arange(total_rows, device=device)
+    idx_req = torch.where(row_ids < num_tokens, req_rep, -row_ids - 1).to(torch.int32)
+    return seq_ext, seq_casual, req_rep, idx_req
+
+
+def _ref_prepare_indexer_rows(lens, req):
+    req_i32 = req.to(torch.int32).contiguous()
+    masked = lens.to(torch.int32).masked_fill(req_i32 < 0, 0)
+    dummy = torch.arange(
+        -1, -lens.numel() - 1, -1, dtype=torch.int32, device=lens.device
+    )
+    sched = torch.where(masked == 0, dummy, req_i32)
+    return masked.to(torch.int32), req_i32, sched
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestSailVerifyMeta(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from sglang.kernels.ops.attention.dsv4 import sail_verify_meta
+
+        cls.meta = sail_verify_meta
+
+    def test_uniform_verify_layout_parity_padding_and_graph_replay(self):
+        device = torch.device("cuda")
+        torch.manual_seed(999)
+        bs, qo_len = 11, 4
+        num_tokens = bs * qo_len
+        total_rows = num_tokens + 7
+        for seq_dtype, req_dtype in (
+            (torch.int64, torch.int64),
+            (torch.int64, torch.int32),
+            (torch.int32, torch.int64),
+            (torch.int32, torch.int32),
+        ):
+            with self.subTest(seq=seq_dtype, req=req_dtype):
+                seq_backing = torch.randint(
+                    1, 131072, (bs, 2), device=device, dtype=seq_dtype
+                )
+                req_backing = torch.randint(
+                    0, 1000, (bs, 2), device=device, dtype=req_dtype
+                )
+                seq_lens = seq_backing[:, 0]
+                req = req_backing[:, 1]
+                self.assertFalse(seq_lens.is_contiguous())
+                self.assertFalse(req.is_contiguous())
+                got = self.meta.sail_uniform_verify_layout(
+                    seq_lens=seq_lens,
+                    req_pool_indices=req,
+                    qo_len=qo_len,
+                    draft_tokens=qo_len,
+                    num_tokens=num_tokens,
+                    total_rows=total_rows,
+                )
+                ref = _ref_uniform_verify_layout(
+                    seq_lens, req, qo_len, qo_len, num_tokens, total_rows
+                )
+                for g, r in zip(got, ref):
+                    self.assertEqual(g.dtype, r.dtype)
+                    self.assertTrue(torch.equal(g, r))
+
+        seq_static = torch.randint(1, 1000, (bs,), device=device, dtype=torch.int64)
+        req_static = torch.randint(0, 1000, (bs,), device=device, dtype=torch.int32)
+        args = dict(
+            seq_lens=seq_static,
+            req_pool_indices=req_static,
+            qo_len=qo_len,
+            draft_tokens=qo_len,
+            num_tokens=num_tokens,
+            total_rows=total_rows,
+        )
+        self.meta.sail_uniform_verify_layout(**args)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.meta.sail_uniform_verify_layout(**args)
+        seq_static.copy_(torch.randint(1000, 2000, (bs,), device=device))
+        req_static.copy_(
+            torch.randint(1000, 2000, (bs,), device=device, dtype=torch.int32)
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = self.meta.sail_uniform_verify_layout(**args)
+        for g, e in zip(static_out, eager):
+            self.assertTrue(torch.equal(g, e))
+
+    def test_prepare_indexer_rows_parity_zero_negative_and_graph_replay(self):
+        device = torch.device("cuda")
+        torch.manual_seed(1001)
+        rows = 37
+        for lens_dtype in (torch.int32, torch.int64):
+            for req_dtype in (torch.int32, torch.int64):
+                with self.subTest(lens=lens_dtype, req=req_dtype):
+                    lens_backing = torch.randint(
+                        0, 100, (rows, 2), device=device, dtype=lens_dtype
+                    )
+                    req_backing = torch.randint(
+                        -5, 32, (rows, 2), device=device, dtype=req_dtype
+                    )
+                    lens = lens_backing[:, 0]
+                    req = req_backing[:, 1]
+                    lens[0] = 0
+                    req[1] = -4
+                    self.assertFalse(lens.is_contiguous())
+                    self.assertFalse(req.is_contiguous())
+                    got = self.meta.sail_prepare_indexer_rows(
+                        compressed_seq_lens=lens, request_indices=req
+                    )
+                    ref = _ref_prepare_indexer_rows(lens, req)
+                    for g, r in zip(got, ref):
+                        self.assertEqual(g.dtype, r.dtype)
+                        self.assertTrue(torch.equal(g, r))
+
+        lens_static = torch.randint(0, 100, (rows,), device=device, dtype=torch.int32)
+        req_static = torch.randint(-3, 32, (rows,), device=device, dtype=torch.int32)
+        lens_static[0] = 0
+        self.meta.sail_prepare_indexer_rows(
+            compressed_seq_lens=lens_static, request_indices=req_static
+        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.meta.sail_prepare_indexer_rows(
+                compressed_seq_lens=lens_static, request_indices=req_static
+            )
+        lens_static.copy_(
+            torch.randint(1, 200, (rows,), device=device, dtype=torch.int32)
+        )
+        req_static.copy_(
+            torch.randint(-3, 64, (rows,), device=device, dtype=torch.int32)
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = self.meta.sail_prepare_indexer_rows(
+            compressed_seq_lens=lens_static, request_indices=req_static
+        )
+        for g, e in zip(static_out, eager):
+            self.assertTrue(torch.equal(g, e))
+
+    def test_repeat_indices_parity_noncontiguous_and_graph_replay(self):
+        device = torch.device("cuda")
+        torch.manual_seed(1002)
+        for req_dtype in (torch.int32, torch.int64):
+            with self.subTest(req=req_dtype):
+                backing = torch.randint(0, 500, (13, 2), device=device, dtype=req_dtype)
+                req = backing[:, 1]
+                self.assertFalse(req.is_contiguous())
+                got = self.meta.sail_repeat_indices(req, 4, num_tokens=13 * 4)
+                ref = torch.repeat_interleave(req.to(torch.int64), 4)
+                self.assertEqual(got.dtype, torch.int64)
+                self.assertTrue(torch.equal(got, ref))
+                with self.assertRaisesRegex(ValueError, "expects num_tokens"):
+                    self.meta.sail_repeat_indices(req, 4, num_tokens=13 * 4 + 1)
+
+        req_static = torch.randint(0, 500, (13,), device=device, dtype=torch.int32)
+        self.meta.sail_repeat_indices(req_static, 4)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.meta.sail_repeat_indices(req_static, 4)
+        req_static.copy_(
+            torch.randint(500, 1000, (13,), device=device, dtype=torch.int32)
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = self.meta.sail_repeat_indices(req_static, 4)
+        self.assertTrue(torch.equal(static_out, eager))
+
+    def test_uniform_verify_layout_rejects_inconsistent_counts(self):
+        device = torch.device("cuda")
+        seq_lens = torch.tensor([10, 20], device=device, dtype=torch.int64)
+        req = torch.tensor([3, 4], device=device, dtype=torch.int32)
+        base = dict(
+            seq_lens=seq_lens,
+            req_pool_indices=req,
+            qo_len=4,
+            draft_tokens=4,
+            num_tokens=8,
+            total_rows=8,
+        )
+        with self.assertRaisesRegex(ValueError, "expects num_tokens=8"):
+            self.meta.sail_uniform_verify_layout(**{**base, "num_tokens": 4})
+        with self.assertRaisesRegex(ValueError, "expects num_tokens=8"):
+            self.meta.sail_uniform_verify_layout(
+                **{**base, "num_tokens": 12, "total_rows": 16}
+            )
+        with self.assertRaisesRegex(ValueError, "expects total_rows>=8"):
+            self.meta.sail_uniform_verify_layout(**{**base, "total_rows": 7})
+        with self.assertRaisesRegex(ValueError, "one owner per request"):
+            self.meta.sail_uniform_verify_layout(
+                **{**base, "req_pool_indices": req[:1]}
+            )
+        with self.assertRaisesRegex(ValueError, "positive qo_len"):
+            self.meta.sail_uniform_verify_layout(**{**base, "qo_len": 0})
+
+    def test_prepare_indexer_rows_int64_wrap_parity(self):
+        device = torch.device("cuda")
+        # int64 owners whose int32 cast flips sign must mask like the torch
+        # path, which sign-tests the converted int32 value, not the int64 one.
+        owners = [
+            2**31,
+            2**31 + 3,
+            2**32 + 7,
+            -(2**32) + 5,
+            -(2**31) - 1,
+            2**31 - 1,
+            -1,
+            0,
+            5,
+        ]
+        lens = torch.tensor(
+            [9, 0, 13, 7, 0, 4, 11, 6, 0], device=device, dtype=torch.int32
+        )
+        req = torch.tensor(owners, device=device, dtype=torch.int64)
+        got = self.meta.sail_prepare_indexer_rows(
+            compressed_seq_lens=lens, request_indices=req
+        )
+        ref = _ref_prepare_indexer_rows(lens, req)
+        for g, r in zip(got, ref):
+            self.assertEqual(g.dtype, r.dtype)
+            self.assertTrue(torch.equal(g, r))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestSailBackendDispatch(unittest.TestCase):
+    """Fused vs fallback parity through the real DSV4 backend dispatch gates."""
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_platform
+        from sglang.srt.utils import is_sail
+
+        if not is_sail() or torch.cuda.get_device_capability() < (8, 9):
+            raise unittest.SkipTest("requires SAIL SM89+")
+        cls.envs = envs
+        # staticmethod keeps these plain callables: as bare class attributes
+        # they would bind to the instance and inject self on every call.
+        cls.is_sail = staticmethod(is_sail)
+        cls.get_platform = staticmethod(get_platform)
+        cls.backend = ATTENTION / "deepseek_v4_backend.py"
+        cls.expand = staticmethod(
+            load_symbol(cls.backend, "expand_extend_with_same_length", {"torch": torch})
+        )
+
+    def _verify_namespace(self):
+        import functools
+
+        return {
+            "torch": torch,
+            "functools": functools,
+            "is_sail": self.is_sail,
+            "get_platform": self.get_platform,
+            "envs": self.envs,
+            "create_paged_compressor_data": Mock(),
+            "DSV4Metadata": lambda core, indexer, **kwargs: SimpleNamespace(
+                core_attn_metadata=core, indexer_metadata=indexer, **kwargs
+            ),
+        }
+
+    def _verify_model(self, device, qo_len, core_calls, indexer_calls, expand_calls):
+        core = SimpleNamespace(low_ratios=())
+
+        def record_core(**kwargs):
+            core_calls.append(kwargs)
+            return core
+
+        def record_indexer(core_arg, **kwargs):
+            indexer_calls.append(kwargs)
+            return SimpleNamespace(**kwargs)
+
+        model = SimpleNamespace(
+            speculative_num_draft_tokens=qo_len,
+            MAX_SEQ_LEN_FOR_CAPTURE=128,
+            req_to_token=torch.zeros((32, 128), device=device, dtype=torch.int32),
+            token_to_kv_pool=SimpleNamespace(),
+            has_c4=True,
+            has_c128=False,
+            cuda_int32_kwargs={"device": device, "dtype": torch.int32},
+            make_core_attn_metadata=record_core,
+            init_forward_metadata_indexer=record_indexer,
+        )
+
+        def expand(*, bs, qo_len, seq_lens, req_pool_indices):
+            expand_calls.append(1)
+            return self.expand(
+                model,
+                bs=bs,
+                qo_len=qo_len,
+                seq_lens=seq_lens,
+                req_pool_indices=req_pool_indices,
+            )
+
+        model.expand_extend_with_same_length = expand
+        return model
+
+    def _verify_raw(self, device, bs, qo_len, total_rows, seq_lens, req):
+        return SimpleNamespace(
+            req_pool_indices=req,
+            seq_lens=seq_lens,
+            out_cache_loc=torch.arange(total_rows, device=device, dtype=torch.int32),
+            extend_seq_lens=torch.full((bs,), qo_len, device=device, dtype=torch.int32),
+            verify_lens=None,
+            c128_compress_metadata=None,
+            extend_start_loc=torch.zeros(bs, device=device, dtype=torch.int32),
+        )
+
+    def test_verify_layout_dispatch_fused_matches_fallback_with_padding(self):
+        device = torch.device("cuda")
+        bs, qo_len, pad = 3, 4, 5
+        num_tokens = bs * qo_len
+        total_rows = num_tokens + pad
+        seq_lens = torch.tensor([10, 20, 30], device=device, dtype=torch.int64)
+        req = torch.tensor([7, 12, 25], device=device, dtype=torch.int32)
+        ref = _ref_uniform_verify_layout(
+            seq_lens, req, qo_len, qo_len, num_tokens, total_rows
+        )
+        runs = {}
+        for fused in (True, False):
+            core_calls, indexer_calls, expand_calls = [], [], []
+            model = self._verify_model(
+                device, qo_len, core_calls, indexer_calls, expand_calls
+            )
+            namespace = self._verify_namespace()
+            method = load_symbol(
+                self.backend, "make_forward_metadata_from_raw_verify", namespace
+            )
+            raw = self._verify_raw(device, bs, qo_len, total_rows, seq_lens, req)
+            with self.envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.override(fused):
+                method(model, raw)
+            runs[fused] = (
+                core_calls[0],
+                indexer_calls[0],
+                expand_calls,
+                namespace["create_paged_compressor_data"].call_args.kwargs["seq_lens"],
+            )
+        self.assertEqual(len(runs[True][2]), 0)
+        self.assertEqual(len(runs[False][2]), 1)
+        for fused in (True, False):
+            core_kwargs, indexer_kwargs, _, seq_ext = runs[fused]
+            self.assertTrue(torch.equal(seq_ext, ref[0]))
+            self.assertTrue(torch.equal(core_kwargs["seq_lens_casual"], ref[1]))
+            self.assertTrue(
+                torch.equal(core_kwargs["req_pool_indices_repeated"], ref[2])
+            )
+            # The fused kernel emits int32 owners; the fallback where() promotes
+            # to int64, and the recorder stands in for the real indexer's int32
+            # cast, so each path keeps its own dtype here.
+            expected_dtype = torch.int32 if fused else torch.int64
+            self.assertEqual(indexer_kwargs["request_indices"].dtype, expected_dtype)
+            self.assertTrue(
+                torch.equal(indexer_kwargs["request_indices"].to(torch.int32), ref[3])
+            )
+
+    def test_indexer_row_prep_dispatch_fused_matches_fallback(self):
+        device = torch.device("cuda")
+        lens = torch.tensor([5, 0, 3, 8, 0, 7], device=device, dtype=torch.int32)
+        owners = torch.tensor([7, 3, 9, -11, -2, 7], device=device, dtype=torch.int64)
+        runs = {}
+        for fused in (True, False):
+            namespace = {
+                "torch": torch,
+                "is_sail": self.is_sail,
+                "get_platform": self.get_platform,
+                "use_sail_dsv4_int8_indexer": lambda: False,
+                "_is_xpu": False,
+                "PagedIndexerMetadata": lambda **kwargs: SimpleNamespace(**kwargs),
+            }
+            init_indexer = load_symbol(
+                self.backend, "init_forward_metadata_indexer", namespace
+            )
+            core = SimpleNamespace(
+                page_table=torch.zeros((6, 2), device=device, dtype=torch.int32),
+                c4_topk_lengths_raw=lens,
+            )
+            model = SimpleNamespace(
+                has_c4=True,
+                index_head_dim=128,
+                index_n_heads=32,
+                enable_deepseek_v4_fp4_indexer=True,
+                page_size=256,
+                token_to_kv_pool=SimpleNamespace(request_window=None),
+                dsa_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: False),
+            )
+            with self.envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.override(fused):
+                runs[fused] = init_indexer(model, core, request_indices=owners)
+        fused_meta, fallback_meta = runs[True], runs[False]
+        self.assertIsNone(fallback_meta.sail_schedule_indices)
+        self.assertIsNotNone(fused_meta.sail_schedule_indices)
+        self.assertEqual(fused_meta.sail_schedule_indices.dtype, torch.int32)
+        masked, req_i32, sched = _ref_prepare_indexer_rows(lens, owners)
+        for meta in (fused_meta, fallback_meta):
+            self.assertTrue(torch.equal(meta.compressed_seq_lens, masked))
+            self.assertTrue(torch.equal(meta.request_indices, req_i32))
+        self.assertTrue(torch.equal(fused_meta.sail_schedule_indices, sched))
+
+    def test_verify_layout_dispatch_graph_replay_changed_inputs(self):
+        device = torch.device("cuda")
+        bs, qo_len, pad = 3, 4, 5
+        num_tokens = bs * qo_len
+        total_rows = num_tokens + pad
+        seq_static = torch.tensor([10, 20, 30], device=device, dtype=torch.int64)
+        req_static = torch.tensor([7, 12, 25], device=device, dtype=torch.int32)
+        core_calls, indexer_calls, expand_calls = [], [], []
+        model = self._verify_model(
+            device, qo_len, core_calls, indexer_calls, expand_calls
+        )
+        namespace = self._verify_namespace()
+        method = load_symbol(
+            self.backend, "make_forward_metadata_from_raw_verify", namespace
+        )
+        raw = self._verify_raw(device, bs, qo_len, total_rows, seq_static, req_static)
+        create = namespace["create_paged_compressor_data"]
+        with self.envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.override(True):
+            method(model, raw)
+            torch.cuda.synchronize()
+            core_calls.clear()
+            indexer_calls.clear()
+            create.reset_mock()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                method(model, raw)
+            self.assertEqual(len(core_calls), 1)
+            self.assertEqual(len(expand_calls), 0)
+            captured_core = core_calls[0]
+            captured_indexer = indexer_calls[0]
+            captured_seq_ext = create.call_args.kwargs["seq_lens"]
+            new_lens = torch.tensor([40, 5, 100], device=device, dtype=torch.int64)
+            new_req = torch.tensor([3, 9, 14], device=device, dtype=torch.int32)
+            seq_static.copy_(new_lens)
+            req_static.copy_(new_req)
+            graph.replay()
+            torch.cuda.synchronize()
+        self.assertEqual(len(core_calls), 1)
+        ref = _ref_uniform_verify_layout(
+            new_lens, new_req, qo_len, qo_len, num_tokens, total_rows
+        )
+        self.assertTrue(torch.equal(captured_seq_ext, ref[0]))
+        self.assertTrue(torch.equal(captured_core["seq_lens_casual"], ref[1]))
+        self.assertTrue(torch.equal(captured_core["req_pool_indices_repeated"], ref[2]))
+        self.assertTrue(
+            torch.equal(captured_indexer["request_indices"].to(torch.int32), ref[3])
+        )
 
 
 @unittest.skipUnless(
