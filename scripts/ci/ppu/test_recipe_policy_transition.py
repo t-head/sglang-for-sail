@@ -102,6 +102,51 @@ presets:
         with self.assertRaises(recipe.ValidationError):
             self.resolve()
 
+    def test_policy_respects_explicit_recipe_and_variant_golden_keys(self):
+        doc = yaml.safe_load(self.source.read_bytes())
+        doc["ppu"]["golden_model_key"] = "reference"
+        for variant_key, conflict in ((None, "other"), ("alternate", "reference")):
+            with self.subTest(variant_key=variant_key):
+                if variant_key:
+                    doc["variants"]["default"]["golden_model_key"] = variant_key
+                self.source.write_text(yaml.safe_dump(doc))
+                self.policy["golden_model_key"] = conflict
+                with self.assertRaisesRegex(
+                    recipe.ValidationError, "policy Golden key conflicts with recipe"
+                ):
+                    recipe.validate_policy_structure(
+                        self.policy,
+                        context="fixture",
+                        base_dir=self.root,
+                        tier="model_sanity",
+                    )
+
+                expected = variant_key or "reference"
+                self.policy["golden_model_key"] = expected
+                self.assertEqual(self.resolve()["golden_model_key"], expected)
+                del self.policy["golden_model_key"]
+                self.assertEqual(self.resolve()["golden_model_key"], expected)
+
+    def test_explicit_variant_override_cannot_bypass_golden_key_check(self):
+        doc = yaml.safe_load(self.source.read_bytes())
+        doc["variants"]["alternate"] = {
+            **doc["variants"]["default"],
+            "allow_shared_fields": ["assets", "hf_model_id", "served_name"],
+            "golden_model_key": "alternate",
+        }
+        doc["presets"]["decode"]["variants"].append("alternate")
+        self.source.write_text(yaml.safe_dump(doc))
+        self.path.write_text(yaml.safe_dump(self.policy))
+        with self.assertRaisesRegex(
+            recipe.ValidationError, "policy Golden key conflicts with recipe"
+        ):
+            recipe.resolve_recipe(
+                self.source,
+                policy_path=self.path,
+                tier="model_sanity",
+                variant="alternate",
+            )
+
     def test_conflicts_and_unsafe_golden_keys_are_rejected(self):
         for name, value in (
             ("hardware", "zhenwu_m890"),

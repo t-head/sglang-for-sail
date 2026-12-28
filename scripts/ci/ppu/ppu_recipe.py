@@ -2416,6 +2416,27 @@ def _effective_variant_identity(
     }
 
 
+def _validate_policy_golden_key(
+    policy: Mapping[str, Any],
+    recipe: Mapping[str, Any],
+    variant: Mapping[str, Any],
+    *,
+    context: str,
+) -> None:
+    """Allow a policy to replace only the asset-derived Golden key."""
+    if "golden_model_key" not in policy:
+        return
+    ppu = recipe.get("ppu")
+    if not isinstance(ppu, Mapping):
+        raise ValidationError(f"{context}: recipe ppu must be a mapping")
+    source = variant if "golden_model_key" in variant else ppu
+    if (
+        "golden_model_key" in source
+        and source["golden_model_key"] != policy["golden_model_key"]
+    ):
+        raise ValidationError(f"{context}: policy Golden key conflicts with recipe")
+
+
 def _resolve_recipe_from_doc(
     recipe: Mapping[str, Any],
     *,
@@ -2691,6 +2712,9 @@ def _resolve_recipe_from_doc(
     effective_served_name = served_model_name or eff_identity["served_name"]
     golden_model_key = eff_identity["golden_model_key"]
     if tier == "model_sanity" and policy is not None:
+        _validate_policy_golden_key(
+            policy, recipe, var_blk, context=policy_label or recipe_label
+        )
         golden_model_key = policy.get("golden_model_key", golden_model_key)
 
     flags_only = _render_entries(ordered)
@@ -4587,6 +4611,7 @@ def validate_policy_structure(
                 f"{context}: selected recipe variant must be a mapping"
             )
         if inherit:
+            _validate_policy_golden_key(policy, rec_doc, var_cfg, context=context)
             policy = dict(policy)
             policy.setdefault("model_id", recipe_model_id)
             if "hardware" not in policy:
