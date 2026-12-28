@@ -207,6 +207,13 @@ def dequantize_k_cache_paged_v41(
         else _dequantize_k_cache_paged_v41_fp4_kernel
     )
     data_stride, scale_base, scale_stride = layout.row_addressing(page_size)
+    # TC03 benefits from one warp per row on prefill batches. Keep the
+    # original launch for small batches and other architectures.
+    tc03 = (
+        num_tokens >= 2048
+        and is_sail()
+        and torch.cuda.get_device_capability(out.device) == (9, 0)
+    )
     kernel[(num_tokens,)](
         out,
         buf_fp8,
@@ -222,6 +229,8 @@ def dequantize_k_cache_paged_v41(
         SCALE_BASE=scale_base,
         SCALE_STRIDE=scale_stride,
         IS_HIP=is_hip_runtime(),
+        **({"TC03": True} if tc03 and layout.is_fp4 else {}),
+        num_warps=1 if tc03 else 4,
     )
     return out
 
@@ -382,10 +391,15 @@ def _ue8m0_to_fp32(scale_u8):
 
 
 @triton.jit
-def _e2m1_code_to_fp32(code):
+def _e2m1_code_to_fp32(code, TC03: tl.constexpr = False):
     # The 4-bit e2m1 code: bit 3 is the sign, bits 0-2 index into
     # [0, 0.5, 1, 1.5, 2, 3, 4, 6].
     m = code & 7
+    if TC03:
+        # E2M1 codes 2..7 already contain the low exponent and mantissa bits.
+        idx = m.to(tl.int32)
+        bits = tl.where(idx < 2, idx * 0x3F000000, (idx + 252) << 22)
+        return (bits | ((code & 8).to(tl.int32) << 28)).to(tl.float32, bitcast=True)
     e = m >> 1
     f = (m & 1).to(tl.float32)
     mag = tl.where(e == 0, 0.5 * f, tl.exp2((e - 1).to(tl.float32)) * (1.0 + 0.5 * f))
@@ -462,6 +476,7 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
     SCALE_BASE: tl.constexpr,
     SCALE_STRIDE: tl.constexpr,
     IS_HIP: tl.constexpr,
+    TC03: tl.constexpr = False,
 ):
     # V41_FP4: 512 e2m1 codes packed two per byte (even index in the low nibble),
     # then 32 e4m3 scales (one per 16 values).
@@ -479,6 +494,14 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
 
     boffs = tl.arange(0, DATA_BYTES)
     packed = tl.load(buf_uint8_ptr + token_data_base + boffs)
+    if TC03:
+        scales = tl.load(buf_fp8_ptr + token_scale_base + tl.arange(0, SCALE_BYTES))
+        codes = tl.interleave(packed & 0xF, packed >> 4)
+        values = tl.reshape(_e2m1_code_to_fp32(codes, True), (SCALE_BYTES, TILE_SIZE))
+        decoded = tl.reshape(values * scales.to(tl.float32)[:, None], (2 * DATA_BYTES,))
+        dst = output_ptr + token_id * output_stride_0
+        tl.store(dst + tl.arange(0, 2 * DATA_BYTES), decoded.to(tl.bfloat16))
+        return
     # Byte j holds elements 2j (low nibble) and 2j + 1, both in tile (2j) // 16.
     scale = tl.load(buf_fp8_ptr + token_scale_base + (2 * boffs) // TILE_SIZE).to(
         tl.float32
