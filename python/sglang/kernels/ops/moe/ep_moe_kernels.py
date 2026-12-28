@@ -365,6 +365,162 @@ def pre_reorder_for_cutlass_moe(
     )
 
 
+@triton.jit
+def _nvfp4_ep_quant(
+    X,
+    Q,
+    SF,
+    Scales,
+    Layout,
+    Ids,
+    Weights,
+    Alphas,
+    Combined,
+    routes,
+    num_alphas,
+    M: tl.constexpr,
+    K: tl.constexpr,
+    ACT: tl.constexpr,
+    LIMIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if not ACT:
+        # Dispatch sends BF16. Fold each expert's output multiplier into
+        # the FP32 combine weight in this same launch, once per route.
+        tiles = tl.cdiv(routes, 256)
+        if pid < tiles:
+            i = pid * 256 + tl.arange(0, 256)
+            idx = tl.load(Ids + i, i < routes, -1)
+            alpha = tl.load(Alphas + idx, (idx >= 0) & (idx < num_alphas), 0.0)
+            w = tl.load(Weights + i, i < routes, 0.0)
+            tl.store(Combined + i, w * alpha, i < routes)
+            return
+        pid -= tiles
+    if M:
+        expert = pid // M
+        if pid % M >= tl.load(Layout + expert):
+            return
+    else:
+        expert = tl.load(Layout + pid)
+        if expert < 0:
+            return
+
+    row = pid.to(tl.int64)
+    scale = Scales + expert * 4
+    if ACT:
+        inv = tl.load(scale + 1)
+        gate_scale = tl.load(scale + 2)
+        up_scale = tl.load(scale + 3)
+    else:
+        inv = tl.load(scale)
+    for block in range(K // BLOCK):
+        cols = block * BLOCK + tl.arange(0, BLOCK)
+        if ACT:
+            x = X + row * (2 * K) + cols
+            g = tl.load(x).to(tl.float32) * gate_scale
+            u = tl.load(x + K).to(tl.float32) * up_scale
+            if LIMIT > 0:
+                g = tl.minimum(g, LIMIT)
+                u = tl.maximum(-LIMIT, tl.minimum(LIMIT, u))
+            v = g * tl.sigmoid(g) * u
+        else:
+            v = tl.load(X + row * K + cols).to(tl.float32)
+
+        values = tl.reshape(v * inv, (BLOCK // 16, 16))
+        a = tl.abs(values)
+        sf = tl.minimum(tl.max(a, axis=1) / 6.0, 448.0).to(tl.float8e4nv)
+        offsets = block * (BLOCK // 16) + tl.arange(0, BLOCK // 16)
+        tl.store(SF + row * (K // 16) + offsets, sf)
+        # Compare against scaled midpoints directly so reciprocal rounding
+        # cannot move ties across E2M1 round-to-nearest-even boundaries.
+        t = sf.to(tl.float32)[:, None]
+        code = (
+            (a > 0.25 * t).to(tl.int32)
+            + (a >= 0.75 * t).to(tl.int32)
+            + (a > 1.25 * t).to(tl.int32)
+            + (a >= 1.75 * t).to(tl.int32)
+            + (a > 2.5 * t).to(tl.int32)
+            + (a >= 3.5 * t).to(tl.int32)
+            + (a > 5.0 * t).to(tl.int32)
+        )
+        code = tl.where(t == 0, 0, code | tl.where(values < 0, 8, 0))
+        lo, hi = tl.split(tl.reshape(code, (BLOCK // 2, 2)))
+        dst = block * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
+        tl.store(Q + row * (K // 2) + dst, lo | (hi << 4))
+
+
+def nvfp4_ep_quant(x, scales, layout, *, routing=None, limit=None):
+    """Quantize BF16 or fused SwiGLU for PPU K16 grouped GEMM.
+
+    Layout holds counts for [E,M,K] and local expert IDs for [rows,K].
+    The first projection also produces corrected combine weights.
+    """
+    activate = routing is None
+    k = x.shape[-1] // (2 if activate else 1)
+    if (
+        x.ndim not in (2, 3)
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or not k
+        or k % 128
+        or x.shape[-1] % 128
+        or layout.dtype != torch.int32
+        or not layout.is_contiguous()
+        or layout.numel() != x.shape[0]
+        or scales.dtype != torch.float32
+        or scales.ndim != 2
+        or scales.shape[1] != 4
+        or (x.ndim == 3 and scales.shape[0] != x.shape[0])
+        or not scales.is_contiguous()
+    ):
+        raise ValueError("Invalid PPU NVFP4 activation, scale or expert layout")
+    m = x.shape[1] if x.ndim == 3 else 0
+    rows = x.numel() // x.shape[-1]
+    q = x.new_empty((*x.shape[:-1], k // 2), dtype=torch.int8)
+    sf = x.new_empty((*x.shape[:-1], k // 16), dtype=torch.float8_e4m3fn)
+    routes = 0
+    ids = weights = alphas = combined = None
+    if routing is not None:
+        ids, weights, alphas = routing
+        if (
+            ids.shape != weights.shape
+            or weights.dtype != torch.float32
+            or ids.dtype not in (torch.int32, torch.int64)
+            or alphas.dtype != torch.float32
+            or not alphas.is_contiguous()
+        ):
+            raise ValueError(
+                "PPU NVFP4 requires FP32 route weights matching expert ids"
+            )
+        ids, weights = ids.contiguous(), weights.contiguous()
+        combined = torch.empty_like(weights)
+        routes = ids.numel()
+    # Choose an exact divisor, including widths such as 384 and 1536.
+    block = min(1024, k & -k)
+    grid = rows + triton.cdiv(routes, 256)
+    if grid:
+        _nvfp4_ep_quant[(grid,)](
+            x,
+            q,
+            sf,
+            scales,
+            layout,
+            ids,
+            weights,
+            alphas,
+            combined,
+            routes,
+            alphas.numel() if routing is not None else 0,
+            m,
+            k,
+            activate,
+            float(limit or 0),
+            block,
+        )
+    return (q, sf), combined
+
+
 # copy from https://github.com/ModelTC/lightllm/blob/a000ab69098654df4731f5b12587dd4e7f0a4f41/lightllm/common/fused_moe/moe_silu_and_mul_mix_quant_ep.py
 @triton.jit
 def _silu_and_mul_post_quant_kernel(

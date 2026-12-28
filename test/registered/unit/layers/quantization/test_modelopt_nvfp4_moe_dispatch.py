@@ -132,6 +132,64 @@ def _method_set_up_for(backend: MoeRunnerBackend) -> ModelOptNvFp4FusedMoEMethod
     return method
 
 
+class TestSailFp4(CustomTestCase):
+    def test_draft_stage_metadata(self):
+        config = SimpleNamespace(
+            group_size=16, is_layer_excluded=lambda p: p.startswith("stages.2.")
+        )
+        hybrid = modelopt_quant.HybridFp8NvFp4Config(
+            SimpleNamespace(),
+            config,
+            {
+                "mtp.0.ffn.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                "mtp.1.ffn.experts": {"quant_algo": "MXFP4"},
+                "mtp.2.ffn.experts": {"quant_algo": "NVFP4"},
+            },
+        )
+        self.assertTrue(hybrid._uses_nvfp4("model.layers.0.mlp.experts"))
+        self.assertTrue(hybrid._uses_nvfp4("stages.0.mlp.experts"))
+        for i in (1, 2, 3):
+            self.assertFalse(hybrid._uses_nvfp4(f"stages.{i}.mlp.experts"))
+
+        with self.assertRaisesRegex(ValueError, "group size"):
+            modelopt_quant.HybridFp8NvFp4Config(
+                SimpleNamespace(),
+                config,
+                {"mtp.0.ffn.experts": {"quant_algo": "NVFP4", "group_size": 32}},
+            )
+
+    def test_scale_ownership_and_reload(self):
+        layer = torch.nn.Module()
+        layer.num_experts, layer.num_local_experts = 2, 1
+        layer.moe_ep_rank, layer.moe_ep_size = 1, 2
+        layer.moe_runner_config = SimpleNamespace(activation="silu", is_gated=True)
+        for proj, n in (("w13", 256), ("w2", 128)):
+            setattr(layer, proj + "_weight", torch.zeros(1, n, 64, dtype=torch.uint8))
+            setattr(layer, proj + "_weight_scale", torch.ones(1, n, 8))
+        layer.w13_input_scale = torch.tensor([[9.0, 9.0], [2.0, 4.0]])
+        layer.w2_input_scale = torch.tensor([1.0, 2.0])
+        layer.w13_weight_scale_2 = torch.tensor([[3.0, 5.0]])
+        layer.w2_weight_scale_2 = torch.tensor([7.0, 11.0])
+        dg = SimpleNamespace(
+            transform_sf_into_required_layout=lambda sf, *args: sf.clone()
+        )
+        prepare = ModelOptNvFp4FusedMoEMethod._prepare_sail_fp4
+        with mock.patch.dict(sys.modules, {"deep_gemm": dg}):
+            prepare(None, layer)
+            torch.testing.assert_close(
+                layer.nvfp4_scales, torch.tensor([[0.25, 0.5, 12.0, 20.0]])
+            )
+            torch.testing.assert_close(layer.g2_alphas, torch.tensor([7.0, 22.0]))
+            before = layer.w13_nvfp4_sf.data_ptr()
+            layer.w13_weight_scale.fill_(2.0)
+            prepare(None, layer)
+            self.assertEqual(before, layer.w13_nvfp4_sf.data_ptr())
+            torch.testing.assert_close(layer.w13_nvfp4_sf, layer.w13_weight_scale)
+            layer.w2_input_scale[0] = float("nan")
+            with self.assertRaisesRegex(ValueError, "Missing or invalid"):
+                prepare(None, layer)
+
+
 class TestNvFp4MoeDispatch(CustomTestCase):
     def test_routed_trtllm_takes_the_trtllm_path(self):
         for backend in (

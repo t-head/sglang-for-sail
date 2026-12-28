@@ -205,6 +205,7 @@ __all__ = ["moe_align_block_size", "topk_softmax"]
 # Triton kernels migrated from srt/layers/moe (RFC #29630, Phase 2.5);
 # registered for inventory. Import them from their modules.
 _PHASE25_TRITON_KERNELS = [
+    ("ep_moe_kernels", "nvfp4_ep_quant"),
     ("ep_moe_kernels", "deepep_run_moe_deep_preprocess"),
     ("ep_moe_kernels", "deepep_permute_triton_kernel"),
     ("ep_moe_kernels", "deepep_post_reorder_triton_kernel"),
