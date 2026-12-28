@@ -119,6 +119,7 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_mrope_vision_model,
 )
 from sglang.srt.runtime_context import (
+    get_exec,
     get_lora,
     get_mm,
     get_parallel,
@@ -130,6 +131,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import BumpAllocator, LazyValue
+from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if _use_aiter_gfx95:
@@ -656,6 +658,52 @@ class Glm5NextLinearAttention(nn.Module):
             "decode buffers; update weights with the default load format."
         )
 
+    def _prepare_sail_fused_decode(self) -> None:
+        if not is_sail() or self.head_dim != 128 or self.conv_size != 4:
+            return
+        layer = self.attn
+        weight = layer.conv_weights
+        seg = self.local_num_heads * self.head_dim
+        if weight.shape != (3 * seg, 4) or weight.dtype != torch.float32:
+            return
+
+        # Keep a persistent output-norm weight view for target-verify kernels,
+        # which support any local head count across reloads and graph capture.
+        old_verify = getattr(layer, "_k3_verify_onorm_args", None)
+        onorm_weight = bind_or_assign(
+            None if old_verify is None else old_verify[0],
+            self.o_norm.weight.detach().float().contiguous(),
+        )
+        layer._k3_verify_onorm_args = (onorm_weight, float(self.o_norm.eps))
+
+        from sglang.kernels.ops.attention import kda_fused_decode
+
+        if self.local_num_heads not in kda_fused_decode.sail_supported_heads():
+            return
+
+        # Captured graphs keep the packed weight and norm buffers across reloads.
+        packed = bind_or_assign(
+            getattr(layer, "_k3_fused_decode_weight", None),
+            weight.detach().reshape(3, seg, 4).transpose(1, 2).contiguous(),
+        )
+        layer._k3_fused_decode_weight = packed
+        fresh = (
+            layer.bias.detach().float().contiguous()
+            if layer.bias is not None
+            else weight.new_zeros(3 * seg),
+            layer.A_log.detach().reshape(-1),
+            self.o_norm.weight.detach().float().contiguous(),
+        )
+        old = getattr(layer, "_k3_fused_decode_args", None)
+        layer._k3_fused_decode_args = (
+            *packed.unbind(0),
+            *(
+                bind_or_assign(None if old is None else old[i], v)
+                for i, v in enumerate(fresh, 3)
+            ),
+            float(self.o_norm.eps),
+        )
+
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
         qkv, _ = self.qkv_proj(hidden_states)
 
@@ -757,6 +805,8 @@ class Glm5NextLinearAttention(nn.Module):
 
 
 class Glm5NextDecoderLayer(nn.Module):
+    _sail_mega_mhc = False
+
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -872,6 +922,10 @@ class Glm5NextDecoderLayer(nn.Module):
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         mhc = None
         if self.config.mhc:
+            if is_sail() and envs.SGLANG_SAIL_GLM5_MEGA_MHC.get():
+                from sglang.kernels.ops.layernorm.mhc_mega import _mega_mhc_supported
+
+                self._sail_mega_mhc = config.hc_mult == 4 and _mega_mhc_supported()
             mhc = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
@@ -879,7 +933,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_post=self.hc_post,
                 hc_ffn_post_pre=(
                     self.hc_ffn_post_pre
-                    if is_cross_layer_mhc_fusion_enabled()
+                    if is_cross_layer_mhc_fusion_enabled() or self._sail_mega_mhc
                     else None
                 ),
                 is_last_layer=terminal,
@@ -974,7 +1028,50 @@ class Glm5NextDecoderLayer(nn.Module):
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
-        if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
+        hc_mult = self.config.hc_mult
+        platform = get_platform()
+        parallel = get_parallel()
+        if (
+            out_norm_weight is not None
+            and out_norm_eps is not None
+            and (
+                self._sail_mega_mhc
+                or (
+                    platform.is_ppu
+                    and platform.device_sm == 89
+                    and (parallel.attn_cp_size, parallel.attn_dp_size)
+                    in ((4, 1), (8, 1), (1, 8))
+                )
+            )
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+            mega = try_mhc_mega_boundary(
+                hidden_states,
+                residual.view(num_tokens, hc_mult, hidden_size),
+                None,
+                h_post.view(num_tokens, hc_mult),
+                h_res.view(num_tokens, hc_mult, hc_mult),
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                out_norm_weight,
+                self.config.rms_norm_eps,
+                self.config.hc_eps,
+                out_norm_eps,
+                self.config.hc_sinkhorn_iters,
+            )
+            if mega is not None:
+                next_residual, layer_input, (_, post, comb) = mega
+                return (
+                    layer_input,
+                    next_residual.reshape(num_tokens, -1),
+                    comb.reshape(num_tokens, hc_mult * hc_mult),
+                    post.reshape(num_tokens, hc_mult),
+                    True,
+                )
+        if self._sail_mega_mhc or num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
             return None
         hc_mult = self.config.hc_mult
         fused = apply_mhc_post_pre_boundary(
@@ -2057,12 +2154,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
         else:
             run_post = True
         if run_post:
-            DeepseekV2WeightLoaderMixin.post_load_weights(
+            Glm5NextForConditionalGeneration.post_load_weights(
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
-        if self.encoder_only:
+        if getattr(self, "encoder_only", False):
             return
         DeepseekV2WeightLoaderMixin.post_load_weights(
             self, is_nextn=is_nextn, weight_names=weight_names
@@ -2079,7 +2176,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if not isinstance(layer, PPMissingLayer) and isinstance(
                 layer.self_attn, Glm5NextLinearAttention
             ):
-                layer.self_attn._prepare_fused_decode()
+                if is_sail():
+                    layer.self_attn._prepare_sail_fused_decode()
+                else:
+                    layer.self_attn._prepare_fused_decode()
 
     def load_kv_cache_scales(self, quantization_param_path: str) -> None:
         if self.model is None:

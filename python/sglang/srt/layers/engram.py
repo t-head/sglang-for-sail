@@ -1760,6 +1760,7 @@ def engram_gate(
     clamp_value: float,
     input_ids: Optional[torch.Tensor] = None,
     image_token_id: Optional[int] = None,
+    weight_product: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
@@ -1776,7 +1777,15 @@ def engram_gate(
         and all(t.is_contiguous() for t in (x, kv, q_weight, k_weight))
     ):
         return fused_engram_gate(
-            x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
+            x,
+            kv,
+            q_weight,
+            k_weight,
+            eps,
+            clamp_value,
+            input_ids,
+            image_token_id,
+            weight_product=weight_product,
         )
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
@@ -1847,6 +1856,7 @@ class Engram(nn.Module):
             prefix=add_prefix("wkv", prefix),
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self.register_buffer("gate_product", None, persistent=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
 
     def forward(
@@ -1897,7 +1907,19 @@ class Engram(nn.Module):
             self.clamp_value,
             image_ids,
             self.image_token_id,
+            weight_product=self.gate_product,
         )
+
+    @torch.no_grad()
+    def refresh_gate_product(self):
+        if not envs.SGLANG_OPT_DSV41_ENGRAM_GATE_PRODUCT.get():
+            return
+        product = self.q_weight.float() * self.k_weight.float()
+        if self.gate_product is None:
+            self.gate_product = product.contiguous()
+        else:
+            # Captured graphs retain the original allocation across reloads.
+            self.gate_product.copy_(product)
 
     def embed_rows(
         self,

@@ -19,9 +19,9 @@ _PPU_DEEPGEMM_MIN_ROWS = 1024
 
 def _sail_prenorm_supported() -> bool:
     platform = get_platform()
-    # The checked PPU DeepGEMM tf32 API dispatches architecture major 8 only.
-    # Keep the existing Triton path on other SAIL architectures.
-    return platform.is_sail and platform.device_sm // 10 == 8
+    return platform.is_sail and (
+        platform.device_sm // 10 == 8 or platform.device_sm == 90
+    )
 
 
 def _build_tf32_parts(layer) -> None:
@@ -58,13 +58,15 @@ def _ppu_build_tf32_parts(original_fn, self):
         or is_batch_invariant_mode_enabled()
     ):
         return
-    _build_tf32_parts(self)
-    if supports_sail_decode_stats():
+    sm90 = get_platform().device_sm == 90
+    if not sm90:
+        _build_tf32_parts(self)
+    if sm90 or supports_sail_decode_stats():
         from sglang.kernels.ops.layernorm.mhc import split_bf16_hc_weight
 
         self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
         self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
-    if self._hc_attn_tf32_parts is not None or self._hc_attn_bf16_parts is not None:
+    if self._hc_attn_bf16_parts is not None or self._hc_attn_tf32_parts is not None:
         self._init_hyper_connections()
 
 
@@ -129,6 +131,26 @@ def _ppu_mix_stats_deepgemm(original_fn, hc, x, *, forward_mode=None):
         and not is_in_prefill_graph_scope()
     ):
         return _ppu_decode_mix_stats(hc, x)
+
+    if get_platform().device_sm == 90:
+        if (
+            hc.bf16_parts is not None
+            and _PPU_DEEPGEMM_MIN_ROWS <= x.shape[0] <= 65536
+            and envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
+        ):
+            from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn_bf16x3
+
+            cfg = hc.cfg
+            return hc_mix_stats_sinkhorn_bf16x3(
+                x.flatten(1),
+                hc.bf16_parts,
+                hc.scale,
+                hc.base,
+                cfg.sinkhorn_iters,
+                cfg.rms_eps,
+                cfg.eps,
+            )
+        return original_fn(hc, x, forward_mode=forward_mode)
 
     if (
         hc.tf32_parts is not None

@@ -2969,17 +2969,29 @@ class DeepseekV4AttnBackend(
         ]
         captured = bucket_metadata.get(graph_key)
         if captured is None:
-            metadata.core_attn_metadata.swa_out_cache_loc = swa_out_cache_loc
+            core = metadata.core_attn_metadata
+            core.swa_out_cache_loc = swa_out_cache_loc
+            if swa_out_cache_loc is not None and self._v41f_qkv_slots_enabled:
+                core.v41f_qkv_slots = swa_out_cache_loc.masked_fill(
+                    swa_out_cache_loc == 0, -1
+                )
             bucket_metadata[graph_key] = metadata
             self._early_verify_metadata_ids.add(id(metadata))
             self.forward_metadata = metadata
             return
-        # copy_ assigns swa_out_cache_loc; the verify graphs read the captured tensor.
-        captured_swa_out_cache_loc = captured.core_attn_metadata.swa_out_cache_loc
+        # copy_ rebinds both fields. Replay must keep the captured addresses.
+        core = captured.core_attn_metadata
+        captured_swa = core.swa_out_cache_loc
+        captured_slots = core.v41f_qkv_slots
         captured.copy_(metadata)
-        if captured_swa_out_cache_loc is not None:
-            captured_swa_out_cache_loc.copy_(swa_out_cache_loc)
-        captured.core_attn_metadata.swa_out_cache_loc = captured_swa_out_cache_loc
+        if captured_swa is not None:
+            captured_swa.copy_(swa_out_cache_loc)
+        if captured_slots is not None:
+            captured_slots.copy_(swa_out_cache_loc).masked_fill_(
+                swa_out_cache_loc == 0, -1
+            )
+        core.swa_out_cache_loc = captured_swa
+        core.v41f_qkv_slots = captured_slots
         self.forward_metadata = captured
 
     def _dspark_seq_lens_casual(
@@ -4695,6 +4707,8 @@ class DeepseekV4AttnBackend(
         save_kv_cache: bool = True,
         attn_sink: Optional[torch.Tensor] = None,
         cos_sin_cache: Optional[torch.Tensor] = None,
+        grouped_wo_a: bool = False,
+        _dense16_ticket=None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
@@ -4856,6 +4870,8 @@ class DeepseekV4AttnBackend(
 
             if cos_sin_cache is not None:
                 return self._forward_mega_decode(
+                    grouped_wo_a=grouped_wo_a,
+                    _dense16_ticket=_dense16_ticket,
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),
@@ -4990,86 +5006,15 @@ class DeepseekV4AttnBackend(
         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
         q_flat = q.squeeze(1)
 
-        cache = self.forward_metadata.sparse_prefill_cache
-        if cache is None:
-            cache = self._build_sparse_prefill_chunk_cache(
-                forward_batch, core_attn_metadata, num_qo_tokens=q_flat.shape[0]
-            )
-            self.forward_metadata.sparse_prefill_cache = cache
-
-        # Resolve the workspace + indices for this ratio, then dequant
-        # SWA + compressed regions directly into the workspace (no torch.cat).
-        compressed_slice = None
-        extra_k_cache = None
-        extra_page_size = None
-        flat_token_ids = None
-        if compress_ratio == 0:
-            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
-            combined_indices = cache.c0_combined_indices
-            combined_lens = cache.c0_combined_lens
-            swa_slice = workspace
-        else:
-            extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
-            extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
-            flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
-                compress_ratio, core_attn_metadata, extra_page_size
-            )
-            if use_cutedsl_h16 and compress_ratio == 128:
-                combined_indices, combined_lens = cache.get_c128_combined(
-                    self._cutedsl_h16_c128_combined_topk
-                )
-            n_compressed = flat_token_ids.shape[0]
-            reuse_compressed = compress_ratio in (1, 2) and is_cp_active(forward_batch)
-            if reuse_compressed:
-                workspace = self.shared_compressed_prefill_workspaces[
-                    compress_ratio
-                ].get(n_compressed + cache.swa_token_ids.shape[0])
-                compressed_slice = workspace[:n_compressed]
-            else:
-                workspace, compressed_filled = (
-                    self.sparse_prefill_kv_buffer.get_with_head(
-                        n_compressed + cache.swa_token_ids.shape[0],
-                        head_source=(
-                            extra_k_cache.data_ptr(),
-                            flat_token_ids.data_ptr(),
-                            n_compressed,
-                        ),
-                    )
-                )
-                if not compressed_filled:
-                    compressed_slice = workspace[:n_compressed]
-            swa_slice = workspace[n_compressed:]
-
-        if compressed_slice is not None:
-            source_key = None
-            if reuse_compressed:
-                source_layer = token_to_kv_pool.source_layer_of(layer_id)
-                source_key = (source_layer, workspace.data_ptr())
-                gather = cache.compressed[compress_ratio]
-            # A source layer may have just updated its cache in place. Consumer
-            # layers only reuse the compressed prefix; their top-k and SWA stay live.
-            if (
-                source_key is None
-                or layer_id == source_key[0]
-                or gather.dequantized_source != source_key
-            ):
-                dequantize_k_cache_paged_dsv4(
-                    extra_k_cache,
-                    flat_token_ids,
-                    page_size=extra_page_size,
-                    out=compressed_slice,
-                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
-                )
-                if source_key is not None:
-                    gather.dequantized_source = source_key
-        dequantize_k_cache_paged_dsv4(
-            token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
-            cache.swa_token_ids,
-            page_size=cache.swa_page_size,
-            out=swa_slice,
-            layout=token_to_kv_pool.get_swa_key_layout(),
+        kv, combined_indices, combined_lens = self.gather_sparse_prefill_inputs(
+            forward_batch,
+            core_attn_metadata,
+            token_to_kv_pool,
+            layer_id,
+            compress_ratio,
+            q_flat.shape[0],
+            use_cutedsl_h16=use_cutedsl_h16,
         )
-        kv = workspace
 
         if cos_sin_cache is not None:
             return self._forward_mega_prefill(
@@ -5146,6 +5091,98 @@ class DeepseekV4AttnBackend(
             topk_length=combined_lens,
         )
         return o
+
+    def gather_sparse_prefill_inputs(
+        self,
+        forward_batch,
+        core_attn_metadata,
+        token_to_kv_pool,
+        layer_id,
+        compress_ratio,
+        num_qo_tokens,
+        *,
+        use_cutedsl_h16=False,
+    ):
+        cache = self.forward_metadata.sparse_prefill_cache
+        if cache is None:
+            cache = self._build_sparse_prefill_chunk_cache(
+                forward_batch, core_attn_metadata, num_qo_tokens=num_qo_tokens
+            )
+            self.forward_metadata.sparse_prefill_cache = cache
+
+        # Resolve the workspace + indices for this ratio, then dequant
+        # SWA + compressed regions directly into the workspace (no torch.cat).
+        compressed_slice = None
+        extra_k_cache = None
+        extra_page_size = None
+        flat_token_ids = None
+        if compress_ratio == 0:
+            workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
+            combined_indices = cache.c0_combined_indices
+            combined_lens = cache.c0_combined_lens
+            swa_slice = workspace
+        else:
+            extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
+            extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
+            flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
+                compress_ratio, core_attn_metadata, extra_page_size
+            )
+            if use_cutedsl_h16 and compress_ratio == 128:
+                combined_indices, combined_lens = cache.get_c128_combined(
+                    self._cutedsl_h16_c128_combined_topk
+                )
+            n_compressed = flat_token_ids.shape[0]
+            reuse_compressed = compress_ratio in (1, 2) and is_cp_active(forward_batch)
+            if reuse_compressed:
+                workspace = self.shared_compressed_prefill_workspaces[
+                    compress_ratio
+                ].get(n_compressed + cache.swa_token_ids.shape[0])
+                compressed_slice = workspace[:n_compressed]
+            else:
+                workspace, compressed_filled = (
+                    self.sparse_prefill_kv_buffer.get_with_head(
+                        n_compressed + cache.swa_token_ids.shape[0],
+                        head_source=(
+                            extra_k_cache.data_ptr(),
+                            flat_token_ids.data_ptr(),
+                            n_compressed,
+                        ),
+                    )
+                )
+                if not compressed_filled:
+                    compressed_slice = workspace[:n_compressed]
+            swa_slice = workspace[n_compressed:]
+
+        if compressed_slice is not None:
+            source_key = None
+            if reuse_compressed:
+                source_layer = token_to_kv_pool.source_layer_of(layer_id)
+                source_key = (source_layer, workspace.data_ptr())
+                gather = cache.compressed[compress_ratio]
+            # A source layer may have just updated its cache in place. Consumer
+            # layers only reuse the compressed prefix; their top-k and SWA stay live.
+            if (
+                source_key is None
+                or layer_id == source_key[0]
+                or gather.dequantized_source != source_key
+            ):
+                dequantize_k_cache_paged_dsv4(
+                    extra_k_cache,
+                    flat_token_ids,
+                    page_size=extra_page_size,
+                    out=compressed_slice,
+                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                )
+                if source_key is not None:
+                    gather.dequantized_source = source_key
+        dequantize_k_cache_paged_dsv4(
+            token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
+            cache.swa_token_ids,
+            page_size=cache.swa_page_size,
+            out=swa_slice,
+            layout=token_to_kv_pool.get_swa_key_layout(),
+        )
+        return workspace, combined_indices, combined_lens
 
     def _prepare_q8kv8_q_and_sink(
         self,

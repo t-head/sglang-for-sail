@@ -10,6 +10,8 @@ token-interleaved V4.1 caches (``KVLayout.V41_NEW`` / ``V41_FP4_NEW``) take
 ``use_legacy=False``. CUDA only: HIP and XPU keep their own sgl-kernel ops.
 """
 
+import functools
+import inspect
 from typing import Optional, Tuple, Union
 
 import flash_mla
@@ -18,6 +20,7 @@ from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa_nvtx import flashmla_kv_leaf_nvtx, in_sparse_range
+from sglang.srt.utils import is_sail, ppu_mega_packed_scales
 
 SGLANG_PROFILE_NVTX = envs.SGLANG_PROFILE_NVTX.get()
 SGLANG_PROFILE_NVTX_PRINT_SEQLEN = envs.SGLANG_PROFILE_NVTX_PRINT_SEQLEN.get()
@@ -36,6 +39,11 @@ except ImportError as e:
     _mega = None
     _mega_import_error = e
 
+_channelwise_mega = is_sail() and not ppu_mega_packed_scales()
+_DENSE16_RECEIPT704 = getattr(_mega, "_Dense16Receipt704", None)
+_DENSE16_DECODE704 = getattr(_mega, "decode", None)
+
+
 _MEGA_IMPORT_ERROR = ImportError(
     "This flash_mla has no MegaAttention (fused_norm_rope_attn_rope_cast); "
     "install a wheel providing MegaAttention to use these entry points."
@@ -45,21 +53,38 @@ _MEGA_IMPORT_ERROR = ImportError(
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
 _V32_NO_ROPE_BYTES_PER_TOKEN = 528
 
-# The only RoPE / output-cast configuration MegaAttention accepts:
-# both kernel sets assert every one of these values.
+# PPU1.7 and Blackwell emit packed per-32 UE8M0 scales. The earlier
+# channelwise PPU build emits one fp32 scale per token and output group.
 _MEGA_FIXED_PARAMS = dict(
     is_rope_neox_style=False,
     rope_dim=64,
-    num_per_channels=32,
-    use_tma_aligned_col_major_sf=True,
-    round_sf=True,
-    use_packed_ue8m0=True,
+    num_per_channels=4096 if _channelwise_mega else 32,
+    use_tma_aligned_col_major_sf=not _channelwise_mega,
+    round_sf=not _channelwise_mega,
+    use_packed_ue8m0=not _channelwise_mega,
 )
 
 # The current (use_legacy=False) decode kernel splits the KV only past this
 # many main + extra indices; below it it schedules nothing and leaves the
 # metadata empty. Mirrors `enable_split_kv` in FlashMLA's csrc/api/sparse_decode.cpp.
 SPLIT_KV_MIN_TOPK = 641
+
+
+@functools.lru_cache(maxsize=None)
+def _accepted_kwargs(fn) -> Optional[frozenset]:
+    """Keyword names ``fn`` declares, or None when it takes ``**kwargs``."""
+    params = inspect.signature(fn).parameters
+    if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return None
+    return frozenset(params)
+
+
+def _filter_kwargs(fn, kwargs):
+    """``kwargs`` minus the keywords ``fn`` does not declare."""
+    accepted = _accepted_kwargs(fn)
+    if accepted is None:
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in accepted}
 
 
 def supports_native_heads() -> bool:
@@ -281,10 +306,21 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
+    grouped_wo_a: bool = False,
+    _dense16_ticket=None,
+) -> Tuple[torch.Tensor, ...]:
+    """Return FP8, scales and LSE, plus counts on grouped WO_A wheels."""
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    options = {"use_legacy": use_legacy}
+    if grouped_wo_a and "grouped_wo_a" in (_accepted_kwargs(_mega.decode) or ()):
+        options["grouped_wo_a"] = True
+        if (
+            _dense16_ticket is not None
+            and _mega.decode is _DENSE16_DECODE704
+            and "_dense16_ticket" in _accepted_kwargs(_mega.decode)
+        ):
+            options["_dense16_ticket"] = _dense16_ticket
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -302,6 +338,8 @@ def flash_mla_mega_decode(
         rms_norm_eps=rms_norm_eps,
         use_legacy=use_legacy,
         **_MEGA_FIXED_PARAMS,
+        # The PPU MegaAttention has a single kernel set and no ``use_legacy``.
+        **_filter_kwargs(_mega.decode, options),
     )
 
 
