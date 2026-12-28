@@ -13,6 +13,9 @@ on:
         value: ${{ jobs.approval.outputs.approved }}
       sha:
         value: ${{ jobs.approval.outputs.sha }}
+      push_id:
+        description: Repository activity ID for an approved release/v1.0.0 routine PR push
+        value: ${{ jobs.approval.outputs.push_id }}
       target_branch:
         description: "Resolved target branch for PR dispatch (direct base or stack root)"
         value: ${{ jobs.approval.outputs.target_branch }}
@@ -28,6 +31,7 @@ jobs:
     outputs:
       approved: ${{ steps.policy.outputs.result }}
       sha: ${{ steps.policy.outputs.sha }}
+      push_id: ${{ steps.policy.outputs.push_id }}
       target_branch: ${{ steps.policy.outputs.target_branch }}
       reason: ${{ steps.policy.outputs.reason }}
     steps:
@@ -57,6 +61,7 @@ jobs:
               includeReason: true,
             });
             core.setOutput('sha', res.sha);
+            core.setOutput('push_id', res.pushId || '');
             core.setOutput('target_branch', res.targetBranch || '');
             core.setOutput('reason', res.approved ? '' : (res.reason || ''));
             if (!res.approved && res.reason) {

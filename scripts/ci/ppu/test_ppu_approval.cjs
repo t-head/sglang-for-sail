@@ -17,6 +17,12 @@ const other = "b".repeat(40);
 const v100Sha = "c".repeat(40);
 const base = "release/v0.5.23";
 
+function expectedPrApproval(targetBranch, label) {
+  const expected = {approved: true, sha: head, targetBranch};
+  if (targetBranch === "release/v1.0.0" && label === "run-ci-ppu") expected.pushId = "101";
+  return expected;
+}
+
 function fixture(label = "run-ci-ppu") {
   const repo = {owner: "t-head", repo: "sglang-for-sail", defaultBranch: "main"};
   const pr = {
@@ -35,7 +41,7 @@ function fixture(label = "run-ci-ppu") {
     created_at: "2026-11-20T10:01:00Z",
   }];
   const comments = [];
-  const change = {after: head, ref: "refs/heads/feature/topic", timestamp: "2026-11-20T10:00:00Z"};
+  const change = {id: 101, after: head, ref: "refs/heads/feature/topic", timestamp: "2026-11-20T10:00:00Z"};
   const branchActivity = {
     "refs/heads/sail_ci_cd": {after: other, ref: "refs/heads/sail_ci_cd", actor: {login: "maintainer"}},
     "refs/heads/yuhe/v1.0.0": {after: v100Sha, ref: "refs/heads/yuhe/v1.0.0", actor: {login: "maintainer"}},
@@ -568,7 +574,7 @@ test("unrequested and revoked PRs stay required on both release branches; retire
     }
     f.context.payload.action = "synchronize";
     f.pr.labels = [{name: f.label}];
-    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: branch}); // Approved since the event.
+    assert.deepEqual(await approved.resolve(f), expectedPrApproval(branch, f.label)); // Approved since the event.
     f.pr.labels = [];
     f.context.payload.pull_request.labels = [{name: f.label}];
     assert.deepEqual(await approved.resolve(f), {approved: false, sha: ""}); // Withdrawn since the event.
@@ -713,6 +719,12 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
   if (lane === "e2e-perf") {
     f.needs["plan-performance"] = {result: "success", outputs: {has_cases: "true"}};
   }
+  if (target === "release-v100" && lane === "fast_sanity") {
+    f.needs["pr-gate"].outputs.push_id = "101";
+    f.needs["plan-model-sanity"] = {result: "success", outputs: {
+      source: head, push_id: "101", attempt: "1", count: "0", matrix: "[]",
+    }};
+  }
   return {...f, lane, jobs, artifacts, target, calls};
 }
 
@@ -748,7 +760,7 @@ test("performance approval remains current-head, label-specific and PR-only", as
   }
 });
 
-test("performance approval rejects PR changes during the permission lookup", async t => {
+test("performance and multi-node approvals reject changes during the permission lookup", async t => {
   for (const [name, update] of [
     ["label removed", f => {
       f.pr.labels = [];
@@ -759,20 +771,23 @@ test("performance approval rejects PR changes during the permission lookup", asy
     }],
     ["head changed", f => { f.pr.head.sha = other; }],
   ]) {
-    await t.test(name, async () => {
-      const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
-      f.timeline[0].id = 1;
-      f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
-      const permission = f.github.rest.repos.getCollaboratorPermissionLevel;
-      f.github.rest.repos.getCollaboratorPermissionLevel = async args => {
-        const result = await permission(args);
-        update(f);
-        return result;
-      };
-      assert.deepEqual(await approved.resolve({...f, includeReason: true}), {
-        approved: false, sha: "", reason: "pr_metadata_mismatch",
+    for (const label of ["run-ci-ppu-e2e-perf", "run-ci-ppu-multinode"]) {
+      await t.test(`${label}: ${name}`, async () => {
+        const f = fixture(label);
+        f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+        f.timeline[0].id = 1;
+        f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+        const permission = f.github.rest.repos.getCollaboratorPermissionLevel;
+        f.github.rest.repos.getCollaboratorPermissionLevel = async args => {
+          const result = await permission(args);
+          update(f);
+          return result;
+        };
+        assert.deepEqual(await approved.resolve({...f, includeReason: true}), {
+          approved: false, sha: "", reason: "pr_metadata_mismatch",
+        });
       });
-    });
+    }
   }
 });
 
@@ -1057,11 +1072,7 @@ test("stacked PRs resolve target branch from stack root and stay TOCTOU-checked"
       f.pr.stack = {base: {ref: stackRoot}};
       f.context.payload.pull_request.stack = {base: {ref: stackRoot}};
 
-      assert.deepEqual(await approved.resolve(f), {
-        approved: true,
-        sha: head,
-        targetBranch: stackRoot,
-      });
+      assert.deepEqual(await approved.resolve(f), expectedPrApproval(stackRoot, label));
 
       // Mismatch between webhook payload stack root and live PR stack root must fail closed.
       f.context.payload.pull_request.stack = {base: {ref: "main"}};
@@ -1418,20 +1429,12 @@ test("PPU approval works with workload label alone, supports run-ci-ppu-multinod
     for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]) {
       const single = fixture(label);
       single.pr.base.ref = single.context.payload.pull_request.base.ref = branch;
-      assert.deepEqual(await approved.resolve(single), {
-        approved: true,
-        sha: head,
-        targetBranch: branch,
-      });
+      assert.deepEqual(await approved.resolve(single), expectedPrApproval(branch, label));
 
       const dual = fixture(label);
       dual.pr.base.ref = dual.context.payload.pull_request.base.ref = branch;
       dual.pr.labels = [{name: "run-ci"}, {name: label}];
-      assert.deepEqual(await approved.resolve(dual), {
-        approved: true,
-        sha: head,
-        targetBranch: branch,
-      });
+      assert.deepEqual(await approved.resolve(dual), expectedPrApproval(branch, label));
 
       const runCiOnly = fixture(label);
       runCiOnly.pr.base.ref = runCiOnly.context.payload.pull_request.base.ref = branch;
@@ -1683,4 +1686,181 @@ test("performance completion explains live revocation even when delegated jobs a
   const valid = fastSanityFixture("release/v1.0.0", "e2e-perf");
   valid.jobs.length = 0;
   await assert.rejects(requireFastSanity(valid), /^Error: The delegated workflow did not complete E2E Performance for this PR head\.$/);
+});
+
+
+function selectedFixture() {
+  const f = fastSanityFixture("release/v1.0.0");
+  const rows = [
+    {model: "qwen3.8-flash-next", board: "ZW-M890P", nnodes: 1, ppu_count: 8},
+    {model: "glm-5.3-flash-810e-w8a8", board: "OAM-810E", nnodes: 1, ppu_count: 8},
+  ];
+  const prefix = "release-v100 / ppu-model-sanity / ";
+  Object.assign(f.needs["plan-model-sanity"].outputs, {count: "2", matrix: JSON.stringify(rows)});
+  f.needs[f.target].outputs = {"model-sanity-result": "success"};
+  const plan = {...f.jobs[1], name: prefix + "plan",
+    steps: [{name: "Require the exact approved PR matrix and wheel", conclusion: "success"}]};
+  const cases = rows.map(row => ({...f.jobs[2], name: prefix + `Model Sanity (${row.model})`}));
+  f.jobs.push(plan, ...cases);
+  return {...f, rows, plan, cases};
+}
+
+test("a fresh approval after a force-push back to the same SHA cannot reuse old evidence", async () => {
+  for (const f of [fastSanityFixture("release/v1.0.0"), selectedFixture()]) {
+    await requireFastSanity(f);
+    const retry = {...f, runAttempt: 2};
+    await requireFastSanity(retry); // Same push, only finish reran.
+    Object.assign(f.change, {id: 102, after: other, timestamp: "2026-11-20T10:02:00Z"});
+    f.pr.head.sha = other;
+    await assert.rejects(requireFastSanity(retry));
+    Object.assign(f.change, {id: 103, after: head, timestamp: "2026-11-20T10:03:00Z"});
+    f.pr.head.sha = head;
+    f.timeline.push(
+      {...f.timeline[0], id: 2, event: "unlabeled", created_at: "2026-11-20T10:04:00Z"},
+      {...f.timeline[0], id: 3, created_at: "2026-11-20T10:05:00Z"},
+    );
+    await assert.rejects(requireFastSanity(retry), /push/);
+    f.needs["pr-gate"].outputs.push_id = "103";
+    await assert.rejects(requireFastSanity(retry), /push/);
+    Object.assign(f.needs["plan-model-sanity"].outputs, {push_id: "103", attempt: "2"});
+    await assert.rejects(requireFastSanity(retry), /build|evidence/);
+    // A full rerun on the newly approved push can pass with fresh evidence.
+    f.jobs.push(...f.jobs.map(job => ({...job, run_attempt: 2,
+      started_at: "2026-11-20T10:06:00Z", completed_at: "2026-11-20T10:07:00Z"})));
+    f.artifacts.push({...f.artifacts[0], name: "ppu-wheels-821-2-" + head});
+    await requireFastSanity(retry);
+  }
+});
+
+test("required PR selection fails closed without the push identity or planning attempt", async () => {
+  for (const mutate of [
+    f => delete f.change.id,
+    f => delete f.needs["pr-gate"].outputs.push_id,
+    f => delete f.needs["plan-model-sanity"].outputs.push_id,
+    f => delete f.needs["plan-model-sanity"].outputs.attempt,
+    f => {f.needs["plan-model-sanity"].outputs.attempt = "0";},
+  ]) {
+    const f = selectedFixture();
+    mutate(f);
+    await assert.rejects(requireFastSanity(f));
+  }
+});
+
+test("only a verified empty selection can omit PR Model Sanity", async () => {
+  await requireFastSanity(fastSanityFixture("release/v1.0.0"));
+  for (const mutate of [
+    f => delete f.needs["plan-model-sanity"],
+    f => {f.needs["plan-model-sanity"].result = "skipped";},
+    f => {f.needs["plan-model-sanity"].outputs.source = other;},
+    f => {f.needs["plan-model-sanity"].outputs.matrix = "";},
+    f => {f.needs["plan-model-sanity"].outputs.count = "1";},
+    f => {f.needs[f.target].outputs = {"model-sanity-result": "success"};},
+  ]) {
+    const f = fastSanityFixture("release/v1.0.0");
+    mutate(f);
+    await assert.rejects(requireFastSanity(f));
+  }
+});
+
+test("required selected policies need exact approved build, jobs and checked evidence", async () => {
+  await requireFastSanity(selectedFixture());
+  for (const mutate of [
+    f => {f.needs["plan-model-sanity"].result = "failure";},
+    f => {f.needs["plan-model-sanity"].outputs.matrix = JSON.stringify([f.rows[0], f.rows[0]]);},
+    f => delete f.needs[f.target].outputs,
+    f => {f.needs[f.target].outputs["model-sanity-result"] = "failure";},
+    f => {f.plan.steps = [];},
+    f => {f.plan.conclusion = "skipped";},
+    f => {f.jobs.pop();},
+    f => {f.cases[0].steps = f.cases[0].steps.slice(1);},
+    f => {f.cases[1].steps = f.cases[1].steps.slice(0, 1);},
+    f => {f.cases[0].name = f.cases[0].name.replace("ppu-model-sanity", "ppu-fast-sanity");},
+    ...["failure", "cancelled", "timed_out", "skipped"].map(status => f => {f.cases[0].conclusion = status;}),
+  ]) {
+    const f = selectedFixture();
+    mutate(f);
+    await assert.rejects(requireFastSanity(f));
+  }
+});
+
+test("a retired yuhe-v100 job cannot supply evidence for release-v100", async () => {
+  // Nightly may de-duplicate historical jobs across the #616 cutover. The PR
+  // gate must match the same dispatcher as the approved build and Fast Sanity.
+  for (const kind of ["plan", "case"]) {
+    const f = selectedFixture();
+    const job = kind === "plan" ? f.plan : f.cases[0];
+    job.name = job.name.replace(/^release-v100 \//, "yuhe-v100 /");
+    await assert.rejects(requireFastSanity(f), kind === "plan"
+      ? /Missing successful Model Sanity execution/
+      : /Missing passing Model Sanity evidence/);
+  }
+});
+
+test("selected Model Sanity retries honor the most recent plan", async () => {
+  const f = selectedFixture();
+  f.cases[0].conclusion = "failure";
+  f.jobs.push({...f.cases[0], run_attempt: 2, conclusion: "success",
+    started_at: "2026-12-15T10:01:00Z", completed_at: "2026-12-15T10:02:00Z"});
+  await requireFastSanity({...f, runAttempt: 2});
+  f.jobs.push({...f.plan, run_attempt: 2,
+    started_at: "2026-12-15T10:00:00Z", completed_at: "2026-12-15T10:00:30Z"});
+  await assert.rejects(requireFastSanity({...f, runAttempt: 2}), /Missing passing Model Sanity/);
+});
+
+test("selected multi-node cases require current run-ci-ppu and checked evidence", async () => {
+  const f = selectedFixture();
+  f.rows[0].nnodes = 2;
+  f.cases[0].name = f.cases[0].name.replace(")", ", 2x8)");
+  f.needs["plan-model-sanity"].outputs.matrix = JSON.stringify(f.rows);
+  assert.deepEqual(f.pr.labels, [{name: "run-ci-ppu"}]);
+  await requireFastSanity(f);
+  f.cases[0].conclusion = "failure";
+  await assert.rejects(requireFastSanity(f), /Missing passing Model Sanity evidence/);
+  f.cases[0].conclusion = "success";
+  f.pr.labels = [{name: "run-ci-ppu-multinode"}];
+  await assert.rejects(requireFastSanity(f), /PR approval or target branch changed/);
+});
+
+test("one bot notice tracks approved multi-node plans without copying PR markup", async () => {
+  const {notifyMultinode} = require("./pr_model_sanity.cjs");
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  Object.assign(f.context, {runId: 123, serverUrl: "https://github.com"});
+  const single = {model: "single", board: "ZW-M890P", nnodes: 1, ppu_count: 8};
+  const multi = {...single, model: "qwen3.8-2.4t-mxfp4", nnodes: 2};
+  const reasons = {[multi.model]: {source: "Rules", rule: "Communication changed. @user |\n[link](url)"}};
+  const notify = rows => notifyMultinode({...f, rows, reasons, pushId: "101"});
+  const marker = "<!-- ppu-pr-model-sanity-multinode -->";
+  f.comments.push({id: 1, user: {login: "author", type: "User"}, body: marker});
+  const writes = [];
+  f.github.rest.issues.createComment = async ({issue_number, body}) => {
+    assert.equal(issue_number, 268);
+    writes.push("create");
+    f.comments.push({id: 2, user: {login: "github-actions[bot]", type: "Bot"}, body});
+  };
+  f.github.rest.issues.updateComment = async ({comment_id, body}) => {
+    assert.equal(comment_id, 2);
+    writes.push("update");
+    f.comments[1].body = body;
+  };
+  await notify([]);
+  await notify([single]);
+  assert.deepEqual(writes, []);
+  await notify([single, multi]);
+  await notify([multi]);
+  assert.deepEqual(writes, ["create"]);
+  const body = f.comments[1].body;
+  assert.match(body, /qwen3\.8-2\.4t-mxfp4.*ZW-M890P.*2 × 8.*16.*Communication changed/);
+  assert.match(body, /actions\/runs\/123/);
+  assert.match(body, /No additional label/);
+  assert.doesNotMatch(body, /single|@user|\[link\]|run-ci-ppu-multinode/);
+  await notify([single]);
+  assert.match(f.comments[1].body, /no longer includes/);
+  f.change.id = 102;
+  await notify([multi]);
+  f.change.id = 101;
+  f.pr.head.sha = other;
+  await notify([multi]);
+  assert.deepEqual(writes, ["create", "update"]);
+  assert.equal(f.comments[0].body, marker);
 });

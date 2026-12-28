@@ -1,0 +1,100 @@
+name: PPU Model Sanity selection
+
+on:
+  pull_request_target:
+    branches: ['release/v1.0.0']
+    types: [opened, synchronize]
+  pull_request:
+    branches: [sail_ci_cd]
+    paths:
+      - '.github/workflows/ppu-model-selection.yml'
+      - '.github/workflows/pr-test-ppu.yml'
+      - 'scripts/ci/ppu/*model_sanity*'
+      - 'scripts/ci/ppu/ppu_pr_result.cjs'
+      - 'scripts/ci/ppu/test_ppu_approval.cjs'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  request-review:
+    name: Request Copilot review for the latest PR head
+    if: >-
+      github.event_name == 'pull_request_target' && github.repository == 't-head/sglang-for-sail' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize') && github.run_attempt == 1 &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    # Never check out or run PR code in the job that can request a review.
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 21
+    concurrency:
+      group: ppu-copilot-request-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Request once for the latest head, waiting for any previous review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          deadline=$((SECONDS + 1200))
+          while true; do
+            head=$(gh api "$repo/pulls/$PR" --jq 'select(.state=="open") | .head.sha')
+            if [[ "$head" != "$PR_HEAD" ]]; then
+              echo "PR closed or superseded. Skipping review."
+              exit 0
+            fi
+            if gh api --paginate --slurp "$repo/pulls/$PR/reviews?per_page=100" |
+              jq -e --arg sha "$PR_HEAD" 'add // [] | any(.[]; .user.id == 175728472 and
+                .user.type == "Bot" and .commit_id == $sha and .submitted_at != null)' >/dev/null; then
+              echo "Copilot already reviewed this PR at $PR_HEAD."
+              exit 0
+            fi
+            if response=$(gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' "$repo/pulls/$PR/copilot-code-review"); then
+              echo "Requested Copilot review for $PR_HEAD."
+              exit 0
+            fi
+            if ! jq -e '.failure_reason == "REQUEST_CONFLICT"' <<< "$response" >/dev/null || (( SECONDS >= deadline )); then
+              echo "::warning::Could not request Copilot review. The required planner can still use changed-file rules."
+              exit 1
+            fi
+            sleep 30
+          done
+
+  test-selection:
+    name: Test Model Sanity selection and gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+            /.github/scripts/
+            /.github/workflows/
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/release/v1.0.0
+          path: release
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+            /test/ppu/
+            /python/sglang/srt/environ.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - run: PYTHONPATH=release/scripts/ci/ppu python3 -B -m unittest discover -s scripts/ci/ppu -p test_pr_model_sanity.py
+      - run: node --test scripts/ci/ppu/test_ppu_approval.cjs
