@@ -86,6 +86,8 @@ jobs:
             /scripts/ci/ppu/
             /.github/scripts/
             /.github/workflows/
+            /.github/actions/ppu-rerun-cooldown/
+            /.github/CI_PERMISSIONS.json
       - name: Load the release/v1.0.0 policy resolver
         if: matrix.branch == 'release/v1.0.0'
         uses: actions/checkout@v4

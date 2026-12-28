@@ -20,6 +20,7 @@ function cooldownMinutes(requester) {
 // finish-only retry or cooldown rejection must never start another cooldown.
 const WORK_STEPS = new Set([
   "Run Recipe and PPU infrastructure selftests",
+  "Validate policies and public failure fixtures",
   "Build native SAIL wheels",
   "Build native SAIL wheel and Recipe bundle",
   "Run registered CPU tests",
@@ -48,13 +49,38 @@ async function ranWork(github, target, attempt) {
   return false;
 }
 
-async function requestedBy(github, repo, item, requester) {
-  if (item.actor?.login === requester || item.triggering_actor?.login === requester) return true;
-  if (item.triggering_actor?.login !== "github-actions[bot]" || item.run_attempt === 1) return false;
-  // Comment retries run under GITHUB_TOKEN. A fork can have no API association.
+async function legacyPullRequest(github, repo, item) {
+  // Old fork runs may have neither a PR number in the title nor an API
+  // association. The fork owner is not necessarily the PR author.
+  const owner = item.head_repository?.owner?.login;
+  const candidates = owner && item.head_repository.id && item.head_branch && item.head_sha
+    ? await github.paginate(github.rest.pulls.list, {
+      ...repo, state: "all", head: `${owner}:${item.head_branch}`, per_page: 100,
+    }) : [];
+  const matches = candidates.filter(({head}) => head.repo?.id === item.head_repository.id &&
+    head.ref === item.head_branch && head.sha === item.head_sha);
+  if (matches.length !== 1 || !matches[0].user?.login) {
+    throw new Error(`Cannot safely attribute legacy PPU run ${item.id}`);
+  }
+  return matches[0];
+}
+
+async function ranForRequester(github, repo, target, item, requester) {
+  if (item.actor?.login === requester || item.triggering_actor?.login === requester) {
+    return ranWork(github, target, item);
+  }
+  if ((item.triggering_actor?.login || item.actor?.login) !== "github-actions[bot]") return false;
+  // Comment retries run under GITHUB_TOKEN. Prefer a verified command.
   const match = /^PPU (?:CI|Performance|Nightly) for PR #(\d+)$/.exec(item.display_title);
   const number = match ? Number(match[1]) : item.pull_requests?.[0]?.number;
-  return number && await retryCommenter(github, repo, number, item) === requester;
+  if (number) {
+    return await retryCommenter(github, repo, number, item) === requester && ranWork(github, target, item);
+  }
+  // An approval-only attempt needs no attribution and must never block.
+  if (!await ranWork(github, target, item)) return false;
+  const pr = await legacyPullRequest(github, repo, item);
+  const commenter = await retryCommenter(github, repo, pr.number, item);
+  return (commenter || pr.user.login) === requester;
 }
 
 async function findCooldown({github, repo, run, requester, at = Date.now(), running = false}) {
@@ -88,8 +114,7 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
     // Reruns reuse a run ID. Skip only the attempt executing this guard.
     // A comment is checked before starting a retry, so nothing is excluded.
     const current = running && String(item.id) === String(run.id) && item.run_attempt === run.run_attempt;
-    if (!current && started <= at && await requestedBy(github, repo, item, requester) &&
-        await ranWork(github, target, item)) {
+    if (!current && started <= at && await ranForRequester(github, repo, target, item, requester)) {
       const remaining = Math.ceil((until - Date.now()) / MINUTE);
       const wait = remaining > 0 ? ` (${remaining} min remaining)` : "";
       return `PPU CI cooldown for @${requester}: ${minutes} minutes across PRs. ` +

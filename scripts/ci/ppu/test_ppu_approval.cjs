@@ -154,7 +154,7 @@ function commandFixture() {
     if (route === github.rest.actions.listWorkflowRuns) {
       assert.equal(args.head_sha, head);
       assert.equal(args.branch, pr.head.ref);
-      return [run, {...run, id: 11}, {...run, id: 13, display_title: "PPU CI for PR #269"}];
+      return runs;
     }
     if (route !== github.rest.actions.listJobsForWorkflowRun) return paginate(route, args);
     assert.equal(args.run_id, run.id);
@@ -233,7 +233,7 @@ test("PPU retry recovers from transient job list errors and restarts failed jobs
   await f.post("/rerun-failed-ci ppu");
   assert.deepEqual(f.waits, [1000, 2000, 4000]);
   assert.deepEqual(f.restarts, [["failed", f.run.id]]);
-  assert.deepEqual(f.replies, [`Retrying failed PPU jobs. ${f.run.html_url}`]);
+  assert.deepEqual(f.replies, [`Retrying failed PPU jobs. ${f.run.html_url}\n\n<!-- ppu-rerun 12 2 2 -->`]);
 });
 
 test("PPU retry reports unavailable job lists and never retries a permission error", async () => {
@@ -507,7 +507,7 @@ test("PR authors may retry only failed jobs after approval, including on forks",
         f.github.request = async (_, args) => {
           assert.equal(args.owner, "author");
           assert.equal(args.repo, "fork");
-          return {data: [{after: head, ref: args.ref, timestamp: "2026-11-20T10:00:00Z"}]};
+          return {data: [{id: 101, after: head, ref: args.ref, timestamp: "2026-11-20T10:00:00Z"}]};
         };
       }
       await f.post("/tag-and-rerun-ci ppu", "author");
@@ -563,6 +563,56 @@ test("both author commands respect the personal interval and writers bypass it",
   assert.deepEqual(f.restarts, [["failed", 12]]);
   await f.post("/rerun-failed-ci ppu", "author");
   assert.deepEqual(f.restarts, [["failed", 12], ["failed", 12]]);
+});
+
+test("a Performance or Nightly job finishing during retry checks blocks the author's restart", async () => {
+  for (const [workflow, lane] of [["pr-test-ppu.yml", "Performance"], ["nightly-test-ppu.yml", "Nightly"]]) {
+    let finished = false;
+    const f = await retryFixture([], () => { finished = true; });
+    const started = new Date(Date.now() - 60_000).toISOString();
+    const other = {...f.run, id: 34, display_title: `PPU ${lane} for PR #268`,
+      created_at: started, run_started_at: started};
+    f.github.rest.actions.listWorkflowRuns = async ({workflow_id}) => ({
+      data: {workflow_runs: workflow_id === workflow ? [other] : []},
+    });
+    f.github.paginate.iterator = async function* (_, {run_id}) {
+      assert.equal(run_id, other.id);
+      yield {data: [{started_at: started, steps: [
+        {name: "Run PPU job via Cluster Run action", conclusion: finished ? "failure" : null},
+      ]}]};
+    };
+    await f.post("/rerun-failed-ci ppu", "author");
+    assert.match(f.replies.at(-1), /120 minutes across PRs/);
+    assert.deepEqual(f.restarts, []);
+  }
+});
+
+test("a failed final history check cannot submit a retry", async () => {
+  const f = await retryFixture([], current => {
+    current.github.rest.actions.listWorkflowRuns = async () => {
+      throw Object.assign(new Error("private API details"), {status: 502});
+    };
+  });
+  await assert.rejects(f.post("/rerun-failed-ci", "author"), {status: 502});
+  assert.deepEqual(f.restarts, []);
+  assert.deepEqual(f.waits, [1000, 2000, 4000]);
+  assert.match(f.replies.at(-1), /No jobs were restarted/);
+  assert.doesNotMatch(f.replies.at(-1), /private API details/);
+});
+
+test("full restarts and cancellation recheck the command writer even with another valid approval", async () => {
+  for (const status of ["completed", "in_progress"]) {
+    const f = await retryFixture([]);
+    f.run.status = status;
+    let checks = 0;
+    f.github.rest.repos.getCollaboratorPermissionLevel = async ({username}) => ({
+      data: {permission: username === "maintainer" || (username === "other-writer" && ++checks === 1) ? "write" : "read"},
+    });
+    await f.post("/approve-ci", "other-writer");
+    assert.deepEqual(f.restarts, []);
+    assert.deepEqual(f.cancellations, []);
+    assert.match(f.replies.at(-1), /requires repository write access/);
+  }
 });
 
 test("transient history failures retry only reads and an unavailable history blocks the author", async () => {

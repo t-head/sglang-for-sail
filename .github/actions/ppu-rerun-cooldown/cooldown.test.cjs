@@ -111,6 +111,70 @@ test("successful work on another PR, commit or fork counts only for the same use
   }
 });
 
+test("legacy fork runs count by actor without a PR title or association", async () => {
+  for (const [workflow, display_title] of [
+    ["pr-test-ppu.yml", "PR Test (PPU)"], ["nightly-test-ppu.yml", "Nightly Test (PPU)"],
+  ]) {
+    const other = attempt(1, 0, {
+      id: 9, workflow, display_title, pull_requests: [], head_repository: {id: 456},
+    });
+    const f = fixture([attempt(1, 5, {jobs: []})], [other]);
+    assert.match(await f.manual(), /120 minutes.*14:00:00/);
+    assert.equal(await f.history(time(6), "unrelated"), undefined);
+  }
+});
+
+test("legacy bot work on a fork requires a unique trusted PR head", async () => {
+  const fork = {id: 456, owner: {login: "fork-owner"}};
+  const head = {repo: fork, ref: "feature", sha: "b".repeat(40)};
+  const other = attempt(1, 0, {
+    id: 9, workflow: "nightly-test-ppu.yml", display_title: "Nightly Test (PPU)", pull_requests: [],
+    head_repository: fork, head_branch: head.ref, head_sha: head.sha,
+    actor: {login: "github-actions[bot]"}, triggering_actor: {login: "github-actions[bot]"},
+  });
+  const f = fixture([attempt(1, 5, {jobs: []})], [other]);
+  const candidates = [
+    {number: 11, head: {...head, repo: {id: 789}}},
+    {number: 12, head: {...head, sha: pr.head.sha}},
+    {number: 13, head: {...head, ref: "different"}},
+  ];
+  f.github.rest.pulls = {list: Symbol("pulls")};
+  const paginate = f.github.paginate;
+  f.github.paginate = async (route, args) => {
+    if (route === f.github.rest.issues.listComments) return paginate(route, args);
+    assert.equal(route, f.github.rest.pulls.list);
+    assert.deepEqual(args, {...repo, state: "all", head: "fork-owner:feature", per_page: 100});
+    return candidates;
+  };
+  f.github.paginate.iterator = paginate.iterator;
+  await assert.rejects(f.manual(), /attribute.*PPU run/);
+  candidates.push({number: 43, head, user: pr.user});
+  assert.match(await f.manual(), /120 minutes.*14:00:00/);
+  assert.equal(await f.history(time(6), "fork-owner"), undefined);
+  other.run_attempt = 2;
+  f.comments.push(
+    {issue_number: 43, id: 3, node_id: "cmd", user: {login: "reviewer"}, body: "/rerun-failed-ci ppu"},
+    {issue_number: 43, node_id: "receipt", user: {login: "github-actions[bot]"}, body: "<!-- ppu-rerun 9 2 3 -->"},
+  );
+  f.github.graphql = async (_, {id}) => ({node: {
+    body: f.comments.find(c => c.node_id === id).body, lastEditedAt: null,
+  }});
+  assert.match(await f.history(time(6), "reviewer"), /120 minutes.*14:00:00/);
+  other.run_attempt = 1;
+  candidates.push({number: 44, head, user: {login: "other"}});
+  await assert.rejects(f.manual(), /attribute.*PPU run/);
+  other.jobs = [];
+  assert.equal(await f.manual(), undefined);
+});
+
+test("nightly plan selftests count only if they ran", async () => {
+  const step = {name: "Validate policies and public failure fixtures", conclusion: "skipped"};
+  const f = fixture([attempt(1, 0, {jobs: [{started_at: iso(1), steps: [step]}]})]);
+  assert.equal(await f.history(time(5)), undefined);
+  step.conclusion = "failure";
+  assert.match(await f.history(time(5)), /120 minutes.*14:00:00/);
+});
+
 test("a verified comment on another PR attributes the bot attempt to its requester", async () => {
   const other = attempt(2, 0, {
     id: 9, display_title: "PPU CI for PR #43", actor: {login: "somebody"},

@@ -3,6 +3,7 @@ const {setTimeout: delay} = require("node:timers/promises");
 const approval = require("../../scripts/ci/ppu/ppu_approval.cjs");
 const {findCooldown} = require("../actions/ppu-rerun-cooldown/history.cjs");
 
+const {targets, supportsModelSanity} = require("../../scripts/ci/ppu/ppu_targets.cjs");
 const {firstLine, unedited, routeCommand} = require("../../scripts/ci/ppu/ppu_slash_approval.cjs");
 
 async function retryRead(read, wait) {
@@ -75,6 +76,21 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     ).sort((a, b) => b.id - a.id)[0];
   }
 
+  async function readRetryState(run, read) {
+    try {
+      return await retryRead(read, wait);
+    } catch (error) {
+      const status = Number.isInteger(error.status) ? ` (HTTP ${error.status})` : "";
+      await reply(`Could not load PPU jobs or retry history${status}. No jobs were restarted. ` +
+        `Try \`/rerun-failed-ci ppu\` again later. ${run.html_url}`);
+      throw error;
+    }
+  }
+
+  const checkCooldown = run => !writer && readRetryState(run, () => findCooldown({
+    github, repo, run, requester: comment.user.login,
+  }));
+
   // Allow a newly pushed run to appear in the Actions API.
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
@@ -82,6 +98,7 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     if (current.head.sha !== sha || current.head.repo?.id !== pr.head.repo.id ||
         current.head.ref !== ref || current.base.ref !== pr.base.ref ||
         (!writer && current.user?.id !== comment.user.id) ||
+        approval.resolveTargetBranch(current) !== branch ||
         current.state !== "open" || current.draft || !hasLabel(current)) {
       return reply("The PR head or PPU opt-in changed. No run was restarted.");
     }
@@ -105,22 +122,11 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
         return reply(`PPU CI has already succeeded. A maintainer can use \`/approve-ci\` for a full run. ${run.html_url}`);
       }
       checkedAttempt = run.run_attempt;
-      try {
-        if (!writer) {
-          const cooldown = await retryRead(() => findCooldown({
-            github, repo, run, requester: comment.user.login,
-          }), wait);
-          if (cooldown) return reply(`${cooldown} ${run.html_url}`);
-        }
-        jobs = await retryRead(() => github.paginate(
-          github.rest.actions.listJobsForWorkflowRun, {...target, per_page: 30},
-        ), wait);
-      } catch (error) {
-        const status = Number.isInteger(error.status) ? ` (HTTP ${error.status})` : "";
-        await reply(`Could not load PPU jobs or retry history${status}. No jobs were restarted. ` +
-          `Try \`/rerun-failed-ci ppu\` again later. ${run.html_url}`);
-        throw error;
-      }
+      const cooldown = await checkCooldown(run);
+      if (cooldown) return reply(`${cooldown} ${run.html_url}`);
+      jobs = await readRetryState(run, () => github.paginate(
+        github.rest.actions.listJobsForWorkflowRun, {...target, per_page: 30},
+      ));
     }
 
     // The command author and the maintainer who approved the push can differ.
@@ -130,7 +136,6 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     });
     if (!await unedited(github, comment)) return;
     if (retry) {
-      if (writer && !await canWrite()) return denyCommand();
       // Reapplying the label can start a different run for the same SHA.
       if ((await latestRun())?.id !== candidate.id) {
         return reply("The selected PPU run is no longer current. No jobs were restarted.");
@@ -144,34 +149,22 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
       return reply(`The PPU run changed while checking jobs. No jobs were restarted. ${run.html_url}`);
     }
     if (!live.approved || live.sha !== sha || live.targetBranch !== branch) {
-      return reply("This commit still needs PPU CI approval. Post `/approve-ci`.");
-    }
-
-    // Failed-job retries inherit successful gates. Recheck the live PR and
-    // attempt immediately before either restart.
-    const live = await approval.resolve({
-      github, label, ref: sha,
-      context: {repo, eventName: "pull_request_target", payload: {pull_request: pr}},
-    });
-    if (!live.approved || live.sha !== sha || live.targetBranch !== "release/v1.0.0") {
       return reply("This commit still needs PPU CI approval. Ask a maintainer to post `/approve-ci`.");
     }
-    if (!await unedited(github, comment)) return;
-    const {data: checked} = await github.rest.actions.getWorkflowRun(target);
-    if (checked.run_attempt !== run.run_attempt) return;
-    if (run.status !== "completed" && checked.status === "completed") {
-      return handlePpuCommand({github, context, completedRun: checked});
-    }
-
+    if (writer && !await canWrite()) return denyCommand();
     const receipt = `<!-- ppu-rerun ${run.id} ${run.run_attempt + 1} ${comment.id} -->`;
     if (retry) {
       const gate = jobs.find(job => job.name === "pr-gate / approval");
       if (gate?.conclusion !== "success" ||
           gate.steps?.some(step => step.name === "PPU approval missing" && step.conclusion === "success") ||
-          jobs.some(job => ["release-v100", "release-v100 / check-changes"].includes(job.name) && job.conclusion === "skipped") ||
-          jobs.some(job => job.name === "release-v100 / pr-gate / approval" && job.conclusion !== "success")) {
+          jobs.some(job => [executor, executor + " / check-changes"].includes(job.name) && job.conclusion === "skipped") ||
+          jobs.some(job => job.name === executor + " / pr-gate / approval" && job.conclusion !== "success")) {
         return reply("The PPU gates did not pass. Ask a maintainer to post `/approve-ci` for a full run.");
       }
+      // Performance or Nightly may have finished while we paged through
+      // jobs and approvals. The workflow checks again on the new attempt.
+      const cooldown = await checkCooldown(run);
+      if (cooldown) return reply(`${cooldown} ${run.html_url}`);
       await github.rest.actions.reRunWorkflowFailedJobs(target);
       return reply(`Retrying failed PPU jobs. ${run.html_url}\n\n${receipt}`);
     }
