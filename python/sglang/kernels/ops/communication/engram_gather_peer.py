@@ -34,6 +34,7 @@ def _engram_gather_peer_kernel(
     MXFP4: tl.constexpr,
     DECODE_E4M3_BYTES: tl.constexpr,
     ALIGNED_FP8: tl.constexpr,
+    ALIGNED_SCALES: tl.constexpr,
     STATIC_STARTS: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
@@ -60,7 +61,10 @@ def _engram_gather_peer_kernel(
         w_base = tl.load(w_bias_ptr + owner)[:, None]
         ptrs = w_base.to(tl.pointer_type(tl.uint8)) + idx[:, None] * DIM + offs[None, :]
         ptrs = tl.max_contiguous(tl.multiple_of(ptrs, (1, 16)), (1, 16))
-        raw = tl.load(ptrs)
+        if ALIGNED_SCALES:
+            raw = tl.load(ptrs, eviction_policy="evict_first")
+        else:
+            raw = tl.load(ptrs)
         if DECODE_E4M3_BYTES:
             vals = _e4m3fn_to_float(raw)
         else:
@@ -68,7 +72,11 @@ def _engram_gather_peer_kernel(
         scales = tl.load(s_bias_ptr + owner)[:, None].to(tl.pointer_type(tl.uint8))
         sf_cols = tl.arange(0, DIM // BLK)
         sf_ptrs = scales + idx[:, None] * (DIM // BLK) + sf_cols[None, :]
-        exps = tl.load(sf_ptrs).to(tl.int32)
+        if ALIGNED_SCALES:
+            sf_ptrs = tl.max_contiguous(tl.multiple_of(sf_ptrs, (1, 8)), (1, 8))
+            exps = tl.load(sf_ptrs, eviction_policy="evict_first").to(tl.int32)
+        else:
+            exps = tl.load(sf_ptrs).to(tl.int32)
         scale = (exps << 23).to(tl.float32, bitcast=True)
         scale = tl.where(exps == 0, E8M0_ZERO, scale)
         scale = tl.where(exps == 255, float("nan"), scale)
@@ -104,6 +112,7 @@ def engram_gather_peer(
     mxfp4: bool = False,
     *,
     aligned_payload: bool = False,
+    aligned_scales: bool = False,
     static_starts=None,
 ) -> torch.Tensor:
     """Gather ``ids`` ([T, C] int, unit column stride) into ``out`` ([T, C, dim]
@@ -141,6 +150,7 @@ def engram_gather_peer(
             MXFP4=mxfp4,
             DECODE_E4M3_BYTES=is_sail() and get_device_sm() < 89,
             STATIC_STARTS=static_starts,
+            ALIGNED_SCALES=aligned_scales,
             ALIGNED_FP8=(
                 aligned_payload
                 and not mxfp4
