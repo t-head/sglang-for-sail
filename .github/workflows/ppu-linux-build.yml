@@ -2,13 +2,13 @@ name: PPU Linux Build
 
 on:
   push:
-    branches: [release/v1.0.0]
+    branches: [ppu1.7/1.0.0]
   workflow_dispatch:
 
 env:
   MAX_JOBS: "8"
   SGL_KERNEL_COMPILE_THREADS: "8"
-  PYTORCH_SAIL_ARCH: "ppu_10;ppu_15"
+  PYTORCH_SAIL_ARCH: "ppu_10;ppu_15;ppu_17"
   SGL_KERNEL_USE_SAILIFY: "1"
   SGLANG_BUILD_RUST_EXTS: "none"
   SGLANG_IS_IN_CI: "1"
