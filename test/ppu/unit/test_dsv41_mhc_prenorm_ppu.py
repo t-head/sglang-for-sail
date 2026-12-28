@@ -1,10 +1,9 @@
-"""PPU acceptance for the DeepGEMM mHC prenorm projection.
+"""PPU acceptance for the independent mHC prenorm projections.
 
-The independent coefficient path (the boundaries MegaMHC cannot fuse) must run
-its mix GEMM through ``tf32_hc_prenorm_gemm`` with a single K split, and must
-reproduce the Triton ``hc_mix_stats`` + ``hc_split_sinkhorn`` coefficients.
+Check both single-split DeepGEMM and V900P BF16x3 projections against
+the Triton ``hc_mix_stats`` + ``hc_split_sinkhorn`` coefficients.
 
-Run on PPU SM89+ with a DeepGEMM build that exports ``tf32_hc_prenorm_gemm``.
+Run on PPU SM89+. Only TF32 tests require DeepGEMM prenorm support.
 """
 
 import unittest
@@ -29,18 +28,21 @@ class TestMhcPrenormPPU(CustomTestCase):
             raise unittest.SkipTest("torch is not installed")
         if not torch.cuda.is_available():
             raise unittest.SkipTest("PPU is required")
-        from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
         from sglang.srt.utils import get_device_sm, is_sail
 
         if not is_sail() or get_device_sm() < 89:
             raise unittest.SkipTest("SAIL SM89+ is required")
+        cls.torch = torch
+
+    def require_tf32(self):
+        from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
+
         if not ENABLE_JIT_DEEPGEMM:
             raise unittest.SkipTest("JIT DeepGEMM is required")
         import deep_gemm
 
         if not callable(getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)):
             raise unittest.SkipTest("deep_gemm.tf32_hc_prenorm_gemm is required")
-        cls.torch = torch
 
     def make_inputs(self, rows):
         torch = self.torch
@@ -76,6 +78,7 @@ class TestMhcPrenormPPU(CustomTestCase):
                 self.assertLess(diff, 5e-5)
 
     def test_deepgemm_matches_triton_coefficients(self):
+        self.require_tf32()
         from sglang.kernels.ops.layernorm.mhc import (
             hc_mix_stats_sinkhorn_deepgemm,
             split_tf32_hc_weight,
@@ -100,6 +103,7 @@ class TestMhcPrenormPPU(CustomTestCase):
                     )
 
     def test_build_tf32_parts(self):
+        self.require_tf32()
         from sglang.kernels.ops.layernorm.mhc import (
             ppu_single_call_hc_prenorm_supported,
         )
@@ -119,6 +123,7 @@ class TestMhcPrenormPPU(CustomTestCase):
             self.assertTrue(torch.equal(high + low, fn))
 
     def test_single_call_matches_triton_coefficients(self):
+        self.require_tf32()
         from sglang.kernels.ops.layernorm.mhc import (
             hc_mix_stats_sinkhorn_deepgemm,
             ppu_single_call_hc_prenorm_supported,
@@ -141,7 +146,57 @@ class TestMhcPrenormPPU(CustomTestCase):
                 gemm.assert_called_once()
                 self.assert_triplet_close(actual, self.reference(x, fn, scale, base))
 
-    def test_dispatch_uses_deepgemm_on_ppu(self):
+    def test_v900p_attention_and_ffn_bf16x3(self):
+        from sglang.kernels.ops.layernorm import mhc as kernels
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.ppu.attention import (
+            ppu_mhc_prenorm_hooks as hooks,
+        )
+        from sglang.srt.models import deepseek_v4_mhc as model_mhc
+        from sglang.srt.plugins.hook_registry import HookRegistry
+        from sglang.srt.runtime_context import get_platform
+
+        if get_platform().device_sm != 90:
+            self.skipTest("V900P is required")
+        HookRegistry.apply_hooks()
+        with envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(True), self.torch.no_grad():
+            for layer_id, rows in ((0, 1024), (14, 4096), (39, 2049)):
+                x, fn, scale, base = self.make_inputs(rows)
+                layer = SimpleNamespace(
+                    config=SimpleNamespace(model_type="deepseek_v41"),
+                    hc_pre_from_prev_sublayer=True,
+                    hc_attn_fn=fn,
+                    hc_ffn_fn=-fn,
+                    _hc_attn_bf16_parts=None,
+                    _hc_ffn_bf16_parts=None,
+                    layer_id=layer_id,
+                    _init_hyper_connections=lambda: None,
+                )
+                hooks._ppu_build_prenorm_parts(lambda _: None, layer)
+                for sublayer in ("attn", "ffn"):
+                    weight = getattr(layer, f"hc_{sublayer}_fn")
+                    hc = model_mhc.HcSubLayer(
+                        model_mhc.HcConfig(HC, ITERS, EPS, RMS_EPS, HIDDEN, True, False),
+                        weight,
+                        scale,
+                        base,
+                        SimpleNamespace(),
+                        None,
+                        getattr(layer, f"_hc_{sublayer}_bf16_parts"),
+                    )
+                    with self.subTest(layer=layer_id, sublayer=sublayer), patch.object(
+                        kernels,
+                        "hc_mix_stats_sinkhorn_bf16x3",
+                        wraps=kernels.hc_mix_stats_sinkhorn_bf16x3,
+                    ) as project:
+                        actual = model_mhc._mix_stats_impl(hc, x.view(rows, HC, HIDDEN))
+                        project.assert_called_once()
+                        self.assert_triplet_close(
+                            actual, self.reference(x, weight, scale, base)
+                        )
+
+    def test_dispatch_uses_deepgemm_on_other_ppus(self):
+        self.require_tf32()
         from sglang.kernels.ops.layernorm import mhc as kernels
         from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.ppu.attention import (  # noqa: F401
@@ -152,6 +207,8 @@ class TestMhcPrenormPPU(CustomTestCase):
         from sglang.srt.runtime_context import get_platform
 
         HookRegistry.apply_hooks()
+        if get_platform().device_sm == 90:
+            self.skipTest("V900P uses BF16x3")
         self.assertTrue(get_platform().is_ppu)
         torch = self.torch
         x, fn, scale, base = self.make_inputs(1024)
