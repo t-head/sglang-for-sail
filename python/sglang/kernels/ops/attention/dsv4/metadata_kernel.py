@@ -346,3 +346,81 @@ def build_low_ratio_metadata(seq_lens, out_loc, topk) -> LowRatioMetadata:
         seq_lens, out_loc, *outputs, topk, padded, triton.next_power_of_2(padded)
     )
     return LowRatioMetadata(*outputs)
+
+
+@triton.jit
+def _low_ratio_prefill_metadata_kernel(
+    LENS,
+    LOC,
+    OUT1,
+    LEN1,
+    SPARSE1,
+    OUT2,
+    LEN2_RAW,
+    LEN2,
+    SPARSE2,
+    N,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < N
+    length = tl.load(LENS + offs, mask=m, other=0).to(tl.int32)
+    loc = tl.load(LOC + offs, mask=m, other=0).to(tl.int64)
+    len1 = tl.maximum(length, 1)
+    len2_raw = length >> 1
+    len2 = tl.maximum(len2_raw, 1)
+    tl.store(OUT1 + offs, loc, mask=m)
+    tl.store(LEN1 + offs, len1, mask=m)
+    tl.store(SPARSE1 + offs, tl.minimum(len1, TOPK), mask=m)
+    tl.store(OUT2 + offs, tl.where((length & 1) == 0, loc >> 1, -1), mask=m)
+    tl.store(LEN2_RAW + offs, len2_raw, mask=m)
+    tl.store(LEN2 + offs, len2, mask=m)
+    tl.store(SPARSE2 + offs, tl.minimum(len2, TOPK), mask=m)
+
+
+def build_low_ratio_prefill_metadata(
+    seq_lens: torch.Tensor,
+    out_loc: torch.Tensor,
+    topk: int,
+) -> LowRatioMetadata:
+    assert seq_lens.numel() == out_loc.numel()
+    rows = seq_lens.numel()
+    kw = {"device": seq_lens.device, "dtype": torch.int32}
+    padded = triton.cdiv(topk, 64) * 64
+    c1_out_loc = torch.empty(rows, device=out_loc.device, dtype=torch.int64)
+    c1_seq_lens = torch.empty(rows, **kw)
+    c1_sparse_lens = torch.empty(rows, **kw)
+    c2_out_loc = torch.empty(rows, device=out_loc.device, dtype=torch.int64)
+    c2_seq_lens_raw = torch.empty(rows, **kw)
+    c2_seq_lens = torch.empty(rows, **kw)
+    c2_sparse_lens = torch.empty(rows, **kw)
+    if rows > 0:
+        _low_ratio_prefill_metadata_kernel[(triton.cdiv(rows, 256),)](
+            seq_lens,
+            out_loc,
+            c1_out_loc,
+            c1_seq_lens,
+            c1_sparse_lens,
+            c2_out_loc,
+            c2_seq_lens_raw,
+            c2_seq_lens,
+            c2_sparse_lens,
+            rows,
+            TOPK=topk,
+            BLOCK=256,
+            num_warps=4,
+        )
+    c1_page_indices = torch.full((rows, padded), -1, **kw)
+    c2_page_indices = torch.full((rows, padded), -1, **kw)
+    return LowRatioMetadata(
+        c1_out_loc=c1_out_loc,
+        c1_seq_lens=c1_seq_lens,
+        c1_sparse_lens=c1_sparse_lens,
+        c1_page_indices=c1_page_indices,
+        c2_out_loc=c2_out_loc,
+        c2_seq_lens_raw=c2_seq_lens_raw,
+        c2_seq_lens=c2_seq_lens,
+        c2_sparse_lens=c2_sparse_lens,
+        c2_page_indices=c2_page_indices,
+    )

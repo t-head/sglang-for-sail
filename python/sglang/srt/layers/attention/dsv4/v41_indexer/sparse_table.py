@@ -506,6 +506,10 @@ def _row_pair_ids(rows_per_request: List[int], *, device: torch.device) -> torch
     the ids only have to delimit what it already groups, and its page table is
     indexed by Q row rather than by the id value, so the ids never address anything.
     A wider BLOCK_Q would need the pair width here to follow it."""
+    if len(rows_per_request) == 1:
+        return torch.arange(
+            rows_per_request[0], dtype=torch.int32, device=device
+        ).bitwise_and_(-2)
     counts = async_h2d(rows_per_request, dtype=torch.int64, device=device)
     rows = sum(rows_per_request)
     row = torch.arange(rows, device=device)
