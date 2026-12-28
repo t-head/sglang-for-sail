@@ -10,9 +10,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import deepgemm_snapshot as dg
-import publish_deepgemm_snapshot as writer
-import recipe_deepgemm_cache as cache
+import operator_cache as cache
+import operator_snapshot as dg
+import publish_operator_snapshot as writer
 
 HERE = Path(__file__).resolve().parent
 
@@ -209,7 +209,7 @@ class SnapshotTest(unittest.TestCase):
     def test_publishers_merge_after_locking(self):
         cli = [
             sys.executable,
-            str(HERE / "publish_deepgemm_snapshot.py"),
+            str(HERE / "publish_operator_snapshot.py"),
             "--root",
             str(self.root),
             "--sdk",
@@ -355,7 +355,11 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((work / "legacy").exists())
-        return work / "deepgemm-cache-export"
+        return (
+            work
+            / "deepgemm-cache-export"
+            / ("" if tier == "light_perf" else "deepgemm")
+        )
 
     def test_protected_push_bootstraps_then_exports_only_missing_keys(self):
         store = dg.namespace(self.root, "sdk", "1.0+test", "board")
@@ -381,7 +385,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         delta = self.run_recipe("perf", tier="light_perf")
         for case, i in [("prefill", 3), ("decode", 4)]:
             self.assertEqual(
-                {p.name for p in (delta / case / "cache").iterdir()}, {key(i)}
+                {p.name for p in (delta / case / "deepgemm/cache").iterdir()}, {key(i)}
             )
         _, entries = dg.manifest(store, dg.current(store))
         self.assertEqual(set(entries), {key(1), key(2), key(3)})
@@ -468,7 +472,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             EXPECT_HIT="1",
             KEYS="1 2",
         )
-        self.assertEqual(cache.keys(delta), {key(2)})
+        self.assertEqual({p.name for p in (delta / "cache").iterdir()}, {key(2)})
         self.assertEqual(dg.restore(store, self.root / "after-push"), 2)
 
     def test_runtime_versions_are_independent(self):
@@ -508,7 +512,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             patch.dict(os.environ, PPU_CI_BOARD="board"),
             self.assertRaises(ValueError),
         ):
-            cache.publish_shared(src, self.root)
+            cache.publish_shared(src, self.root, "board", dg.DeepGEMM)
         base = self.root / "baseline"
         base.mkdir()
         (base / "CURRENT").write_text("")
@@ -517,7 +521,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             patch.object(cache, "runtime_build", return_value="other\nlib\n"),
             self.assertRaises(ValueError),
         ):
-            cache.export_delta(src, self.root / "export", base)
+            cache.export_delta(src, self.root / "export", base, dg.DeepGEMM)
         self.assertFalse((self.root / "export").exists())
 
     def test_recipes_share_only_the_read_only_seed(self):

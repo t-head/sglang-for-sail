@@ -23,8 +23,15 @@ deepgemm_worker_prepare() {
         mkdir -m 700 -- "$candidate_cache" || return 1
         copy_args=("$seed_stage" "$candidate_cache")
         if [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
-            seed_stage="$cache_work/baseline"
-            copy_args=(--seed-shared --baseline "$seed_stage" "$source_dir/.ppu-deepgemm-seed" "$candidate_cache")
+            operator_work=$cache_work
+            python3 -I -B "$_deepgemm_component/operator_cache.py" prepare \
+                "$source_dir/.ppu-deepgemm-seed" "$operator_work" || echo 'Operator restore skipped.'
+            if [[ -f "$operator_work/rtc/config/acompute.cfg" ]]; then
+                export ALIPPU_CONFIG_PATH="$operator_work/rtc/config"
+            fi
+            export SGLANG_DG_CACHE_DIR="$candidate_cache"
+            export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
+            return 0
         fi
         if [[ "$seed_mode" == record || "$seed_mode" == private ]] ||
             python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" "${copy_args[@]}"; then
@@ -34,12 +41,6 @@ deepgemm_worker_prepare() {
             fi
             export SGLANG_DG_CACHE_DIR="$candidate_cache"
             export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
-        elif [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
-            # Never use a partial copy or export from a failed restore.
-            seed_mode=private
-            export SGLANG_DG_CACHE_DIR="$cache_work/empty"
-            export DG_JIT_CACHE_DIR="$SGLANG_DG_CACHE_DIR" DG_CACHE_DIR="$SGLANG_DG_CACHE_DIR"
-            mkdir -m 700 -- "$SGLANG_DG_CACHE_DIR" || return 1
         else
             # Never export the node-local fallback cache after a failed restore.
             seed_mode=""
@@ -51,7 +52,9 @@ deepgemm_worker_run() {
     python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
     local -a export_args
     if [[ "$seed_mode" == shared_update ]]; then
-        export_args=(--export-delta --baseline "$seed_stage")
+        python3 -I -B "$_deepgemm_component/operator_cache.py" export \
+            "$operator_work" "$cache_export" || echo 'Operator export skipped.'
+        return 0
     elif [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
         if [[ -e "$PPU_CI_DEEPGEMM_INCOMPLETE" ]]; then
             echo 'DeepGEMM case usage incomplete. Skipping cache export.'

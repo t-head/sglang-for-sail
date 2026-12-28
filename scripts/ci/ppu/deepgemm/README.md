@@ -1,30 +1,36 @@
-# Shared DeepGEMM snapshots for PPU recipes
+# Shared operator snapshots for PPU recipes
 
 Fast Sanity, Light Perf and Nightly (Model Sanity and E2E Perf) can build
 a shared cache as they run. Protected pushes and Nightly jobs testing an
 approved protected commit populate it. PRs and unverified revisions only
 read it. No initial warmup workflow is required.
-Leave `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` unset to keep the per-branch cache.
+With both snapshot roots unset, the existing DeepGEMM branch cache stays active.
 
 ## Configure the trusted Recipe runner
 
-Set the Actions variable `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` to the existing
-canonical store path. The Nightly workflow enables
-`PPU_CI_DEEPGEMM_PODS=true` with the read-only Cluster Run backend.
+Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to an absolute directory
+on the read-only NAS mount. The existing `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` is
+also supported. If only that variable is set, its final component must be
+`deepgemm` and its parent becomes the operator root. The generic root takes
+precedence. No migration of existing DeepGEMM snapshots is necessary.
+
+The release workflow selects `PPU_CI_OPERATOR_CACHES=deepgemm,rtc` and
+`PPU_CI_DEEPGEMM_PODS=true`. Callers that omit the list retain DeepGEMM only.
+The existing component path, script entry points and mode variable remain
+compatible with release callers. The two operators share one maintenance job.
 The CPU job validates the path and prepares mount instructions. It never
 opens the snapshot store. The separate CI configuration, staging and
 evidence mounts are still needed.
 
-| Role | Writable storage under the configured root |
+| Role | Writable storage under the operator root |
 | --- | --- |
-| Compute Pod | `.ci-runs/<run>-<attempt>/<tier>/<board>/<model>` mounted at `/recipe-jit` |
-| Publisher Pod | `v1` only |
-| Cleanup Pod | `.ci-runs` only |
+| Compute Pod | `deepgemm/.ci-runs/<run>-<attempt>/<tier>/<board>/<model>` mounted at `/recipe-jit` |
+| Publisher Pod | `deepgemm/v1` and `rtc/v1` only |
+| Cleanup Pod | `deepgemm/.ci-runs` only |
 | CPU runner | None |
 
 Workers read the shared store and keep JIT output private. Worker exports
-use `exports/rank-<index>` within the scratch mount, with a case subdirectory
-for Light Perf. The publisher and cleaner run trusted code in separate
+use `exports/rank-<index>/[<light-perf-case>/]<operator>` within that mount. The publisher and cleaner run trusted code in separate
 Pods using the default digest-pinned maintenance image. Neither checks out
 the PR head. Use a common storage identity for publishers so each can lock,
 hard-link files and prune old revisions. vLLM SAIL can mount the same store
@@ -32,23 +38,38 @@ under another path.
 
 ## How the cache grows
 
-For a digest-pinned image, the Pod reads the full `Release version` from
-`hgcc --version` and `importlib.metadata.version("deep-gemm")`, including
-the local build suffix. It combines them with the scheduled `PPU_CI_BOARD`
-to resolve `v1/<sdk>/<deepgemm>/<board>/current`. Compatible images can
-share on their first run, without first recording an image digest.
-The worker verifies file checksums while copying into a fresh writable JIT
-directory for each case or rank, including separate prefill and decode cases.
-An unavailable mount, unknown version or failed verification results in a
-private run without publication. DeepGEMM compiles missing keys locally. A restored
-key count measures available kernels, not actual hits.
+In a digest-pinned worker, `hgcc --version` supplies the full SDK release.
+The scheduler supplies the board. DeepGEMM also uses the exact `deep-gemm`
+package version including any local build suffix. RTC ships with the SDK.
+Each adapter defines its compatibility fields, native keys and allowed files.
+
+| Operator | Store under the operator root | Native entry inside the private cache |
+| --- | --- | --- |
+| DeepGEMM | `deepgemm/v1/<sdk>/<library>/<board>` | `cache/kernel.<name>.<hash>/kernel.cu` and one `kernel.cubin` or `kernel.hgbin` |
+| RTC | `rtc/v1/<sdk>/<board>` | `cache/PPU<four digits>/<native filename>.bin` |
+
+The worker sets `ALIPPU_CONFIG_PATH` to a private configuration directory
+before starting the workload. Its `acompute.cfg` points `RTC_CACHE_PATH`
+at the private cache. Other flags, including an explicit RTC disable, stay
+intact. The worker leaves the SDK installation untouched. The publisher
+requires each RTC filename to start with its reported SDK release.
+
+There is no framework, image, PR, model or shape in the namespace. The
+operator library decides which restored artifacts it can actually use.
+The full RTC filename and chip directory form one key. One shape need not
+correspond to one key. Each store has its own lock, current revision,
+checksums and retention history. Failure to identify or restore one operator
+disables export for that operator only. A missing `current` is a cold start.
+Each rank and each Light Perf case has a fresh private directory.
+`restored_keys` counts verified copies. To measure actual hits, trace file
+reads in a fresh process and check for recompilation and new files.
 
 1. With no `current` pointer, the first eligible writer starts with an empty
    private cache. Its delta includes every kernel compiled by that case.
    An ordinary PR with no snapshot runs privately and leaves the store empty.
 2. Each worker remembers the restored keys and builds in its own temporary
-   directory. Successful eligible runs export only new keys and both build
-   identifiers. The worker checks the versions again before export. A change
+   directory. Successful eligible runs export only new keys and the operator’s
+   build identifiers. The worker checks the versions again before export. A change
    skips export. No new keys means no export and no new revision.
 3. After the matrix finishes, the maintenance job checks the source SHA and
    trigger again. A push must test the exact commit on a protected branch.
@@ -73,16 +94,22 @@ from a completed and independently validated warmup. Never ingest PR artifacts.
 The input must contain `cache/kernel.<name>.<32 lowercase hex digits>/` with
 `kernel.cu` and exactly one of `kernel.cubin` or `kernel.hgbin`.
 For these manual commands only, set `sdk` and `library` to the exact builds
-of the source kernels or rollback target.
+of the source kernels or rollback target and `operator_root` to their common parent.
 
 ```bash
 umask 022
-publisher=(python3 -IB scripts/ci/ppu/deepgemm/publish_deepgemm_snapshot.py
-    --root "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" --sdk "$sdk"
+publisher=(python3 -IB scripts/ci/ppu/deepgemm/publish_operator_snapshot.py
+    --operator deepgemm --root "$operator_root/deepgemm" --sdk "$sdk"
     --version "$library" --board "$PPU_CI_BOARD")
 "${publisher[@]}" --publish "$TRUSTED_JIT_DIR"
 # To roll back, select an existing revision printed by a previous publish.
 "${publisher[@]}" --rollback v000000000001
+
+# RTC input contains cache/PPUdddd/*.bin and needs no library version.
+rtc=(python3 -IB scripts/ci/ppu/deepgemm/publish_operator_snapshot.py
+    --operator rtc --root "$operator_root/rtc" --sdk "$sdk" --board "$PPU_CI_BOARD")
+"${rtc[@]}" --publish "$TRUSTED_RTC_DIR"
+"${rtc[@]}" --rollback v000000000001
 ```
 
 The filesystem must support exclusive directory creation across nodes, hard links,
@@ -90,7 +117,8 @@ relative symlinks and atomic rename within one mount. Under the namespace lock,
 the writer re-reads the active revision and adds only missing native keys.
 For an existing key it keeps the original files and checksums, even if an
 independent compiler invocation produced a different binary. A different
-`kernel.cu` digest emits a warning naming the skipped key. Other new keys
+DeepGEMM `kernel.cu` digest or RTC `.bin` digest emits a warning naming
+the skipped key. Other new keys
 still publish. With no new keys, the active revision stays unchanged.
 
 The writer hard-links existing files, verifies all retained and new files,

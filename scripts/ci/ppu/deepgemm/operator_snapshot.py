@@ -1,0 +1,223 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read the portable v1 operator snapshot format into a fresh private cache."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+from pathlib import Path
+
+REVISION = re.compile(r"v[0-9]{12}")
+KEY = re.compile(r"kernel\.[a-zA-Z0-9_.-]+\.[0-9a-f]{32}")
+BINARIES = {"kernel.cubin", "kernel.hgbin"}
+
+
+class DeepGEMM:
+    name = "deepgemm"
+    label = "DeepGEMM"
+    package = "deep-gemm"
+    identity = "kernel.cu"
+
+    @staticmethod
+    def versions(sdk, library):
+        return sdk, library
+
+    @staticmethod
+    def folder(key):
+        return key
+
+    @staticmethod
+    def validate(key, files):
+        if (
+            not KEY.fullmatch(key)
+            or len(files) != 2
+            or "kernel.cu" not in files
+            or not BINARIES.intersection(files)
+        ):
+            raise ValueError("invalid DeepGEMM entry")
+
+    @staticmethod
+    def scan(cache, *, strict):
+        for item in directory(cache).glob("kernel.*"):
+            files = {f.name for f in directory(item).iterdir()}
+            if not strict:
+                # The JIT may also leave locks or temporary compiler files.
+                files &= BINARIES | {"kernel.cu"}
+            DeepGEMM.validate(item.name, files)
+            yield item.name, files
+
+
+class RTC:
+    """The SDK selects a binary by chip directory and the entire native filename."""
+
+    name = "rtc"
+    label = "RTC"
+    package = None
+    identity = None
+    chip = re.compile(r"PPU[0-9]{4}")
+    binary = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,250}\.bin")
+
+    @staticmethod
+    def versions(sdk, library):
+        if library is not None:
+            raise ValueError("RTC is bundled with the SDK")
+        return (sdk,)
+
+    @staticmethod
+    def folder(key):
+        return key.partition("/")[0]
+
+    @staticmethod
+    def validate(key, files):
+        chip, _, name = key.partition("/")
+        if (
+            not RTC.chip.fullmatch(chip)
+            or not RTC.binary.fullmatch(name)
+            or set(files) != {name}
+        ):
+            raise ValueError("invalid RTC entry")
+
+    @staticmethod
+    def check_sdk(store, entries):
+        # RTC names embed the SDK release. Refuse mislabeled binaries even
+        # when a worker supplied internally consistent checksums.
+        prefix = store.parent.name + "_"
+        if any(not key.partition("/")[2].startswith(prefix) for key in entries):
+            raise ValueError("RTC filename does not match SDK release")
+
+    @staticmethod
+    def scan(cache, *, strict):
+        for chip in directory(cache).iterdir():
+            if not RTC.chip.fullmatch(chip.name):
+                if strict:
+                    raise ValueError("invalid RTC chip directory")
+                continue
+            for item in directory(chip).iterdir():
+                if not strict and not item.name.endswith(".bin"):
+                    continue
+                key = f"{chip.name}/{item.name}"
+                RTC.validate(key, {item.name})
+                yield key, {item.name}
+
+
+OPERATORS = {op.name: op for op in (DeepGEMM, RTC)}
+
+
+def namespace(
+    root: Path, sdk: str, version: str | None, board: str, op=DeepGEMM
+) -> Path:
+    fields = (*op.versions(sdk, version), board)
+    for part in fields:
+        if not part or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", part):
+            raise ValueError("invalid operator compatibility field")
+    path = root.joinpath("v1", *fields)
+    if not root.is_absolute() or path.resolve() != path:
+        raise ValueError("expected a canonical snapshot root")
+    return path
+
+
+def directory(path: Path) -> Path:
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise ValueError("invalid snapshot directory")
+    return path
+
+
+def regular(path: Path) -> Path:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise ValueError("invalid snapshot file")
+    return path
+
+
+def digest(path: Path) -> str:
+    result = hashlib.sha256()
+    with regular(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def current(store: Path) -> str:
+    target = os.readlink(store / "current")
+    if not target.startswith("snapshots/") or not REVISION.fullmatch(target[10:]):
+        raise ValueError("invalid operator snapshot pointer")
+    return target[10:]
+
+
+def manifest(store: Path, revision: str, op=DeepGEMM) -> tuple[Path, dict]:
+    if not REVISION.fullmatch(revision):
+        raise ValueError("invalid operator revision")
+    path = directory(directory(store / "snapshots") / revision)
+    entries = json.loads(regular(path / "manifest.json").read_bytes())
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError("empty operator snapshot")
+    for key, files in entries.items():
+        if not isinstance(files, dict) or not all(
+            isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+            for value in files.values()
+        ):
+            raise ValueError("invalid snapshot digests")
+        op.validate(key, files)
+    if op is RTC:
+        RTC.check_sdk(store, entries)
+    return directory(path / "cache"), entries
+
+
+def restore(store: Path, private: Path, op=DeepGEMM) -> int:
+    """Never write to the mount. Retry if retention overtakes a slow copy."""
+    private.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory(private)
+    if os.path.lexists(private / "cache"):
+        raise ValueError("private cache already exists")
+    for attempt in range(2):
+        try:
+            revision = current(store)
+            source, entries = manifest(store, revision, op)
+            with tempfile.TemporaryDirectory(dir=private) as tmp:
+                staged = Path(tmp) / "cache"
+                for key, files in entries.items():
+                    origin = directory(source / op.folder(key))
+                    dest = staged / op.folder(key)
+                    dest.mkdir(parents=True, exist_ok=True)
+                    for name, expected in files.items():
+                        shutil.copyfile(regular(origin / name), dest / name)
+                        if digest(dest / name) != expected:
+                            raise ValueError("operator checksum mismatch")
+                staged.rename(private / "cache")
+            return len(entries)
+        except OSError:
+            if attempt:
+                raise
+    raise AssertionError("unreachable")
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--root", type=Path, required=True)
+    cli.add_argument("--sdk", required=True)
+    cli.add_argument("--operator", choices=OPERATORS, default="deepgemm")
+    cli.add_argument("--version", help="Exact library build (required for DeepGEMM)")
+    cli.add_argument("--board", required=True)
+    return cli
+
+
+if __name__ == "__main__":
+    cli = parser()
+    cli.add_argument("private", type=Path)
+    args = cli.parse_args()
+    op = OPERATORS[args.operator]
+    try:
+        count = restore(
+            namespace(args.root, args.sdk, args.version, args.board, op),
+            args.private,
+            op,
+        )
+    except (OSError, ValueError, RuntimeError):
+        raise SystemExit(f"Shared {op.label} snapshot unavailable") from None
+    print(f"{op.label} snapshot restored_keys={count}")

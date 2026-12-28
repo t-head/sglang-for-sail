@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import deepgemm_snapshot as dg
-import publish_deepgemm_snapshot as writer
+import operator_cache as cache
+import operator_snapshot as snapshot
 
 TIERS = {"fast_sanity", "model_sanity", "light_perf", "e2e_perf"}
 BOARDS = {"ZW-M890P", "OAM-810E"}
@@ -44,7 +44,11 @@ def case_path(base, board, model):
 def from_env():
     env = os.environ
     return dict(
-        root=env["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"],
+        root=(
+            env["PPU_CI_OPERATOR_CACHE_ROOT"] + "/deepgemm"
+            if env.get("PPU_CI_OPERATOR_CACHE_ROOT")
+            else env["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"]
+        ),
         run=env["GITHUB_RUN_ID"] + "-" + env["GITHUB_RUN_ATTEMPT"],
         tier=env["TIER"],
     )
@@ -76,16 +80,24 @@ def outputs(**fields):
             print(f"{name}={value}", file=out)
 
 
+def stores(plan):
+    root = Path(plan["root"])
+    return {
+        op: cache.operator_root(root, op) for op in cache.operators(plan["operators"])
+    }
+
+
 def setup():
     plan = from_env()
     base = run_path(**plan)
-    root = Path(plan["root"])
+    plan["operators"] = os.environ.get("PPU_CI_OPERATOR_CACHES", "deepgemm")
+    mounts = [f"{root}/v1:{root}/v1:rw" for root in stores(plan).values()]
     plan["source"] = os.environ["PPU_CI_SOURCE_SHA"]
     plan["eligible"] = eligible(os.environ)
     PLAN.write_text(json.dumps(plan))
     outputs(
         eligible=str(plan["eligible"]).lower(),
-        publish_mount=f"{root}/v1:{root}/v1:rw",
+        publish_mount=",".join(mounts),
         cleanup_mount=f"{base.parent.parent}:/dg-ci-runs:rw",
     )
 
@@ -104,7 +116,7 @@ def approved(plan, matrix, evidence):
         record = evidence / f"{tier}-{model}-{attempt}" / "recipe.json"
         if not record.is_file():
             continue
-        row = json.loads(dg.regular(record).read_bytes())
+        row = json.loads(snapshot.regular(record).read_bytes())
         if not (
             row.get("outcome") == "pass"
             and row.get("source_sha") == plan["source"]
@@ -130,29 +142,20 @@ def approved(plan, matrix, evidence):
     return cases
 
 
-def publish_one(root, path, board):
-    require(
-        path.resolve() == path and not os.access(path, os.W_OK), "unsafe export mount"
-    )
-    build = dg.regular(dg.directory(path) / "BUILD")
-    require(build.stat().st_size <= 512, "oversize build metadata")
-    sdk, version = build.read_text().splitlines()
-    store = dg.namespace(root, sdk, version, board)
-    revision = writer.publish(store, path)
-    print(f"DeepGEMM publisher verified {revision}", flush=True)
-
-
 def publish(plan):
-    root = Path(plan["root"])
     base = run_path(plan["root"], plan["run"], plan["tier"])
     require(
-        plan["eligible"]
-        and root.resolve() == root
-        and not os.access(root, os.W_OK)
-        and os.access(root / "v1", os.W_OK)
-        and not os.access(base, os.W_OK),
+        plan["eligible"] and not os.access(base, os.W_OK),
         "incorrect publisher permissions",
     )
+    roots = stores(plan)
+    for root in roots.values():
+        require(
+            root.resolve() == root
+            and not os.access(root, os.W_OK)
+            and os.access(root / "v1", os.W_OK),
+            "incorrect publisher permissions",
+        )
     failed = 0
     for board, model, rank, name in plan["cases"]:
         require(
@@ -162,14 +165,18 @@ def publish(plan):
             "invalid case",
         )
         folder = case_path(base, board, model) / "exports" / f"rank-{rank}"
-        delta = folder / name
-        if not os.path.lexists(delta / "BUILD"):
-            continue
-        try:
-            publish_one(root, delta, board)
-        except (OSError, ValueError, TimeoutError, RuntimeError) as exc:
-            print(f"DeepGEMM publication skipped ({type(exc).__name__})", flush=True)
-            failed += 1
+        for op, root in roots.items():
+            delta = folder / name / op.name
+            if not os.path.lexists(delta / "BUILD"):
+                continue
+            try:
+                require(not os.access(delta, os.W_OK), "unsafe export mount")
+                cache.publish_shared(delta, root, board, op)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(
+                    f"{op.label} publication skipped ({type(exc).__name__})", flush=True
+                )
+                failed += 1
     require(not failed, "incomplete publication")
 
 
@@ -185,18 +192,19 @@ def clean(plan, mount=Path("/dg-ci-runs")):
         "unsafe cleanup target",
     )
     if os.path.lexists(target):
-        shutil.rmtree(dg.directory(target))
+        shutil.rmtree(snapshot.directory(target))
     try:
         target.parent.rmdir()
     except (FileNotFoundError, OSError):
         # Other tiers in the same workflow may still be active.
         pass
     require(not os.path.lexists(target), "cleanup incomplete")
-    print("DeepGEMM attempt scratch removed", flush=True)
+    print("Operator cache attempt scratch removed", flush=True)
 
 
 def main(action):
     if action == "worker":
+        cache.operators(os.environ.get("PPU_CI_OPERATOR_CACHES", "deepgemm"))
         base = run_path(**from_env())
         print(case_path(base, os.environ["PPU_CI_BOARD"], os.environ["MODEL_KEY"]))
     elif action == "setup":
@@ -211,14 +219,14 @@ def main(action):
             plan, json.loads(os.environ["DG_MODELS"]), Path("evidence")
         )
         PLAN.write_text(json.dumps(plan))
-        print(f"DeepGEMM approved exports: {len(plan['cases'])}")
+        print(f"Operator cache approved exports: {len(plan['cases'])}")
         outputs(publish=str(bool(plan["cases"])).lower())
     elif action == "publish":
         publish(json.loads(PLAN.read_text()))
     elif action == "clean":
         plan = json.loads(PLAN.read_text())
         require(
-            not os.access(Path(plan["root"]) / "v1", os.W_OK),
+            all(not os.access(r / "v1", os.W_OK) for r in stores(plan).values()),
             "writable snapshots during cleanup",
         )
         clean(plan)

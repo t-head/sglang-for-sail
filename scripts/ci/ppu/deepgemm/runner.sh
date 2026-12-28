@@ -43,6 +43,9 @@ _deepgemm_shared_target() {
 
 deepgemm_prepare() {
     local mode=$1 root=$2
+    if [[ -n "${PPU_CI_OPERATOR_CACHE_ROOT:-}" ]]; then
+        export PPU_CI_DEEPGEMM_SNAPSHOT_ROOT="$PPU_CI_OPERATOR_CACHE_ROOT/deepgemm"
+    fi
     local scope base_scope="" case_path target fallback="" stage worker_component
     local can_publish=false case_id case_mode seed_mode publish=""
     local -a case_ids
@@ -89,7 +92,9 @@ deepgemm_prepare() {
         mkdir -m 700 -- "$stage" || return 1
         if [[ "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" == /* && "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" != *[$'\r\n']* ]]; then
             printf '%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" > "$stage/ROOT" || return 1
+            local operators=deepgemm
             if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+                operators=${PPU_CI_OPERATOR_CACHES:-deepgemm}
                 local scratch
                 scratch=$(TIER="$mode" python3 -I -B "$_deepgemm_component/snapshot_pod.py" worker) || return 1
                 # Only this worker's scratch is writable. The backend supplies the
@@ -97,6 +102,7 @@ deepgemm_prepare() {
                 export INPUT_HOST_VOLUMES="$scratch:/recipe-jit:rw"
                 touch "$stage/POD" || return 1
             fi
+            printf '%s\n' "$operators" > "$stage/OPERATORS" || return 1
             shared_mode=shared
             if shared_target=$(_deepgemm_shared_target); then
                 shared_mode=shared_update
@@ -131,7 +137,7 @@ deepgemm_prepare() {
     fi
     if [[ -n "$seed_mode" ]]; then
         mkdir -m 700 -- "$worker_component" || return 1
-        cp -- "$_deepgemm_component"/{worker.sh,worker.py,deepgemm_snapshot.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/" || return 1
+        cp -- "$_deepgemm_component"/{worker.sh,worker.py,operator_snapshot.py,operator_cache.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/" || return 1
         PPU_CI_DEEPGEMM_SEED_MODE=$seed_mode
         deepgemm_seed_publish=$publish
     fi
@@ -142,8 +148,8 @@ _deepgemm_publish_case() {
     local incoming="$raw/deepgemm-cache-export$suffix"
     [[ -d "$incoming" && ! -L "$incoming" ]] || return 0
     if [[ "$deepgemm_seed_publish" == shared:* ]]; then
-        if ! (umask 022; python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
-            --publish-shared "$incoming" "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" >&3); then
+        if ! (umask 022; python3 -I -B "$_deepgemm_component/operator_cache.py" \
+            publish "$incoming" "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" >&3); then
             echo 'DeepGEMM shared publication unavailable. Recipe passed.' >&3
         fi
     elif ! PPU_CI_REF_TOKEN="$token" python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \

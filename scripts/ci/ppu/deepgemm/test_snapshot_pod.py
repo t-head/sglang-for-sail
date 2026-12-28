@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import deepgemm_snapshot as dg
+import operator_snapshot as dg
+import publish_operator_snapshot as publisher
 import snapshot_pod as pod
 
 HERE = Path(__file__).resolve().parent
@@ -31,6 +32,7 @@ class SnapshotPodTest(unittest.TestCase):
             tier="model_sanity",
             source=SHA,
             eligible=True,
+            operators="deepgemm",
         )
         self.matrix = {"include": [{"model": MODEL}]}
 
@@ -147,9 +149,9 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
     def test_publication_and_cleanup_are_bounded(self):
         self.plan["cases"] = self.receipt()
         base = self.root / ".ci-runs/42-3/model_sanity"
-        export = base / BOARD / MODEL / "exports/rank-0"
+        export = base / BOARD / MODEL / "exports/rank-0/deepgemm"
         key = "kernel.gemm." + "1" * 32
-        for folder in (export, base / BOARD / "unapproved/exports/rank-0"):
+        for folder in (export, base / BOARD / "unapproved/exports/rank-0/deepgemm"):
             entry = folder / "cache" / key
             entry.mkdir(parents=True)
             (folder / "BUILD").write_text("sdk\nlib+1\n")
@@ -167,7 +169,7 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
 
         with (
             patch.object(os, "access", side_effect=access),
-            patch.object(pod.writer, "publish", wraps=pod.writer.publish) as writer,
+            patch.object(publisher, "publish", wraps=publisher.publish) as writer,
         ):
             pod.publish(self.plan)
             self.assertEqual(writer.call_count, 1)
