@@ -200,13 +200,49 @@ jobs:
       PPU_CI_NOTIFY_SIGNING_SECRET: ${{ secrets.PPU_CI_NOTIFY_SIGNING_SECRET }}
       PPU_CI_NOTIFY_ROSTER_JSON: ${{ secrets.PPU_CI_NOTIFY_ROSTER_JSON }}
 
-  sail-v101:
+  # Run in the trusted caller after earlier releases finish. The performance
+  # schedule skips the sanity planner and needs the same check before secrets.
+  verify-sail-v101:
     needs: [plan, release-v0523, release-v100]
     if: >-
-      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.v101 != ''
+      !cancelled() && github.repository == 't-head/sglang-for-sail' &&
+      github.ref == 'refs/heads/sail_ci_cd' &&
+      ((needs.plan.result == 'success' && needs.plan.outputs.v101 != '') ||
+       (github.event_name == 'schedule' && github.event.schedule == '0 18 * * *' &&
+        vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' && vars.PPU_NIGHTLY_TARGET_REF == 'sail/v1.0.1'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.verify.outputs.result }}
+    steps:
+      - name: Verify the protected sail/v1.0.1 head
+        id: verify
+        uses: actions/github-script@v8
+        env:
+          TARGET: ${{ needs.plan.outputs.v101 || vars.PPU_NIGHTLY_TARGET_REF }}
+        with:
+          result-encoding: string
+          script: |
+            const branch = 'sail/v1.0.1';
+            const {data} = await github.rest.repos.getBranch({...context.repo, branch});
+            const sha = data.commit?.sha;
+            if (data.name !== branch || data.protected !== true ||
+                typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha) ||
+                (process.env.TARGET !== branch && process.env.TARGET !== sha)) {
+              throw new Error('Nightly requires the current protected sail/v1.0.1 head.');
+            }
+            return sha;
+
+  sail-v101:
+    needs: [plan, verify-sail-v101]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.v101 != '' &&
+      needs.verify-sail-v101.result == 'success' && needs.verify-sail-v101.outputs.sha != ''
     uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@sail/v1.0.1
     with:
-      target_ref: ${{ needs.plan.outputs.v101 }}
+      target_ref: ${{ needs.verify-sail-v101.outputs.sha }}
       model_filter: ${{ inputs.model_filter || '' }}
       hardware_filter: ${{ needs.plan.outputs.hardware }}
       image_tag: ${{ fromJSON(needs.plan.outputs.image).tag || (github.event_name == 'schedule' && vars.PPU_NIGHTLY_IMAGE_TAG_V101) || '' }}
@@ -238,14 +274,16 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   performance-v101:
+    needs: verify-sail-v101
     if: >-
+      !cancelled() && needs.verify-sail-v101.result == 'success' && needs.verify-sail-v101.outputs.sha != '' &&
       github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
       github.event_name == 'schedule' && github.event.schedule == '0 18 * * *' &&
       vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' && vars.PPU_NIGHTLY_TARGET_REF == 'sail/v1.0.1'
     uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@sail/v1.0.1
     with:
       tier: e2e_perf
-      target_ref: ${{ vars.PPU_NIGHTLY_TARGET_REF }}
+      target_ref: ${{ needs.verify-sail-v101.outputs.sha }}
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}

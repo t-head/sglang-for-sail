@@ -134,6 +134,11 @@ pools run all three branches in order. Set `PPU_NIGHTLY_IMAGE_TAG_V101` to
 override the scheduled v1.0.1 image tag. The separate performance schedule
 uses the v1.0.1 workflow when `PPU_NIGHTLY_TARGET_REF` is `sail/v1.0.1`.
 
+Before passing secrets to either v1.0.1 Nightly job, the default branch
+checks that `sail/v1.0.1` is still protected. A requested SHA must still be
+its current head. Both jobs test the verified commit. A failed check blocks
+the v1.0.1 call without blocking the other releases.
+
 ## Runner configuration
 
 Before dispatching a full reference, the planner checks the requested repository

@@ -737,6 +737,73 @@ console.log(JSON.stringify(Object.fromEntries(
                 self.assertFalse(values["performance"])
                 self.assertFalse(values["finish"])
 
+    def test_nightly_v101_requires_caller_verification_before_passing_secrets(self):
+        jobs = self.dispatch["jobs"]
+        guard = jobs["verify-sail-v101"]
+        self.assertEqual(guard["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", str(guard))
+        self.assertEqual(guard["needs"], ["plan", "release-v0523", "release-v100"])
+        self.assertEqual(guard["outputs"]["sha"], "${{ steps.verify.outputs.result }}")
+        self.assertEqual(guard["steps"][0]["with"]["result-encoding"], "string")
+        self.assertEqual(jobs["sail-v101"]["needs"], ["plan", "verify-sail-v101"])
+        self.assertEqual(jobs["performance-v101"]["needs"], "verify-sail-v101")
+        expressions = {
+            "verify": guard["if"],
+            "target": guard["steps"][0]["env"]["TARGET"],
+            "sanity": jobs["sail-v101"]["if"],
+            "perf": jobs["performance-v101"]["if"],
+        }
+        for name in ("sail-v101", "performance-v101"):
+            self.assertEqual(
+                jobs[name]["with"]["target_ref"],
+                "${{ needs.verify-sail-v101.outputs.sha }}",
+            )
+        branch, sha = "sail/v1.0.1", "a" * 40
+        for event, cron, selected, perf in (
+            ("workflow_dispatch", "", branch, False),
+            ("workflow_dispatch", "", sha, False),
+            ("schedule", "0 16 * * *", branch, False),
+            ("schedule", "5 16 * * *", branch, False),
+            ("schedule", "0 18 * * *", "", True),
+        ):
+            scope = self.nightly_scope(cron, event=event, target=branch if perf else "")
+            scope["needs"]["plan"] = {
+                "result": "skipped" if perf else "success",
+                "outputs": {"v101": selected},
+            }
+            for status, verified in (
+                ("failure", sha),
+                ("skipped", ""),
+                ("cancelled", ""),
+                ("success", ""),
+                ("success", sha),
+            ):
+                with self.subTest(
+                    event=event, cron=cron, selected=selected, status=status
+                ):
+                    scope["needs"]["verify-sail-v101"] = {
+                        "result": status,
+                        "outputs": {"sha": verified},
+                    }
+                    result = self.evaluate_workflow(expressions, scope)
+                    self.assertTrue(result["verify"])
+                    self.assertEqual(result["target"], selected or branch)
+                    accepted = status == "success" and verified == sha
+                    self.assertEqual(result["sanity"], accepted and not perf)
+                    self.assertEqual(result["perf"], accepted and perf)
+        for options in (
+            {"target": "release/v1.0.0"},
+            {"target": branch, "disabled": "true"},
+            {"target": branch, "repository": "other/fork"},
+            {"target": branch, "branch": "other"},
+            {"target": branch, "event": "workflow_dispatch"},
+        ):
+            scope = self.nightly_scope(**options)
+            scope["needs"]["plan"] = {"result": "skipped", "outputs": {"v101": ""}}
+            self.assertFalse(
+                self.evaluate_workflow({"verify": guard["if"]}, scope)["verify"]
+            )
+
     def test_nightly_performance_requires_target_and_successful_evidence(self):
         jobs = self.dispatch["jobs"]
         finish = jobs["performance-finish"]
@@ -1156,6 +1223,10 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             nightly["performance-v101"]["uses"], nightly["sail-v101"]["uses"]
         )
         scope = self.nightly_scope(target="sail/v1.0.1")
+        scope["needs"]["verify-sail-v101"] = {
+            "result": "success",
+            "outputs": {"sha": "a" * 40},
+        }
         scope["needs"]["performance-v101"] = {
             "result": "success",
             "outputs": {"sanity-result": "success"},

@@ -36,6 +36,37 @@ function extractPlannerScript(stepId = "refs") {
   assert.fail("Missing planner script block in nightly-dispatch-ppu.yml");
 }
 
+test("the trusted caller verifies the protected v1.0.1 head even for an explicit SHA", async () => {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const verify = new AsyncFunction("github", "context", "process", extractPlannerScript("verify"));
+  const repo = {owner: "t-head", repo: "sglang-for-sail"};
+  const branch = "sail/v1.0.1";
+  const sha = "a".repeat(40);
+  async function run(target, overrides = {}, error = null) {
+    const getBranch = async args => {
+      assert.deepEqual(args, {...repo, branch});
+      if (error) throw error;
+      return {data: {name: branch, protected: true, commit: {sha}, ...overrides}};
+    };
+    return verify({rest: {repos: {getBranch}}}, {repo}, {env: {TARGET: target}});
+  }
+  for (const target of [branch, sha]) {
+    assert.equal(await run(target), sha);
+    for (const overrides of [
+      {protected: false}, {protected: undefined}, {protected: "true"},
+      {name: "sail/other"}, {commit: null}, {commit: {sha: "invalid"}},
+    ]) {
+      await assert.rejects(run(target, overrides), /current protected/);
+    }
+    for (const status of [403, 404, 500]) {
+      const error = Object.assign(new Error("Branch lookup failed"), {status});
+      await assert.rejects(run(target, {}, error), error);
+    }
+  }
+  await assert.rejects(run(sha, {commit: {sha: "b".repeat(40)}}), /current protected/);
+  await assert.rejects(run("sail/other"), /current protected/);
+});
+
 test("scheduled dispatch defaults to all three versions", async () => {
   assert.deepEqual(await selectRefs({event: "schedule"}), {
     v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: "sail/v1.0.1",
