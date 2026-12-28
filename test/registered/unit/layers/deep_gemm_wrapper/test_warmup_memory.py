@@ -1,9 +1,10 @@
 """CPU checks for DeepGEMM wrapper and warmup contracts."""
 
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from weakref import ref
 
 import torch
 
@@ -277,6 +278,296 @@ class TestInt8Int4Contracts(CustomTestCase):
             )
 
         self.assertEqual(result, (64, 7))
+
+
+class TestBf16NopadWarmup(CustomTestCase):
+    _N, _K, _E = 2048, 768, 128
+    _FIXED_BYTES = _E * _N * _K * 2
+    _ROW_BYTES = _K * 2 + _N * 2 + 4
+
+    @contextmanager
+    def _warmup_device(self, budget, *, limit=None, allocation_error=MemoryError):
+        # Use meta empty for both factories: only storage sizes and lifetimes matter.
+        allocations, buffers, launched_rows = [], [], []
+        on_meta = _allocate_on_meta(torch.empty)
+        limit_bytes = budget if limit is None else limit
+
+        def allocate(shape, **kwargs):
+            live_bytes = sum(size for buffer, size in buffers if buffer() is not None)
+            allocations.append((shape, live_bytes))
+            tensor = on_meta(shape, **kwargs)
+            size = _storage_bytes(tensor)
+            if live_bytes + size > limit_bytes:
+                raise allocation_error("simulated allocation failure")
+            buffers.append((ref(tensor), size))
+            return tensor
+
+        def nopad(lhs, rhs, out, *, m_indices):
+            m = lhs.shape[0]
+            self.assertEqual((out.shape[0], m_indices.shape[0]), (m, m))
+            launched_rows.append(m)
+
+        native = SimpleNamespace(
+            m_grouped_gemm_bf16_bf16_bf16_nt_nopad=nopad,
+            get_compile_mode=Mock(return_value=2),
+            set_compile_mode=Mock(),
+        )
+        saved_context = object()
+        with (
+            patch.multiple(
+                compile_utils,
+                _BUILTIN_M_LIST=list(range(1, 1025)),
+                _INITIALIZATION_DICT={},
+                _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                _DO_COMPILE_ALL=True,
+                _IN_PRECOMPILE_STAGE=True,
+                _local_rank_compile_lock=Mock(return_value=nullcontext()),
+                get_available_gpu_memory=Mock(return_value=budget / (1 << 30)),
+                disable_symmetric_memory_context=Mock(return_value=saved_context),
+                restore_symmetric_memory_context=Mock(),
+            ),
+            patch.multiple(
+                torch.cuda,
+                current_device=Mock(return_value=0),
+                current_stream=Mock(),
+                empty_cache=Mock(),
+                is_current_stream_capturing=Mock(return_value=False),
+            ),
+            patch.object(compile_utils, "deep_gemm", native, create=True),
+            patch.multiple(torch, empty=allocate, zeros=allocate),
+        ):
+            yield allocations, launched_rows, native.set_compile_mode
+            compile_utils.restore_symmetric_memory_context.assert_called_once_with(
+                saved_context
+            )
+            self.assertFalse(any(buffer() is not None for buffer, _ in buffers))
+
+    def _warmup(self, **kwargs):
+        compile_utils._maybe_compile_deep_gemm_one_type_all(
+            DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD,
+            self._N,
+            self._K,
+            self._E,
+            nopad_top_k=8,
+            **kwargs,
+        )
+
+    def test_routed_sweep_fits_budget(self):
+        """A routed sweep must not OOM when the largest fitting M is below 2048."""
+        for budget_mib, capacity in ((432, 8192), (392, 1488)):
+            with self.subTest(budget_mib=budget_mib):
+                with self._warmup_device(budget_mib << 20) as (allocations, rows, _):
+                    self._warmup()
+                    self._warmup()  # Do not repeat even a partial sweep for this key.
+
+                self.assertEqual(rows, list(range(8, capacity + 1, 8)))
+                self.assertEqual(allocations[0], ((capacity, self._K), 0))
+                self.assertEqual(len(allocations), 4)
+
+    def test_sparse_explicit_sweep_includes_exact_fit(self):
+        """Keep explicit samples in order, including one that fills the budget."""
+        budget = self._FIXED_BYTES + 17 * self._ROW_BYTES
+        with self._warmup_device(budget) as (_, rows, _):
+            self._warmup(m_list=(17, 63, 5))
+
+        self.assertEqual(rows, [17, 5])
+
+    def test_skips_when_no_sample_fits(self):
+        """Skip allocation if the weights or the smallest sampled M cannot fit."""
+        for budget in (383 << 20, self._FIXED_BYTES + 4 * self._ROW_BYTES):
+            with self.subTest(budget=budget):
+                with (
+                    self._warmup_device(budget) as (allocations, rows, set_mode),
+                    self.assertLogs(compile_utils.logger, "WARNING") as logs,
+                ):
+                    self._warmup(m_list=(5, 17))
+                    self._warmup(m_list=(5, 17))
+
+                self.assertEqual(allocations, [])
+                self.assertEqual(rows, [])
+                set_mode.assert_not_called()
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("no sampled M fits", logs.output[0])
+
+    def test_allocation_oom_releases_partial_buffers_before_retry(self):
+        """A late OOM must not leave the next attempt competing with old buffers."""
+        for error, exhausted in (
+            (MemoryError, False),
+            (torch.cuda.OutOfMemoryError, False),
+            (MemoryError, True),
+        ):
+            with self.subTest(error=error, exhausted=exhausted):
+                # Fail at the output allocation after lhs, rhs and indices exist.
+                partial_bytes = self._FIXED_BYTES + 17 * (self._K * 2 + 4)
+                limit = (
+                    partial_bytes
+                    if exhausted
+                    else self._FIXED_BYTES + 5 * self._ROW_BYTES
+                )
+                with (
+                    self._warmup_device(
+                        432 << 20, limit=limit, allocation_error=error
+                    ) as (allocations, rows, set_mode),
+                    self.assertLogs(compile_utils.logger, "WARNING") as logs,
+                ):
+                    self._warmup(m_list=(17, 5))
+                    self._warmup(m_list=(17, 5))
+
+                self.assertIn(((17, self._N), partial_bytes), allocations)
+                lhs_attempts = [
+                    (shape[0], live_bytes)
+                    for shape, live_bytes in allocations
+                    if len(shape) == 2 and shape[1] == self._K
+                ]
+                self.assertEqual(lhs_attempts, [(17, 0), (5, 0)])
+                self.assertEqual(rows, [] if exhausted else [5])
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("allocation OOM", logs.output[0])
+                if exhausted:
+                    self.assertIn("Skipping", logs.output[0])
+                    set_mode.assert_not_called()
+                else:
+                    self.assertIn("1/2 sampled M values through M=5", logs.output[0])
+
+    def test_non_oom_allocation_error_propagates(self):
+        """Setup errors other than allocation OOM must not be swallowed."""
+        limit = self._FIXED_BYTES + 5 * self._ROW_BYTES
+        with self._warmup_device(
+            432 << 20, limit=limit, allocation_error=RuntimeError
+        ) as (allocations, rows, set_mode):
+            with self.assertRaisesRegex(RuntimeError, "simulated allocation failure"):
+                self._warmup(m_list=(17, 5))
+
+        self.assertEqual(len(allocations), 4)
+        self.assertEqual(rows, [])
+        set_mode.assert_not_called()
+
+    def test_fused_gemm2_passes_layer_top_k(self):
+        from sglang.srt.layers.moe.moe_runner import ppu_deepgemm_moe as moe
+
+        with (
+            torch.device("meta"),
+            patch.object(
+                moe.envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED, "get", return_value=True
+            ),
+            patch.object(moe, "SGLANG_PROFILE_NVTX", False),
+            patch.object(moe, "silu_and_mul"),
+            patch.object(moe, "ep_gather"),
+            patch.object(
+                moe,
+                "grouped_gemm_nt_bf16bf16bf16_nopad",
+                wraps=moe.grouped_gemm_nt_bf16bf16bf16_nopad,
+            ) as gemm2,
+        ):
+            for top_k in (4, 8):
+                moe.deep_moe_impl_fused(
+                    hidden_states=torch.empty((257, 16), dtype=torch.bfloat16),
+                    w1=torch.empty((8, 16, 16), dtype=torch.bfloat16),
+                    w2=torch.empty((8, 16, 8), dtype=torch.bfloat16),
+                    w1_scale=None,
+                    w2_scale=None,
+                    topk_weights=torch.empty((257, top_k)),
+                    topk_ids=torch.empty((257, top_k), dtype=torch.int32),
+                )
+                gemm2.assert_called_once()
+                self.assertEqual(gemm2.call_args.args[0].shape[0], 257 * top_k)
+                self.assertEqual(gemm2.call_args.kwargs["warmup_top_k"], top_k)
+                gemm2.reset_mock()
+
+    def test_routed_warmup_width_does_not_change_runtime_dispatch(self):
+        lhs = torch.empty((2056, 8), dtype=torch.bfloat16)
+        rhs = torch.empty((8, 4, 8), dtype=torch.bfloat16)
+        out = torch.empty((2056, 4), dtype=torch.bfloat16)
+        indices = torch.arange(8, dtype=torch.int32).repeat_interleave(257)
+        rows = torch.full((8,), 257, dtype=torch.int32)
+        args = (lhs, rhs, out, indices, rows)
+        native = Mock()
+        tuner = Mock()
+        compiled_rows = []
+
+        def precompile(kernel_type, n, k, num_groups, m_list):
+            compiled_rows.append(m_list)
+
+        with (
+            patch.multiple(
+                compile_utils,
+                _BUILTIN_M_LIST=[257, 513, 1024],
+                _INITIALIZATION_DICT={},
+                _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                _DO_COMPILE_ALL=True,
+                _IN_PRECOMPILE_STAGE=True,
+                _local_rank_compile_lock=Mock(return_value=nullcontext()),
+                _compile_deep_gemm_one_type_all=precompile,
+            ),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.object(entrypoint, "_is_sail", True),
+            patch.object(entrypoint, "tuner", tuner, create=True),
+            patch.object(entrypoint, "deep_gemm", native, create=True),
+        ):
+            gemm = entrypoint.grouped_gemm_nt_bf16_nopad
+            kernel = native.m_grouped_gemm_bf16_bf16_bf16_nt_nopad
+            for width in (8, 4, 2):
+                tuner.reset_mock()
+                kernel.reset_mock()
+                gemm(*args, warmup_top_k=width)
+                tuner.get_deep_gemm_config.assert_called_once_with(
+                    2056, 4, 8, num_groups=8, nopad=True, dtype="bf16"
+                )
+                kernel.assert_called_once_with(
+                    *args, configs=tuner.get_deep_gemm_config.return_value
+                )
+
+            tuner.reset_mock()
+            gemm(*args, configs=(), warmup_top_k=8)  # Same width, no new warmup.
+            tuner.get_deep_gemm_config.assert_not_called()
+            kernel.assert_called_with(*args, configs=())
+            gemm(*args)
+
+            kernel_type = DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD
+            for width in (8, 4):
+                with compile_utils.deep_gemm_execution_hook(
+                    2056, 4, 8, 8, kernel_type, m_list=(5, 7), nopad_top_k=width
+                ):
+                    pass
+
+        self.assertEqual(
+            compiled_rows,
+            [
+                [2056, 4104, 8192],
+                [1028, 2052, 4096],
+                [514, 1026, 2048],
+                [257, 513, 1024],
+                [5, 7],
+            ],
+        )
+
+    def test_warmup_executes_at_capacity_but_not_above_it(self):
+        launched_rows = []
+
+        def nopad(lhs, rhs, out, *, m_indices):
+            launched_rows.append(lhs.shape[0])
+
+        with (
+            patch.object(torch, "empty", side_effect=_allocate_on_meta(torch.empty)),
+            patch.object(torch, "zeros", side_effect=_allocate_on_meta(torch.zeros)),
+            patch.object(
+                compile_utils,
+                "deep_gemm",
+                SimpleNamespace(m_grouped_gemm_bf16_bf16_bf16_nt_nopad=nopad),
+                create=True,
+            ),
+        ):
+            executor = _BaseWarmupExecutor.create(
+                DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD,
+                max_m=7,
+                n=4,
+                k=8,
+                num_groups=2,
+            )
+            for m in (6, 7, 8):
+                executor.execute(m)
+
+        self.assertEqual(launched_rows, [6, 7])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import time
+from bisect import bisect_right
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum, auto
 from functools import partial
@@ -174,7 +175,7 @@ class DeepGemmKernelType(IntEnum):
     GROUPED_GEMM_NT_I8I4BF16_NOPAD = auto()
 
 
-# Legacy keys are (kind, N, K, E); W4A8 appends its dispatch layout.
+# Legacy keys are (kind, N, K, E); specialized sweeps append extra qualifiers.
 _INITIALIZATION_DICT: Dict[Tuple, bool] = dict()
 
 
@@ -209,16 +210,24 @@ def _maybe_compile_deep_gemm_one_type_all(
     num_groups: int,
     *,
     m_list: Tuple[int, ...] | None = None,
+    nopad_top_k: int = 1,
     **executor_kwargs,
 ) -> None:
     global _INITIALIZATION_DICT
     global _BUILTIN_M_LIST
 
+    scale_nopad = (
+        nopad_top_k > 1
+        and m_list is None
+        and kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD
+    )
     query_key = (kernel_type, n, k, num_groups)
     if m_list is not None:
         assert m_list and all(m > 0 for m in m_list), "warmup rows must be positive"
         # A bounded router warmup must not mark the generic dense sweep complete.
         query_key += (("m_list", m_list),)
+    elif scale_nopad:
+        query_key += (("nopad_top_k", nopad_top_k),)
     if executor_kwargs:
         # W4A8 dispatch layouts affect compilation independently of N/K/E.
         query_key += (tuple(sorted(executor_kwargs.items())),)
@@ -228,6 +237,7 @@ def _maybe_compile_deep_gemm_one_type_all(
         and not torch.cuda.is_current_stream_capturing()
         and _INITIALIZATION_DICT.get(query_key) is None
     ):
+        # Record the attempt, even if the sweep is partial or skipped.
         _INITIALIZATION_DICT[query_key] = True
 
         # TODO maybe improve logs
@@ -250,12 +260,17 @@ def _maybe_compile_deep_gemm_one_type_all(
         )
 
         with _local_rank_compile_lock(kernel_type, n, k, num_groups):
+            if scale_nopad:
+                # Fused MoE GEMM2 uses one row per routed token-expert pair.
+                warmup_rows = [tokens * nopad_top_k for tokens in _BUILTIN_M_LIST]
+            else:
+                warmup_rows = _BUILTIN_M_LIST if m_list is None else list(m_list)
             _compile_deep_gemm_one_type_all(
                 kernel_type=kernel_type,
                 n=n,
                 k=k,
                 num_groups=num_groups,
-                m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
+                m_list=warmup_rows,
                 **executor_kwargs,
             )
 
@@ -293,48 +308,55 @@ def _compile_deep_gemm_one_type_all(
             device="cuda", gpu_id=torch.cuda.current_device()
         )
 
-        # If the memory budget is less memory requirement, we need to reduce max_m to avoid out of memory, which might further cause hanging during warmup
-        max_m = max(m_list)
-        required_memory = _BaseWarmupExecutor.get_memory_requirement(
-            kernel_type,
-            max_m=max_m,
-            n=n,
-            k=k,
-            num_groups=num_groups,
-            **executor_kwargs,
-        )
-        logger.info(
-            f"Required memory for warmup: {required_memory}GB, Available memory: {memory_budget}GB"
-        )
-        if memory_budget < required_memory:
-            # TODO: Maybe compute the max_m based on the memory budget
-            while (
-                _BaseWarmupExecutor.get_memory_requirement(
-                    kernel_type,
-                    max_m=max_m,
-                    n=n,
-                    k=k,
-                    num_groups=num_groups,
-                    **executor_kwargs,
-                )
-                > memory_budget
-                and max_m > 2048
-            ):
-                max_m = max_m // 2
-            logger.warning(
-                f"Available memory {memory_budget}GB is less than required memory {required_memory}GB for warmup, reducing max_m to {max_m} to avoid out of memory"
+        if kernel_type == DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD:
+            executor = _GroupedNopadWarmupExecutor_bf16.create_for_warmup(
+                m_list, memory_budget, n, k, num_groups, **executor_kwargs
             )
-            m_list = [m for m in m_list if m <= max_m]
+            if executor is None:
+                return
+            m_list = [m for m in m_list if m <= executor.max_m]
+        else:
+            # Reduce max_m to avoid OOM during warmup.
+            max_m = max(m_list)
+            required_memory = _BaseWarmupExecutor.get_memory_requirement(
+                kernel_type,
+                max_m=max_m,
+                n=n,
+                k=k,
+                num_groups=num_groups,
+                **executor_kwargs,
+            )
+            logger.info(
+                f"Required memory for warmup: {required_memory}GB, Available memory: {memory_budget}GB"
+            )
+            if memory_budget < required_memory:
+                # TODO: Maybe compute the max_m based on the memory budget
+                while (
+                    _BaseWarmupExecutor.get_memory_requirement(
+                        kernel_type,
+                        max_m=max_m,
+                        n=n,
+                        k=k,
+                        num_groups=num_groups,
+                        **executor_kwargs,
+                    )
+                    > memory_budget
+                    and max_m > 2048
+                ):
+                    max_m = max_m // 2
+                logger.warning(
+                    f"Available memory {memory_budget}GB is less than required memory {required_memory}GB for warmup, reducing max_m to {max_m} to avoid out of memory"
+                )
+                m_list = [m for m in m_list if m <= max_m]
 
-        # Need some methods to estimate needed memory for warmup
-        executor = _BaseWarmupExecutor.create(
-            kernel_type,
-            max_m=max_m,
-            n=n,
-            k=k,
-            num_groups=num_groups,
-            **executor_kwargs,
-        )
+            executor = _BaseWarmupExecutor.create(
+                kernel_type,
+                max_m=max_m,
+                n=n,
+                k=k,
+                num_groups=num_groups,
+                **executor_kwargs,
+            )
 
         has_compile_mode_api = hasattr(deep_gemm, "get_compile_mode") and hasattr(
             deep_gemm, "set_compile_mode"
@@ -1447,21 +1469,100 @@ class _GroupedNopadWarmupExecutor_int8_int4(_BaseWarmupExecutor):
 
 class _GroupedNopadWarmupExecutor_bf16(_BaseWarmupExecutor):
     def __init__(self, max_m: int, n: int, k: int, num_groups: int):
-        super().__init__(max_m, n, k, num_groups)
+        # The sweep handles allocation OOM at sampled capacities, not the base retry.
+        self.max_m = max_m
+        self.setup_tensors(max_m, n, k, num_groups)
+
+    @classmethod
+    def create_for_warmup(
+        cls,
+        m_list: List[int],
+        memory_budget: float,
+        n: int,
+        k: int,
+        num_groups: int,
+        **executor_kwargs,
+    ) -> "_GroupedNopadWarmupExecutor_bf16 | None":
+        candidates = sorted(set(m_list))
+        requirement = partial(
+            cls.get_memory_requirement,
+            DeepGemmKernelType.GROUPED_GEMM_NT_BF16_NOPAD,
+            n=n,
+            k=k,
+            num_groups=num_groups,
+        )
+        budget_end = bisect_right(candidates, memory_budget, key=requirement)
+        if budget_end == 0:
+            logger.warning(
+                "Skipping DeepGEMM BF16 NoPad warmup for N=%d, K=%d, E=%d: "
+                "no sampled M fits the %.4f GiB memory budget (%d requested).",
+                n,
+                k,
+                num_groups,
+                memory_budget,
+                len(m_list),
+            )
+            return None
+
+        end = budget_end
+        while True:
+            max_m = candidates[end - 1]
+            try:
+                executor = cls(max_m, n, k, num_groups, **executor_kwargs)
+            except (torch.cuda.OutOfMemoryError, MemoryError):
+                pass
+            else:
+                if end < len(candidates):
+                    logger.warning(
+                        "Partial DeepGEMM BF16 NoPad warmup for N=%d, K=%d, E=%d: "
+                        "%d/%d sampled M values through M=%d (%s).",
+                        n,
+                        k,
+                        num_groups,
+                        sum(m <= max_m for m in m_list),
+                        len(m_list),
+                        max_m,
+                        "allocation OOM" if end < budget_end else "memory budget",
+                    )
+                return executor
+
+            # Drop the failed allocation traceback before releasing the cached blocks.
+            torch.cuda.empty_cache()
+            if end == 1:
+                logger.warning(
+                    "Skipping DeepGEMM BF16 NoPad warmup for N=%d, K=%d, E=%d: "
+                    "allocation OOM even at the smallest sampled M=%d.",
+                    n,
+                    k,
+                    num_groups,
+                    max_m,
+                )
+                return None
+            # Back off geometrically, staying on sampled rows and trying the minimum.
+            end = max(1, bisect_right(candidates, max_m // 2, hi=end - 1))
 
     def setup_tensors(self, max_m: int, n: int, k: int, num_groups: int):
-        self.lhs_q = _empty_token_bf16((max_m, k))
-        self.rhs_q = _empty_block_bf16((num_groups, n, k))
-        self.m_indices = torch.zeros((max_m,), device="cuda", dtype=torch.int32)
-        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        # Publish buffers only after all allocations succeed.
+        self.lhs_q, self.rhs_q, self.m_indices, self.out = (
+            _empty_token_bf16((max_m, k)),
+            _empty_block_bf16((num_groups, n, k)),
+            torch.zeros((max_m,), device="cuda", dtype=torch.int32),
+            torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16),
+        )
 
-    def execute(self, m):
+    def _warmup_nopad_bf16(self, m):
         deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_nopad(
             self.lhs_q[:m],
             self.rhs_q,
             self.out[:m],
             m_indices=self.m_indices[:m],
         )
+
+
+# Install outside the class body to bypass the metaclass's >= max_m guard.
+_GroupedNopadWarmupExecutor_bf16.execute = check_and_skip_execute_when_exceeding_max_m(
+    _GroupedNopadWarmupExecutor_bf16._warmup_nopad_bf16
+)
 
 
 class _GroupedMaskedWarmupExecutor_fp4(_BaseWarmupExecutor):
