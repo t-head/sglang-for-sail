@@ -155,6 +155,7 @@ def _engram_gather_peer_kernel(
     LOG2_WORLD: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     DECODE_E4M3_BYTES: tl.constexpr,
+    LOAD_SCALE_TILES: tl.constexpr = False,
 ):
     tok = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
@@ -171,7 +172,11 @@ def _engram_gather_peer_kernel(
     w_row = tl.load(w_bias_ptr + owner) + idx * DIM
     s_row = tl.load(s_bias_ptr + owner) + idx * (DIM // BLK)
     offs = tl.arange(0, DIM)
-    s = (s_row[:, None] + (offs // BLK)[None, :]).to(tl.pointer_type(tl.uint8))
+    if LOAD_SCALE_TILES:
+        scale_cols = tl.arange(0, DIM // BLK)
+    else:
+        scale_cols = offs // BLK
+    s = (s_row[:, None] + scale_cols[None, :]).to(tl.pointer_type(tl.uint8))
     mask = col_ok[:, None]
     if DECODE_E4M3_BYTES:
         w = (w_row[:, None] + offs[None, :]).to(tl.pointer_type(tl.uint8))
@@ -184,7 +189,11 @@ def _engram_gather_peer_kernel(
     scale = tl.where(exps == 0, E8M0_ZERO, scale)
     # -0 becomes +0, as the zero-fill + sum of the sharded lookup leaves it, so the
     # two lookups agree bit for bit.
-    out = vals * scale
+    if LOAD_SCALE_TILES:
+        tiles = tl.reshape(vals, (ROWS, DIM // BLK, BLK))
+        out = tl.reshape(tiles * scale[:, :, None], (ROWS, DIM))
+    else:
+        out = vals * scale
     out = tl.where(out == 0.0, 0.0, out)
     dst = out_ptr + (tok * n_cols + cols)[:, None].to(tl.int64) * DIM + offs[None, :]
     tl.store(dst, out.to(tl.bfloat16), mask=mask)
@@ -216,6 +225,16 @@ def engram_gather_peer(
     t, c = ids.shape
     if t and c:
         rows = 8
+        # On TC03 read the eight scale bytes per peer row together, then
+        # broadcast locally across each 32-element tile.
+        load_scale_tiles = (
+            t >= 2048
+            and world == 4
+            and dim == 256
+            and block_size == 32
+            and is_sail()
+            and get_device_sm() == 90
+        )
         _engram_gather_peer_kernel[(t, triton.cdiv(c, rows))](
             ids,
             ids.stride(0),
@@ -230,6 +249,7 @@ def engram_gather_peer(
             LOG2_WORLD=world.bit_length() - 1,
             E8M0_ZERO=_E8M0_ZERO,
             DECODE_E4M3_BYTES=is_sail() and get_device_sm() < 89,
-            num_warps=4,
+            LOAD_SCALE_TILES=load_scale_tiles,
+            num_warps=2 if load_scale_tiles else 4,
         )
     return out
