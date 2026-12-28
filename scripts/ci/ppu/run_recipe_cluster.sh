@@ -651,12 +651,12 @@ PY
             else
                 [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
                 case "$PPU_CI_BOARD" in
-                    ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
-                    OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
+                    ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8)$ ]] ;;
+                    OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8|16)$ ]] ;;
                     *) exit 2 ;;
                 esac
                 PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
-                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
+                    python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD" --tier "$mode"
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
