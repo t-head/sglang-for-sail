@@ -356,6 +356,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
 
         for name, parent, protected in (
             ("pr-test-ppu", "check-changes", ("ppu-ci-selftest", "ppu-build")),
+            ("nightly-test-ppu", "pr-gate", ("plan",)),
             (
                 "nightly-test-ppu",
                 "plan",
@@ -371,7 +372,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         ):
             workflow = yaml.safe_load((root / f"{name}.yml").read_text())
             jobs = workflow["jobs"]
-            if parent != "cpu-unit-approval":
+            if parent in ("check-changes", "plan"):
                 self.assertIn(
                     "needs.pr-gate.outputs.cooldown-attempt",
                     jobs[parent]["outputs"]["cooldown-attempt"],
@@ -468,7 +469,11 @@ class TestPPUCIWorkflow(unittest.TestCase):
             ).read_text(),
             Loader=yaml.BaseLoader,
         )
-        plan_checkout = nightly["jobs"]["plan"]["steps"][0]["with"]["ref"]
+        plan_checkout = next(
+            step["with"]["ref"]
+            for step in nightly["jobs"]["plan"]["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
         self.assertTrue(
             plan_checkout.startswith("${{ needs.pr-gate.outputs.sha ||"),
             plan_checkout,

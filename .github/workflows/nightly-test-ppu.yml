@@ -226,6 +226,9 @@ jobs:
       no-perf-cases: ${{ steps.plan.outputs.no_perf_cases }}
       unit-test-deps: ${{ steps.unit-test-deps.outputs.artifact-id }}
     steps:
+      - name: Recheck PPU cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.pr-gate.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
