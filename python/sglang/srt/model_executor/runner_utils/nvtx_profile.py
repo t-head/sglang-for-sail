@@ -44,7 +44,7 @@ def profile_model_batch_iteration(model_runner, batch=None):
     """Advance model_prof once for a standalone logical benchmark batch."""
     if not batch_iteration_enabled():
         return
-    if batch is not None and batch.nvtx_has_global_work is False:
+    if batch is not None and getattr(batch, "nvtx_has_global_work", None) is False:
         return
     model_runner.nvtx_profiler.before_forward()
 

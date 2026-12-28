@@ -20,6 +20,9 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     prepare_diffusers_component_path_for_loading,
 )
+from sglang.srt.model_executor.runner_utils.nvtx_profile import (
+    profile_model_batch_iteration,
+)
 
 # srt group globals the diffusion runtime mirrors from its own TP group. srt's
 # initialize_model_parallel refuses to run while any of them is set.
@@ -355,6 +358,7 @@ class LLaDAImageTextEncoderRunner:
             dllm_config=None,
         )
         try:
+            profile_model_batch_iteration(self.model_runner, batch)
             batch.prepare_for_extend()
             batch.forward_mode = ForwardMode.EXTEND
             # The FutureMap argument is only consulted on decode/spec paths.

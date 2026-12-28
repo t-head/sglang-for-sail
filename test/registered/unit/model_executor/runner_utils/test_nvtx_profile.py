@@ -399,15 +399,12 @@ class TestNvtxBatchIteration(CustomTestCase):
 
     def test_standalone_model_batch_advances_once_and_skips_known_idle(self):
         model_runner = SimpleNamespace(nvtx_profiler=self.profiler)
-        with patch.object(nvtx_profile, "batch_iteration_enabled", return_value=True):
-            with patch.object(
-                self.profiler, "before_forward", wraps=self.profiler.before_forward
-            ) as before_forward:
-                nvtx_profile.profile_model_batch_iteration(model_runner)
-                nvtx_profile.profile_model_batch_iteration(
-                    model_runner, SimpleNamespace(nvtx_has_global_work=False)
-                )
-        before_forward.assert_called_once_with()
+        nvtx_profile.profile_model_batch_iteration(model_runner)
+        nvtx_profile.profile_model_batch_iteration(
+            model_runner, SimpleNamespace(nvtx_has_global_work=False)
+        )
+        self.assertEqual(self.profiler.iteration, 1)
+        self.assertEqual(self.sdk.stack, ["[prof_range]: iter 0"])
 
     def test_model_forward_does_not_advance_batch_iteration(self):
         """Leaving the old runner call would swap ranges again inside target forward."""
