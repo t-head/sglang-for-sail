@@ -155,6 +155,44 @@ def _aggregate_sm8x(
     assert score_norm.variance_epsilon == out_norm.variance_epsilon
     assert prefix_sum.is_contiguous() and bank.is_contiguous()
     assert delta is None or delta.is_contiguous()
+    from sglang.srt.environ import envs
+
+    if is_sail() and envs.SGLANG_SAIL_ATTN_RES_CUDA_JIT.get():
+        from sglang.kernels.ops.attention.attn_res_ppu import (
+            attn_res_ppu,
+            attn_res_ppu_covered,
+        )
+
+        cw_bf16 = get_cw(score_proj, score_norm, dtype=torch.bfloat16)
+        req_bank_rows = int(nvb) + (1 if write_bank_row else 0)
+        if (
+            nvb >= 0
+            and req_bank_rows <= bank.shape[1]
+            and attn_res_ppu_covered(
+                prefix_sum,
+                bank,
+                cw_bf16,
+                out_norm.weight,
+                delta=delta,
+            )
+        ):
+            has_delta = delta is not None
+            new_prefix = torch.empty_like(prefix_sum) if has_delta else prefix_sum
+            normed = torch.empty_like(prefix_sum)
+            attn_res_ppu(
+                prefix_sum,
+                delta if has_delta else prefix_sum,
+                new_prefix,
+                bank,
+                cw_bf16,
+                out_norm.weight,
+                normed,
+                int(nvb),
+                float(score_norm.variance_epsilon),
+                has_delta,
+                bool(write_bank_row),
+            )
+            return normed, new_prefix
     from sglang.kernels.ops.attention.attn_res import attn_res_fused_sm8x
 
     return attn_res_fused_sm8x(

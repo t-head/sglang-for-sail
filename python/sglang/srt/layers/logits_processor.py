@@ -1378,28 +1378,61 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> bool:
+        from sglang.srt.utils.device import is_sail
+
         return (
             self.defer_plain_gather
             and not self.final_logit_softcapping
             and self.do_tensor_parallel_all_gather
-            and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
+            and (
+                not self.use_attn_tp_group
+                or (is_sail() and envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.get())
+            )
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
             and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and logits.dim() == 2
             and logits.is_contiguous()
+            and logits.shape[1] < self.vocab_size
             and not self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata
             )
         )
 
-    def is_deferred_shard(self, logits: torch.Tensor) -> bool:
-        return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
+    def is_deferred_shard(self, logits: Optional[torch.Tensor]) -> bool:
+        return (
+            self.defer_verify_gather
+            and logits is not None
+            and logits.shape[-1] < self.vocab_size
+        )
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
+        if self.use_attn_tp_group:
+            if self._can_gather_attn_tp_to_float32(logits):
+                return self._gather_attn_tp_logits_to_float32(
+                    logits, None, use_buffer=False
+                )
+            if (
+                self.vocab_size % self.attn_tp_size != 0
+                or logits.shape[1] != self.vocab_size // self.attn_tp_size
+            ) and logits.shape[1] * self.attn_tp_size >= self.vocab_size:
+                gathered = torch.empty(
+                    (self.attn_tp_size,) + tuple(logits.shape),
+                    device=logits.device,
+                    dtype=logits.dtype,
+                )
+                attn_tp_all_gather_into_tensor(gathered, logits)
+                return (
+                    gathered.permute(1, 0, 2)
+                    .reshape(logits.shape[0], -1)[:, : self.valid_vocab_size]
+                    .float()
+                )
+            return self._gather_attn_tp_logits(logits)[
+                :, : self.valid_vocab_size
+            ].float()
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
         return self._logits_gatherer(logits)[:, : self.vocab_size].float()
@@ -1407,7 +1440,11 @@ class LogitsProcessor(nn.Module):
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
         the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
-        group = get_parallel().tp_group
+        group = (
+            get_parallel().attn_tp_group
+            if self.use_attn_tp_group
+            else get_parallel().tp_group
+        )
         num_tokens = logits.shape[0]
         local = self.deferred_local_argmax(logits)
         gathered = torch.empty(
@@ -1422,10 +1459,14 @@ class LogitsProcessor(nn.Module):
     def deferred_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]
         (the (softcapped) max, its global vocab index)."""
-        group = get_parallel().tp_group
+        group = (
+            get_parallel().attn_tp_group
+            if self.use_attn_tp_group
+            else get_parallel().tp_group
+        )
         shard_width = logits.shape[1]
         col_offset = group.rank_in_group * shard_width
-        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+        valid_width = max(0, min(shard_width, self.valid_vocab_size - col_offset))
         return softcap_row_argmax(
             logits, self.final_logit_softcapping, valid_width, col_offset
         )
@@ -1584,7 +1625,7 @@ class LogitsProcessor(nn.Module):
     def _gather_attn_tp_logits_to_float32(
         self,
         logits: torch.Tensor,
-        logits_metadata: LogitsMetadata,
+        logits_metadata: Optional[LogitsMetadata],
         use_buffer: bool,
     ) -> torch.Tensor:
         """The attention-TP gather, vocab reorder, FP32 cast and softcap of

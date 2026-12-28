@@ -19,6 +19,19 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
     accept_sampling,
+    accept_sampling_sparse_q,
+)
+from sglang.kernels.ops.speculative.ppu_dflash_sampling import (
+    DFlashTier2GraphRunner,
+    Tier2NoSyncWorkspace,
+    Tier2Workspace,
+    _canonical_device,
+    _tp_all_reduce_min_inplace,
+    can_use_tier2_certified_sampling,
+    reconcile_tp_fast_zero_fallback_mode,
+    tier2_fast_zero_fallback_mode,
+    tp_certified_topk_selector_accept,
+    tp_certified_topk_selector_accept_nosync,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
@@ -68,6 +81,7 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
 from sglang.srt.model_executor.runner_utils.pool import (
     disable_graph_pool_borrow,
+    get_or_create_global_graph_capture_stream,
     graph_pool_borrow_enabled,
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
@@ -177,6 +191,7 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
 )
+from sglang.srt.utils.device import is_sail
 
 _is_npu = is_npu()
 
@@ -629,6 +644,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._warned_lilicorr_eager = False
         self._warned_megakernel_head_eager = False
         self._draft_probs_buf = None
+        self._tier2_workspace = Tier2Workspace()
+        self._tier2_nosync_workspace = Tier2NoSyncWorkspace()
+        self._tier2_graph_runner: Optional[DFlashTier2GraphRunner] = None
+        self._tier2_fast_zero_fb_mode: str = "off"
+        self._tier2_accept_result: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._tier2_fused_accept_result: Optional[
+            Tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                Optional[torch.Tensor],
+                Optional[torch.Tensor],
+            ]
+        ] = None
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
@@ -896,6 +926,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.target_worker.model_runner.model
         )
         self._megakernel_sampled = self._prepare_megakernel_sampled_accept()
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.get()
+            and not self._plain_deferral_refused("SAIL Tier-2 certified sampling")
+        ):
+            self._arm_plain_deferral("SAIL Tier-2 certified sampling")
         self._kda_commit_buffers: Optional[Tuple[torch.Tensor, ...]] = None
         if self._megakernel_aux is not None and self._target_tp_rank == 0:
             logger.info(
@@ -1251,6 +1287,446 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             if target_dp_enabled and not _is_npu and self.selector is not None:
                 self._warm_eager_selector()
+
+        # Outside draft_tp_context: target attn_tp_group / tp_group is active for verify.
+        self._maybe_init_tier2_graph_runner(
+            capture_decode_cuda_graph=capture_decode_cuda_graph
+        )
+
+    def _resolve_tier2_target_tp_group(
+        self, target_lp: Optional[LogitsProcessor], lm_head
+    ):
+        """Return the exact TP group sharding `lm_head` for target verify, or None."""
+        if target_lp is None or lm_head is None:
+            return None
+        parallel = get_parallel()
+        group = (
+            parallel.attn_tp_group if target_lp.use_attn_tp_group else parallel.tp_group
+        )
+        lm_head_tp_size = getattr(lm_head, "tp_size", None)
+        if lm_head_tp_size is not None and int(lm_head_tp_size) != int(
+            group.world_size
+        ):
+            return None
+        return group
+
+    @staticmethod
+    def _discover_target_dflash_local_logits(
+        model_runner,
+        capture_bs: List[int],
+        *,
+        block_size: int,
+        valid_columns: int,
+        logits_dtype: torch.dtype,
+        device: torch.device,
+        group,
+        tp_size: int,
+        vocab_size: int = 0,
+    ) -> dict[int, torch.Tensor]:
+        """Discover target decode CUDA-graph deferred local logits buffers safely.
+
+        Inspects `decode_cuda_graph_runner` (supporting v1.0.0's
+        `FullCudaGraphBackend._outputs` keyed by `ShapeKey` -> `LogitsProcessorOutput`
+        as well as legacy `output_buffers` dicts), normalizes device indices via
+        `_canonical_device`, and intersects valid bucket bindings across `group`
+        via MIN AllReduce so every TP rank binds the exact same bucket set.
+        """
+        target_dev = _canonical_device(device)
+        wanted_bs = {int(b) for b in capture_bs}
+        candidates: dict[int, torch.Tensor] = {}
+
+        def _is_valid_buf(buf: object, cap_bs: int) -> bool:
+            return (
+                isinstance(buf, torch.Tensor)
+                and _canonical_device(buf.device) == target_dev
+                and buf.dtype == logits_dtype
+                and buf.ndim == 2
+                and int(buf.stride(1)) == 1
+                and int(buf.shape[0]) >= cap_bs * block_size
+                and int(buf.shape[1]) >= valid_columns
+                and (vocab_size <= 0 or tp_size <= 1 or int(buf.shape[1]) < vocab_size)
+            )
+
+        def _extract_buf(entry: object):
+            if entry is None:
+                return None
+            if isinstance(entry, dict):
+                buf = entry.get("next_token_logits")
+                if buf is None:
+                    buf = entry.get("dflash_local_logits")
+                return buf
+            buf = getattr(entry, "next_token_logits", None)
+            if buf is None:
+                buf = getattr(entry, "dflash_local_logits", None)
+            return buf
+
+        for attr in ("decode_cuda_graph_runner", "graph_runner", "cuda_graph_runner"):
+            gr = getattr(model_runner, attr, None)
+            if gr is None or getattr(gr, "ragged_verify_mode", False):
+                continue
+
+            backend = getattr(gr, "backend", None)
+            backend_outputs = getattr(backend, "_outputs", None)
+            if isinstance(backend_outputs, dict) and backend_outputs:
+                per_bs_entries: dict[int, list[tuple[tuple, torch.Tensor]]] = {}
+                for key, entry in backend_outputs.items():
+                    if isinstance(key, int):
+                        cap_bs = int(key)
+                        rank_key = (0, "", 0, "", 0, "")
+                    else:
+                        size = getattr(key, "size", None)
+                        if size is None:
+                            continue
+                        cap_bs = int(size)
+                        v_lbl = getattr(key, "variant_label", None)
+                        a_var = getattr(key, "attention_variant", None)
+                        l_var = getattr(key, "logits_variant", None)
+                        rank_key = (
+                            0 if v_lbl in (None, "nolora") else 1,
+                            "" if v_lbl is None else str(v_lbl),
+                            0 if a_var is None else 1,
+                            "" if a_var is None else str(a_var),
+                            0 if l_var is None else 1,
+                            "" if l_var is None else str(l_var),
+                        )
+                    if cap_bs not in wanted_bs:
+                        continue
+                    buf = _extract_buf(entry)
+                    if _is_valid_buf(buf, cap_bs):
+                        per_bs_entries.setdefault(cap_bs, []).append((rank_key, buf))
+                for cap_bs, items in per_bs_entries.items():
+                    items.sort(key=lambda pair: pair[0])
+                    candidates[cap_bs] = items[0][1]
+                if candidates:
+                    break
+
+            out_bufs = getattr(gr, "output_buffers", None)
+            if isinstance(out_bufs, dict):
+                for cap_bs in capture_bs:
+                    buf = _extract_buf(out_bufs.get(cap_bs))
+                    if _is_valid_buf(buf, cap_bs):
+                        candidates[cap_bs] = buf
+                if candidates:
+                    break
+
+        if tp_size > 1 and capture_bs:
+            mask = torch.tensor(
+                [1 if b in candidates else 0 for b in capture_bs],
+                dtype=torch.int32,
+                device=target_dev,
+            )
+            _tp_all_reduce_min_inplace(group, mask)
+            agreed = mask.tolist()
+            candidates = {
+                b: candidates[b]
+                for b, ok in zip(capture_bs, agreed)
+                if ok and b in candidates
+            }
+        return candidates
+
+    def _maybe_init_tier2_graph_runner(
+        self, *, capture_decode_cuda_graph: bool
+    ) -> None:
+        if not (
+            is_sail()
+            and envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.get()
+            and envs.SGLANG_SAIL_DFLASH_SAMP_TIER2_NOSYNC.get()
+        ):
+            return
+
+        target_lp = self._target_logits_processor
+        target_model = self._target_worker.model_runner.model
+        lm_head = unwrap_lora_layer(getattr(target_model, "lm_head", None))
+        group = self._resolve_tier2_target_tp_group(target_lp, lm_head)
+        if (
+            target_lp is None
+            or not target_lp.defer_verify_gather
+            or not target_lp.defer_plain_gather
+            or target_lp.final_logit_softcapping
+            or group is None
+        ):
+            return
+
+        tp_size = int(group.world_size)
+        raw_dev = torch.device(self.device)
+        if raw_dev.type == "cuda" and raw_dev.index is None and self.gpu_id is not None:
+            dev = torch.device("cuda", int(self.gpu_id))
+        else:
+            dev = _canonical_device(raw_dev)
+        # Reconcile opt-in fast zero-fallback mode (with SGLANG_SAIL_DFLASH_TIER2_BIND_LOGITS
+        # already folded into 'zerocopy') across all TP ranks at startup; fail closed to
+        # 'off' on any rank-configuration mismatch.
+        fast_zero_fb_mode = reconcile_tp_fast_zero_fallback_mode(
+            tier2_fast_zero_fallback_mode(), group, dev
+        )
+        self._tier2_fast_zero_fb_mode = fast_zero_fb_mode
+        if (
+            fast_zero_fb_mode == "split"
+            and not get_schedule().disable_overlap_schedule
+            and self._target_tp_rank == 0
+        ):
+            logger.warning(
+                "SGLANG_SAIL_DFLASH_FAST_ZERO_FALLBACK=1 enabled with overlap "
+                "scheduling active: the 4-byte cross-TP consensus event sync "
+                "skips 5 empty fallback collectives and the local_logits copy on "
+                "0%%-fallback steps, but may expose host tail latency; verify via "
+                "symmetric ABBA against SGLANG_SAIL_DFLASH_FAST_ZERO_FALLBACK=0 "
+                "or use 'zerocopy' mode for strictly 0-sync overlap."
+            )
+
+        if not (
+            capture_decode_cuda_graph and envs.SGLANG_SAIL_DFLASH_SAMP_TIER2_GRAPH.get()
+        ):
+            return
+        block_size = int(self.block_size)
+        if not (2 <= block_size <= 8):
+            return
+        if self.selector is not None:
+            k_q = int(self.selector.top_k)
+        elif self.lilicorr is not None and getattr(self.lilicorr, "top_k", None):
+            k_q = int(self.lilicorr.top_k)
+        else:
+            return
+        if not (1 <= k_q <= 256):
+            return
+
+        shard = getattr(lm_head, "shard_indices", None)
+        if (
+            shard is None
+            or int(getattr(shard, "num_added_elements", 0)) != 0
+            or int(target_lp.valid_vocab_size) != int(lm_head.org_vocab_size)
+        ):
+            return
+
+        if is_dense_head_weight(getattr(lm_head, "weight", None)) and (
+            lm_head.weight.dtype in (torch.bfloat16, torch.float16)
+        ):
+            logits_dtype = lm_head.weight.dtype
+        else:
+            logits_dtype = getattr(self.model_runner, "dtype", None)
+        if logits_dtype not in (torch.bfloat16, torch.float16):
+            return
+
+        if not (1 <= tp_size <= 16):
+            return
+
+        capture_bs = sorted(
+            {int(b) for b in get_exec().graph.cuda_graph_config.decode.bs if int(b) > 0}
+        )
+        if not capture_bs:
+            return
+
+        # Gate bound-logits discovery strictly on the reconciled mode (never
+        # consult raw unreconciled env vars after startup consensus).
+        bound_local_logits: Optional[dict[int, torch.Tensor]] = None
+        if fast_zero_fb_mode == "zerocopy":
+            bound_local_logits = self._discover_target_dflash_local_logits(
+                self._target_worker.model_runner,
+                capture_bs,
+                block_size=block_size,
+                valid_columns=int(shard.num_org_elements),
+                vocab_size=int(lm_head.org_vocab_size),
+                logits_dtype=logits_dtype,
+                device=dev,
+                group=group,
+                tp_size=tp_size,
+            )
+
+        try:
+            runner = DFlashTier2GraphRunner(
+                capture_bs=capture_bs,
+                block_size=block_size,
+                valid_columns=int(shard.num_org_elements),
+                vocab_start=int(shard.org_vocab_start_index),
+                vocab_size=int(lm_head.org_vocab_size),
+                k_q=k_q,
+                logits_dtype=logits_dtype,
+                group=group,
+                device=dev,
+                fast_zero_fallback_mode=fast_zero_fb_mode,
+                bound_local_logits=bound_local_logits,
+            )
+            runner.capture(
+                capture_stream=get_or_create_global_graph_capture_stream(),
+            )
+            self._tier2_graph_runner = runner
+            if self._target_tp_rank == 0:
+                logger.info(
+                    "Captured DFLASH SAIL Tier-2 zero-sync CUDA graphs "
+                    "(tp=%d, block_size=%d, k_q=%d, dtype=%s, mode=%s, "
+                    "bound_buckets=%s, buckets=%s).",
+                    tp_size,
+                    block_size,
+                    k_q,
+                    logits_dtype,
+                    fast_zero_fb_mode,
+                    runner.bound_buckets(),
+                    capture_bs,
+                )
+        except Exception as e:
+            self._tier2_graph_runner = None
+            logger.warning(
+                "DFLASH SAIL Tier-2 CUDA graph capture failed; falling back to "
+                "eager zero-sync Tier-2: %s",
+                e,
+            )
+
+        # Ensure all ranks in the target LM-head TP group agree on graph vs eager
+        # mode so padded bucket collective sizes can never diverge across TP ranks.
+        if tp_size > 1:
+            ok_t = torch.tensor(
+                [1 if self._tier2_graph_runner is not None else 0],
+                dtype=torch.int32,
+                device=dev,
+            )
+            _tp_all_reduce_min_inplace(group, ok_t)
+            if int(ok_t.item()) == 0:
+                self._tier2_graph_runner = None
+
+    def _try_tier2_certified_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        target_lp: LogitsProcessor,
+        lm_head,
+        local_logits: torch.Tensor,
+        candidates: torch.Tensor,
+        prefix_lens: Optional[torch.Tensor],
+        draft_input,
+        can_run_cuda_graph: bool,
+    ) -> bool:
+        """Run SAIL Tier-2 TP-sharded Certified Top-64 + Sparse-q verification if eligible."""
+        if not (
+            is_sail()
+            and envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.get()
+            and not self._block_verification
+            and not target_lp.final_logit_softcapping
+            and self._selector_sample is not None
+        ):
+            return False
+        group = self._resolve_tier2_target_tp_group(target_lp, lm_head)
+        if group is None:
+            return False
+        if int(target_lp.valid_vocab_size) != int(
+            getattr(lm_head, "org_vocab_size", -1)
+        ):
+            return False
+
+        use_tier2_nosync = envs.SGLANG_SAIL_DFLASH_SAMP_TIER2_NOSYNC.get()
+        selector_candidate_ids, selector_q_rows = self._selector_sample
+        if not can_use_tier2_certified_sampling(
+            local_logits=local_logits,
+            candidates=candidates,
+            candidate_ids=selector_candidate_ids,
+            q_rows=selector_q_rows,
+            sampling_info=batch.sampling_info,
+            lm_head=lm_head,
+            tp_size=int(group.world_size),
+            return_logprob=bool(batch.return_logprob),
+            has_grammar=bool(batch.has_grammar),
+            has_beam_tail=getattr(batch, "beam_tail", None) is not None,
+            simulate_real_draft_token=(
+                SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+            ),
+            reqs=getattr(batch, "reqs", None),
+            max_top_k=(
+                getattr(draft_input, "max_top_k", None)
+                if draft_input is not None
+                else None
+            ),
+            nosync=use_tier2_nosync,
+        ):
+            return False
+
+        shard = lm_head.shard_indices
+        if use_tier2_nosync:
+            bs = int(candidates.shape[0])
+            (
+                accept_len_out,
+                commit_lens_out,
+                bonus_out,
+                out_tokens_out,
+                new_seq_lens_out,
+            ) = self._next_accept_bonus_buffers(bs)
+            if prefix_lens is None:
+                new_seq_lens_out = None
+            if (
+                self._tier2_graph_runner is not None
+                and envs.SGLANG_SAIL_DFLASH_SAMP_TIER2_GRAPH.get()
+            ):
+                (
+                    accept_len,
+                    commit_lens,
+                    bonus,
+                    out_tokens,
+                    new_seq_lens,
+                ) = self._tier2_graph_runner.replay(
+                    local_logits=local_logits,
+                    candidates=candidates,
+                    candidate_ids=selector_candidate_ids,
+                    q_rows=selector_q_rows,
+                    sampling_info=batch.sampling_info,
+                    prefix_lens=prefix_lens,
+                    accept_len_out=accept_len_out,
+                    commit_lens_out=commit_lens_out,
+                    bonus_out=bonus_out,
+                    out_tokens_out=out_tokens_out,
+                    new_seq_lens_out=new_seq_lens_out,
+                    allow_bound_zerocopy=bool(can_run_cuda_graph),
+                )
+            else:
+                (
+                    accept_len,
+                    commit_lens,
+                    bonus,
+                    out_tokens,
+                    new_seq_lens,
+                ) = tp_certified_topk_selector_accept_nosync(
+                    local_logits=local_logits,
+                    vocab_start=int(shard.org_vocab_start_index),
+                    valid_columns=int(shard.num_org_elements),
+                    vocab_size=int(lm_head.org_vocab_size),
+                    group=group,
+                    candidates=candidates,
+                    candidate_ids=selector_candidate_ids,
+                    q_rows=selector_q_rows,
+                    sampling_info=batch.sampling_info,
+                    workspace=self._tier2_nosync_workspace,
+                    prefix_lens=prefix_lens,
+                    accept_len_out=accept_len_out,
+                    commit_lens_out=commit_lens_out,
+                    bonus_out=bonus_out,
+                    out_tokens_out=out_tokens_out,
+                    new_seq_lens_out=new_seq_lens_out,
+                    fast_zero_fallback=(self._tier2_fast_zero_fb_mode == "split"),
+                )
+            self._tier2_fused_accept_result = (
+                accept_len,
+                commit_lens,
+                bonus,
+                out_tokens,
+                new_seq_lens,
+                None,
+            )
+            return True
+
+        accept_len, bonus = tp_certified_topk_selector_accept(
+            local_logits=local_logits,
+            vocab_start=int(shard.org_vocab_start_index),
+            valid_columns=int(shard.num_org_elements),
+            vocab_size=int(lm_head.org_vocab_size),
+            group=group,
+            candidates=candidates,
+            candidate_ids=selector_candidate_ids,
+            q_rows=selector_q_rows,
+            sampling_info=batch.sampling_info,
+            workspace=self._tier2_workspace,
+        )
+        self._tier2_accept_result = (
+            accept_len.to(torch.int32),
+            bonus.to(torch.int64),
+        )
+        return True
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
@@ -2190,15 +2666,60 @@ class DFlashWorkerV2(BaseSpecWorker):
         sampling_info,
         draft_input,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
+        return_logprob: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
+        """Accept selector proposals via SAIL Tier-1B Sparse-q, Tier-1A pooled dense, or stock."""
         bs, block = candidates.shape
         gamma = block - 1
         vocab = int(next_token_logits.shape[-1])
+        use_tier1a = is_sail() and envs.SGLANG_SAIL_DFLASH_SAMP_TIER1A.get()
+        use_tier1b = is_sail() and envs.SGLANG_SAIL_DFLASH_SAMP_SPARSE_Q.get()
+        inplace_logits = (
+            use_tier1a
+            and (not return_logprob)
+            and (SIMULATE_ACC_LEN <= 0)
+            and (next_token_logits.dtype == torch.float32)
+            and (getattr(sampling_info, "sampling_mask_batch_indices", None) is None)
+        )
+        use_borrow_pool = use_tier1a
+
+        # Tier 1B: Sparse-q CUDA JIT kernel (0 dense draft_probs buffer, 0 scatter_).
+        if (
+            use_tier1b
+            and not _is_npu
+            and not self._block_verification
+            and candidates.is_cuda
+            and candidate_ids.ndim == 3
+            and 1 <= int(candidate_ids.shape[2]) <= 256
+        ):
+            accept_len, bonus, cap_trim_lens = accept_sampling_sparse_q(
+                candidates=candidates,
+                target_logits=next_token_logits,
+                candidate_ids=candidate_ids,
+                q_rows=q_rows,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                gamma=gamma,
+                verify_num_draft_tokens=block,
+                cutoff_verify_lens=cutoff_verify_lens,
+                inplace_logits=inplace_logits,
+                use_borrow_pool=use_borrow_pool,
+            )
+            return accept_len.to(torch.int32), bonus.to(torch.int64), cap_trim_lens
+
         # A fresh dense q would zero the whole vocabulary to carry top_k per row.
         buffer = self._draft_probs_buf
         if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
-            cap = bs if buffer is None else max(bs, buffer.shape[0] * 2)
+            if use_tier1a:
+                # Tier 1A: align cap to max_cg_bs (or exact bs) without 2x exponential overshoot.
+                max_cg_bs = (
+                    self._prewarm_batch_size(block)
+                    if hasattr(self, "model_runner")
+                    else bs
+                )
+                cap = max(bs, max_cg_bs) if bs <= max_cg_bs else bs
+            else:
+                cap = bs if buffer is None else max(bs, buffer.shape[0] * 2)
             buffer = torch.zeros(
                 (cap, gamma, vocab), dtype=torch.float32, device=candidates.device
             )
@@ -2216,6 +2737,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=block,
                 cutoff_verify_lens=cutoff_verify_lens,
                 block_verification=self._block_verification,
+                inplace_logits=inplace_logits,
+                use_borrow_pool=use_borrow_pool,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
@@ -3532,6 +4055,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         verify_shard: Optional[torch.Tensor] = None,
+        return_logprob: bool = False,
     ):
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -3550,6 +4074,22 @@ class DFlashWorkerV2(BaseSpecWorker):
                 q_rows=selector_q_rows,
             )
             out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+        elif getattr(self, "_tier2_fused_accept_result", None) is not None:
+            (
+                accept_len,
+                commit_lens,
+                bonus,
+                out_tokens,
+                new_seq_lens,
+                cap_trim_lens,
+            ) = self._tier2_fused_accept_result
+            self._tier2_fused_accept_result = None
+        elif getattr(self, "_tier2_accept_result", None) is not None:
+            accept_len, bonus = self._tier2_accept_result
+            self._tier2_accept_result = None
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
+            out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
         # A resolved argmax (vocab-sharded verify) means the accept is greedy.
         elif target_predict is None and self._selector_sample is not None:
             selector_candidate_ids, selector_q_rows = self._selector_sample
@@ -3561,6 +4101,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 draft_input=draft_input,
                 cutoff_verify_lens=cutoff_verify_lens,
+                return_logprob=return_logprob,
             )
             bcast = self._megakernel_bcast
             if (
@@ -4361,6 +4902,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         accepted = None
         tail_done = False
         verify_shard = None
+        self._tier2_accept_result = None
+        self._tier2_fused_accept_result = None
         target_lp = self._target_logits_processor
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
@@ -4405,6 +4948,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             ):
                 verify_shard = logits_output.next_token_logits
                 logits_output.next_token_logits = None
+            elif layout is None and self._try_tier2_certified_verify(
+                batch=batch,
+                target_lp=target_lp,
+                lm_head=lm_head,
+                local_logits=logits_output.next_token_logits,
+                candidates=draft_tokens,
+                prefix_lens=prefix_lens,
+                draft_input=draft_input,
+                can_run_cuda_graph=can_run_cuda_graph,
+            ):
+                logits_output.next_token_logits = None
             else:
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
@@ -4424,6 +4978,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             sampling_info is not None
             and target_predict is None
             and verify_shard is None
+            and self._tier2_accept_result is None
+            and self._tier2_fused_accept_result is None
         ):
             apply_dflash_verify_logits_adjustments(
                 next_token_logits=logits_output.next_token_logits,
@@ -4457,6 +5013,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict=target_predict,
                 cutoff_verify_lens=None if layout is None else layout.verify_lens,
                 verify_shard=verify_shard,
+                return_logprob=bool(batch.return_logprob),
             )
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(

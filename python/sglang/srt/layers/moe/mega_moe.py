@@ -57,6 +57,102 @@ logger = logging.getLogger(__name__)
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _is_sail = is_sail()
+_INT32_PRE_DISPATCH_SUPPORTED: dict[tuple[str, int], bool] = {}
+
+
+def _allow_int32_routed_ids() -> bool:
+    return _is_sail and envs.SGLANG_SAIL_MEGA_MOE_ALLOW_INT32_IDS.get()
+
+
+def _can_use_int32_pre_dispatch(
+    topk_ids: torch.Tensor,
+    *,
+    mma_type: str = "fp4xfp4",
+    group_size: int = 32,
+) -> bool:
+    if topk_ids.dtype != torch.int32 or not _allow_int32_routed_ids():
+        return False
+    probe_key = (mma_type, group_size)
+    supported = _INT32_PRE_DISPATCH_SUPPORTED.get(probe_key)
+    if supported is False:
+        return False
+    if (
+        supported is None
+        and topk_ids.is_cuda
+        and hasattr(torch.cuda, "is_current_stream_capturing")
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    return True
+
+
+def _sail_mega_moe_pre_dispatch(
+    deep_gemm,
+    hidden_states: torch.Tensor,
+    routed_ids: torch.Tensor,
+    routed_weights: torch.Tensor,
+    buf,
+    num_tokens: int,
+    *,
+    group_size: int,
+    mma_type: str,
+) -> None:
+    probe_key = (mma_type, group_size)
+    supported = _INT32_PRE_DISPATCH_SUPPORTED.get(probe_key)
+    if routed_ids.dtype == torch.int32 and supported is None:
+        if buf.topk_idx.dtype not in (torch.int32, torch.int64):
+            routed_ids = routed_ids.to(torch.int64).contiguous()
+        else:
+            try:
+                deep_gemm.mega_moe_pre_dispatch(
+                    hidden_states,
+                    routed_ids,
+                    routed_weights,
+                    buf.x,
+                    buf.x_sf,
+                    buf.topk_idx,
+                    buf.topk_weights,
+                    num_tokens=num_tokens,
+                    group_size=group_size,
+                    mma_type=mma_type,
+                )
+                _INT32_PRE_DISPATCH_SUPPORTED[probe_key] = True
+                return
+            except (RuntimeError, TypeError, ValueError) as exc:
+                routed_ids = routed_ids.to(torch.int64).contiguous()
+                deep_gemm.mega_moe_pre_dispatch(
+                    hidden_states,
+                    routed_ids,
+                    routed_weights,
+                    buf.x,
+                    buf.x_sf,
+                    buf.topk_idx,
+                    buf.topk_weights,
+                    num_tokens=num_tokens,
+                    group_size=group_size,
+                    mma_type=mma_type,
+                )
+                _INT32_PRE_DISPATCH_SUPPORTED[probe_key] = False
+                logger.warning(
+                    "deep_gemm.mega_moe_pre_dispatch rejected int32 routed_ids "
+                    "(mma_type=%s, group_size=%d, err=%s); falling back to int64.",
+                    mma_type,
+                    group_size,
+                    exc,
+                )
+                return
+    deep_gemm.mega_moe_pre_dispatch(
+        hidden_states,
+        routed_ids,
+        routed_weights,
+        buf.x,
+        buf.x_sf,
+        buf.topk_idx,
+        buf.topk_weights,
+        num_tokens=num_tokens,
+        group_size=group_size,
+        mma_type=mma_type,
+    )
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -93,19 +189,48 @@ mega_moe_mma_type = _mega_moe_mma_type
 
 
 @functools.lru_cache(maxsize=1)
+def _cached_phys_sms() -> int:
+    return int(torch.cuda.get_device_properties(device="cuda").multi_processor_count)
+
+
+def _is_sail_eplb_active() -> bool:
+    try:
+        from sglang.srt.runtime_context import get_exec
+
+        moe = get_exec().moe
+    except Exception:
+        return False
+    return bool(
+        getattr(moe, "enable_eplb", False) or getattr(moe, "enable_eplb_async", False)
+    )
+
+
 def _mega_moe_max_num_sms() -> Optional[int]:
-    if _is_sail and _device_sm == 80:
-        return None
-    if not _is_sail and _device_sm < 100:
+    if _is_sail:
+        eplb_reserved = (
+            max(envs.SGLANG_SAIL_MEGA_MOE_EPLB_RESERVED_SMS.get(), 0)
+            if _is_sail_eplb_active()
+            else 0
+        )
+        if _device_sm == 80:
+            if eplb_reserved <= 0:
+                return None
+            return max(2, _cached_phys_sms() - eplb_reserved)
+        reserved_num_sms = max(
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(),
+            eplb_reserved,
+            0,
+        )
+        return max(2, _cached_phys_sms() - reserved_num_sms)
+    if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
         return None
 
     # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
     # indexer reconfigure that process-wide, so reserving on top would compound.
-    num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
     reserved_num_sms = max(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), 0)
-    return max(2, num_sms - reserved_num_sms)
+    return max(2, _cached_phys_sms() - reserved_num_sms)
 
 
 @contextmanager
@@ -118,8 +243,8 @@ def _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
     current_num_sms = deep_gemm.get_num_sms()
     # Stay under an outer context's budget instead of claiming SMs back from it.
     target_num_sms = min(max_num_sms, current_num_sms)
-    # Round down: the clustered launch needs an even CTA count.
-    if not (_is_sail and _device_sm == 89):
+    # Round down: the clustered launch needs an even CTA count (not required on SAIL).
+    if not (_is_sail and _device_sm in (80, 89)):
         target_num_sms -= target_num_sms % 2
     if target_num_sms == current_num_sms:
         yield
@@ -719,6 +844,8 @@ def run_mega_routed_experts(
             activation=activation,
         )
 
+    ppu_mma_type = _ppu_mega_moe_mma_type(mma_type) if _is_sail else mma_type
+    sail_group_size = 0 if mma_type == "fp8xfp8_channelwise" else 32
     topk_ids_dtype = torch.int64 if _is_sail else torch.int32
     if routing_in_buffer:
         assert (
@@ -732,7 +859,15 @@ def run_mega_routed_experts(
             assert _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
         topk_ids_in = topk_weights_in = None
     elif num_tokens > 0:
-        topk_ids_in = topk_ids.to(topk_ids_dtype)
+        if _is_sail and (
+            topk_ids.dtype == torch.int64
+            or _can_use_int32_pre_dispatch(
+                topk_ids, mma_type=ppu_mma_type, group_size=sail_group_size
+            )
+        ):
+            topk_ids_in = topk_ids
+        else:
+            topk_ids_in = topk_ids.to(topk_ids_dtype)
         topk_weights_in = topk_weights.to(torch.float32)
     else:
         topk_ids_in = hidden_states.new_empty((0, top_k), dtype=topk_ids_dtype)
@@ -781,18 +916,30 @@ def run_mega_routed_experts(
             and routing_in_buffer
             and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
         ):
-            deep_gemm.mega_moe_pre_dispatch(
-                hidden_states.contiguous(),
-                topk_ids_in.contiguous(),
-                topk_weights_in.contiguous(),
-                buf.x,
-                buf.x_sf,
-                buf.topk_idx,
-                buf.topk_weights,
-                num_tokens=num_tokens,
-                group_size=0 if mma_type == "fp8xfp8_channelwise" else 32,
-                mma_type=_ppu_mega_moe_mma_type(mma_type),
-            )
+            if _allow_int32_routed_ids():
+                _sail_mega_moe_pre_dispatch(
+                    deep_gemm,
+                    hidden_states.contiguous(),
+                    topk_ids_in.contiguous(),
+                    topk_weights_in.contiguous(),
+                    buf,
+                    num_tokens,
+                    group_size=sail_group_size,
+                    mma_type=ppu_mma_type,
+                )
+            else:
+                deep_gemm.mega_moe_pre_dispatch(
+                    hidden_states.contiguous(),
+                    topk_ids_in.contiguous(),
+                    topk_weights_in.contiguous(),
+                    buf.x,
+                    buf.x_sf,
+                    buf.topk_idx,
+                    buf.topk_weights,
+                    num_tokens=num_tokens,
+                    group_size=sail_group_size,
+                    mma_type=ppu_mma_type,
+                )
         if mma_type != "mxf4xmxf4":
             mega_kwargs = {}
     elif mma_type == "nvfp4xnvfp4":

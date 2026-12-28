@@ -12,6 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_sail, is_xpu
 
@@ -87,6 +88,45 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,
+    )
+
+
+@cache_once
+def _jit_topk_v2_bf16_module():
+    mode = envs.SGLANG_TOPK_V2_MODE.get()
+    assert mode in (0, 1, 2), f"SGLANG_TOPK_V2_MODE must be 0, 1 or 2, got {mode}"
+    extra_cuda_cflags = [f"-DSGL_TOPK_MODE={mode}"]
+    if is_sail_runtime():
+        extra_cuda_cflags.append("--no-simt")
+    return load_jit(
+        make_name("topk_v2_bf16"),
+        f"mode{mode}",
+        extra_cuda_cflags=extra_cuda_cflags,
+        cuda_files=["deepseek_v4/topk_v2_bf16.cuh"],
+        cuda_wrappers=[
+            ("transform_paged", "BF16PagedTopKKernel::transform_paged"),
+            ("transform_packed", "BF16PagedTopKKernel::transform_packed"),
+        ],
+    )
+
+
+@cache_once
+def _jit_ppu_split_topk_bf16_module():
+    mode = envs.SGLANG_TOPK_V2_MODE.get()
+    assert mode in (0, 1, 2), f"SGLANG_TOPK_V2_MODE must be 0, 1 or 2, got {mode}"
+    extra_cuda_cflags = [f"-DSGL_TOPK_MODE={mode}"]
+    if is_sail_runtime():
+        extra_cuda_cflags.append("--no-simt")
+    return load_jit(
+        make_name("ppu_split_topk_bf16"),
+        f"mode{mode}",
+        extra_cuda_cflags=extra_cuda_cflags,
+        cuda_files=["deepseek_v4/ppu_topk_split_bf16.cuh"],
+        cuda_wrappers=[
+            ("partial", "PPUTopKSplitBF16Optimized::partial"),
+            ("merge", "PPUTopKSplitBF16Optimized::merge"),
+            ("direct", "PPUTopKSplitBF16Optimized::direct"),
+        ],
     )
 
 
@@ -386,6 +426,70 @@ def topk_transform_paged_candidates_v2(
     )
 
 
+def _ppu_split_topk_bf16_1m_enabled() -> bool:
+    return bool(envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16_1M.get())
+
+
+def topk_transform_paged_v2_bf16(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_tables: Optional[torch.Tensor],
+    out_page_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Select exact BF16 top-k on SAIL and map indices through the page table.
+
+    ``page_tables=None`` emits logical positions for attention-TP gathering.
+    Score rows must start at 16-byte aligned addresses. Each length must be
+    between zero and the score width, with enough pages to cover that length.
+    The BF16 split switch opts eligible SAIL calls into register or split TopK;
+    other calls retain the native BF16 selector.
+    """
+    allow_1m = _ppu_split_topk_bf16_1m_enabled()
+    if (
+        page_tables is None
+        and envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get()
+        and is_sail()
+        and torch.cuda.get_device_properties(scores.device).multi_processor_count == 39
+        and scores.dtype == torch.bfloat16
+        and (
+            (1 <= scores.shape[0] <= 256 and 30720 <= scores.shape[1] <= 32768)
+            or (
+                scores.shape[0] == 20
+                and scores.shape[1] > 32768
+                and (allow_1m or scores.shape[1] <= 262144)
+            )
+            or (
+                1 <= scores.shape[0] < 20
+                and scores.shape[1] >= 98304
+                and (allow_1m or scores.shape[1] <= 262144)
+            )
+        )
+        and scores.stride(1) == 1
+        and scores.stride(0) % 8 == 0
+        and scores.data_ptr() % 16 == 0
+        and out_page_indices.shape[1] == 2048
+        and page_size == 64
+    ):
+        width = scores.shape[1]
+        module = _jit_ppu_split_topk_bf16_module()
+        if width <= 32768:
+            module.direct(scores, seq_lens, out_page_indices)
+            return
+        # Long partials stay within 48K keys and follow live graph lengths.
+        splits = 3 if width <= 147456 else 6
+        shape = (scores.shape[0], splits * 2048)
+        indices = torch.empty(shape, dtype=torch.int32, device=scores.device)
+        values = torch.empty(shape, dtype=torch.bfloat16, device=scores.device)
+        lengths = torch.empty_like(seq_lens)
+        module.partial(scores, seq_lens, indices, values, lengths, splits)
+        module.merge(values, lengths, indices, out_page_indices)
+        return
+    _jit_topk_v2_bf16_module().transform_paged(
+        scores, seq_lens, page_tables, out_page_indices, page_size
+    )
+
+
 def topk_transform_paged_v2(
     scores: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -517,6 +621,33 @@ def topk_transform_kpool_ragged_v2(
         out,
         page_size,
         pool_size,
+    )
+
+
+def topk_transform_packed_v2_bf16(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_tables: torch.Tensor,
+    out_page_indices: torch.Tensor,
+    page_size: int,
+    *,
+    row_starts: Optional[torch.Tensor] = None,
+    row_to_batch: Optional[torch.Tensor] = None,
+) -> None:
+    """Packed (DSA prefill) exact BF16 top-k + compact page-table transform on SAIL.
+
+    Selects top-k over ``scores[row, row_starts[row] : row_starts[row] + seq_lens[row]]``
+    (read-only, arbitrary row_starts) and maps selected local positions through
+    ``page_tables[row_to_batch[row]]`` using compact ``page_size`` (e.g. 64).
+    """
+    _jit_topk_v2_bf16_module().transform_packed(
+        scores,
+        seq_lens,
+        row_starts,
+        page_tables,
+        out_page_indices,
+        page_size,
+        row_to_batch,
     )
 
 

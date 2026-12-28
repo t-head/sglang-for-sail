@@ -1013,6 +1013,21 @@ class MambaComponent(TreeComponent):
                 )
             else:
                 active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
+            from sglang.srt.mem_cache.memory_pool import (
+                _flush_pending_kda_for_slot_op,
+                _has_pending_kda_lazy_or_events,
+            )
+
+            if _has_pending_kda_lazy_or_events():
+                pool = getattr(self.cache.req_to_token_pool, "mamba_pool", None)
+                temporal = getattr(getattr(pool, "mamba_cache", None), "temporal", None)
+                if temporal is not None:
+                    phys = self.cache.req_to_token_pool._resolve_kda_physical_slots(
+                        active_value
+                    )
+                    _flush_pending_kda_for_slot_op(
+                        temporal.device, temporal=temporal, slots=phys
+                    )
             if self._mamba_host_only_checkpoint():
                 self._stash_host_checkpoint_source(insert_params, active_value)
                 return cache_len
@@ -1037,6 +1052,23 @@ class MambaComponent(TreeComponent):
                     src_slot = req.kv.mamba_pool_idx
                 if int(src_slot.reshape(-1)[0].item()) < 0:
                     return 0
+                from sglang.srt.mem_cache.memory_pool import (
+                    _flush_pending_kda_for_slot_op,
+                    _has_pending_kda_lazy_or_events,
+                )
+
+                if _has_pending_kda_lazy_or_events():
+                    pool = getattr(self.cache.req_to_token_pool, "mamba_pool", None)
+                    temporal = getattr(
+                        getattr(pool, "mamba_cache", None), "temporal", None
+                    )
+                    if temporal is not None:
+                        phys = self.cache.req_to_token_pool._resolve_kda_physical_slots(
+                            src_slot
+                        )
+                        _flush_pending_kda_for_slot_op(
+                            temporal.device, temporal=temporal, slots=phys
+                        )
                 self._stash_host_checkpoint_source(insert_params, src_slot)
                 return cache_len
             # Donate the mamba index to the radix cache instead of copying.

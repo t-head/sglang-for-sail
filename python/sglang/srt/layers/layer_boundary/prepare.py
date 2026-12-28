@@ -25,6 +25,7 @@ from sglang.srt.distributed import (
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.interleave import (
     attn_cp_interleave_gather,
 )
@@ -60,7 +61,7 @@ from sglang.srt.layers.layer_boundary.residual import (
 from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLAIN_ADD
 from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import (
     is_npu,
 )
@@ -74,6 +75,7 @@ if _is_npu:
 from sglang.srt.layers.layer_boundary.ops import (
     GatheredInput,
     attn_tp_all_reduce,
+    attn_tp_gather_input,
     attn_tp_reduce_scatter,
     dp_gather,
     dp_gather_sum,
@@ -438,6 +440,10 @@ def _update_read(
     starts its residual from its input. The first of ``read_gathers`` that
     takes the batch reads and gathers the input itself; its result is wrapped
     in GatheredInput so the entry's gather passes it through."""
+    sail_decode_sp_fp8 = (
+        quant_format == "sail_decode_sp_fp8" and not get_forward().sp_active
+    )
+    inner_quant_format = "" if quant_format == "sail_decode_sp_fp8" else quant_format
     enters = residual is None and enters_stack
     if pre_move is not None:
         hidden_states, residual = pre_move(hidden_states, residual)
@@ -445,22 +451,51 @@ def _update_read(
         hidden_states, residual = read.init_residual(hidden_states), None
     if read_gather_indices:
         read_gathers = (read.gathering_reads[i] for i in read_gather_indices)
-    for fused in read_gathers:
-        result = fused(hidden_states, residual, norm)
-        if result is not None:
-            gathered, residual = result
-            return GatheredInput(gathered), residual
+    if not sail_decode_sp_fp8:
+        for fused in read_gathers:
+            result = fused(hidden_states, residual, norm)
+            if result is not None:
+                gathered, residual = result
+                return GatheredInput(gathered), residual
     if residual is None:
         # The previous layer already wrote its output into the residual.
-        return read.read(hidden_states, norm, quant_format)
-    return read.update_and_read(
-        update,
-        hidden_states,
-        residual,
-        norm,
-        quant_format=quant_format,
-        post_residual_addition=post_residual_addition,
-    )
+        hidden_states, residual = read.read(hidden_states, norm, inner_quant_format)
+    else:
+        hidden_states, residual = read.update_and_read(
+            update,
+            hidden_states,
+            residual,
+            norm,
+            quant_format=inner_quant_format,
+            post_residual_addition=post_residual_addition,
+        )
+    if (
+        sail_decode_sp_fp8
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.ndim == 2
+    ):
+        from sglang.kernels.ops.memory.cp_fp8_allgather_ppu import (
+            cp_quant_before_allgather_covered,
+            quant_fp8_pack_local,
+            unpack_interleave_fp8,
+        )
+
+        local_rows = int(hidden_states.shape[0])
+        min_rows = max(1, envs.SGLANG_SAIL_DECODE_QUANT_BEFORE_AG_MIN_ROWS.get())
+        if local_rows >= min_rows and cp_quant_before_allgather_covered(hidden_states):
+            hidden_dim = int(hidden_states.shape[1])
+            packed_local = quant_fp8_pack_local(hidden_states, local_rows, local_rows)
+            packed_full = attn_tp_gather(packed_local, owned=True)
+            attn_full_rows = int(packed_full.shape[0])
+            prequant = unpack_interleave_fp8(
+                packed_full,
+                hidden_dim=hidden_dim,
+                cp_size=1,
+                rank_rows=attn_full_rows,
+                total_tokens=attn_full_rows,
+            )
+            return GatheredInput(prequant), residual
+    return hidden_states, residual
 
 
 def _attn_tp_reduce_scatter_update_read(
@@ -578,6 +613,45 @@ def _then_attn_cp_gather(
     """DSA and MLA CP: complete this rank's shard, then gather the shards, of
     equal length, over the attention-CP group. The residual stays on the
     shard."""
+    quant_format = call.get("quant_format", "")
+    if quant_format in (
+        "sail_cp_fp8_rank_major",
+        "sail_cp_fp8_seq",
+        "sail_cp_fp8_seq_with_bf16",
+    ):
+        inner_call = {**call, "quant_format": ""}
+        hidden_states, residual = gather(
+            hidden_states,
+            residual,
+            forward_batch,
+            norm,
+            update=update,
+            cache=cache,
+            **inner_call,
+        )
+        if hidden_states.dtype == torch.bfloat16 and hidden_states.ndim == 2:
+            from sglang.srt.layers.cp.utils import (
+                cp_gather_full_sequence_states_fp8,
+                cp_gather_rank_major_states_fp8,
+            )
+
+            if quant_format == "sail_cp_fp8_rank_major":
+                return (
+                    cp_gather_rank_major_states_fp8(hidden_states, forward_batch),
+                    residual,
+                )
+            if quant_format == "sail_cp_fp8_seq":
+                return (
+                    cp_gather_full_sequence_states_fp8(hidden_states, forward_batch),
+                    residual,
+                )
+            return (
+                cp_gather_full_sequence_states_fp8(
+                    hidden_states, forward_batch, return_bf16=True
+                ),
+                residual,
+            )
+        return attn_cp_interleave_gather(hidden_states), residual
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
@@ -647,6 +721,56 @@ def _no_quantized_read(quant_format: str, step: str) -> None:
 # The steps whose read is the last thing they do, on the rows the stage
 # computes: only they may quantize the input for the stage's first projection.
 _QUANTIZED_READ_STEPS = (_reduce_update_read, _update_read)
+
+
+def _step_is_attn_cp_gather(step) -> bool:
+    if isinstance(step, partial) and step.func is _move_before_read:
+        step = step.keywords.get("read_step")
+    return isinstance(step, partial) and step.func is _then_attn_cp_gather
+
+
+def boundary_uses_attn_cp_gather(boundary, forward_batch: ForwardBatch) -> bool:
+    """Whether ``boundary.prepare`` for ``forward_batch`` finishes with ``_then_attn_cp_gather``."""
+    entry = boundary.entry(forward_batch)
+    if entry.input_move is not None or not isinstance(entry.prepare, partial):
+        return False
+    step = entry.prepare.keywords.get("step")
+    written_step = entry.prepare.keywords.get("written_step")
+    completed_step = entry.prepare.keywords.get("completed_step")
+    return (
+        _step_is_attn_cp_gather(step)
+        and (written_step is None or _step_is_attn_cp_gather(written_step))
+        and (completed_step is None or _step_is_attn_cp_gather(completed_step))
+    )
+
+
+def boundary_uses_attn_tp_gather(boundary, forward_batch: ForwardBatch) -> bool:
+    """Whether ``boundary.prepare`` reads locally via ``_update_read`` then gathers via ``attn_tp_gather_input``."""
+    entry = boundary.entry(forward_batch)
+    move = entry.input_move
+    is_tp_gather = move is attn_tp_gather_input or (
+        isinstance(move, partial) and move.func is attn_tp_gather_input
+    )
+    if not is_tp_gather or not isinstance(entry.prepare, partial):
+        return False
+    step = entry.prepare.keywords.get("step")
+    written_step = entry.prepare.keywords.get("written_step")
+    completed_step = entry.prepare.keywords.get("completed_step")
+    return (
+        isinstance(step, partial)
+        and step.func is _update_read
+        and (
+            written_step is None
+            or (isinstance(written_step, partial) and written_step.func is _update_read)
+        )
+        and (
+            completed_step is None
+            or (
+                isinstance(completed_step, partial)
+                and completed_step.func is _update_read
+            )
+        )
+    )
 
 
 def reads_quantized(entry: EntryPath) -> bool:

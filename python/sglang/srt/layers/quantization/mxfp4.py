@@ -1113,6 +1113,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     layer.w2_weight.data = l2_pair[0]
                     layer.w2_weight_scale.data = l2_pair[1]
                     layer._mega_moe_mma_type = mma_type
+                    if mma_type == "mxf4xmxf4" and envs.SGLANG_SAIL_ULTRA_EP_PPU.get():
+                        from sglang.srt.layers.moe.ppu_mega_moe_ultra_ep import (
+                            register_weights as register_ultra_ep_weights,
+                        )
+
+                        moe_act = getattr(
+                            getattr(layer, "moe_runner_config", None),
+                            "activation",
+                            "silu",
+                        )
+                        moe_act = "swiglu" if moe_act == "silu" else moe_act
+                        del l1_pair, l2_pair
+                        register_ultra_ep_weights(layer, activation=moe_act)
                     layer._mega_moe_weights_built = True
                     layer._mxfp4_backend = "deep_gemm"
                     torch.cuda.empty_cache()

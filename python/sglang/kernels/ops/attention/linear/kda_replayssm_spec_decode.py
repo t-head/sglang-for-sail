@@ -36,6 +36,120 @@ import torch
 import triton
 import triton.language as tl
 
+# ---------------------------------------------------------------------------
+# SAIL Async KDA ReplaySSM Commit Overlap (SGLANG_SAIL_KDA_COMMIT_OVERLAP)
+# ---------------------------------------------------------------------------
+
+
+def _peek_kda_state():
+    from sglang.srt.runtime_context import get_resources
+
+    return get_resources().sail_kda_replayssm_state
+
+
+def _get_kda_state():
+    from sglang.kernels.jit.kda_replayssm_ppu import get_kda_replayssm_state
+
+    return get_kda_replayssm_state()
+
+
+def kda_commit_overlap_enabled() -> bool:
+    from sglang.srt.environ import envs
+
+    return bool(envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get())
+
+
+def flush_pending_kda_commit(
+    device=None,
+    *,
+    temporal=None,
+    slots=None,
+) -> None:
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        flush_pending_kda_commit as _flush_pending_kda_commit,
+    )
+
+    _flush_pending_kda_commit(device, temporal=temporal, slots=slots)
+
+
+def drain_pending_kda_commit_events(device=None) -> None:
+    """Wait on any async KDA commit stream event without altering lazy-verify state."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    state = _peek_kda_state()
+    if state is None or not state.pending_commit_events:
+        return
+    if device is None:
+        dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else None
+    elif isinstance(device, int):
+        dev_idx = device
+    else:
+        dev = torch.device(device)
+        if dev.type == "cuda":
+            dev_idx = (
+                dev.index
+                if dev.index is not None
+                else (
+                    torch.cuda.current_device() if torch.cuda.is_available() else None
+                )
+            )
+        else:
+            dev_idx = None
+    if dev_idx is not None:
+        ev = state.pending_commit_events.pop(dev_idx, None)
+        if ev is not None:
+            torch.cuda.current_stream(dev_idx).wait_event(ev)
+
+
+def _has_pending_kda_lazy_or_events() -> bool:
+    state = _peek_kda_state()
+    if state is None:
+        return False
+    return bool(
+        state.pending_commit_events
+        or any(state.has_pending_lazy_commit.values())
+        or any(state.last_verify_lazy.values())
+        or any(state.ring_mutated_by_lazy_verify.values())
+    )
+
+
+def wait_pending_kda_commit(
+    device=None,
+    *,
+    flush_lazy: bool = True,
+    mark_ring_mutated: bool = False,
+    temporal=None,
+    slots=None,
+) -> None:
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    drain_pending_kda_commit_events(device)
+    if flush_lazy and not _has_pending_kda_lazy_or_events():
+        return
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        flush_pending_kda_commit as _flush_pending_kda_commit,
+    )
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        has_any_pending_lazy_commit,
+        set_last_verify_lazy,
+        set_ring_mutated_by_lazy_verify,
+    )
+
+    if flush_lazy:
+        if slots is not None:
+            if has_any_pending_lazy_commit():
+                _flush_pending_kda_commit(device, temporal=temporal, slots=slots)
+            return
+        if has_any_pending_lazy_commit():
+            _flush_pending_kda_commit(device, temporal=temporal)
+        set_last_verify_lazy(device, False)
+        set_ring_mutated_by_lazy_verify(device, False)
+    else:
+        set_last_verify_lazy(device, True)
+        if mark_ring_mutated:
+            set_ring_mutated_by_lazy_verify(device, True)
+
+
 # Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
 
@@ -355,6 +469,7 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     ring_indices: torch.Tensor | None = None,
+    verify_batch_size: int | None = None,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
 
@@ -368,10 +483,136 @@ def commit_kda_replayssm_after_verify(
     from sglang.srt.environ import envs
     from sglang.srt.utils.log_utils import print_info_once
 
+    native_correction = getattr(spec_state, "replayssm_correction", None)
+    is_unified_pool = bool(getattr(spec_state, "_is_unified_mamba_pool", False))
+    use_fused_lazy = False
+    if (
+        native_correction is not None
+        and not is_unified_pool
+        and ring_indices is None
+        and src_indices_raw is None
+        and state_batch_indices.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from sglang.kernels.jit.kda_replayssm_ppu import (
+            can_use_fused_lazy_commit,
+            get_captured_graph_is_lazy,
+            get_last_verify_lazy,
+            is_lazy_verify_ring_mutated,
+            kda_fused_lazy_commit_min_bs,
+        )
+
+        ring_len = int(native_correction.shape[-2])
+        last_lazy = get_last_verify_lazy(state_batch_indices.device)
+        ring_mutated = is_lazy_verify_ring_mutated(
+            state_batch_indices.device, temporal=spec_state.temporal
+        )
+        if ring_mutated:
+            use_fused_lazy = True
+        else:
+            if last_lazy is None:
+                effective_bs = (
+                    int(verify_batch_size)
+                    if verify_batch_size is not None
+                    else int(state_batch_indices.numel())
+                )
+                captured_lazy = get_captured_graph_is_lazy(
+                    state_batch_indices.device, effective_bs
+                )
+                if captured_lazy is not None:
+                    bs_lazy_ok = captured_lazy
+                else:
+                    bs_lazy_ok = effective_bs >= kda_fused_lazy_commit_min_bs()
+            else:
+                bs_lazy_ok = last_lazy
+            use_fused_lazy = bs_lazy_ok and can_use_fused_lazy_commit(
+                spec_state.temporal, native_correction, ring_len
+            )
+
+    if use_fused_lazy:
+        from sglang.kernels.jit.kda_replayssm_ppu import record_pending_lazy_commit
+        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+            fused_conv_window_scatter_with_mask,
+        )
+
+        wait_pending_kda_commit(state_batch_indices.device, flush_lazy=False)
+        record_pending_lazy_commit(
+            temporal=spec_state.temporal,
+            correction=native_correction,
+            normkey=spec_state.replayssm_normkey,
+            decay=spec_state.replayssm_decay,
+            indices=state_batch_indices,
+            accepts=accept_lens,
+            tracks=mamba_track_indices,
+            steps=mamba_steps_to_track,
+        )
+
+        if kda_commit_overlap_enabled():
+            idx_conv = state_batch_indices.clone()
+            last_step = last_correct_step_indices.clone()
+            track_conv = (
+                mamba_track_indices.clone() if mamba_track_indices is not None else None
+            )
+            steps_conv = (
+                mamba_steps_to_track.clone()
+                if mamba_steps_to_track is not None
+                else None
+            )
+            dev = state_batch_indices.device
+            dev_idx = (
+                dev.index if dev.index is not None else torch.cuda.current_device()
+            )
+            kda_state = _get_kda_state()
+            commit_stream = kda_state.commit_streams.get(dev_idx)
+            if commit_stream is None:
+                commit_stream = torch.cuda.Stream(device=dev, priority=0)
+                kda_state.commit_streams[dev_idx] = commit_stream
+            cur_stream = torch.cuda.current_stream(dev_idx)
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(cur_stream)
+            commit_stream.wait_event(ev_ready)
+            with torch.cuda.stream(commit_stream):
+                for conv_states, interm_conv in zip(
+                    spec_state.conv, spec_state.intermediate_conv_window
+                ):
+                    fused_conv_window_scatter_with_mask(
+                        conv_states, interm_conv, idx_conv, last_step
+                    )
+                    if track_conv is not None and steps_conv is not None:
+                        fused_conv_window_scatter_with_mask(
+                            conv_states, interm_conv, track_conv, steps_conv
+                        )
+            idx_conv.record_stream(commit_stream)
+            last_step.record_stream(commit_stream)
+            if track_conv is not None:
+                track_conv.record_stream(commit_stream)
+            if steps_conv is not None:
+                steps_conv.record_stream(commit_stream)
+            ev_done = torch.cuda.Event()
+            ev_done.record(commit_stream)
+            kda_state.pending_commit_events[dev_idx] = ev_done
+            return
+
+        for conv_states, interm_conv in zip(
+            spec_state.conv, spec_state.intermediate_conv_window
+        ):
+            fused_conv_window_scatter_with_mask(
+                conv_states, interm_conv, state_batch_indices, last_correct_step_indices
+            )
+            if mamba_track_indices is not None and mamba_steps_to_track is not None:
+                fused_conv_window_scatter_with_mask(
+                    conv_states, interm_conv, mamba_track_indices, mamba_steps_to_track
+                )
+        return
+
+    if _has_pending_kda_lazy_or_events():
+        wait_pending_kda_commit(state_batch_indices.device, flush_lazy=True)
+
     # Use the public PLA entry point for both exact fold and conv rollback.
     # Width-major conv pools are passed as views; no packing or copy-back.
     if (
         is_sail()
+        and native_correction is None
         and ring_indices is None
         and src_indices_raw is None
         and envs.SGLANG_SAIL_PLA_CUDA.get()
@@ -420,23 +661,126 @@ def commit_kda_replayssm_after_verify(
         fused_conv_window_scatter_with_mask,
     )
 
-    L = spec_state.replayssm_rawv.shape[-2]
-    num_k_heads = spec_state.replayssm_rawk.shape[2]
-    commit_kda_replayssm_spec_all_layers(
-        checkpoint_state=spec_state.temporal,
-        rawv_cache=spec_state.replayssm_rawv,
-        rawk_cache=spec_state.replayssm_rawk,
-        gk_cache=spec_state.replayssm_g,
-        beta_cache=spec_state.replayssm_beta,
-        ssm_state_indices=state_batch_indices,
-        accept_lens=accept_lens,
-        max_cache_len=L,
-        num_k_heads=num_k_heads,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-        ring_indices=ring_indices,
-    )
+    if native_correction is not None:
+        from sglang.kernels.jit.kda_replayssm_ppu import commit
+
+        if (
+            is_sail()
+            and not is_unified_pool
+            and kda_commit_overlap_enabled()
+            and src_indices_raw is None
+            and state_batch_indices.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            idx_i32 = state_batch_indices.to(torch.int32).clone()
+            acc_i32 = accept_lens.to(torch.int32).clone()
+            idx_conv = state_batch_indices.clone()
+            last_step = last_correct_step_indices.clone()
+            track_i32 = (
+                mamba_track_indices.to(torch.int32).clone()
+                if mamba_track_indices is not None
+                else None
+            )
+            steps_i32 = (
+                mamba_steps_to_track.to(torch.int32).clone()
+                if mamba_steps_to_track is not None
+                else None
+            )
+            track_conv = (
+                mamba_track_indices.clone() if mamba_track_indices is not None else None
+            )
+            steps_conv = (
+                mamba_steps_to_track.clone()
+                if mamba_steps_to_track is not None
+                else None
+            )
+            dev = state_batch_indices.device
+            dev_idx = (
+                dev.index if dev.index is not None else torch.cuda.current_device()
+            )
+            kda_state = _get_kda_state()
+            commit_stream = kda_state.commit_streams.get(dev_idx)
+            if commit_stream is None:
+                commit_stream = torch.cuda.Stream(device=dev, priority=0)
+                kda_state.commit_streams[dev_idx] = commit_stream
+            cur_stream = torch.cuda.current_stream(dev_idx)
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(cur_stream)
+            commit_stream.wait_event(ev_ready)
+            with torch.cuda.stream(commit_stream):
+                commit(
+                    spec_state.temporal,
+                    native_correction,
+                    spec_state.replayssm_normkey,
+                    spec_state.replayssm_decay,
+                    idx_i32,
+                    acc_i32,
+                    track_i32,
+                    steps_i32,
+                )
+                for conv_states, interm_conv in zip(
+                    spec_state.conv, spec_state.intermediate_conv_window
+                ):
+                    fused_conv_window_scatter_with_mask(
+                        conv_states, interm_conv, idx_conv, last_step
+                    )
+                    if track_conv is not None and steps_conv is not None:
+                        fused_conv_window_scatter_with_mask(
+                            conv_states, interm_conv, track_conv, steps_conv
+                        )
+            idx_i32.record_stream(commit_stream)
+            acc_i32.record_stream(commit_stream)
+            idx_conv.record_stream(commit_stream)
+            last_step.record_stream(commit_stream)
+            if track_i32 is not None:
+                track_i32.record_stream(commit_stream)
+            if steps_i32 is not None:
+                steps_i32.record_stream(commit_stream)
+            if track_conv is not None:
+                track_conv.record_stream(commit_stream)
+            if steps_conv is not None:
+                steps_conv.record_stream(commit_stream)
+            ev_done = torch.cuda.Event()
+            ev_done.record(commit_stream)
+            kda_state.pending_commit_events[dev_idx] = ev_done
+            return
+
+        commit(
+            spec_state.temporal,
+            native_correction,
+            spec_state.replayssm_normkey,
+            spec_state.replayssm_decay,
+            state_batch_indices.to(torch.int32).contiguous(),
+            accept_lens.to(torch.int32).contiguous(),
+            (
+                mamba_track_indices.to(torch.int32).contiguous()
+                if mamba_track_indices is not None
+                else None
+            ),
+            (
+                mamba_steps_to_track.to(torch.int32).contiguous()
+                if mamba_steps_to_track is not None
+                else None
+            ),
+        )
+    else:
+        L = spec_state.replayssm_rawv.shape[-2]
+        num_k_heads = spec_state.replayssm_rawk.shape[2]
+        commit_kda_replayssm_spec_all_layers(
+            checkpoint_state=spec_state.temporal,
+            rawv_cache=spec_state.replayssm_rawv,
+            rawk_cache=spec_state.replayssm_rawk,
+            gk_cache=spec_state.replayssm_g,
+            beta_cache=spec_state.replayssm_beta,
+            ssm_state_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            max_cache_len=L,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).

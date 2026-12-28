@@ -4,6 +4,9 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.attention.dsa.kpool_metadata.scan import bounded_scan_num_splits
+from sglang.srt.environ import envs
+
 
 @triton.jit
 def _physical_token_ids(vals, v2p, num_v_pages, PAGE_SIZE: tl.constexpr):
@@ -241,6 +244,7 @@ def fused_dsa_decode_metadata(
         "page_table_stride_0",
         "real_page_table_stride_0",
         "max_seqlen_k",
+        "max_splits",
     ]
 )
 def _fused_dsa_target_verify_metadata_kernel(
@@ -280,6 +284,8 @@ def _fused_dsa_target_verify_metadata_kernel(
     BLOCK_BS: tl.constexpr,
     BLOCK_EXPANDED: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    COALESCE_NEXT_N: tl.constexpr = False,
+    PAGE_STRIDED: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     expanded_size: tl.constexpr = bs * next_n
@@ -324,12 +330,105 @@ def _fused_dsa_target_verify_metadata_kernel(
             )
         return
 
+    page_pid = pid - 1
+    if (not HAS_PAGE_TABLE_1) and HAS_REAL_PAGE_TABLE and COALESCE_NEXT_N:
+        # Fast page-strided + request-coalesced path: read only 1 token-id per
+        # physical_page_size (64x less traffic) and broadcast each page block to
+        # all next_n expanded rows (next_n x fewer req_to_token reads).
+        num_splits = max_splits
+        req_row = page_pid // num_splits
+        split_id = page_pid - req_row * num_splits
+        valid_req = req_row < bs
+        req_idx = tl.load(
+            req_pool_indices + req_row * req_pool_indices_stride,
+            mask=valid_req,
+            other=0,
+        )
+        kv_len = (
+            tl.load(
+                seq_lens + req_row * seq_lens_stride,
+                mask=valid_req,
+                other=0,
+            ).to(tl.int32)
+            + next_n
+        )
+        max_pages = tl.cdiv(max_seqlen_k, physical_page_size)
+        live_pages = tl.minimum(tl.cdiv(kv_len, physical_page_size), max_pages)
+        num_page_blocks = tl.cdiv(live_pages, BLOCK_N)
+        req_base = req_idx.to(tl.int64) * req_to_token_stride_0
+        base_out_row_i64 = req_row.to(tl.int64) * next_n
+        for p_block in tl.range(split_id, num_page_blocks, num_splits, num_stages=3):
+            offs_p = p_block * BLOCK_N + tl.arange(0, BLOCK_N)
+            p_mask = valid_req & (offs_p < live_pages)
+            tok_offs = offs_p.to(tl.int64) * physical_page_size
+            vals = tl.load(
+                req_to_token + req_base + tok_offs * req_to_token_stride_1,
+                mask=p_mask,
+                other=0,
+            ).to(tl.int32)
+            if HAS_V2P:
+                vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
+            page_ids = vals // physical_page_size
+            for d in tl.static_range(next_n):
+                out_row_i64 = base_out_row_i64 + d
+                tl.store(
+                    real_page_table
+                    + out_row_i64 * real_page_table_stride_0
+                    + offs_p * real_page_table_stride_1,
+                    page_ids,
+                    mask=p_mask,
+                )
+        return
+
+    if (not HAS_PAGE_TABLE_1) and HAS_REAL_PAGE_TABLE and PAGE_STRIDED:
+        # Fast page-strided path: read only 1 token-id per physical_page_size.
+        num_splits = max_splits
+        out_row = page_pid // num_splits
+        split_id = page_pid - out_row * num_splits
+        req_row = out_row // next_n
+        req_idx = tl.load(
+            req_pool_indices + req_row * req_pool_indices_stride,
+            mask=out_row < expanded_size,
+            other=0,
+        )
+        kv_len = (
+            tl.load(
+                seq_lens + req_row * seq_lens_stride,
+                mask=out_row < expanded_size,
+                other=0,
+            ).to(tl.int32)
+            + next_n
+        )
+        out_row_i64 = out_row.to(tl.int64)
+        max_pages = tl.cdiv(max_seqlen_k, physical_page_size)
+        live_pages = tl.minimum(tl.cdiv(kv_len, physical_page_size), max_pages)
+        num_page_blocks = tl.cdiv(live_pages, BLOCK_N)
+        req_base = req_idx.to(tl.int64) * req_to_token_stride_0
+        for p_block in tl.range(split_id, num_page_blocks, num_splits, num_stages=3):
+            offs_p = p_block * BLOCK_N + tl.arange(0, BLOCK_N)
+            p_mask = (out_row < expanded_size) & (offs_p < live_pages)
+            tok_offs = offs_p.to(tl.int64) * physical_page_size
+            vals = tl.load(
+                req_to_token + req_base + tok_offs * req_to_token_stride_1,
+                mask=p_mask,
+                other=0,
+            ).to(tl.int32)
+            if HAS_V2P:
+                vals = _physical_token_ids(vals, v2p, num_v_pages, physical_page_size)
+            tl.store(
+                real_page_table
+                + out_row_i64 * real_page_table_stride_0
+                + offs_p * real_page_table_stride_1,
+                vals // physical_page_size,
+                mask=p_mask,
+            )
+        return
+
     # A bounded number of programs per row walks only its live KV prefix.
     # Launching one program per max-context block otherwise costs millions of
     # empty CTAs for short requests in a long-context server. max_splits grows
     # when there are few rows, so a small batch of long requests keeps the grid busy.
     num_col_blocks = tl.minimum(tl.cdiv(max_seqlen_k, BLOCK_N), max_splits)
-    page_pid = pid - 1
     out_row = page_pid // num_col_blocks
     col_block = page_pid - out_row * num_col_blocks
     req_row = out_row // next_n
@@ -383,6 +482,10 @@ def _fused_dsa_target_verify_metadata_kernel(
                 vals // physical_page_size,
                 mask=real_mask,
             )
+
+
+def _verify_page_grid_opt_enabled() -> bool:
+    return bool(envs.SGLANG_SAIL_DSA_VERIFY_PAGE_GRID_OPT.get())
 
 
 def fused_dsa_target_verify_metadata(
@@ -450,11 +553,36 @@ def fused_dsa_target_verify_metadata(
     expanded_size = bs * next_n
     block_bs = triton.next_power_of_2(bs)
     block_expanded = triton.next_power_of_2(expanded_size)
-    block_n = 512
-    # At least 16 programs per row; with few rows, spread about 8192 programs.
-    max_splits = max(16, triton.cdiv(8192, expanded_size))
-    num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
-    grid = (1 + expanded_size * num_col_blocks,)
+    use_page_grid_opt = (
+        (not has_page_table_1)
+        and has_real_page_table
+        and _verify_page_grid_opt_enabled()
+    )
+    use_page_strided = (
+        (not has_page_table_1)
+        and has_real_page_table
+        and (use_page_grid_opt or bool(envs.SGLANG_SAIL_DSA_PERSISTENT_METADATA.get()))
+    )
+    if use_page_grid_opt:
+        block_n = 128
+        num_page_col_blocks = triton.cdiv(
+            triton.cdiv(max_seqlen_k, physical_page_size), block_n
+        )
+        max_splits = bounded_scan_num_splits(bs, num_page_col_blocks)
+        grid = (1 + bs * max_splits,)
+    elif use_page_strided:
+        block_n = 128
+        num_page_col_blocks = triton.cdiv(
+            triton.cdiv(max_seqlen_k, physical_page_size), block_n
+        )
+        max_splits = bounded_scan_num_splits(expanded_size, num_page_col_blocks)
+        grid = (1 + expanded_size * max_splits,)
+    else:
+        block_n = 512
+        # At least 16 programs per row; with few rows, spread about 8192 programs.
+        max_splits = max(16, triton.cdiv(8192, expanded_size))
+        num_col_blocks = min(triton.cdiv(max_seqlen_k, block_n), max_splits)
+        grid = (1 + expanded_size * num_col_blocks,)
 
     _fused_dsa_target_verify_metadata_kernel[grid](
         seq_lens,
@@ -493,6 +621,8 @@ def fused_dsa_target_verify_metadata(
         BLOCK_BS=block_bs,
         BLOCK_EXPANDED=block_expanded,
         BLOCK_N=block_n,
+        COALESCE_NEXT_N=use_page_grid_opt,
+        PAGE_STRIDED=use_page_strided,
     )
 
 

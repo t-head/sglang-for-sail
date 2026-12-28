@@ -1890,7 +1890,11 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
-        if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
+        if (
+            envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get()
+            or envs.SGLANG_SAIL_DFLASH_MLP_W8A8.get()
+            or envs.SGLANG_SAIL_DFLASH_FC_W8A8.get()
+        ):
             from sglang.srt.layers.quantization.online_channelwise_fp8 import (
                 sail_kimi_presharded_shard_config_entries,
             )
@@ -2615,6 +2619,11 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            for _, module in model.named_modules():
+                post_hooks = getattr(module, "_sail_post_fp8_weight_hooks", None)
+                if post_hooks:
+                    for hook in post_hooks:
+                        hook()
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)

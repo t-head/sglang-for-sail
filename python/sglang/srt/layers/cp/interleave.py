@@ -29,13 +29,14 @@ After all-gather, tokens are restored to the original order:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import torch
 
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import (
     BaseContextParallelMetadata,
     ContextParallelStrategy,
@@ -54,6 +55,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_sail
 
 
 def attn_cp_interleave_gather(hidden_states: torch.Tensor):
@@ -94,6 +96,68 @@ def is_interleave_extend(forward_batch):
     return forward_batch.forward_mode.is_context_parallel_extend() and isinstance(
         forward_batch.attn_cp_metadata, InterleaveContextParallelMetadata
     )
+
+
+def cp_rank_major_kda_enabled() -> bool:
+    """Whether to keep CP prefill FP8 AllGather outputs in rank-major layout (zero unpack)."""
+    return is_sail() and envs.SGLANG_SAIL_CP_RANK_MAJOR_KDA.get()
+
+
+def all_gather_fp8_rank_major(
+    x: torch.Tensor,
+    cp_group: Any,
+    *,
+    local_logical_len: Optional[int] = None,
+    physical_rank_len: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize local BF16 shard and AllGather contiguous FP8 data + FP32 scales in rank-major order.
+
+    Avoids both custom pack and post-AllGather unpack/interleave kernels:
+      - Local `sglang_per_token_quant_fp8` quantizes only `physical_rank_len` rows.
+      - Contiguous AllGather on the FP8 tensor (viewed as BF16 when `K % 2 == 0`
+        for collective/symmetric-memory compatibility) produces `[cp_size * rank_rows, K]`.
+      - Tiny AllGather on the FP32 scales produces `[cp_size * rank_rows, 1]`.
+
+    Returned `(x_q, x_scale)` are contiguous in rank-major CP order where logical
+    token `tok` resides at `phys_tok = (tok % cp_size) * rank_rows + (tok // cp_size)`.
+    """
+    from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
+    rank_rows = int(x.shape[0]) if physical_rank_len is None else int(physical_rank_len)
+    logical_len = rank_rows if local_logical_len is None else int(local_logical_len)
+    cp_size = int(cp_group.world_size)
+    hidden_dim = int(x.shape[1])
+
+    if rank_rows == 0:
+        return (
+            torch.empty((0, hidden_dim), dtype=torch.float8_e4m3fn, device=x.device),
+            torch.empty((0, 1), dtype=torch.float32, device=x.device),
+        )
+
+    if logical_len == rank_rows:
+        local_x = x[:rank_rows].contiguous()
+    else:
+        local_x = x.new_zeros((rank_rows, hidden_dim))
+        if logical_len > 0:
+            local_x[:logical_len] = x[:logical_len]
+
+    local_q, local_scale = sglang_per_token_quant_fp8(local_x)
+    if cp_size == 1:
+        return local_q, local_scale
+
+    if hidden_dim % 2 == 0:
+        local_q_wire = local_q.view(torch.bfloat16)
+    else:
+        local_q_wire = local_q.view(torch.uint8)
+
+    gathered_rows = cp_size * rank_rows
+    with use_symmetric_memory(cp_group, disabled=not is_allocation_symmetric()):
+        gathered_q_wire = local_q_wire.new_empty((gathered_rows, local_q_wire.shape[1]))
+        gathered_scale = local_scale.new_empty((gathered_rows, 1))
+
+    cp_group.all_gather_into_tensor(gathered_q_wire, local_q_wire)
+    cp_group.all_gather_into_tensor(gathered_scale, local_scale)
+    return gathered_q_wire.view(torch.float8_e4m3fn), gathered_scale
 
 
 def cp_interleave_to_sequence_order(hidden_states, forward_batch):
@@ -163,6 +227,39 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
         .flatten(0, 1)
         .contiguous()
     )
+
+
+def cp_sequence_to_interleave_order_fp8(hidden_states, forward_batch, gathered_rows):
+    """Fused sequence->interleave reorder + per-token FP8 E4M3 quantization.
+
+    Returns ``(x_q, x_scale)`` with zero intermediate BF16 materialization when
+    supported, or falls back to ``cp_sequence_to_interleave_order`` +
+    ``sglang_per_token_quant_fp8``.
+    """
+    from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
+    if (
+        is_interleave_extend(forward_batch)
+        and forward_batch.attn_cp_metadata.gather_index is None
+        and hidden_states.is_cuda
+        and hidden_states.is_contiguous()
+        and hidden_states.ndim == 2
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.shape[1] % 4 == 0
+    ):
+        size = get_parallel().attn_cp_size
+        if gathered_rows % size == 0 and hidden_states.shape[0] <= gathered_rows:
+            from sglang.kernels.ops.memory.interleave_rows import (
+                interleave_rows_quant_fp8,
+            )
+
+            return interleave_rows_quant_fp8(
+                hidden_states, size, gathered_rows, to_rank_major=True
+            )
+    reordered = cp_sequence_to_interleave_order(
+        hidden_states, forward_batch, gathered_rows
+    )
+    return sglang_per_token_quant_fp8(reordered.contiguous())
 
 
 class InterleaveCPStrategy(ContextParallelStrategy):
@@ -293,6 +390,144 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
         return self._gather_interleaved_tensor(x, forward_batch)
+
+    def gather_hidden_states_fp8(
+        self,
+        x: Any,
+        forward_batch,
+        stream: Optional[Any] = None,
+        *,
+        return_bf16: bool = False,
+    ) -> Any:
+        """All-gather CP hidden states and fuse interleave_rows + per-token FP8 quant."""
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if metadata is None:
+            raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
+
+        total_tokens = int(metadata.total_seq_lens)
+        logical_rank_lens = (
+            metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        )
+        local_logical_len = logical_rank_lens[self.cp_rank]
+        physical_rank_len = max(metadata.per_rank_actual_token)
+        if physical_rank_len == 0 or total_tokens == 0:
+            empty_q = torch.empty(
+                (0, *x.shape[1:]), dtype=torch.float8_e4m3fn, device=x.device
+            )
+            empty_s = torch.empty((0, 1), dtype=torch.float32, device=x.device)
+            if return_bf16:
+                return (empty_q, empty_s), x.new_empty((0, *x.shape[1:]))
+            return empty_q, empty_s
+
+        if (
+            not return_bf16
+            and is_sail()
+            and envs.SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER.get()
+        ):
+            from sglang.kernels.ops.memory.cp_fp8_allgather_ppu import (
+                cp_quant_before_allgather_covered,
+                cp_quant_before_allgather_enabled,
+                quant_fp8_pack_local,
+                unpack_interleave_fp8,
+            )
+
+            if (
+                cp_quant_before_allgather_enabled()
+                and cp_quant_before_allgather_covered(x)
+            ):
+                packed_local = quant_fp8_pack_local(
+                    x, local_logical_len, physical_rank_len
+                )
+                with use_symmetric_memory(
+                    get_parallel().attn_cp_group,
+                    disabled=not is_allocation_symmetric(),
+                ):
+                    gathered_packed = packed_local.new_empty(
+                        (self.cp_size * physical_rank_len, packed_local.shape[1])
+                    )
+                attn_cp_all_gather_into_tensor(gathered_packed, packed_local)
+                return unpack_interleave_fp8(
+                    gathered_packed,
+                    hidden_dim=int(x.shape[1]),
+                    cp_size=self.cp_size,
+                    rank_rows=physical_rank_len,
+                    total_tokens=total_tokens,
+                    gather_index=metadata.gather_index,
+                )
+
+        if local_logical_len == physical_rank_len and x.is_contiguous():
+            padded_x = x[:physical_rank_len]
+        else:
+            padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
+            padded_x[:local_logical_len] = x[:local_logical_len]
+
+        with use_symmetric_memory(
+            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+        ):
+            gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
+        attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
+
+        if (
+            metadata.gather_index is None
+            and gathered.is_cuda
+            and gathered.is_contiguous()
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[1] % 4 == 0
+        ):
+            from sglang.kernels.ops.memory.interleave_rows import (
+                interleave_rows_quant_fp8,
+            )
+
+            return interleave_rows_quant_fp8(
+                gathered,
+                self.cp_size,
+                total_tokens,
+                to_rank_major=False,
+                return_raw=return_bf16,
+            )
+
+        if metadata.gather_index is not None:
+            reordered = gathered.index_select(0, metadata.gather_index)
+        else:
+            from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+
+            reordered = interleave_rows(gathered, self.cp_size, total_tokens)
+        fp8_pair = sglang_per_token_quant_fp8(reordered.contiguous())
+        if return_bf16:
+            return fp8_pair, reordered
+        return fp8_pair
+
+    def gather_hidden_states_fp8_rank_major(
+        self,
+        x: Any,
+        forward_batch,
+        stream: Optional[Any] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """All-gather CP hidden states as contiguous `(x_q, x_scale)` in rank-major order."""
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if metadata is None:
+            raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
+        if metadata.gather_index is not None:
+            raise RuntimeError(
+                "Rank-major FP8 CP gather requires regular interleave layout (gather_index is None)."
+            )
+
+        logical_rank_lens = (
+            metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        )
+        local_logical_len = logical_rank_lens[self.cp_rank]
+        physical_rank_len = max(metadata.per_rank_actual_token)
+        return all_gather_fp8_rank_major(
+            x,
+            get_parallel().attn_cp_group,
+            local_logical_len=local_logical_len,
+            physical_rank_len=physical_rank_len,
+        )
 
     def gather_kv_cache(
         self, x: Any, forward_batch, stream: Optional[Any] = None

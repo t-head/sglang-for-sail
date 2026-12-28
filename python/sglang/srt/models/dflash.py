@@ -61,7 +61,7 @@ from sglang.srt.models.utils import (
     bind_or_assign,
     keeps_no_quant_config,
 )
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_lora, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
@@ -1270,9 +1270,19 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        self._use_sail_w8a8_fc = (
+            _is_sail
+            and not self.is_nemotron_35_draft
+            and quant_config is None
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+            and envs.SGLANG_SAIL_DFLASH_FC_W8A8.get()
+        )
+        self._use_replicated_fc = self.quantizable or self._use_sail_w8a8_fc
         # [start, end) fc output columns this rank computes; None = replicated fc.
-        self.fc_tp_columns = self._resolve_fc_tp_columns()
-        if self.quantizable:
+        self.fc_tp_columns = (
+            None if self._use_replicated_fc else self._resolve_fc_tp_columns()
+        )
+        if self._use_replicated_fc:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
                 self.num_context_features * hidden_size,
@@ -1328,6 +1338,28 @@ class DFlashDraftModel(nn.Module):
                 ),
             )
 
+        if (
+            _is_sail
+            and quant_config is None
+            and not self.is_nemotron_35_draft
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+            and (
+                envs.SGLANG_SAIL_DFLASH_MLP_W8A8.get()
+                or envs.SGLANG_SAIL_DFLASH_FC_W8A8.get()
+            )
+        ):
+            from sglang.srt.layers.quantization.online_channelwise_fp8 import (
+                SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR,
+                SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR,
+                sail_enable_dflash_mlp_fp8,
+            )
+
+            if sail_enable_dflash_mlp_fp8(self) > 0:
+                self._in_memory_weight_update_error = (
+                    SAIL_KIMI_W8A8_IN_MEMORY_UPDATE_ERROR
+                )
+                self._weight_export_error = SAIL_KIMI_W8A8_WEIGHT_EXPORT_ERROR
+
     def set_block_size(self, block_size: int) -> None:
         """Adopt the block size the worker resolved.
 
@@ -1358,7 +1390,9 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = int(
+            self.fc.input_size if self._use_replicated_fc else self.fc.in_features
+        )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -1368,7 +1402,27 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        if self.quantizable:
+        # Chunk long-context prefill projections (M > 4096) under SAIL FP8 W8A8
+        # so M * K (e.g. K = 6 * 7168 = 43008) never overflows int32 addressing
+        # inside fp8_dense_gemm and avoids a multi-GB temporary FP8 buffer.
+        if (
+            self._use_replicated_fc
+            and getattr(
+                getattr(self.fc, "quant_method", None),
+                "is_online_channelwise_fp8",
+                False,
+            )
+            and target_hidden.shape[0] > 4096
+        ):
+            chunk = 4096
+            out = target_hidden.new_empty(
+                (target_hidden.shape[0], int(self.config.hidden_size))
+            )
+            for start in range(0, target_hidden.shape[0], chunk):
+                end = min(start + chunk, target_hidden.shape[0])
+                out[start:end] = self.fc(target_hidden[start:end])[0]
+            return self.hidden_norm(out)
+        if self._use_replicated_fc:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
             projected = self._gather_fc_columns(self.fc(target_hidden))
@@ -1698,7 +1752,7 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         expected = int(
-            self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
+            self.fc.input_size if self._use_replicated_fc else self.fc.in_features
         )
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -1711,16 +1765,32 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
         num_slices = int(self.num_context_features)
         slice_size = int(target_hidden.shape[-1]) // num_slices
         slices = target_hidden.view(target_hidden.shape[0], num_slices, slice_size)
-        compute_dtype = self.fc.weight.dtype
+        is_online_fp8_fc = bool(
+            getattr(
+                getattr(self.fc, "quant_method", None),
+                "is_online_channelwise_fp8",
+                False,
+            )
+        )
+        compute_dtype = torch.bfloat16 if is_online_fp8_fc else self.fc.weight.dtype
         if slices.dtype != compute_dtype:
             slices = slices.to(compute_dtype)
         normed = torch.empty_like(slices)
         for i, norm in enumerate(self.aux_hidden_norms):
             normed[:, i, :] = norm(slices[:, i, :])
         fused = normed.reshape(target_hidden.shape[0], -1)
-        projected = self.fc(fused)
-        if self.is_nemotron_35_draft:
-            projected = projected[0]
+        if is_online_fp8_fc and fused.shape[0] > 4096:
+            chunks = []
+            for start in range(0, fused.shape[0], 4096):
+                part = self.fc(fused[start : start + 4096])
+                if self._use_replicated_fc:
+                    part = part[0]
+                chunks.append(part)
+            projected = torch.cat(chunks, dim=0)
+        else:
+            projected = self.fc(fused)
+            if self._use_replicated_fc:
+                projected = projected[0]
         return self.hidden_norm(projected)
 
 
