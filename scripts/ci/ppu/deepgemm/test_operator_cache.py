@@ -256,6 +256,41 @@ class OperatorCacheTest(unittest.TestCase):
             writer.publish(self.store, source, RTC)
         self.assertFalse(self.store.exists())
 
+    def test_rtc_chip_dirs_ready_before_ranks_on_cold_and_partial_restore(self):
+        expected = {"PPU0010", "PPU0015", "PPU0017", "PPU0020"}
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                private = self.base / ("warm" if warm else "cold")
+                private.mkdir()
+                if warm:
+                    self.publish(1)
+                    snap.restore(self.store, private, RTC)
+                cache.configure_rtc(private)
+                root = private / "cache"
+                self.assertEqual({p.name for p in root.iterdir()}, expected)
+                for chip in expected:
+                    self.assertTrue((root / chip).is_dir())
+                    self.assertTrue(os.access(root / chip, os.W_OK | os.X_OK))
+                keys = [k for k, _ in RTC.scan(root, strict=True)]
+                self.assertEqual(keys, [binary(1)] if warm else [])
+                if warm:
+                    self.assertEqual((root / binary(1)).read_bytes(), b"binary")
+                baseline = private / "baseline"
+                baseline.mkdir()
+                (baseline / "BUILD").write_text(SDK + "\n")
+                (baseline / "CURRENT").write_text("\n".join(keys))
+                with patch.object(cache, "runtime_build", return_value=SDK + "\n"):
+                    cache.export_delta(private, private / "delta", baseline, RTC)
+                self.assertFalse((private / "delta").exists())
+
+    def test_rtc_chip_directory_cannot_redirect_worker(self):
+        private = self.base / "private"
+        (private / "cache").mkdir(parents=True)
+        (private / "cache" / CHIP).symlink_to(self.base, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            cache.configure_rtc(private)
+        self.assertFalse((private / "config/acompute.cfg").exists())
+
     def test_worker_wrapper_routes_rtc_before_child_and_only_exports_on_success(self):
         stage = self.base / ".ppu-deepgemm-seed"
         stage.mkdir()
@@ -278,6 +313,9 @@ class OperatorCacheTest(unittest.TestCase):
         (self.base / "bench.sh").write_text("""
 set -eu
 target=$(sed -n 's/^RTC_CACHE_PATH=//p' "$ALIPPU_CONFIG_PATH/acompute.cfg")
+for chip in PPU0010 PPU0015 PPU0017 PPU0020; do
+    test -d "$target/$chip" && test -w "$target/$chip" || exit 8
+done
 test -r "$target/$1"
 echo compiled > "$target/$2"
 exit "$3"

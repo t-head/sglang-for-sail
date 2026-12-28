@@ -16,6 +16,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import operator_snapshot as snapshot
 
+# Architectures probed eagerly by the current acompute SDK, even on a single
+# board. This list only pre-creates directories. Native keys remain unrestricted.
+RTC_CHIP_DIRS = ("PPU0010", "PPU0015", "PPU0017", "PPU0020")
+
 
 def operators(names: str):
     result = names.split(",")
@@ -60,6 +64,14 @@ def configure_rtc(private: Path):
     if not cache.is_absolute() or any(ch.isspace() for ch in str(cache)):
         raise ValueError("RTC needs an absolute path without whitespace")
     cache.mkdir(mode=0o700, exist_ok=True)
+    snapshot.directory(cache)
+    # Older SDKs treat a competing rank's successful mkdir (EEXIST) as
+    # a failure and fall back to the SDK cache. Finish setup before launch,
+    # including chips missing from a partially restored snapshot.
+    for chip in RTC_CHIP_DIRS:
+        folder = cache / chip
+        folder.mkdir(mode=0o700, exist_ok=True)
+        snapshot.directory(folder)
     config = private / "config"
     config.mkdir(mode=0o700)
     # acompute prefers ALIPPU_CONFIG_PATH, then cwd, then its library

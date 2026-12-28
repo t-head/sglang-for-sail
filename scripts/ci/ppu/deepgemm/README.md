@@ -54,6 +54,11 @@ at the private cache. Other flags, including an explicit RTC disable, stay
 intact. The worker leaves the SDK installation untouched. The publisher
 requires each RTC filename to start with its reported SDK release.
 
+After restore, the worker creates the chip directories probed by the SDK
+before any tensor-parallel process starts. This prevents older SDKs from
+falling back to the default cache when simultaneous directory creation
+returns `EEXIST`. Empty directories add no keys to the exported delta.
+
 There is no framework, image, PR, model or shape in the namespace. The
 operator library decides which restored artifacts it can actually use.
 The full RTC filename and chip directory form one key. One shape need not
