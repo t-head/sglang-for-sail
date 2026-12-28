@@ -173,7 +173,7 @@ class SparsePrefillChunkCache:
     swa_gather_lens: torch.Tensor  # (num_reqs,) int32
     swa_offsets: torch.Tensor  # (num_reqs+1,) int32
 
-    # c0 pre-computed combine output (entire input set is chunk-invariant).
+    # Materialize the chunk-invariant c0 output on its first consumer.
     c0_combined_indices: torch.Tensor = field(default=None)
     c0_combined_lens: torch.Tensor = field(default=None)
     # Compressed caches keyed by compress ratio: c128 (every block, combined once
@@ -262,26 +262,34 @@ class SparsePrefillChunkCache:
             swa_lengths=swa_lengths,
         )
 
-        # Pre-compute the c0 combine output: TOPK=0, compressed_base=0,
-        # swa_base = swa_offsets[:-1]. All inputs are chunk-invariant.
-        zero_topk = torch.zeros((num_qo_tokens, 1), dtype=torch.int32, device=device)
-        zero_compressed_base = torch.zeros(num_reqs, dtype=torch.int32, device=device)
-        c0_swa_base = swa_offsets[:-1].to(torch.int32)
-        cache.c0_combined_indices, cache.c0_combined_lens = combine_topk_swa_indices(
+        return cache
+
+    def ensure_c0(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.c0_combined_indices is not None:
+            return self.c0_combined_indices, self.c0_combined_lens
+        device = self.seq_lens.device
+        zero_topk = torch.zeros(
+            (self.num_qo_tokens, 1), dtype=torch.int32, device=device
+        )
+        zero_compressed_base = torch.zeros(
+            self.num_reqs, dtype=torch.int32, device=device
+        )
+        c0_swa_base = self.swa_offsets[:-1].to(torch.int32)
+        self.c0_combined_indices, self.c0_combined_lens = combine_topk_swa_indices(
             topk_indices=zero_topk,
-            query_start_loc=query_start_loc,
-            query_pos=query_pos,
-            seq_lens=seq_lens,
-            gather_lens=swa_gather_lens,
+            query_start_loc=self.query_start_loc,
+            query_pos=self.query_pos,
+            seq_lens=self.seq_lens,
+            gather_lens=self.swa_gather_lens,
             compressed_base=zero_compressed_base,
             swa_base=c0_swa_base,
-            window_size=swa_window_size,
+            window_size=self.swa_window_size,
             compress_ratio=1,
             topk=0,
-            swa_indices=swa_indices,
-            swa_lengths=swa_lengths,
+            swa_indices=self.swa_indices,
+            swa_lengths=self.swa_lengths,
         )
-        return cache
+        return self.c0_combined_indices, self.c0_combined_lens
 
     def _workspace_bases(self, c_max: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Flat workspace offsets of each request's compressed and SWA regions:

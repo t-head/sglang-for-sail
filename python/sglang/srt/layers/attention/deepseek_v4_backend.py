@@ -1894,12 +1894,14 @@ class DeepseekV4AttnBackend(
             core_attn_metadata.init_flashmla_related(is_prefill=True)
         indexer_request_indices = req_pool_indices_repeated
         if is_sail():
-            row_ids = torch.arange(
-                indexer_request_indices.numel(), device=indexer_request_indices.device
-            )
-            indexer_request_indices = torch.where(
-                row_ids < num_tokens, indexer_request_indices, -row_ids - 1
-            )
+            if indexer_request_indices.numel() > num_tokens:
+                row_ids = torch.arange(
+                    indexer_request_indices.numel(),
+                    device=indexer_request_indices.device,
+                )
+                indexer_request_indices = torch.where(
+                    row_ids < num_tokens, indexer_request_indices, -row_ids - 1
+                )
             if cp_active:
                 cp_index = cp_metadata.local_index
                 if cp_index is None:
@@ -2207,11 +2209,18 @@ class DeepseekV4AttnBackend(
         if graph_tail is None:
             # The graph build keeps the bucket-sized request/position rows the
             # prefill-graph metadata init published; eager uses the exact rows.
-            metadata.low_ratio_req_indices = torch.repeat_interleave(
-                forward_batch.req_pool_indices.to(torch.int64),
-                tail_lens.to(torch.int64),
-                output_size=sum(tail_lens_cpu),
-            )
+            if len(tail_lens_cpu) == 1 and forward_batch.req_pool_indices.shape == (1,):
+                metadata.low_ratio_req_indices = (
+                    forward_batch.req_pool_indices.to(torch.int64)
+                    .expand(tail_lens_cpu[0])
+                    .contiguous()
+                )
+            else:
+                metadata.low_ratio_req_indices = torch.repeat_interleave(
+                    forward_batch.req_pool_indices.to(torch.int64),
+                    tail_lens.to(torch.int64),
+                    output_size=sum(tail_lens_cpu),
+                )
             positions = _tail_rows(
                 forward_batch.positions,
                 token_indices=token_indices,
@@ -4517,11 +4526,18 @@ class DeepseekV4AttnBackend(
                 ratio=layer.compress_ratio,
             )
         if req is None and layer.indexer.use_int8:
-            req = torch.repeat_interleave(
-                forward_batch.req_pool_indices.to(torch.int64),
-                rows_per_request_device.to(torch.int64),
-                output_size=x.shape[0],
-            )
+            if forward_batch.req_pool_indices.shape == (1,):
+                req = (
+                    forward_batch.req_pool_indices.to(torch.int64)
+                    .expand(x.shape[0])
+                    .contiguous()
+                )
+            else:
+                req = torch.repeat_interleave(
+                    forward_batch.req_pool_indices.to(torch.int64),
+                    rows_per_request_device.to(torch.int64),
+                    output_size=x.shape[0],
+                )
         return PrefillInputs(
             indexer=layer.indexer,
             layer_id=layer.layer_id,
@@ -5005,8 +5021,7 @@ class DeepseekV4AttnBackend(
         flat_token_ids = None
         if compress_ratio == 0:
             workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
-            combined_indices = cache.c0_combined_indices
-            combined_lens = cache.c0_combined_lens
+            combined_indices, combined_lens = cache.ensure_c0()
             swa_slice = workspace
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
@@ -5266,8 +5281,7 @@ class DeepseekV4AttnBackend(
                 cache.swa_token_ids.shape[0] + 1,
                 dtype=fp8_dtype,
             )
-            combined_indices = cache.c0_combined_indices
-            combined_lens = cache.c0_combined_lens
+            combined_indices, combined_lens = cache.ensure_c0()
             swa_slice = workspace
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)

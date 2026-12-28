@@ -372,16 +372,23 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
     num_tokens = pos.shape[0]
     if columns == 0 or num_tokens == 0:
         return None
-    starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
-    starts_dev = async_h2d(starts, dtype=torch.int32, device=device)
-    return PrefillIndexPlan(
-        request_starts=torch.repeat_interleave(
+    if len(lens_per_request) == 1:
+        request_starts = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+    else:
+        starts = list(itertools.accumulate(lens_per_request, initial=0))[:-1]
+        starts_dev = async_h2d(starts, dtype=torch.int32, device=device)
+        request_starts = torch.repeat_interleave(
             starts_dev,
             inputs.rows_per_request_device.to(torch.int64),
             output_size=num_tokens,
-        ),
+        )
+    compress_lens = (
+        (pos + 1).to(torch.int32) if ratio == 1 else ((pos + 1) // ratio).to(torch.int32)
+    )
+    return PrefillIndexPlan(
+        request_starts=request_starts,
         lens_per_request=lens_per_request,
-        compress_lens=((pos + 1) // ratio).to(torch.int32),
+        compress_lens=compress_lens,
     )
 
 
