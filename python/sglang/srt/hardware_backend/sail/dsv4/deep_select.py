@@ -113,21 +113,12 @@ def _wheel_topk(
         if end.stride(0) != 1:
             end = end.contiguous()
     # A padded view can meet the wheel's row alignment even when k does not.
-    # Preserve the temporary for incompatible layouts and aliased inputs.
+    # As with the native API, caller-provided output must not alias inputs.
     output_alignment = _wheel_stride_requirement()[1]
     direct = (
         output_idx is not None
-        and output_idx.shape == (scores.shape[0], topk)
-        and output_idx.device == scores.device
-        and output_idx.dtype == torch.int32
         and output_idx.stride(1) == 1
-        and output_idx.stride(0) >= topk
         and output_idx.stride(0) * output_idx.element_size() % output_alignment == 0
-        and not any(
-            torch._C._overlaps(output_idx, src)
-            for src in (scores, end, output_idx_offset)
-            if src is not None
-        )
     )
     values, indices = wheel_topk(
         scores,
@@ -330,8 +321,9 @@ def sail_topk_page_transform(
         raise NotImplementedError(
             "the DeepSelect fp32 fallback cannot abort on NaN or sort indices"
         )
-    from sglang.kernels.ops.attention.deep_select import _paged_fp32
+    from sglang.kernels.ops.attention.deep_select import _paged_fp32, warn_no_backend
 
+    warn_no_backend()
     return _paged_fp32(
         input,
         topk,

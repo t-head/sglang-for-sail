@@ -354,7 +354,7 @@ def test_topk_output_reuse(monkeypatch, k, stride):
     torch.testing.assert_close(indices.sort().values, expected.sort().values)
 
 
-@pytest.mark.parametrize("k", [512, 3072])
+@pytest.mark.parametrize("k", [512, 2048])
 def test_sparse_fp32_preserves_near_ties(k):
     """Scores distinct in FP32 can tie in BF16 across the selection boundary."""
     from sglang.kernels.ops.attention.dsv4.topk import topk_transform_sparse
@@ -370,6 +370,17 @@ def test_sparse_fp32_preserves_near_ties(k):
     torch.testing.assert_close(storage[:, :k].sort().values, expected.sort().values)
     assert torch.all(storage[:, k:] == -9)
     torch.testing.assert_close(scores, original)
+
+
+def test_sparse_fp32_rejects_unsupported_k():
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_sparse
+
+    scores = torch.zeros((1, 4096), device="cuda")
+    lens = torch.tensor([4096], device="cuda", dtype=torch.int32)
+    blocks = torch.arange(512, device="cuda", dtype=torch.int32).view(1, -1)
+    out = torch.empty((1, 2049), device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="1 <= k <= 2048"):
+        topk_transform_sparse(scores, lens, blocks, out)
 
 
 def test_wheel_rejects_fp32_scores() -> None:

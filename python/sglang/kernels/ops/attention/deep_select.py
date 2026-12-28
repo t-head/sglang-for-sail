@@ -283,7 +283,8 @@ def _paged_fp32(
     """Page-table counterpart of :func:`_rank_fp32` (V1 fp32 kernel)."""
     from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
 
-    warn_no_backend()
+    if not 0 < topk <= 2048:
+        raise ValueError("FP32 paged TopK requires 1 <= k <= 2048")
     rows, width = input.shape
     lens = (
         end.reshape(-1).to(torch.int32)
@@ -294,12 +295,14 @@ def _paged_fp32(
         lens = lens.contiguous()
     out = (
         output_idx
-        if output_idx is not None
+        if output_idx is not None and output_idx.is_contiguous()
         else torch.empty((rows, topk), dtype=torch.int32, device=input.device)
     )
     topk_transform_paged(_fallback_fp32_scores(input), lens, page_table, out, page_size)
     if idx_oob_fill_value != -1:
         out.masked_fill_(out < 0, idx_oob_fill_value)
+    if output_idx is not None and out is not output_idx:
+        return output_idx.copy_(out)
     return out
 
 
@@ -475,6 +478,7 @@ def topk_page_transform(
             raise NotImplementedError(
                 "the DeepSelect fp32 fallback cannot abort on NaN"
             )
+        warn_no_backend()
         return _paged_fp32(
             input,
             topk,
