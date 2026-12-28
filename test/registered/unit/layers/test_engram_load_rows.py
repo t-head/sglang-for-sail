@@ -197,5 +197,28 @@ class TestEngramLoadRows(unittest.TestCase):
         self.assertFalse(embed._int8_payload)
 
 
+class TestEngramWkvFastPathGuard(unittest.TestCase):
+    def test_hooks_or_profiling_fall_back_to_module_call(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers import engram as engram_mod
+        from sglang.srt.layers import linear as linear_mod
+
+        module = nn.Module()
+        self.assertFalse(engram_mod._engram_wkv_fast_path_blocked(module))
+        handle = module.register_forward_hook(lambda m, i, o: o)
+        self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
+        handle.remove()
+        handle = module.register_forward_pre_hook(lambda m, i: i)
+        self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
+        handle.remove()
+        with patch.object(torch.autograd, "_profiler_enabled", return_value=True):
+            self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
+        with engram_mod.envs.SGLANG_PROFILE_NVTX.override(True):
+            self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
+        with patch.object(linear_mod, "SGLANG_PROFILE_NVTX", True):
+            self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
+
+
 if __name__ == "__main__":
     unittest.main()
