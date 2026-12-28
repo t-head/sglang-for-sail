@@ -4485,6 +4485,7 @@ class DeepseekV4AttnBackend(
             k_slots=k_slots,
             index_plans=self.forward_metadata.low_ratio_index_plans,
             kv_page_table=core.page_table,
+            kv_page_size=core.page_size,
             seq_lens_cpu=seq_lens_cpu,
             rows_per_request=rows_per_request,
             rows_per_request_device=rows_per_request_device,

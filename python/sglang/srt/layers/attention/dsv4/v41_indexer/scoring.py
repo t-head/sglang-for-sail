@@ -104,8 +104,31 @@ class DeepGEMMPrefillData(msgspec.Struct, frozen=True):
         """The pool slots of the request-local ``inputs.out_raw_indices`` rows."""
         if inputs.out_page_indices is None:
             return
+        raw = inputs.out_raw_indices[: self.num_rows]
+        # A 256-token KV page contains 256 / ratio consecutive index-K slots.
+        # Read the per-query int32 page table instead of gathering random
+        # int64 entries from the full flattened context.
+        if (
+            is_sail()
+            and get_platform().device_sm == 90
+            and inputs.compress_ratio in (1, 2)
+            and inputs.kv_page_size == 256
+            and inputs.kv_page_table.shape[0] >= self.num_rows
+            and inputs.kv_page_table.stride(1) == 1
+            and raw.stride(1) == inputs.out_page_indices.stride(1) == 1
+        ):
+            from sglang.kernels.ops.attention.deep_select_slots import _map_topk_slots
+
+            _map_topk_slots(
+                raw,
+                inputs.kv_page_table,
+                inputs.kv_page_size // inputs.compress_ratio,
+                inputs.out_page_indices,
+                -1,
+            )
+            return
         flat_selection_slots(
-            inputs.out_raw_indices[: self.num_rows],
+            raw,
             self.request_starts,
             self.k_slots,
             inputs.out_page_indices,
