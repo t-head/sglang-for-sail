@@ -159,3 +159,54 @@ def test_paged_bf16_respects_dsv4_topk_flag(ppu, bf16_topk):
         bf16_kernel.assert_not_called()
         kernels.fast_topk_transform_fused.assert_called_once()
         assert kernels.fast_topk_transform_fused.call_args.kwargs["score"] is logits
+
+
+def test_paged_deep_select_preserves_bf16_and_real_pages():
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.attention import deep_select
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.sail.dsv4 import deep_select as sail
+
+    scores = torch.empty((2, 4096), dtype=torch.bfloat16)
+    lengths = torch.tensor([0, 3000], dtype=torch.int32)
+    pages = torch.empty((2, 64), dtype=torch.int32)
+    metadata = SimpleNamespace(real_page_table=pages, page_size=64)
+    with (
+        patch.object(dsa_topk_backend, "is_sail", return_value=True),
+        patch.object(sail, "supports_v900_topk", return_value=True),
+        patch.object(sail, "aligned_bf16_width", return_value=4096),
+        patch.object(deep_select, "topk_page_transform") as fused,
+        envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+        envs.SGLANG_SAIL_DSA_DEEPSELECT_PAGED.override(True),
+    ):
+        result = dsa_topk_backend.DSATopKBackend.SGL_KERNEL.topk_transform(
+            scores, lengths, 2048, dsa_topk_backend.TopkTransformMethod.PAGED, metadata
+        )
+    assert result is fused.return_value
+    fused.assert_called_once_with(
+        scores, 2048, page_table=pages, page_size=64, end=lengths
+    )
+
+
+def test_qsa_unaligned_prefill_uses_existing_scores():
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.qsa import kernel
+
+    scores = torch.empty(2, 1025)
+    lengths = torch.tensor([511, 1025], dtype=torch.int32)
+    wheel = Mock()
+    wheel.get_stride_requirement.return_value = (1024, 1024)
+    indices = torch.empty(2, 512, dtype=torch.int32)
+    wheel.topk.return_value = (None, indices)
+    with (
+        patch.dict(sys.modules, {"deep_select": wheel}),
+        patch.object(kernel, "is_sail", return_value=True),
+        patch.object(kernel, "get_device_sm", return_value=90),
+        patch.object(kernel, "is_batch_invariant_mode_enabled", return_value=False),
+        envs.SGLANG_SAIL_QSA_UNALIGNED_TOPK.override(True),
+    ):
+        assert kernel.qsa_relative_prefill_topk(scores, lengths, 512) is indices
+    assert wheel.topk.call_args.args[0] is scores
+    assert wheel.topk.call_args.kwargs["end"] is lengths

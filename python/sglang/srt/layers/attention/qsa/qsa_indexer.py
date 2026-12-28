@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 import torch
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
@@ -39,6 +40,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.utils import is_sail_v900p
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -572,15 +574,28 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
+        # Score short rows in the same MQA launch. DeepSelect checks FP32
+        # inputs for NaNs even where fast_topk would skip reading the row.
+        use_deep_select = (
+            use_fast_topk
+            and envs.SGLANG_SAIL_QSA_DEEPSELECT_DECODE.get()
+            and is_sail_v900p()
+        )
         logits = qsa_mqa_decode(
             q,
             compressed_cache,
             compressed_page_table,
             compressed_lengths,
             max_model_len,
-            min_scored_len=self.block_topk if use_fast_topk else 0,
+            min_scored_len=self.block_topk
+            if use_fast_topk and not use_deep_select
+            else 0,
         )
-        if use_fast_topk:
+        if use_deep_select:
+            block_indices = qsa_relative_prefill_topk(
+                logits, compressed_lengths, self.block_topk
+            )
+        elif use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
             from sglang.kernels.ops.attention.fast_topk import fast_topk

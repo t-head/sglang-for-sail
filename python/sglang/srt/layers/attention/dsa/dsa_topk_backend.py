@@ -203,6 +203,34 @@ class DSATopKBackend(Enum):
             == attn_metadata.real_page_table.shape[0]
         ):
             if is_sail() and logits.dtype == torch.bfloat16:
+                if envs.SGLANG_SAIL_DSA_DEEPSELECT_PAGED.get():
+                    from sglang.kernels.ops.attention.deep_select import (
+                        topk_page_transform,
+                    )
+                    from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+                        aligned_bf16_width,
+                        supports_v900_topk,
+                    )
+
+                    pages = attn_metadata.real_page_table
+                    size = attn_metadata.page_size
+                    if (
+                        supports_v900_topk(topk, paged=True)
+                        and logits.stride(1) == 1
+                        and aligned_bf16_width(logits.stride(0)) == logits.stride(0)
+                        and logits.storage_offset() % 8 == 0
+                        and lengths.dtype == torch.int32
+                        and lengths.is_contiguous()
+                        and pages.dtype == torch.int32
+                        and pages.stride(1) == 1
+                        and size > 0
+                        and size & (size - 1) == 0
+                        and pages.shape[1] * size >= logits.shape[1]
+                    ):
+                        # The wheel writes physical slots directly from BF16.
+                        return topk_page_transform(
+                            logits, topk, page_table=pages, page_size=size, end=lengths
+                        )
                 logits = _sail_topk_fp32(logits)
             return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
 
