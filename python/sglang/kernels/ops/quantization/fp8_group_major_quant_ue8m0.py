@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.jit.utils import (
     cache_once,
@@ -23,6 +25,88 @@ def make_name(name: str) -> str:
 
 _GROUP_SIZE = 128
 _UE8M0_SCALES_PER_PACK = 4
+
+
+@triton.jit
+def _inverse_rope_quant_fp8(
+    Input,
+    Freq,
+    Pos,
+    Output,
+    Scale,
+    TOKEN_STRIDE: tl.constexpr,
+    HEAD_STRIDE: tl.constexpr,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    columns = tl.arange(0, HEAD_DIM)
+    row = Input + token.to(tl.int64) * TOKEN_STRIDE + head * HEAD_STRIDE
+    tail = columns >= HEAD_DIM - ROPE_DIM
+    pair = columns // 2 * 2
+    position = tl.load(Pos + token).to(tl.int64)
+    value = tl.load(row + columns, ~tail, 0).to(tl.float32)
+    real = tl.load(row + pair, tail, 0).to(tl.float32)
+    imag = tl.load(row + pair + 1, tail, 0).to(tl.float32)
+    freq = Freq + position * ROPE_DIM + pair - (HEAD_DIM - ROPE_DIM)
+    cos = tl.load(freq, tail, 1)
+    sin = tl.load(freq + 1, tail, 0)
+    rotated = tl.where(
+        columns % 2 == 0,
+        tl.fma(real, cos, imag * sin),
+        tl.fma(imag, cos, -real * sin),
+    )
+    # Match the BF16 store of the standalone inverse RoPE before quantizing.
+    value = tl.where(tail, rotated.to(tl.bfloat16).to(tl.float32), value)
+    values = tl.reshape(value, (HEAD_DIM // BLOCK, BLOCK))
+    amax = tl.maximum(tl.max(tl.abs(values), axis=1), 1.0e-10)
+    scale = amax * (1.0 / 448.0)
+    quantized = tl.clamp(values * (448.0 / amax)[:, None], -448.0, 448.0)
+    row_id = token.to(tl.int64) * HEADS + head
+    tl.store(Output + row_id * HEAD_DIM + columns, tl.reshape(quantized, (HEAD_DIM,)))
+    tl.store(
+        Scale + row_id * (HEAD_DIM // BLOCK) + tl.arange(0, HEAD_DIM // BLOCK), scale
+    )
+
+
+def inverse_rope_quant_fp8_wo_a(
+    x: torch.Tensor, freqs_cis: torch.Tensor, positions: torch.Tensor, groups: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse 64-wide inverse RoPE and per-128 FP8 quantization with FP32 scales."""
+    tokens, heads, head_dim = x.shape
+    assert x.dtype == torch.bfloat16 and x.stride(-1) == 1
+    assert head_dim >= _GROUP_SIZE and triton.next_power_of_2(head_dim) == head_dim
+    assert heads % groups == 0
+    assert freqs_cis.dtype == torch.complex64 and freqs_cis.shape[1] == 32
+    assert positions.shape == (tokens,) and positions.dtype in (
+        torch.int32,
+        torch.int64,
+    )
+    freqs = torch.view_as_real(freqs_cis).flatten(-2).contiguous()
+    data = x.new_empty(x.shape, dtype=torch.float8_e4m3fn)
+    scales = x.new_empty((tokens, heads, head_dim // _GROUP_SIZE), dtype=torch.float32)
+    if tokens:
+        _inverse_rope_quant_fp8[(tokens, heads)](
+            x,
+            freqs,
+            positions.contiguous(),
+            data,
+            scales,
+            x.stride(0),
+            x.stride(1),
+            heads,
+            head_dim,
+            64,
+            _GROUP_SIZE,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    return data.view(tokens, groups, heads // groups * head_dim), scales.view(
+        tokens, groups, heads // groups * (head_dim // _GROUP_SIZE)
+    )
 
 
 @cache_once
