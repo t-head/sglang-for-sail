@@ -95,6 +95,7 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     # [rows, pages] int32 at the KV page size; the index-K pool pages it with
     # expand_index_page_table.
     kv_page_table: torch.Tensor
+    kv_page_size: int = 0  # Full KV tokens per page, 0 for flat-only callers.
     # Visible full-length context of each request at its newest row, and the
     # query rows of each request in row order.
     seq_lens_cpu: Optional[List[int]]
