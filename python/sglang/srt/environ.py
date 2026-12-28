@@ -2377,6 +2377,7 @@ class Envs:
     # table as page_table. When unset, V900P prefers a QSA-enabled FA3
     # build. Fallback is Triton for prefill and packed FA2 or Triton for decode.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    SGLANG_SAIL_GLM5_MEGA_MHC = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)

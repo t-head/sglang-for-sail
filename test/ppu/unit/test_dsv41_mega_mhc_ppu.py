@@ -157,10 +157,9 @@ class TestMegaMHCPPU(CustomTestCase):
             )
         self.assert_numerics(self.flatten_result(actual), self.reference(args))
 
-    def make_inputs(self, rows):
+    def make_inputs(self, rows, hidden=5120):
         torch = self.torch
         torch.manual_seed(42808)
-        hidden = 5120
         rand = lambda shape: torch.randn(shape, device="cuda", dtype=torch.float32)
         return [
             rand((rows, hidden)).bfloat16(),
@@ -181,7 +180,6 @@ class TestMegaMHCPPU(CustomTestCase):
             x.float().unsqueeze(1) * post.unsqueeze(-1)
             + torch.einsum("tij,tih->tjh", comb, residual.float())
         ).bfloat16()
-        collapsed = (updated.float() * pre.unsqueeze(-1)).sum(1).bfloat16()
         old_tf32 = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = False
         try:
@@ -200,6 +198,9 @@ class TestMegaMHCPPU(CustomTestCase):
         for _ in range(sinkhorn_iters - 1):
             next_comb /= next_comb.sum(-1, keepdim=True) + 1e-6
             next_comb /= next_comb.sum(-2, keepdim=True) + 1e-6
+        if pre is None:
+            pre = next_pre
+        collapsed = (updated.float() * pre.unsqueeze(-1)).sum(1).bfloat16()
         normalized = (
             collapsed.float()
             * torch.rsqrt(collapsed.float().square().mean(1) + 1e-6)[:, None]
@@ -211,11 +212,11 @@ class TestMegaMHCPPU(CustomTestCase):
         self.assertIsInstance(state, self.mhc.HcState)
         return (state.residual, state.input.rows, *state.stats)
 
-    def assert_numerics(self, actual, expected):
+    def assert_numerics(
+        self, actual, expected, names=("residual", "normalized", "pre", "post", "comb")
+    ):
         torch = self.torch
-        for name, got, want in zip(
-            ("residual", "normalized", "pre", "post", "comb"), actual, expected
-        ):
+        for name, got, want in zip(names, actual, expected):
             with self.subTest(output=name):
                 self.assertEqual(got.shape, want.shape)
                 self.assertEqual(got.dtype, want.dtype)
@@ -227,6 +228,23 @@ class TestMegaMHCPPU(CustomTestCase):
                     / (got.square() + want.square()).sum().clamp_min(1e-30)
                 ).item()
                 self.assertLess(diff, 5e-5)
+
+    def test_unshifted_glm_boundary(self):
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+        for rows in (1, 65, 4096):
+            args = self.make_inputs(rows, hidden=4096)
+            args[2] = None
+            updated, normalized, stats = try_mhc_mega_boundary(
+                *args, 1e-6, 1e-6, 1e-6, 20
+            )
+            self.assertIsNone(stats[0])
+            expected = self.reference(args, sinkhorn_iters=20)
+            self.assert_numerics(
+                (updated, normalized, *stats[1:]),
+                (*expected[:2], *expected[3:]),
+                names=("residual", "normalized", "post", "comb"),
+            )
 
     def test_two_shifted_boundaries(self):
         with self.torch.no_grad():

@@ -747,6 +747,8 @@ class Glm5NextLinearAttention(nn.Module):
 
 
 class Glm5NextDecoderLayer(nn.Module):
+    _sail_mega_mhc = False
+
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -862,6 +864,10 @@ class Glm5NextDecoderLayer(nn.Module):
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
         mhc = None
         if self.config.mhc:
+            if is_sail() and envs.SGLANG_SAIL_GLM5_MEGA_MHC.get():
+                from sglang.kernels.ops.layernorm.mhc_mega import _mega_mhc_supported
+
+                self._sail_mega_mhc = config.hc_mult == 4 and _mega_mhc_supported()
             mhc = MHCState(
                 hc_mult=config.hc_mult,
                 hc_attn_pre=self.hc_attn_pre,
@@ -870,6 +876,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_ffn_post_pre=(
                     self.hc_ffn_post_pre
                     if is_cross_layer_mhc_fusion_enabled()
+                    or self._sail_mega_mhc
                     else None
                 ),
                 is_last_layer=terminal,
@@ -968,10 +975,15 @@ class Glm5NextDecoderLayer(nn.Module):
         if (
             out_norm_weight is not None
             and out_norm_eps is not None
-            and platform.is_ppu
-            and platform.device_sm == 89
-            and (parallel.attn_cp_size, parallel.attn_dp_size)
-            in ((4, 1), (8, 1), (1, 8))
+            and (
+                self._sail_mega_mhc
+                or (
+                    platform.is_ppu
+                    and platform.device_sm == 89
+                    and (parallel.attn_cp_size, parallel.attn_dp_size)
+                    in ((4, 1), (8, 1), (1, 8))
+                )
+            )
             and not get_exec().deterministic.enable_deterministic_inference
         ):
             from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
@@ -1000,7 +1012,7 @@ class Glm5NextDecoderLayer(nn.Module):
                     post.reshape(num_tokens, hc_mult),
                     True,
                 )
-        if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
+        if self._sail_mega_mhc or num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
             return None
         fused = apply_mhc_post_pre_boundary(
             layer_input=hidden_states,
