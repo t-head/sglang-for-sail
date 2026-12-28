@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.srt.utils import ceil_align
 
 # FlashMLA sparse prefill asserts ``params.topk % B_TOPK == 0``. B_TOPK is 64
@@ -227,7 +228,15 @@ def combine_topk_swa_indices(
 
     if num_tokens == 0:
         return combined_indices, combined_lens
-    block_t = 2  # Measured on B200 with num_warps=2, 16384 tokens, bs 1 to 64.
+    # On TC03 one warp per row avoids sharing request metadata across warps.
+    # Keep the original launch for other widths and devices.
+    single_row = (
+        window_size == 128
+        and topk == 512
+        and is_sail_runtime()
+        and torch.cuda.get_device_capability() == (9, 0)
+    )
+    block_t = 1 if single_row else 2
     _combine_topk_swa_indices_kernel[(triton.cdiv(num_tokens, block_t),)](
         combined_indices,
         combined_indices.stride(0),
@@ -253,7 +262,7 @@ def combine_topk_swa_indices(
         PADDED_WIDTH=triton.next_power_of_2(combined_topk),
         BLOCK_T=block_t,
         SEARCH_STEPS=max(num_reqs, 1).bit_length(),
-        num_warps=2,
+        num_warps=block_t,
     )
     return combined_indices, combined_lens
 
