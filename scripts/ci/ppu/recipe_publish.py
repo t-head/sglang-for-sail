@@ -160,6 +160,8 @@ def _recipe_variant_metadata(
     found_variant = False
 
     def add_field(key: str, value: str) -> None:
+        if key == "golden_model_key":
+            raise ValueError("golden_model_key belongs in policy")
         if key in fields:
             raise ValueError("duplicate recipe variant field")
         fields[key] = _unquote_yaml_scalar(value)
@@ -196,6 +198,10 @@ def _recipe_variant_metadata(
             top_match = re.match(r"""^['"]?(ppu|variants)['"]?\s*:\s*(.*)$""", stripped)
             if top_match:
                 section = top_match.group(1)
+                if section == "ppu" and re.search(
+                    r"""[{,]\s*['"]?golden_model_key['"]?\s*:""", top_match.group(2)
+                ):
+                    raise ValueError("golden_model_key belongs in policy")
             continue
         if section == "ppu":
             if (
@@ -210,6 +216,8 @@ def _recipe_variant_metadata(
             in_ppu_assets = False
             if ppu_child_indent is None or indent <= ppu_child_indent:
                 ppu_child_indent = indent
+                if re.match(r"""^['"]?golden_model_key['"]?\s*:""", stripped):
+                    raise ValueError("golden_model_key belongs in policy")
                 assets_m = re.match(r"""^['"]?assets['"]?\s*:\s*(.*)$""", stripped)
                 if assets_m:
                     rest = assets_m.group(1).strip()
@@ -239,7 +247,7 @@ def _recipe_variant_metadata(
                     rest = vm.group(2).strip()
                     if rest.startswith("{"):
                         for key, value in re.findall(
-                            r"""(?:^|,)\s*['"]?(hardware|precision)['"]?\s*:\s*([^,}]+)""",
+                            r"""(?:^|,)\s*['"]?(hardware|precision|golden_model_key)['"]?\s*:\s*([^,}]+)""",
                             rest[1:],
                         ):
                             add_field(key, value)
@@ -267,7 +275,8 @@ def _recipe_variant_metadata(
                 if var_child_indent is None or indent <= var_child_indent:
                     var_child_indent = indent
                     field = re.match(
-                        r"""^['"]?(hardware|precision)['"]?\s*:\s*(.*)$""", stripped
+                        r"""^['"]?(hardware|precision|golden_model_key)['"]?\s*:\s*(.*)$""",
+                        stripped,
                     )
                     if field:
                         add_field(*field.groups())
@@ -317,7 +326,7 @@ def _policy_header(policy_path: Path, *, with_golden: bool = False) -> dict[str,
     hardware = scalars.get("hardware")
     golden_key = None
     # Legacy board-only checks can run with just the policy directory staged.
-    if hardware is None or with_golden:
+    if hardware is None or with_golden or "golden_model_key" in scalars:
         asset, fields = _recipe_variant_metadata(
             _read_recipe(policy_path, recipe_rel), variant
         )
@@ -375,7 +384,7 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
             if not candidate.is_file():
                 raise ValueError("invalid golden file")
             doc = json.loads(candidate.read_text(encoding="utf-8"))
-            score = doc.get("score")
+            score = doc.get("score") if isinstance(doc, dict) else None
             if (
                 not isinstance(doc, dict)
                 or doc.get("schema_version") != 2

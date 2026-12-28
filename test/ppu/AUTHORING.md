@@ -160,8 +160,6 @@ hardware-specific quantized precisions:
   effective runtime resolution (including `--assets-map`) without colliding with `default`,
   top-level `ppu`, or any sibling variant unless explicitly opted in via `allow_shared_fields`
   so each checkpoint resolves cleanly without duplicating recipe files.
-- Set `requires_assets_map: true` on variants that require a local checkpoint.
-  Supply the model and tokenizer keys through `--assets-map` when resolving a launch.
 - Use `pd_only: true` for variants with only `pd_prefill` and `pd_decode` roles.
   The catalog omits the standalone entry and the launcher requires a role.
 - Standalone `multi_node` layouts support 8 or 16 devices per node.

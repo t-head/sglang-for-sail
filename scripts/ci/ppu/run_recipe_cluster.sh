@@ -229,6 +229,17 @@ finalize_local_cleanup() {
     return 1
 }
 
+valid_recipe_width() {
+    local board=$1 width=$2 tier=$3 nodes=$4
+    case "$board:$width" in
+        ZW-M890P:[248]|OAM-810E:[148]|OAM-810E:16) return 0 ;;
+        # Additional single-node allocations needed by recipe-backed policies.
+        ZW-M890P:1) [[ "$nodes" == 1 && ( "$tier" == fast_sanity || "$tier" == light_perf ) ]] ;;
+        OAM-810E:2) [[ "$nodes" == 1 && ( "$tier" == fast_sanity || "$tier" == model_sanity || "$tier" == light_perf ) ]] ;;
+        *) return 1 ;;
+    esac
+}
+
 verify_evalscope_wheels() {
     if [[ ! -d evalscope-wheels || -L evalscope-wheels ]]; then
         echo "evalscope-wheels directory is missing or is a symlink" >&2
@@ -653,11 +664,7 @@ PY
                    -d unit-test-deps && ! -L unit-test-deps ]]
             else
                 [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
-                case "$PPU_CI_BOARD" in
-                    ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8)$ ]] ;;
-                    OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8|16)$ ]] ;;
-                    *) exit 2 ;;
-                esac
+                valid_recipe_width "$PPU_CI_BOARD" "${RECIPE_PPU_COUNT:?}" "$mode" "$RECIPE_NNODES" || exit 2
             fi
             needs_host_access=false
             if (( RECIPE_NNODES > 1 )) || [[ "$mode" == e2e_perf ]]; then

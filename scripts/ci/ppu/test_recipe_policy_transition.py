@@ -90,42 +90,36 @@ presets:
         self.assertEqual(previous["argv"], plan["argv"])
 
     def test_standalone_selection_does_not_consume_pd_roles(self):
+        fixture = Path(__file__).parent / "fixtures/test/ppu/recipes/fixture/PD.yaml.in"
+        self.source.write_bytes(fixture.read_bytes())
+        self.sanity.pop("preset")
+        self.assertNotIn("--disaggregation-mode", self.resolve()["argv"])
+        self.sanity["preset"] = "pd_prefill"
+        self.path.write_text(yaml.safe_dump(self.policy))
+        with self.assertRaisesRegex(ValueError, "not runnable"):
+            recipe_select.select("model_sanity", "example")
+
+    def test_single_device_890p_stays_out_of_model_sanity(self):
         doc = yaml.safe_load(self.source.read_bytes())
-        doc["deployments"] = {"run": {"roles": {}}}
-        doc["presets"]["pd_prefill_alt"] = {
-            "topology": {"kind": "pd_disagg", "role": "prefill"},
-            "args": ["--port", "12345"],
-        }
+        doc["variants"]["default"]["hardware"] = "zhenwu_m890"
+        doc["ppu"]["topology"]["devices_per_node"] = 1
+        doc["model"]["base_args"] = ["--tp-size", "1"]
         self.source.write_text(yaml.safe_dump(doc))
-        self.assertNotIn("12345", self.resolve()["argv"])
-        self.sanity["preset"] = "pd_prefill_alt"
-        with self.assertRaises(recipe.ValidationError):
-            self.resolve()
+        self.assertEqual(self.resolve()["ppu_count"], 1)
+        with self.assertRaisesRegex(ValueError, "unsupported cluster topology"):
+            recipe_select.select("model_sanity", "example")
 
-    def test_policy_respects_explicit_recipe_and_variant_golden_keys(self):
+    def test_golden_keys_are_owned_by_policy_only(self):
         doc = yaml.safe_load(self.source.read_bytes())
-        doc["ppu"]["golden_model_key"] = "reference"
-        for variant_key, conflict in ((None, "other"), ("alternate", "reference")):
-            with self.subTest(variant_key=variant_key):
-                if variant_key:
-                    doc["variants"]["default"]["golden_model_key"] = variant_key
-                self.source.write_text(yaml.safe_dump(doc))
-                self.policy["golden_model_key"] = conflict
-                with self.assertRaisesRegex(
-                    recipe.ValidationError, "policy Golden key conflicts with recipe"
+        for section in (doc["ppu"], doc["variants"]["default"]):
+            for key in ("example_v2", "other"):
+                with (
+                    self.subTest(section=section, key=key),
+                    patch.dict(section, golden_model_key=key),
+                    self.assertRaisesRegex(recipe.ValidationError, "golden_model_key"),
                 ):
-                    recipe.validate_policy_structure(
-                        self.policy,
-                        context="fixture",
-                        base_dir=self.root,
-                        tier="model_sanity",
-                    )
-
-                expected = variant_key or "reference"
-                self.policy["golden_model_key"] = expected
-                self.assertEqual(self.resolve()["golden_model_key"], expected)
-                del self.policy["golden_model_key"]
-                self.assertEqual(self.resolve()["golden_model_key"], expected)
+                    self.source.write_text(yaml.safe_dump(doc))
+                    self.resolve()
 
     def test_explicit_variant_override_cannot_bypass_golden_key_check(self):
         doc = yaml.safe_load(self.source.read_bytes())
@@ -137,9 +131,7 @@ presets:
         doc["presets"]["decode"]["variants"].append("alternate")
         self.source.write_text(yaml.safe_dump(doc))
         self.path.write_text(yaml.safe_dump(self.policy))
-        with self.assertRaisesRegex(
-            recipe.ValidationError, "policy Golden key conflicts with recipe"
-        ):
+        with self.assertRaisesRegex(recipe.ValidationError, "golden_model_key"):
             recipe.resolve_recipe(
                 self.source,
                 policy_path=self.path,
