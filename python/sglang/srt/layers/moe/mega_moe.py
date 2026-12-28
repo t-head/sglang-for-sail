@@ -384,7 +384,21 @@ def forward_mega_moe(
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    down_sms = envs.SGLANG_OPT_MEGA_MOE_SHARED_DOWN_SMS.get()
+    if (
+        _is_sail
+        and 0 < down_sms < 39
+        and fork_mega_moe
+        and not fused_shared
+        and moe.shared_experts_is_fp8
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+        and hidden_states.shape == (256, 5120)
+        and torch.cuda.get_device_properties(hidden_states.device).multi_processor_count == 39
+    ):
+        shared_output = moe._forward_shared_experts(hidden_states, down_sms=down_sms)
+    else:
+        shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
 
     with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as eplb_load_row:
         y = _run_mega_routed(
