@@ -1390,3 +1390,43 @@ def causal_conv1d_update(
     if unsqueeze:
         out = out.squeeze(-1)
     return out
+
+
+def pad_verify_input(x, offsets, steps):
+    batch, dim = offsets.numel() - 1, x.size(1)
+    indices = ragged_verify_dense_scatter_indices(
+        query_start_loc=offsets, seq_len=x.size(0), draft_token_num=steps
+    )
+    dense = x.new_zeros(batch * steps + 1, dim)
+    dense.index_copy_(0, indices, x)
+    return dense[:-1].view(batch, steps, dim), indices
+
+
+def gather_verify_output(dense, indices, out=None):
+    # Uncovered physical tokens select the final zero row.
+    padded = dense.new_zeros(dense.size(0) + 1, dense.size(1))
+    padded[:-1] = dense
+    return torch.index_select(padded, 0, indices, out=out)
+
+
+def ragged_verify_dense_scatter_indices(
+    *,
+    query_start_loc: torch.Tensor,
+    seq_len: int,
+    draft_token_num: int,
+) -> torch.Tensor:
+    """Dense [bs, draft_token_num] slot index per packed ragged-verify token.
+
+    Rows never exceed draft_token_num under either layout variant (cap for
+    graph replay, planner construction for eager -- see
+    RaggedVerifyLayout.padded_to_bucket), so in-row offsets stay in-row;
+    tokens past the layout's coverage collapse into one ghost row at index
+    bs * draft_token_num.
+    """
+    batch_size = query_start_loc.shape[0] - 1
+    token_pos = torch.arange(seq_len, device=query_start_loc.device, dtype=torch.int32)
+    token_slots = torch.searchsorted(query_start_loc[1:], token_pos, right=True)
+    return (
+        token_slots * draft_token_num
+        + (token_pos - query_start_loc[token_slots]).to(torch.int64)
+    ).clamp_(max=batch_size * draft_token_num)

@@ -1,22 +1,149 @@
 from __future__ import annotations
 
+import os
 from numbers import Integral
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
-    validate_pla_prefill_rows,
-)
-from sglang.srt.utils.device import is_sail
-from sglang.srt.utils.log_utils import print_info_once
+from sglang.srt.utils import get_pla_op, is_sail, logger, print_info_once
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+
+_IS_SAIL = is_sail()
+_SAIL_FLASHKDA_LOGGED = False
+
+_pla_flashkda_fwd = _pla_fused_conv_forward = _pla_fused_conv_packed = (
+    _pla_try_fused_conv_packed
+) = None
+if _IS_SAIL:
+    try:
+        from pla.prefill.flashkdapro import flashkda_fwd as _pla_flashkda_fwd
+        from pla.prefill.flashkdapro._tc03 import (
+            _forward_fused_conv1d_indexed as _pla_fused_conv_forward,
+        )
+        from pla.prefill.flashkdapro._tc03 import (
+            _is_tc03_device,
+            supports_fused_conv1d,
+        )
+
+        try:
+            from pla.prefill.flashkdapro._tc03 import (
+                _forward_fused_conv1d_packed as _pla_fused_conv_packed,
+            )
+        except ImportError:
+            _pla_fused_conv_packed = None
+        try:
+            from pla.prefill.flashkdapro._tc03 import (
+                _try_forward_fused_conv1d_packed as _pla_try_fused_conv_packed,
+            )
+        except ImportError:
+            _pla_try_fused_conv_packed = None
+    except ImportError:
+        pass
+
+_pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = (
+    _pla_tc03_validate_override
+) = None
+if _pla_fused_conv_forward is not None:
+    try:
+        from pla.prefill.flashkdapro._tc03 import _load as _pla_tc03_load
+        from pla.prefill.flashkdapro._tc03 import _max_chunks as _pla_tc03_max_chunks
+        from pla.prefill.flashkdapro._tc03 import choose as _pla_tc03_choose
+        from pla.prefill.flashkdapro._tc03 import (
+            validate_override as _pla_tc03_validate_override,
+        )
+    except ImportError:
+        _pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = (
+            _pla_tc03_validate_override
+        ) = None
+
+
+def _log_sail_flashkda():
+    global _SAIL_FLASHKDA_LOGGED
+    _SAIL_FLASHKDA_LOGGED = True
+    logger.info("USE PPU SAIL CUDA PLA kernel: flashkda_fwd (KDA prefill/extend)")
+
+
+def _tc03_split_indexed(qkv, g, beta, a_log, dt_bias, state, slots, cu, raw, t, h):
+    """Launch the checked native indexed route after split Conv1D."""
+    if _pla_tc03_load is None:
+        raise RuntimeError("PLA tc03 indexed kernel is unavailable")
+    if not _SAIL_FLASHKDA_LOGGED:
+        _log_sail_flashkda()
+
+    q, k, v = qkv.view(t, 3, h, 128).unbind(1)
+    g = g.view(t, h, 128)
+    if beta.dtype != torch.bfloat16:
+        beta = beta.to(torch.bfloat16)
+    beta = beta.reshape(t, h)
+    if a_log.ndim != 1:
+        a_log = a_log.reshape(-1)
+    if a_log.dtype != torch.float32:
+        a_log = a_log.float()
+    if dt_bias.ndim != 2 or dt_bias.shape[0] != h:
+        dt_bias = dt_bias.reshape(h, -1)
+    if dt_bias.dtype != torch.float32:
+        dt_bias = dt_bias.float()
+
+    scale = 128**-0.5
+    impl, nseg = _pla_tc03_validate_override(
+        os.getenv("PLA_FLASHKDA_TC03_IMPL", ""), os.getenv("PLA_FLASHKDA_TC03_NSEG")
+    ) or _pla_tc03_choose(
+        T=t,
+        H=h,
+        N=len(raw) - 1,
+        mode="indexed_fp32" if state.dtype == torch.float32 else "indexed_bf16",
+        scale=scale,
+        lower_bound=-5.0,
+        raw=raw,
+    )
+    out = v.new_empty((t, h, 128))
+    entry = _pla_tc03_load(False)
+    args = (
+        q,
+        k,
+        v,
+        g,
+        beta,
+        a_log,
+        dt_bias,
+        out,
+        scale,
+        -5.0,
+        state,
+        state,
+        cu,
+        impl,
+        nseg,
+        _pla_tc03_max_chunks(raw),
+        slots,
+        raw,
+    )
+    if torch.is_grad_enabled():
+        with torch.no_grad():
+            entry(*args)
+    else:
+        entry(*args)
+    return out.unsqueeze(0)
+
+
+def _prefill_history_mode(prefix_lens_cpu, n):
+    if (
+        not isinstance(prefix_lens_cpu, (list, tuple))
+        or not n
+        or len(prefix_lens_cpu) != n
+        or any(type(x) is not int or x < 0 for x in prefix_lens_cpu)
+    ):
+        return 2
+    if all(prefix_lens_cpu):
+        return 1
+    return 2 if any(prefix_lens_cpu) else 0
+
 
 # FlashKDA chunk size. Sequences shorter than this fall back to Triton.
 _FLASHKDA_CHUNK_SIZE = 64
@@ -34,9 +161,7 @@ def ppu_pla_prefill_gate_open() -> bool:
     on PPU. Off-PPU this is always False -- other platforms use the external
     ``flash_kda`` package instead of PLA.
     """
-    if not is_sail():
-        return False
-    return envs.SGLANG_SAIL_PLA_CUDA.get()
+    return get_pla_op("pla.prefill.flashkdapro", "flashkda_fwd") is not None
 
 
 def _pla_host_offsets(
@@ -61,6 +186,40 @@ def _pla_host_offsets(
     if offsets[-1] != num_tokens:
         return None
     return tuple(offsets)
+
+
+def _pla_prefill_offsets(
+    query_start_loc,
+    num_tokens,
+    extend_seq_lens_cpu,
+    req_pool_indices_cpu,
+    pla_prefill_metadata,
+):
+    indexed = getattr(pla_prefill_metadata, "pla_prefill_host_offsets", None)
+    if (
+        indexed is not None
+        and len(indexed) == query_start_loc.numel()
+        and indexed[-1] == num_tokens
+    ):
+        return indexed, indexed
+
+    raw = _pla_host_offsets(extend_seq_lens_cpu, query_start_loc, num_tokens)
+    # Synthetic warmup/padding and repeated rows don't own distinct state slots.
+    if (
+        pla_prefill_metadata is not None
+        and req_pool_indices_cpu is not None
+        and req_pool_indices_cpu.device.type == "cpu"
+        and raw is not None
+        and all(length > 0 for length in extend_seq_lens_cpu)
+    ):
+        host_slots = req_pool_indices_cpu.tolist()
+        if (
+            len(set(host_slots)) == len(host_slots) == len(raw) - 1
+            and min(host_slots) > 0
+        ):
+            pla_prefill_metadata.pla_prefill_host_offsets = raw
+            return raw, raw
+    return raw, None
 
 
 def _load_flash_kda():
@@ -157,6 +316,32 @@ class FlashKDAKernel(LinearAttnKernelBase):
     ) -> torch.Tensor:
         raise NotImplementedError("FlashKDAKernel only supports prefill (extend)")
 
+    @staticmethod
+    def fused_conv_offsets(kernel, batch, metadata, t, h, state_dtype, lower_bound):
+        if _pla_fused_conv_forward is None:
+            return None
+        cu = metadata.query_start_loc
+        if type(kernel) is FlashKDAKernel and ppu_pla_prefill_gate_open():
+            _, raw = _pla_prefill_offsets(
+                cu, t, batch.extend_seq_lens_cpu, batch.req_pool_indices_cpu, metadata
+            )
+        elif getattr(kernel, "_flashkda_fwd", None) is _pla_flashkda_fwd:
+            raw = getattr(kernel, "_raw_cu_seqlens", None)
+        else:
+            return None
+        if (
+            raw
+            and raw[-1] == t
+            and cu.is_cuda
+            and cu.is_contiguous()
+            and _is_tc03_device(cu.device)
+            and supports_fused_conv1d(
+                t, h, cu.numel() - 1, lower_bound, state_dtype, raw
+            )
+        ):
+            return raw
+        return None
+
     def extend(
         self,
         q: torch.Tensor,
@@ -175,19 +360,39 @@ class FlashKDAKernel(LinearAttnKernelBase):
         is_spec_decode: bool = False,
         beta_is_raw: bool = False,
         return_intermediate_states: bool = False,
+        pla_prefill_capturing: Optional[bool] = None,
         **kwargs,
     ) -> torch.Tensor:
         # The fused kernel cannot expose per-chunk states (h), which the mamba
         # radix extra_buffer track path needs; route tracked batches through
         # the Triton chunk_kda fallback instead of silently skipping the
         # snapshot (that would corrupt prefix-cache restores).
-        reason = self._fallback_reason(
-            lower_bound,
-            is_spec_decode,
-            query_start_loc,
-            extend_seq_lens_cpu,
-            return_intermediate_states,
-        )
+        reason = None
+        sail = False
+        if return_intermediate_states:
+            reason = (
+                "the mamba track path needs per-chunk fp32 states "
+                "(why=intermediate-states), which the fused kernel does not emit"
+            )
+        elif lower_bound is None:
+            reason = "the fused kernel requires the safe (lower-bounded) KDA gate"
+        elif is_spec_decode:
+            reason = "draft-extend must stay rollback-able"
+        else:
+            sail = _IS_SAIL or is_sail()
+            if sail:
+                if not ppu_pla_prefill_gate_open():
+                    reason = "PLA flashkda_fwd is unavailable or disabled"
+            elif self._should_fall_back(
+                lower_bound,
+                is_spec_decode,
+                query_start_loc,
+                extend_seq_lens_cpu,
+                sail=False,
+            ):
+                reason = (
+                    "the batch's sequence lengths are outside the fused kernel window"
+                )
         if reason is not None:
             print_info_once(
                 "KDA extend uses the community Triton chunk kernel: " + reason + "."
@@ -226,33 +431,9 @@ class FlashKDAKernel(LinearAttnKernelBase):
             extend_seq_lens_cpu=extend_seq_lens_cpu,
             req_pool_indices_cpu=kwargs.get("req_pool_indices_cpu"),
             pla_prefill_metadata=kwargs.get("pla_prefill_metadata"),
+            sail=sail,
+            pla_prefill_capturing=pla_prefill_capturing,
         )
-
-    def _fallback_reason(
-        self,
-        lower_bound: Optional[float],
-        is_spec_decode: bool,
-        query_start_loc: torch.Tensor,
-        extend_seq_lens_cpu: Optional[list],
-        return_intermediate_states: bool,
-    ) -> Optional[str]:
-        """Why this batch must stay on the Triton chunk kernel (None = fast path)."""
-        if return_intermediate_states:
-            return (
-                "the mamba track path needs per-chunk fp32 states "
-                "(why=intermediate-states), which the fused kernel does not emit"
-            )
-        if is_sail() and not ppu_pla_prefill_gate_open():
-            return "the PPU SAIL PLA prefill gate is closed (SGLANG_SAIL_PLA_CUDA)"
-        if not self._should_fall_back(
-            lower_bound, is_spec_decode, query_start_loc, extend_seq_lens_cpu
-        ):
-            return None
-        if lower_bound is None:
-            return "the fused kernel requires the safe (lower-bounded) KDA gate"
-        if is_spec_decode:
-            return "draft-extend must stay rollback-able"
-        return "the batch's sequence lengths are outside the fused kernel window"
 
     @staticmethod
     def _should_fall_back(
@@ -260,19 +441,15 @@ class FlashKDAKernel(LinearAttnKernelBase):
         is_spec_decode: bool,
         query_start_loc: torch.Tensor,
         extend_seq_lens_cpu: Optional[list],
+        *,
+        sail: Optional[bool] = None,
     ) -> bool:
         """Whether to use the Triton chunk_kda path instead of the fused kernel."""
-        # Safe-gate only: the fused kernel does not support the unbounded gate
-        # (-exp(A_log)*softplus); those models leave lower_bound unset.
-        if lower_bound is None:
+        if lower_bound is None or is_spec_decode:
             return True
-        # FlashKDA writes the committed recurrent state back in place, so it is
-        # unsafe for speculative verify / draft-extend forwards (which must stay
-        # rollback-able). Those reach this backend through forward_extend, so
-        # gate them here rather than relying on the decode/target_verify stubs.
-        if is_spec_decode:
-            return True
-        if is_sail():
+        if sail is None:
+            sail = is_sail()
+        if sail:
             return False
         # Short sequences (< chunk size) and long sequences (> the crossover
         # where Triton's chunked prefill wins) are faster on Triton. Read the
@@ -310,6 +487,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
         extend_seq_lens_cpu: Optional[list] = None,
         req_pool_indices_cpu: Optional[torch.Tensor] = None,
         pla_prefill_metadata: Optional[ForwardMetadata] = None,
+        sail: Optional[bool] = None,
+        pla_prefill_capturing: Optional[bool] = None,
     ) -> torch.Tensor:
         # Input shapes (varlen, B == 1, matching chunk_kda's contract):
         #   q, k = [1, packed_seq, H, K]   v = [1, packed_seq, HV, V]
@@ -324,15 +503,24 @@ class FlashKDAKernel(LinearAttnKernelBase):
         # Kimi beta path.
         if not beta_is_raw:
             beta = torch.logit(beta.float().clamp_(1e-7, 1.0 - 1e-7))
-        beta = beta.to(torch.bfloat16)
+        if beta.dtype != torch.bfloat16:
+            beta = beta.to(torch.bfloat16)
 
         # flash_kda wants A_log [H] fp32 and dt_bias [H, K] fp32. The model
-        # stores A_log as [1, 1, H, 1] and dt_bias as 1D [H*K], so reshape both.
-        A_log = A_log.reshape(-1).float()
+        # stores A_log as [1, 1, H, 1] and dt_bias as 1D [H*K].
+        if A_log.ndim != 1:
+            A_log = A_log.reshape(-1)
+        if A_log.dtype != torch.float32:
+            A_log = A_log.float()
         if dt_bias is not None:
-            dt_bias = dt_bias.reshape(num_heads, -1).float()
+            if dt_bias.ndim != 2 or dt_bias.shape[0] != num_heads:
+                dt_bias = dt_bias.reshape(num_heads, -1)
+            if dt_bias.dtype != torch.float32:
+                dt_bias = dt_bias.float()
 
-        if is_sail():
+        if sail is None:
+            sail = is_sail()
+        if sail:
             return self._sail_flashkda_extend(
                 q,
                 k,
@@ -349,6 +537,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 extend_seq_lens_cpu=extend_seq_lens_cpu,
                 req_pool_indices_cpu=req_pool_indices_cpu,
                 pla_prefill_metadata=pla_prefill_metadata,
+                capturing=pla_prefill_capturing,
             )
 
         # cu_seqlens must be int64 for flash_kda (FLA casts to long).
@@ -412,41 +601,37 @@ class FlashKDAKernel(LinearAttnKernelBase):
         A_log: torch.Tensor,
         dt_bias: Optional[torch.Tensor],
         lower_bound: Optional[float],
-        extend_seq_lens_cpu: Optional[list],
-        req_pool_indices_cpu: Optional[torch.Tensor],
-        pla_prefill_metadata: Optional[ForwardMetadata],
+        extend_seq_lens_cpu: Optional[list] = None,
+        req_pool_indices_cpu: Optional[torch.Tensor] = None,
+        pla_prefill_metadata: Optional[ForwardMetadata] = None,
+        capturing: Optional[bool] = None,
     ) -> torch.Tensor:
-        from pla.prefill.flashkdapro import flashkda_fwd
+        flashkda_fwd = _pla_flashkda_fwd
+        if flashkda_fwd is None:
+            from pla.prefill.flashkdapro import flashkda_fwd
 
-        print_info_once(
-            "USE PPU SAIL CUDA PLA kernel: flashkda_fwd (KDA prefill/extend)"
-        )
+        if not _SAIL_FLASHKDA_LOGGED:
+            _log_sail_flashkda()
 
         batch_size, seq_len, num_heads, head_dim = q.shape
         num_tokens = batch_size * seq_len
         beta = beta.reshape(num_tokens, num_heads)
 
-        raw_offsets = None
-        indexed_offsets = None
-        # Capture must use device offsets and compact state on every replay.
-        if not (query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing()):
-            if pla_prefill_metadata is not None:
-                indexed_offsets = pla_prefill_metadata.pla_prefill_host_offsets
-            if (
-                indexed_offsets is not None
-                and len(indexed_offsets) == query_start_loc.numel()
-                and indexed_offsets[-1] == num_tokens
-            ):
-                raw_offsets = indexed_offsets
-            else:
-                indexed_offsets = None
-                raw_offsets = _pla_host_offsets(
-                    extend_seq_lens_cpu, query_start_loc, num_tokens
-                )
-                if validate_pla_prefill_rows(
-                    pla_prefill_metadata, req_pool_indices_cpu, raw_offsets
-                ):
-                    indexed_offsets = raw_offsets
+        raw_offsets = indexed_offsets = None
+        # Reuse the fused candidate's probe for this call only. Standalone or
+        # ineligible calls still probe; capture uses device offsets and compact state.
+        if capturing is None:
+            capturing = (
+                query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing()
+            )
+        if not capturing:
+            raw_offsets, indexed_offsets = _pla_prefill_offsets(
+                query_start_loc,
+                num_tokens,
+                extend_seq_lens_cpu,
+                req_pool_indices_cpu,
+                pla_prefill_metadata,
+            )
 
         use_indexed_state = (
             indexed_offsets is not None
@@ -462,7 +647,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
             final_state = torch.empty_like(initial_state)
             state_kwargs = dict(initial_state=initial_state, final_state=final_state)
 
-        out_buf = torch.empty_like(v, memory_format=torch.contiguous_format)
+        out_buf = v.new_empty(v.shape)
         flashkda_fwd(
             q=q.view(batch_size * seq_len, num_heads, head_dim),
             k=k.view(batch_size * seq_len, num_heads, head_dim),

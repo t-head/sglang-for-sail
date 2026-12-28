@@ -5,6 +5,9 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+    qwen3_5_gdn_prefill_projection_views,
+)
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
 )
@@ -48,21 +51,36 @@ from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
-from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+    ForwardMetadata,
+    GdnMegaFusionBuffers,
+)
+from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_parallel,
     get_schedule,
     mamba_cache_chunk_size,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    get_pla_op,
+    is_cpu,
+    is_cuda,
+    is_hip,
+    is_npu,
+    is_sail_v900p,
+    is_xpu,
+)
 from sglang.srt.utils.device import is_pin_memory_available, is_sail
 from sglang.srt.utils.log_utils import rank0_log
 
@@ -353,6 +371,15 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
             "--enable-deterministic-inference. Use "
             "--linear-attn-prefill-backend triton."
         )
+    if (
+        get_exec().deterministic.enable_deterministic_inference
+        and backends.prefill.is_flashqla()
+    ):
+        raise ValueError(
+            "PLA FlashQLA GDN prefill is not supported with "
+            "--enable-deterministic-inference. Use "
+            "--linear-attn-prefill-backend triton."
+        )
 
 
 def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
@@ -369,6 +396,22 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
             "GDN target verify views a dense [batch, draft tokens] window. Use "
             "SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
         )
+
+
+def _get_gdn_mega_fusion_api():
+    """Resolve the optional native entry before CUDA graph capture."""
+    is_available = get_pla_op("pla.decode.gdn", "gdn_mega_fusion_is_available")
+    if (
+        is_available is None
+        or get_pla_op("pla.decode.gdn", "gdn_mega_fusion_forward_out") is None
+    ):
+        return None
+    try:
+        from pla.decode import gdn
+
+        return gdn if gdn.GDN_MEGA_FUSION_API_VERSION == 1 and is_available() else None
+    except (ImportError, OSError, AttributeError):
+        return None  # Older or partially installed PLA wheels.
 
 
 class GDNKernelDispatcher:
@@ -389,6 +432,9 @@ class GDNKernelDispatcher:
             and decode_backend.is_triton()
             and is_cuda(),
         )
+        self.pla_mega_fusion = _get_gdn_mega_fusion_api()
+        self.triton_kernel = triton_kernel
+        self.extend_prefill_backend = prefill_backend
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
         if any(
@@ -433,6 +479,15 @@ class GDNKernelDispatcher:
 
         if prefill_backend.is_triton():
             self.extend_kernel = triton_kernel
+        elif prefill_backend.is_flashqla():
+            if not is_sail():
+                raise ValueError("PLA FlashQLA GDN prefill requires PPU")
+
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashqla import (
+                FlashQLAGDNKernel,
+            )
+
+            self.extend_kernel = FlashQLAGDNKernel()
         elif prefill_backend.is_intel_xpu():
             self.extend_kernel = xpu_kernel
         elif prefill_backend.is_cutedsl():
@@ -614,9 +669,19 @@ class GDNKernelDispatcher:
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        require_chunk_states: bool = False,
         **kwargs,
     ) -> tuple:
-        return self.extend_kernel.extend(
+        kernel = self.extend_kernel
+        if self.extend_prefill_backend.is_flashqla() and (
+            require_chunk_states
+            or kwargs.get("state_checkpoint_cu_starts") is not None
+            or kwargs.get("num_state_checkpoints", 0) > 0
+        ):
+            # PLA flashqla emits no per-chunk states and has no checkpoint
+            # output, so the batches that consume them stay on Triton.
+            kernel = self.triton_kernel
+        return kernel.extend(
             q,
             k,
             v,
@@ -940,6 +1005,262 @@ class GDNAttnBackend(MambaAttnBackendBase):
             dst=forward_batch.mamba_track_indices,
         )
 
+    _gdn_mega_graph_max_bs = 0
+    _gdn_mega_graph_max_steps = 1
+    _gdn_mega_output = None
+    _gdn_mega_readers = None
+    _gdn_mega_warmup_slots = None
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        self._gdn_mega_graph_max_bs = max(self._gdn_mega_graph_max_bs, max_bs)
+        self._gdn_mega_graph_max_steps = max(
+            self._gdn_mega_graph_max_steps, max_num_tokens // max_bs
+        )
+
+    def _prepare_gdn_mega_fusion(self, forward_batch, *, graph, in_capture=False):
+        metadata = self.forward_metadata
+        metadata.gdn_mega_fusion_buffers = None
+        if (graph and not in_capture) or getattr(
+            self.kernel_dispatcher, "pla_mega_fusion", None
+        ) is None:
+            return
+        if not graph and (
+            getattr(forward_batch, "_original_batch_size", None)
+            not in (None, forward_batch.batch_size)
+            or getattr(forward_batch, "_original_forward_mode", None)
+            == ForwardMode.IDLE
+            or getattr(forward_batch, "_original_num_tokens", None)
+            not in (None, forward_batch.input_ids.numel())
+            or getattr(forward_batch, "num_padding", 0)
+        ):
+            return
+        pool = self.req_to_token_pool.mamba_pool
+        if (
+            forward_batch.multi_item_delimiter_indices is not None
+            or forward_batch.tbo_parent_token_range is not None
+            or metadata.replayssm_write_pos is not None
+            or pool.enable_linear_replayssm
+            or pool.enable_linear_replayssm_spec
+        ):
+            return
+        mode = forward_batch.logical_forward_mode
+        tracking = forward_batch.mamba_track_mask is not None
+        if mode.is_decode():
+            # A captured mask changes on every replay. Keep the tracking kernel
+            # in the graph even if every bit was false during warmup.
+            if tracking and metadata.mamba_track_indices is None:
+                return
+            steps = 1
+        elif mode.is_target_verify():
+            if tracking or metadata.has_mamba_track_mask:
+                return
+            spec = forward_batch.spec_info
+            if (
+                self.topk > 1
+                or spec is None
+                or getattr(spec, "ragged_verify_layout", None) is not None
+            ):
+                return
+            steps = spec.draft_token_num
+            if steps not in (3, 4, 5) or metadata.retrieve_parent_token is not None:
+                return
+            # topk=1 acceptance traversal tensors on spec_info are not a tree.
+        else:
+            return
+        batch = forward_batch.batch_size
+        if (
+            batch <= 0
+            or forward_batch.input_ids.numel() != batch * steps
+            or metadata.query_start_loc is None
+            or metadata.query_start_loc.numel() != batch + 1
+        ):
+            return
+        cache = pool.mamba_cache
+        state, conv = cache.temporal, cache.conv[0]
+        if (
+            state.dim() != 5
+            or state.shape[-2:] != (128, 128)
+            or state.dtype != torch.float32
+            or not state.is_contiguous()
+            or conv.dim() != 4
+            or conv.shape[-1] != 3
+            or conv.dtype != torch.bfloat16
+            or not conv.is_contiguous()
+        ):
+            return
+        hv = state.shape[-3]
+        h = (conv.shape[-2] - hv * 128) // 256
+        if h <= 0 or hv % h or conv.shape[-2] != (2 * h + hv) * 128:
+            return
+        query_start_loc = metadata.query_start_loc
+        if graph:
+            if get_exec().graph.cuda_graph_config.decode.backend != Backend.FULL:
+                return
+            query_start_loc = (
+                self.cached_cuda_graph_decode_query_start_loc
+                if steps == 1
+                else self.cached_cuda_graph_verify_query_start_loc
+            )
+            if query_start_loc is None or batch > self._gdn_mega_graph_max_bs:
+                return
+            query_start_loc = query_start_loc[: batch + 1]
+        metadata.gdn_mega_fusion_buffers = GdnMegaFusionBuffers(
+            batch=batch,
+            steps=steps,
+            heads=h,
+            value_heads=hv,
+            query_start_loc=query_start_loc,
+            graph=graph,
+            readers=(
+                self._gdn_mega_readers[: batch * h * 64]
+                if steps == 1 and self._gdn_mega_readers is not None
+                else None
+            ),
+        )
+
+    def _try_gdn_mega_fusion(
+        self,
+        *,
+        buffers: GdnMegaFusionBuffers,
+        layer: RadixLinearAttention,
+        mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        a,
+        b,
+        conv_state,
+        ssm_state,
+        slots,
+        verify_rows=None,
+        ssm_snapshots=None,
+        conv_windows=None,
+    ):
+        # The layer must agree with the state pool. PLA validates the tensor
+        # layout and dtype before launching or writing any state.
+        batch, heads, value_heads = buffers.batch, buffers.heads, buffers.value_heads
+        if (layer.head_q_dim, layer.head_k_dim, layer.head_v_dim) != (128, 128, 128):
+            return None
+        if (layer.num_q_heads, layer.num_k_heads, layer.num_v_heads) != (
+            heads,
+            heads,
+            value_heads,
+        ):
+            return None
+
+        api = self.kernel_dispatcher.pla_mega_fusion
+        layouts = api.GdnMegaFusionProjectionLayout
+        projection_layout = layouts.PackedQkv
+        projected_inputs = {}
+        z = None
+        if isinstance(mixed_qkv, tuple):
+            qkvz, ba = mixed_qkv
+            qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+            # Check the split before taking views, including the legacy B=1 path.
+            if qkvz.shape != (batch, qkv_dim + layer.v_dim):
+                return None
+            if ba.shape != (batch, 2 * value_heads):
+                return None
+            projected_layout = getattr(layouts, "ProjectedQkvzBa", None)
+            if projected_layout is not None:
+                projection_layout = projected_layout
+                projected_inputs = dict(projected_qkvz=qkvz, projected_ba=ba)
+                mixed_qkv = a = b = None
+                z = qkvz[:, qkv_dim:].view(batch, value_heads, layer.head_v_dim)
+            elif batch == 1:
+                # A single row has no gaps between tokens. Older wheels only
+                # accept packed inputs and do not accept projected keywords.
+                mixed_qkv, z, b, a = qwen3_5_gdn_prefill_projection_views(
+                    qkvz, ba, heads, value_heads, layer.head_q_dim, layer.head_v_dim
+                )
+            else:
+                return None
+
+        capturing = torch.cuda.is_current_stream_capturing()
+        capacity = max(
+            batch,
+            self._gdn_mega_graph_max_bs,
+            get_cuda_graph_max_batch_size(self.req_to_token_pool.size),
+        )
+        tokens = batch * buffers.steps
+        if self._gdn_mega_output is None:
+            if capturing:
+                return None
+            max_steps = max(
+                buffers.steps,
+                self._gdn_mega_graph_max_steps,
+                max_speculative_num_draft_tokens() or 1,
+            )
+            self._gdn_mega_output = torch.empty(
+                (1, capacity * max_steps, value_heads, 128),
+                dtype=torch.bfloat16,
+                device=conv_state.device,
+            )
+        output = self._gdn_mega_output
+        # Live graph storage never resizes. Out-of-capacity reconfiguration
+        # uses the existing backend until its scratch can be rebuilt safely.
+        if (
+            output.shape[1] < tokens
+            or output.shape[2] != value_heads
+            or output.device != conv_state.device
+        ):
+            return None
+        buffers.out = output[:, :tokens]
+        if buffers.steps == 1:
+            if self._gdn_mega_readers is None:
+                if capturing:
+                    return None
+                self._gdn_mega_readers = torch.zeros(
+                    capacity * heads * 64,
+                    dtype=torch.int32,
+                    device=conv_state.device,
+                )
+            if self._gdn_mega_readers.numel() < batch * heads * 64:
+                return None
+            buffers.readers = self._gdn_mega_readers[: batch * heads * 64]
+        if buffers.graph and not capturing:
+            if self._gdn_mega_warmup_slots is None:
+                self._gdn_mega_warmup_slots = torch.full(
+                    (capacity,), -1, dtype=torch.int32, device=conv_state.device
+                )
+            if self._gdn_mega_warmup_slots.numel() < batch:
+                return None
+            slots = self._gdn_mega_warmup_slots[:batch]
+        result = api.gdn_mega_fusion_forward_out(
+            mode=api.GdnMegaFusionMode.Decode
+            if buffers.steps == 1
+            else api.GdnMegaFusionMode.Verify,
+            steps=buffers.steps,
+            projection_layout=projection_layout,
+            token_layout=api.GdnMegaFusionTokenLayout.FixedPhysicalRows,
+            qkv=mixed_qkv,
+            a=a,
+            b=b,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            conv_weight=layer.conv_weights,
+            conv_bias=layer.bias,
+            activation=layer.activation,
+            conv_state=conv_state,
+            ssm_state=ssm_state,
+            cu_seqlens=buffers.query_start_loc,
+            slots=slots,
+            verify_rows=verify_rows,
+            ssm_snapshots=ssm_snapshots,
+            conv_windows=conv_windows,
+            out=buffers.out,
+            conv_readers=buffers.readers,
+            **projected_inputs,
+        )
+        if result == api.GdnMegaFusionLaunchResult.Unsupported:
+            return None
+        if result != api.GdnMegaFusionLaunchResult.Launched:
+            raise RuntimeError(f"Unexpected PLA GDN mega fusion result: {result}")
+        return (buffers.out, z) if z is not None else buffers.out
+
+    def init_forward_metadata_in_graph(self, forward_batch):
+        buffers = self.forward_metadata.gdn_mega_fusion_buffers
+        if buffers is not None and buffers.steps == 1 and buffers.readers is not None:
+            buffers.readers.zero_()
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -947,6 +1268,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._init_target_verify_qkv_routing(forward_batch)
+        self._prepare_gdn_mega_fusion(forward_batch, graph=True, in_capture=in_capture)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
@@ -986,6 +1308,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 )
         self._init_prefill_conv_block_table(forward_batch)
         self._init_prefill_fusion_metadata(forward_batch)
+        self._prepare_gdn_mega_fusion(forward_batch, graph=False)
+        self.init_forward_metadata_in_graph(forward_batch)
 
     def _init_prefill_fusion_metadata(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata
@@ -1286,6 +1610,33 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ssm_states = layer_cache.temporal
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
+        buffers = self.forward_metadata.gdn_mega_fusion_buffers
+        if isinstance(mixed_qkv, tuple) and len(mixed_qkv) != 2:
+            raise ValueError(
+                "Fused GDN decode projection input must be "
+                "(projected_qkvz, projected_ba)"
+            )
+        if buffers is not None:
+            fused_out = self._try_gdn_mega_fusion(
+                buffers=buffers,
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                conv_state=conv_states,
+                ssm_state=ssm_states,
+                slots=cache_indices,
+            )
+            if fused_out is not None:
+                self._track_mamba_state_decode(
+                    forward_batch,
+                    conv_states,
+                    ssm_states,
+                    cache_indices,
+                    layer.layer_id,
+                )
+                return fused_out
+
         # GDN ReplaySSM (slice 1a): per-layer ring slices + the once-per-forward
         # per-row write cursor. All None unless --enable-linear-replayssm, so the
         # legacy dispatch below is byte-identical when the flag is off.
@@ -1747,6 +2098,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 and not mamba_pool.replayssm_is_kda
             )
 
+            if (
+                not use_replayssm_fold
+                and not use_replayssm_spec
+                and forward_metadata.gdn_mega_fusion_buffers is not None
+            ):
+                fused_out = self._try_gdn_mega_fusion(
+                    buffers=forward_metadata.gdn_mega_fusion_buffers,
+                    layer=layer,
+                    mixed_qkv=mixed_qkv,
+                    a=a,
+                    b=b,
+                    conv_state=conv_states,
+                    ssm_state=ssm_states,
+                    slots=cache_indices,
+                    verify_rows=intermediate_state_indices,
+                    ssm_snapshots=intermediate_state_cache,
+                    conv_windows=intermediate_conv_window_cache,
+                )
+                if fused_out is not None:
+                    return fused_out
+
         fuse_conv, fuse_wu, norm_eligible = self._prefill_fusion_options(
             layer, forward_batch, mixed_qkv, a, b
         )
@@ -1844,6 +2216,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_states_contig,
                 state_cache_indices,
             )
+
+        if (
+            self.kernel_dispatcher.extend_prefill_backend.is_flashqla()
+            and not is_target_verify
+            and not needs_state_gather
+            and not forward_metadata.has_mamba_track_mask
+            and forward_metadata.state_checkpoint_cu_starts is None
+            and not forward_metadata.num_state_checkpoints
+        ):
+            packed = self.kernel_dispatcher.extend_kernel.try_packed(
+                layer, mixed_qkv, a, b, ssm_states, state_cache_indices, query_start_loc
+            )
+            if packed is not None:
+                return packed
 
         packed_prefill_result = None
         if (
@@ -1998,6 +2384,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         device=ssm_states.device,
                     )
                 core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
+                    require_chunk_states=forward_metadata.has_mamba_track_mask,
                     q=query,
                     k=key,
                     v=value,
@@ -2378,3 +2765,91 @@ def prewarm_gdn_prefill_kernels(
         attn_backend.linear_attn_backend, GDNAttnBackend
     ):
         attn_backend.linear_attn_backend.prewarm_flashinfer_extend(model)
+
+
+def ppu_pla_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
+    """This runner's PPU prefill default: the SAIL PLA FlashQLA kernel for GDN.
+
+    Returned as a *per-runner default* (fed into
+    ``resolve_linear_attn_backends(prefill_default=...)``) rather than written
+    into the process-wide ``--linear-attn-prefill-backend`` value, because a
+    target and its speculative draft coexist in one process and only the GDN
+    runner has a FlashQLA prefill kernel. An explicit
+    ``--linear-attn-prefill-backend`` still wins over this default.
+
+    GDN is PLA's "gated delta rule" family (``pla.prefill.flashqla``); the
+    ``pla.prefill.flashkdapro`` entry is KDA-only. Everything outside the PLA
+    dispatch domain keeps Triton.
+    """
+    if not is_sail():
+        return None
+    if get_exec().mamba.linear_attn_prefill_backend is not None:
+        return None
+    if get_exec().mamba.linear_attn_backend != "triton":
+        # The base backend picks the decode/verify family; only the Triton
+        # base (with its triton fallback available) is a validated pairing.
+        return None
+    if get_exec().deterministic.enable_deterministic_inference:
+        return None
+    if get_exec().features.enable_mis:
+        # Multi-item scoring drives segment-level extends with
+        # inplace_update=False, which the Triton path owns exclusively.
+        return None
+    if get_memory().enable_page_major_kv_layout:
+        # PLA writes the indexed state pool in place; page-major keeps the pool
+        # strided and only works through the gather/scatter round-trip, which
+        # is not part of this backend's validated domain yet.
+        return None
+
+    from sglang.srt.layers.attention.linear.kernels.gdn_flashqla import (
+        PLA_HEAD_DIM,
+        SUPPORTED_HEAD_GROUPS,
+    )
+
+    config = hybrid_gdn_config(model_runner.model_config)
+    if config is None:
+        return None
+    if (
+        getattr(config, "linear_key_head_dim", None) != PLA_HEAD_DIM
+        or getattr(config, "linear_value_head_dim", None) != PLA_HEAD_DIM
+    ):
+        return None
+
+    num_v_heads = getattr(config, "linear_num_value_heads", None)
+    num_k_heads = getattr(config, "linear_num_key_heads", None)
+    if not isinstance(num_v_heads, int) or not isinstance(num_k_heads, int):
+        return None
+    try:
+        tp_size = int(get_parallel().attn_tp_size)
+    except Exception:  # noqa: BLE001 - resolution must not fail on this probe
+        return None
+    if (
+        tp_size <= 0
+        or num_v_heads % tp_size
+        or num_k_heads % tp_size
+        or (num_v_heads // tp_size, num_k_heads // tp_size) not in SUPPORTED_HEAD_GROUPS
+    ):
+        return None
+
+    # Some wheels export the Python entry but load the TC03 extension
+    # lazily. Probe it before selecting PLA, never after a state update.
+    try:
+        op = get_pla_op("pla.prefill.flashqla", "chunk_gated_delta_rule_fwd")
+        if op is None:
+            return None
+        if (
+            is_sail_v900p()
+            and get_pla_op("pla.prefill.flashqla._tc03", "_forward") is None
+        ):
+            return None
+    except (ImportError, OSError) as exc:
+        rank0_log(f"PLA FlashQLA extension unavailable, using Triton: {exc}")
+        return None
+    except RuntimeError as exc:
+        if "facade does not support" not in str(exc):
+            raise
+        rank0_log(f"PLA FlashQLA architecture unsupported, using Triton: {exc}")
+        return None
+
+    rank0_log("Defaulting PPU GDN prefill backend to PLA FlashQLA.")
+    return "flashqla"

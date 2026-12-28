@@ -22,6 +22,7 @@ class LinearAttnKernelBackend(Enum):
     CUTEDSL = "cutedsl"
     NV_CUTEDSL = "nv_cutedsl"
     FLASHINFER = "flashinfer"
+    FLASHQLA = "flashqla"
     FLASHKDA = "flashkda"
     NVIDIA_KDA = "nvidia_kda"
     PTX_KDA = "ptx_kda"
@@ -45,6 +46,9 @@ class LinearAttnKernelBackend(Enum):
 
     def is_flashinfer(self):
         return self == LinearAttnKernelBackend.FLASHINFER
+
+    def is_flashqla(self):
+        return self == LinearAttnKernelBackend.FLASHQLA
 
     def is_flashkda(self):
         return self == LinearAttnKernelBackend.FLASHKDA

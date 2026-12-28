@@ -540,6 +540,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             from sglang.srt.layers.attention.linear.gdn_backend import (
                 GDNAttnBackend,
                 flashinfer_gdn_prefill_default,
+                ppu_pla_gdn_prefill_default,
             )
 
         else:
@@ -557,6 +558,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         prefill_default = None
         if hybrid_gdn_config(runner.model_config) is not None and not is_npu():
             prefill_default = flashinfer_gdn_prefill_default(runner)
+            if prefill_default is None:
+                prefill_default = ppu_pla_gdn_prefill_default(runner)
         elif (
             hybrid_kda_config(runner.model_config) is not None
             and not is_npu()
