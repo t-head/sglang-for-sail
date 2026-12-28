@@ -211,7 +211,9 @@ _CREDENTIAL_ENV_RE = re.compile(
     re.I,
 )
 EXTERNAL_ENV_PREFIXES = ("DG_", "HGGC_")
-EXTERNAL_ENV_EXACT = frozenset({"SGLANG_NSA_DUAL_STREAM"})
+EXTERNAL_ENV_EXACT = frozenset(
+    {"SGLANG_NSA_DUAL_STREAM", "TORCHINDUCTOR_WORKER_START", "TRITON_PRINT_AUTOTUNING"}
+)
 JSON_FLAGS = frozenset(
     {
         "--attention-config",
@@ -2414,6 +2416,27 @@ def _effective_variant_identity(
     }
 
 
+def _validate_policy_golden_key(
+    policy: Mapping[str, Any],
+    recipe: Mapping[str, Any],
+    variant: Mapping[str, Any],
+    *,
+    context: str,
+) -> None:
+    """Allow a policy to replace only the asset-derived Golden key."""
+    if "golden_model_key" not in policy:
+        return
+    ppu = recipe.get("ppu")
+    if not isinstance(ppu, Mapping):
+        raise ValidationError(f"{context}: recipe ppu must be a mapping")
+    source = variant if "golden_model_key" in variant else ppu
+    if (
+        "golden_model_key" in source
+        and source["golden_model_key"] != policy["golden_model_key"]
+    ):
+        raise ValidationError(f"{context}: policy Golden key conflicts with recipe")
+
+
 def _resolve_recipe_from_doc(
     recipe: Mapping[str, Any],
     *,
@@ -2462,8 +2485,10 @@ def _resolve_recipe_from_doc(
     if policy is not None:
         if tier is None:
             raise ValidationError("--tier is required when --policy is supplied")
-        policy_model_id = policy.get("model_id")
         recipe_model_id = recipe["model"]["model_id"]
+        policy_model_id = policy.get(
+            "model_id", recipe_model_id if tier == "model_sanity" else None
+        )
         if policy_model_id != recipe_model_id:
             raise ValidationError(
                 f"{policy_label or recipe_label}: policy model_id {policy_model_id!r} "
@@ -2484,6 +2509,8 @@ def _resolve_recipe_from_doc(
                 eff_preset = tier_cfg.get("preset")
         elif tier == "model_sanity":
             stages = tier_cfg.get("stages", [])
+            if eff_preset is None:
+                eff_preset = tier_cfg.get("preset")
             if eff_cache is None and stages:
                 eff_cache = stages[0].get("cache", "enabled")
             for st in stages:
@@ -2610,6 +2637,8 @@ def _resolve_recipe_from_doc(
             ordered = _merge_json_flag(ordered, json_flag, json_patch)
         ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
         server_env.update(preset_blk.get("env", {}))
+        for env_key in preset_blk.get("remove_env", []):
+            server_env.pop(env_key, None)
 
     eff_topology = copy.deepcopy(
         preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
@@ -2682,6 +2711,11 @@ def _resolve_recipe_from_doc(
     resolved_tokenizer = assets_map.get(eff_assets["tokenizer"], resolved_model)
     effective_served_name = served_model_name or eff_identity["served_name"]
     golden_model_key = eff_identity["golden_model_key"]
+    if tier == "model_sanity" and policy is not None:
+        _validate_policy_golden_key(
+            policy, recipe, var_blk, context=policy_label or recipe_label
+        )
+        golden_model_key = policy.get("golden_model_key", golden_model_key)
 
     flags_only = _render_entries(ordered)
     argv = [
@@ -3149,8 +3183,32 @@ def resolve_recipe(
         return resolved
 
     recipe = _load_yaml(recipe_path)
+    if tier == "model_sanity" and "deployments" in recipe:
+        # The trusted release planner only selects standalone servers.
+        # Named PD deployments and their role presets belong to E2E.
+        recipe = dict(recipe)
+        if not isinstance(recipe.pop("deployments"), dict) or not isinstance(
+            recipe.get("presets", {}), dict
+        ):
+            raise ValidationError(
+                f"{recipe_path}: deployments and presets must be mappings"
+            )
+        recipe["presets"] = {
+            name: entry
+            for name, entry in recipe.get("presets", {}).items()
+            if not (
+                isinstance(entry, dict)
+                and isinstance(entry.get("topology"), dict)
+                and entry["topology"].get("kind") == "pd_disagg"
+            )
+        }
     validate_serving_recipe_structure(
-        recipe, context=str(recipe_path), validate_expansions=False
+        recipe,
+        context=str(recipe_path),
+        validate_expansions=False,
+        policy_golden=tier == "model_sanity"
+        and isinstance(recipe.get("ppu"), dict)
+        and "golden_model_key" not in recipe["ppu"],
     )
     policy: dict[str, Any] | None = None
     if policy_path is not None:
@@ -3292,7 +3350,7 @@ def _validate_env_block(
             raise ValidationError(
                 f"{context}: runtime-mode env {name!r} must not be set in recipe"
             )
-        if not name.startswith(ALLOWED_ENV_PREFIXES):
+        if name not in EXTERNAL_ENV_EXACT and not name.startswith(ALLOWED_ENV_PREFIXES):
             raise ValidationError(
                 f"{context}: env {name!r} does not match allowed prefixes"
             )
@@ -3421,6 +3479,7 @@ def validate_serving_recipe_structure(
     context: str,
     allow_internal_visibility: bool = False,
     validate_expansions: bool = True,
+    policy_golden: bool = False,
     allowed_preset_slots: frozenset[str] | None = None,
 ) -> None:
     """Validate structure, env allowlist, JSON flags, and redaction for ``ppu-serving/v1``."""
@@ -3684,6 +3743,8 @@ def validate_serving_recipe_structure(
                         )
 
             for field in ("hf_model_id", "golden_model_key", "served_name"):
+                if field == "golden_model_key" and policy_golden and field not in vcfg:
+                    continue
                 if field in exempt:
                     continue
                 if field not in vcfg:
@@ -3758,6 +3819,7 @@ def validate_serving_recipe_structure(
                 "args",
                 "env",
                 "remove_args",
+                "remove_env",
                 "json_args",
             },
             context=f"{context}.presets.{pname}",
@@ -3845,6 +3907,9 @@ def validate_serving_recipe_structure(
         _check_str_list(
             pcfg.get("remove_args", []),
             context=f"{context}.presets.{pname}.remove_args",
+        )
+        _check_str_list(
+            pcfg.get("remove_env", []), context=f"{context}.presets.{pname}.remove_env"
         )
         for jflag, jval in pcfg.get("json_args", {}).items():
             if jflag not in JSON_FLAGS or not isinstance(jval, dict):
@@ -4472,11 +4537,15 @@ def validate_policy_structure(
     tier: str | None = None,
 ) -> dict[str, Any] | None:
     """Validate structure, cache guardrails, and redaction for ``ppu-test-policy/v1``."""
+    # The trusted PR planner on release reads candidate YAML without
+    # importing candidate code. Accept inherited identity for this tier only.
+    inherit = tier == "model_sanity" and "recipe" in policy
     _check_keys(
         policy,
         allowed={
             "schema_version",
             "model_id",
+            *({"golden_model_key"} if inherit else set()),
             "recipe",
             "variant",
             "hardware",
@@ -4488,23 +4557,18 @@ def validate_policy_structure(
             "stages",
             "tiers",
         },
-        required={"schema_version", "model_id", "hardware"},
+        required={"schema_version"}
+        if inherit
+        else {"schema_version", "model_id", "hardware"},
         context=context,
     )
     if policy["schema_version"] != POLICY_SCHEMA:
         raise ValidationError(f"{context}: schema_version must be {POLICY_SCHEMA!r}")
-    if (
-        not isinstance(policy["hardware"], str)
-        or policy["hardware"] not in SUPPORTED_HARDWARE
+    if "golden_model_key" in policy and (
+        not isinstance(policy["golden_model_key"], str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", policy["golden_model_key"])
     ):
-        raise ValidationError(
-            f"{context}.hardware invalid: {policy['hardware']!r}; "
-            f"expected one of {sorted(SUPPORTED_HARDWARE)}"
-        )
-    if "tiers" not in policy and "stages" not in policy:
-        raise ValidationError(f"{context}: policy must define 'tiers' or 'stages'")
-    if not isinstance(policy["model_id"], str) or not policy["model_id"].strip():
-        raise ValidationError(f"{context}.model_id must be non-empty string")
+        raise ValidationError(f"{context}: invalid golden_model_key")
     if "variant" in policy and (
         not isinstance(policy["variant"], str) or not policy["variant"].strip()
     ):
@@ -4536,11 +4600,6 @@ def validate_policy_structure(
             raise ValidationError(
                 f"{context}: referenced recipe {policy['recipe']} is missing model.model_id"
             )
-        if policy["model_id"] != recipe_model_id:
-            raise ValidationError(
-                f"{context}: policy model_id {policy['model_id']!r} does not match "
-                f"recipe {policy['recipe']} model.model_id {recipe_model_id!r}"
-            )
         variants_blk = rec_doc.get("variants", {})
         if policy_variant not in variants_blk:
             raise ValidationError(
@@ -4550,6 +4609,30 @@ def validate_policy_structure(
         if not isinstance(var_cfg, Mapping):
             raise ValidationError(
                 f"{context}: selected recipe variant must be a mapping"
+            )
+        if inherit:
+            _validate_policy_golden_key(policy, rec_doc, var_cfg, context=context)
+            policy = dict(policy)
+            policy.setdefault("model_id", recipe_model_id)
+            if "hardware" not in policy:
+                policy["hardware"] = _infer_variant_hardware(var_cfg, context=context)
+    if (
+        not isinstance(policy["hardware"], str)
+        or policy["hardware"] not in SUPPORTED_HARDWARE
+    ):
+        raise ValidationError(
+            f"{context}.hardware invalid: {policy['hardware']!r}; "
+            f"expected one of {sorted(SUPPORTED_HARDWARE)}"
+        )
+    if "tiers" not in policy and "stages" not in policy:
+        raise ValidationError(f"{context}: policy must define 'tiers' or 'stages'")
+    if not isinstance(policy["model_id"], str) or not policy["model_id"].strip():
+        raise ValidationError(f"{context}.model_id must be non-empty string")
+    if recipe_path is not None:
+        if policy["model_id"] != recipe_model_id:
+            raise ValidationError(
+                f"{context}: policy model_id {policy['model_id']!r} does not match "
+                f"recipe {policy['recipe']} model.model_id {recipe_model_id!r}"
             )
         _validate_hardware_precision(
             hardware=policy["hardware"],
@@ -4657,16 +4740,37 @@ def validate_policy_structure(
         if "model_sanity" in tiers:
             ms = _check_keys(
                 tiers["model_sanity"],
-                allowed={"stages"},
+                allowed={"stages", "ready_timeout_s", "preset"}
+                if inherit
+                else {"stages"},
                 required={"stages"},
                 context=f"{context}.tiers.model_sanity",
             )
+            if "ready_timeout_s" in ms and (
+                type(ms["ready_timeout_s"]) is not int or ms["ready_timeout_s"] <= 0
+            ):
+                raise ValidationError(
+                    f"{context}: ready_timeout_s must be a positive integer"
+                )
+            if "preset" in ms:
+                preset = ms["preset"]
+                if not isinstance(preset, str) or not preset.strip():
+                    raise ValidationError(f"{context}: invalid shared preset")
+
             if not isinstance(ms["stages"], list):
                 raise ValidationError(
                     f"{context}.tiers.model_sanity.stages must be a list"
                 )
             seen_kinds: set[str] = set()
             for idx, stage in enumerate(ms["stages"]):
+                if (
+                    "preset" in ms
+                    and isinstance(stage, dict)
+                    and stage.get("preset", ms["preset"]) != ms["preset"]
+                ):
+                    raise ValidationError(
+                        f"{context}: conflicting Model Sanity presets"
+                    )
                 _check_keys(
                     stage,
                     allowed={
@@ -4706,7 +4810,7 @@ def validate_policy_structure(
                         recipe_path,
                         variant=policy_variant,
                         hardware=policy["hardware"],
-                        preset=stage.get("preset"),
+                        preset=stage.get("preset", ms.get("preset")),
                         cache=stage.get("cache"),
                         tier="model_sanity",
                     )
@@ -4752,7 +4856,9 @@ def validate_policy_structure(
                 raise ValidationError(
                     f"{context}.tiers.model_sanity: missing required stage kind(s): {', '.join(missing_kinds)}"
                 )
-            stage_presets = {stage.get("preset") for stage in ms["stages"]}
+            stage_presets = {
+                stage.get("preset", ms.get("preset")) for stage in ms["stages"]
+            }
             if len(stage_presets) > 1:
                 raise ValidationError(
                     f"{context}.tiers.model_sanity: all shared-server stages must agree on preset, "
