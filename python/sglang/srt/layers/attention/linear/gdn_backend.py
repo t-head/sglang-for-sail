@@ -1526,19 +1526,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 state_cache_indices,
             )
 
-        if (
-            not is_target_verify
-            and self.kernel_dispatcher.extend_prefill_backend.is_flashqla()
-            and not needs_state_gather
-            and not forward_metadata.has_mamba_track_mask
-            and forward_metadata.state_checkpoint_cu_starts is None
-            and not forward_metadata.num_state_checkpoints
-        ):
-            packed = self.kernel_dispatcher.extend_kernel.try_packed(
-                layer, mixed_qkv, a, b, ssm_states, cache_indices, query_start_loc
-            )
-            if packed is not None:
-                return packed
+            if (
+                self.kernel_dispatcher.extend_prefill_backend.is_flashqla()
+                and not needs_state_gather
+                and not forward_metadata.has_mamba_track_mask
+                and forward_metadata.state_checkpoint_cu_starts is None
+                and not forward_metadata.num_state_checkpoints
+            ):
+                packed = self.kernel_dispatcher.extend_kernel.try_packed(
+                    layer, mixed_qkv, a, b, ssm_states, cache_indices, query_start_loc
+                )
+                if packed is not None:
+                    return packed
 
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim

@@ -963,9 +963,7 @@ class Fp8LinearMethod(LinearMethodBase):
             packed = prepack_block_fp8_weight_scale_for_deepgemm(
                 layer,
                 self.weight_block_size,
-                ue8m0_scales=(
-                    getattr(self.quant_config, "scale_fmt", None) == "ue8m0"
-                ),
+                ue8m0_scales=(getattr(self.quant_config, "scale_fmt", None) == "ue8m0"),
             )
             if packed and hasattr(layer, "ppu_mega_query_heads"):
                 from sglang.srt.layers.attention.deepseek_v4_mega_backend import (

@@ -23,8 +23,14 @@ def _inputs_on_cuda(*args, **kwargs) -> bool:
 
 @triton.jit
 def _expand_uniform_rows(
-    lens, requests, causal, repeated, end_lens, rows,
-    WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+    lens,
+    requests,
+    causal,
+    repeated,
+    end_lens,
+    rows,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = row < rows

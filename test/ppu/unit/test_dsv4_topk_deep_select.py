@@ -223,7 +223,9 @@ def test_two_level_nonstandard_k() -> None:
     ids = candidate_blocks.amax_topk_blocks(scores, lengths, counts, 100)
     keys = scores[0].view(-1, 8).amax(-1)
     keys[-1] = torch.inf
-    assert torch.equal(ids[0].long().sort().values, keys.topk(100).indices.sort().values)
+    assert torch.equal(
+        ids[0].long().sort().values, keys.topk(100).indices.sort().values
+    )
     assert (ids[1, 6:] == -1).all()
     pages = torch.arange(100, device="cuda", dtype=torch.int32).repeat(2, 1)
     out = torch.empty((2, 64), dtype=torch.int32, device="cuda")

@@ -26,14 +26,14 @@ from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
     build_fused_accept_indices,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_flashkda import (
-    FlashKDAKernel,
     _IS_SAIL,
+    FlashKDAKernel,
     _pla_flashkda_fwd,
     _pla_fused_conv_forward,
     _pla_fused_conv_packed,
-    _pla_try_fused_conv_packed,
     _pla_prefill_offsets,
     _pla_tc03_load,
+    _pla_try_fused_conv_packed,
     _prefill_history_mode,
     _tc03_split_indexed,
     ppu_pla_prefill_gate_open,
@@ -68,7 +68,9 @@ elif is_cpu():
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.model_executor.runner_utils.prefill_graph import is_in_prefill_graph_scope
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -1183,23 +1185,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
         return core_attn_out
 
     def _fused_conv_offsets(
-        self, forward_batch, metadata, t, h, n, lower_bound, ssm_states
+        self, kernel, forward_batch, metadata, t, h, n, lower_bound, ssm_states
     ):
         # Return (fused offsets, capture status, geometry-only split rejection).
         # None capture status means no probe was made in this call.
-        kernel = self.kernel_dispatcher.effective_extend_kernel(lower_bound, t, n)
         state_dtype = ssm_states.dtype
         env_get = os.environ.get
         is_flash = type(kernel) is FlashKDAKernel
-        adapter_raw = (
-            None
-            if is_flash
-            else getattr(kernel, "_raw_cu_seqlens", None)
-        )
+        adapter_raw = None if is_flash else getattr(kernel, "_raw_cu_seqlens", None)
         is_pla_adapter = (
-            not is_flash
+            type(adapter_raw) is tuple
             and getattr(kernel, "_flashkda_fwd", None) is _pla_flashkda_fwd
-            and type(adapter_raw) is tuple
         )
         if _fused_conv1d_route is None or (not is_flash and not is_pla_adapter):
             # Older PLA and adapter kernels keep their original eligibility path.
@@ -1228,8 +1224,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if (
             eager
             and _fused32_shape_allows_conv is not None
-            and t > 0 and h > 0 and n > 0
-            and lower_bound == -5.0
+            and t > 0
+            and h > 0
+            and n > 0
             and not _fused32_shape_allows_conv(t, h, n)
             and env_get("PLA_FLASHKDA_FUSED_CONV") != "1"
             and env_get("PLA_FLASHKDA_TC03_FUSED32") != "1"
@@ -1240,9 +1237,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         cu_device = cu.device
         key = cached = None
         if eager and (
-            forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
-            if is_flash
-            else forward_batch.forward_mode.is_extend()
+            not is_flash
+            or forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         ):
             key = (
                 t,
@@ -1253,7 +1249,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 ssm_states.device,
                 cu_device,
                 cu.data_ptr(),
-                id(kernel),
                 adapter_raw,
                 # Include every live veto in the PLA route and both gate names.
                 env_get("PLA_FLASHKDA_FUSED_CONV"),
@@ -1275,9 +1270,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 and cached_kernel is kernel
                 and (
                     trusted_offsets is None
-                    or trusted_offsets is (
-                        metadata.pla_prefill_host_offsets if is_flash else adapter_raw
-                    )
+                    or trusted_offsets
+                    is (metadata.pla_prefill_host_offsets if is_flash else adapter_raw)
                 )
             ):
                 return result, False, False
@@ -1409,26 +1403,36 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
         lower_bound = layer.lower_bound
         is_spec_decode = forward_mode.is_draft_extend_v2()
-        if (
-            _pla_try_fused_conv_packed is not None
+        # is_extend() excludes draft_extend_v2. Target verify returned above.
+        pla_prefill = (
+            _IS_SAIL
+            and forward_batch.tbo_parent_token_range is None
+            and forward_mode.is_extend()
+        )
+        can_fuse_conv = (
+            pla_prefill
+            and _pla_fused_conv_forward is not None
             and not track_ssm
             and self.accept_lens_pool is None
             and physical_num_tokens == logical_num_tokens
-            and forward_batch.tbo_parent_token_range is None
             and lower_bound == -5.0
             and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
-            and forward_mode.is_extend()
-            and not is_spec_decode
-        ):
+        )
+        if can_fuse_conv:
             t, h = logical_num_tokens, layer.num_v_heads
             n = query_start_loc.numel() - 1
             kernel = self.kernel_dispatcher.effective_extend_kernel(lower_bound, t, n)
+        if can_fuse_conv and _pla_try_fused_conv_packed is not None:
             is_flash = type(kernel) is FlashKDAKernel
             raw_fast = None
             if is_flash and ppu_pla_prefill_gate_open():
                 cached_fast = getattr(metadata, "_kda_packed_fast", None)
                 cu_ptr = query_start_loc.data_ptr()
-                if cached_fast is not None and cached_fast[0] == cu_ptr and cached_fast[1] is kernel:
+                if (
+                    cached_fast is not None
+                    and cached_fast[0] == cu_ptr
+                    and cached_fast[1] is kernel
+                ):
                     raw_fast = cached_fast[2]
                 else:
                     _, raw_fast = _pla_prefill_offsets(
@@ -1453,7 +1457,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 mode = _prefill_history_mode(
                     getattr(forward_batch, "extend_prefix_lens_cpu", None), n
                 )
-                mask = self._prefill_has_initial_state(forward_batch) if mode == 2 else None
+                mask = (
+                    self._prefill_has_initial_state(forward_batch)
+                    if mode == 2
+                    else None
+                )
                 out = _pla_try_fused_conv_packed(
                     mixed_qkv,
                     a,
@@ -1476,41 +1484,34 @@ class KDAAttnBackend(MambaAttnBackendBase):
                     return out
         raw = capturing = None
         split_eager = False
-        if (
-            _pla_fused_conv_forward is not None
-            and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
-            and lower_bound == -5.0
-            and not track_ssm
-            and self.accept_lens_pool is None
-            and physical_num_tokens == logical_num_tokens
-            and not is_spec_decode
-            and forward_batch.tbo_parent_token_range is None
-            and forward_mode.is_extend()
-            and mixed_qkv.is_cuda
-            and query_start_loc.is_cuda
-        ):
-            t, h = logical_num_tokens, layer.num_v_heads
-            n = query_start_loc.numel() - 1
+        if can_fuse_conv and mixed_qkv.is_cuda and query_start_loc.is_cuda:
             raw, capturing, split_eager = self._fused_conv_offsets(
-                forward_batch, metadata, t, h, n, lower_bound, ssm_states
+                kernel, forward_batch, metadata, t, h, n, lower_bound, ssm_states
             )
-            if raw is not None:
+            if raw is not None or split_eager:
                 channels = 3 * h * 128
-                conv_weight, conv_bias = layer.conv_weights, layer.bias
+                # Both native routes read packed QKV, indices and state directly.
                 if not (
                     layer.q_dim == layer.k_dim == layer.v_dim == h * 128
                     and mixed_qkv.shape == (t, channels)
-                    and mixed_qkv.dtype == conv_pool.dtype == torch.bfloat16
+                    and mixed_qkv.dtype == torch.bfloat16
                     and mixed_qkv.is_contiguous()
-                    and mixed_qkv.storage_offset() == 0
+                    and cache_indices.dtype == query_start_loc.dtype == torch.int32
+                    and cache_indices.is_contiguous()
+                    and query_start_loc.is_contiguous()
                     and ssm_states.is_contiguous()
+                ):
+                    raw = None
+                    split_eager = False
+            if raw is not None:
+                conv_weight, conv_bias = layer.conv_weights, layer.bias
+                if not (
+                    conv_pool.dtype == torch.bfloat16
+                    and mixed_qkv.storage_offset() == 0
                     and ssm_states.shape[1:] == (h, 128, 128)
                     and conv_pool.is_contiguous()
                     and conv_pool.shape == (ssm_states.shape[0], 3, channels)
                     and cache_indices.numel() == n
-                    and cache_indices.dtype == query_start_loc.dtype == torch.int32
-                    and cache_indices.is_contiguous()
-                    and query_start_loc.is_contiguous()
                     and isinstance(conv_weight, torch.Tensor)
                     and conv_weight.shape == (channels, 4)
                     and conv_weight.is_contiguous()
@@ -1535,7 +1536,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 mode = _prefill_history_mode(
                     getattr(forward_batch, "extend_prefix_lens_cpu", None), n
                 )
-                mask = self._prefill_has_initial_state(forward_batch) if mode == 2 else None
+                mask = (
+                    self._prefill_has_initial_state(forward_batch)
+                    if mode == 2
+                    else None
+                )
                 return _pla_fused_conv_packed(
                     mixed_qkv,
                     a,
@@ -1604,21 +1609,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
         indexed = None
         if (
             split_eager
-            and layer.q_dim == layer.k_dim == layer.v_dim == h * 128
-            and mixed_qkv.shape == (t, 3 * h * 128)
-            and mixed_qkv.dtype == torch.bfloat16
-            and mixed_qkv.is_contiguous()
             and a.shape in ((1, t, h * 128), (1, t, h, 128))
             and a.is_contiguous()
             and b.shape == (1, t, h)
             and layer.dt_bias is not None
-            and query_start_loc.dtype == cache_indices.dtype == torch.int32
-            and query_start_loc.shape == (n + 1,)
+            and query_start_loc.ndim == 1
             and cache_indices.shape == (n,)
-            and query_start_loc.is_contiguous()
-            and cache_indices.is_contiguous()
             and ssm_states.dtype in (torch.float32, torch.bfloat16)
-            and ssm_states.is_contiguous()
             and mixed_qkv.device == query_start_loc.device
             and query_start_loc.device.index == torch.cuda.current_device()
             and _is_tc03_device(query_start_loc.device)
@@ -1636,19 +1633,30 @@ class KDAAttnBackend(MambaAttnBackendBase):
         qkv = self._convolve_prefill(
             layer, forward_batch, mixed_qkv, conv_pool.transpose(-1, -2), cache_indices
         )
-        if indexed is not None and qkv.is_contiguous():
+        contiguous_qkv = _IS_SAIL and qkv.is_contiguous()
+        if indexed is not None and contiguous_qkv:
             return _tc03_split_indexed(
-                qkv, a, b, layer.A_log, layer.dt_bias, ssm_states, cache_indices,
-                query_start_loc, indexed, t, h,
+                qkv,
+                a,
+                b,
+                layer.A_log,
+                layer.dt_bias,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                indexed,
+                t,
+                h,
             )
         if (
-            _IS_SAIL
-            and qkv.is_contiguous()
+            contiguous_qkv
             and layer.q_dim == layer.k_dim == layer.v_dim
             and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim
         ):
             width = layer.head_q_dim
-            q, k, v = qkv.view(1, qkv.shape[0], 3, layer.q_dim // width, width).unbind(2)
+            q, k, v = qkv.view(1, qkv.shape[0], 3, layer.q_dim // width, width).unbind(
+                2
+            )
         else:
             q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
             q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)
@@ -1709,13 +1717,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             beta_is_raw=True,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             req_pool_indices_cpu=forward_batch.req_pool_indices_cpu,
-            pla_prefill_metadata=(
-                metadata
-                if _IS_SAIL
-                and forward_batch.tbo_parent_token_range is None
-                and forward_mode.is_extend()
-                else None
-            ),
+            pla_prefill_metadata=metadata if pla_prefill else None,
             pla_prefill_capturing=capturing,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             layer_id=layer.layer_id,

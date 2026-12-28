@@ -779,6 +779,7 @@ class TestIndexerAPI(unittest.TestCase):
             "IntEnum": IntEnum,
             "auto": auto,
             "envs": SimpleNamespace(
+                SGLANG_SAIL_DSA_DEEPSELECT_PAGED=SimpleNamespace(get=lambda: False),
                 SGLANG_DSA_FUSE_TOPK=SimpleNamespace(get=lambda: True),
                 SGLANG_OPT_USE_TOPK_V2=SimpleNamespace(get=lambda: True),
             ),

@@ -1300,7 +1300,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         (1 << 20, True),
                         ((1 << 20) + 1, False),
                     ):
-                        x = torch.empty((rows, 256), dtype=torch.bfloat16, device="meta")
+                        x = torch.empty(
+                            (rows, 256), dtype=torch.bfloat16, device="meta"
+                        )
                         self.assertEqual(use(moe, x, prefill), admitted)
                     for mode in (ForwardMode.MIXED, ForwardMode.SPLIT_PREFILL):
                         self.assertTrue(
@@ -1431,8 +1433,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             ("fp4xfp4", 0, False),
             ("fp8xfp4", 5, False),
         ):
-            with self.subTest(mma=mma, n=n, dual=dual), patch.dict(
-                sys.modules, {"deep_gemm": dg}
+            with (
+                self.subTest(mma=mma, n=n, dual=dual),
+                patch.dict(sys.modules, {"deep_gemm": dg}),
             ):
                 ext = dg._C.ppu0017_mega_moe_pre_dispatch
                 ext.reset_mock()

@@ -410,7 +410,6 @@ def check_and_skip_execute(func):
     return wrapper
 
 
-
 class _BaseWarmupExecutorMeta(type):
     """Metaclass that automatically decorates 'execute' methods"""
 
@@ -1455,9 +1454,7 @@ class _GroupedNopadWarmupExecutor(_BaseWarmupExecutor):
                 expert_ids_and_cumsum,
                 sorted_token_ids,
                 aligned_num_m_blocks,
-            ) = _ppu17_fused_routing_from_m_rows(
-                self.m_rows, lhs[0], self.rhs_q
-            )
+            ) = _ppu17_fused_routing_from_m_rows(self.m_rows, lhs[0], self.rhs_q)
             deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 lhs,
                 (self.rhs_q, self.rhs_s),
@@ -1572,9 +1569,7 @@ class _GroupedNopadWarmupExecutor_channel(_BaseWarmupExecutor):
                 expert_ids_and_cumsum,
                 sorted_token_ids,
                 aligned_num_m_blocks,
-            ) = _ppu17_fused_routing_from_m_rows(
-                self.m_rows, lhs[0], self.rhs_q
-            )
+            ) = _ppu17_fused_routing_from_m_rows(self.m_rows, lhs[0], self.rhs_q)
             deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 lhs,
                 (self.rhs_q, self.rhs_s),
@@ -1815,9 +1810,7 @@ class _GroupedNopadWarmupExecutor_fp4(_BaseWarmupExecutor):
                 expert_ids_and_cumsum,
                 sorted_token_ids,
                 aligned_num_m_blocks,
-            ) = _ppu17_fused_routing_from_m_rows(
-                self.m_rows, lhs[0], self.rhs_q
-            )
+            ) = _ppu17_fused_routing_from_m_rows(self.m_rows, lhs[0], self.rhs_q)
             deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_fused(
                 lhs,
                 (self.rhs_q, self.rhs_s),

@@ -17,15 +17,20 @@ if TYPE_CHECKING:
 _IS_SAIL = is_sail()
 _SAIL_FLASHKDA_LOGGED = False
 
-_pla_flashkda_fwd = _pla_fused_conv_forward = _pla_fused_conv_packed = _pla_try_fused_conv_packed = None
+_pla_flashkda_fwd = _pla_fused_conv_forward = _pla_fused_conv_packed = (
+    _pla_try_fused_conv_packed
+) = None
 if _IS_SAIL:
     try:
         from pla.prefill.flashkdapro import flashkda_fwd as _pla_flashkda_fwd
         from pla.prefill.flashkdapro._tc03 import (
             _forward_fused_conv1d_indexed as _pla_fused_conv_forward,
+        )
+        from pla.prefill.flashkdapro._tc03 import (
             _is_tc03_device,
             supports_fused_conv1d,
         )
+
         try:
             from pla.prefill.flashkdapro._tc03 import (
                 _forward_fused_conv1d_packed as _pla_fused_conv_packed,
@@ -41,17 +46,21 @@ if _IS_SAIL:
     except ImportError:
         pass
 
-_pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = _pla_tc03_validate_override = None
+_pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = (
+    _pla_tc03_validate_override
+) = None
 if _pla_fused_conv_forward is not None:
     try:
+        from pla.prefill.flashkdapro._tc03 import _load as _pla_tc03_load
+        from pla.prefill.flashkdapro._tc03 import _max_chunks as _pla_tc03_max_chunks
+        from pla.prefill.flashkdapro._tc03 import choose as _pla_tc03_choose
         from pla.prefill.flashkdapro._tc03 import (
-            _load as _pla_tc03_load,
-            _max_chunks as _pla_tc03_max_chunks,
-            choose as _pla_tc03_choose,
             validate_override as _pla_tc03_validate_override,
         )
     except ImportError:
-        _pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = _pla_tc03_validate_override = None
+        _pla_tc03_load = _pla_tc03_max_chunks = _pla_tc03_choose = (
+            _pla_tc03_validate_override
+        ) = None
 
 
 def _log_sail_flashkda():
@@ -96,8 +105,24 @@ def _tc03_split_indexed(qkv, g, beta, a_log, dt_bias, state, slots, cu, raw, t, 
     out = v.new_empty((t, h, 128))
     entry = _pla_tc03_load(False)
     args = (
-        q, k, v, g, beta, a_log, dt_bias, out, scale, -5.0,
-        state, state, cu, impl, nseg, _pla_tc03_max_chunks(raw), slots, raw,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        a_log,
+        dt_bias,
+        out,
+        scale,
+        -5.0,
+        state,
+        state,
+        cu,
+        impl,
+        nseg,
+        _pla_tc03_max_chunks(raw),
+        slots,
+        raw,
     )
     if torch.is_grad_enabled():
         with torch.no_grad():
@@ -108,9 +133,12 @@ def _tc03_split_indexed(qkv, g, beta, a_log, dt_bias, state, slots, cu, raw, t, 
 
 
 def _prefill_history_mode(prefix_lens_cpu, n):
-    if (not isinstance(prefix_lens_cpu, (list, tuple)) or not n
-            or len(prefix_lens_cpu) != n
-            or any(type(x) is not int or x < 0 for x in prefix_lens_cpu)):
+    if (
+        not isinstance(prefix_lens_cpu, (list, tuple))
+        or not n
+        or len(prefix_lens_cpu) != n
+        or any(type(x) is not int or x < 0 for x in prefix_lens_cpu)
+    ):
         return 2
     if all(prefix_lens_cpu):
         return 1
@@ -185,7 +213,10 @@ def _pla_prefill_offsets(
         and all(length > 0 for length in extend_seq_lens_cpu)
     ):
         host_slots = req_pool_indices_cpu.tolist()
-        if len(set(host_slots)) == len(host_slots) == len(raw) - 1 and min(host_slots) > 0:
+        if (
+            len(set(host_slots)) == len(host_slots) == len(raw) - 1
+            and min(host_slots) > 0
+        ):
             pla_prefill_metadata.pla_prefill_host_offsets = raw
             return raw, raw
     return raw, None
@@ -298,9 +329,16 @@ class FlashKDAKernel(LinearAttnKernelBase):
             raw = getattr(kernel, "_raw_cu_seqlens", None)
         else:
             return None
-        if (raw and raw[-1] == t and cu.is_cuda and cu.is_contiguous()
-                and _is_tc03_device(cu.device)
-                and supports_fused_conv1d(t, h, cu.numel() - 1, lower_bound, state_dtype, raw)):
+        if (
+            raw
+            and raw[-1] == t
+            and cu.is_cuda
+            and cu.is_contiguous()
+            and _is_tc03_device(cu.device)
+            and supports_fused_conv1d(
+                t, h, cu.numel() - 1, lower_bound, state_dtype, raw
+            )
+        ):
             return raw
         return None
 
@@ -346,9 +384,15 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 if not ppu_pla_prefill_gate_open():
                     reason = "PLA flashkda_fwd is unavailable or disabled"
             elif self._should_fall_back(
-                lower_bound, is_spec_decode, query_start_loc, extend_seq_lens_cpu, sail=False
+                lower_bound,
+                is_spec_decode,
+                query_start_loc,
+                extend_seq_lens_cpu,
+                sail=False,
             ):
-                reason = "the batch's sequence lengths are outside the fused kernel window"
+                reason = (
+                    "the batch's sequence lengths are outside the fused kernel window"
+                )
         if reason is not None:
             logger.info_once(
                 "KDA extend uses the community Triton chunk kernel: " + reason + "."

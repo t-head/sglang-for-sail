@@ -176,7 +176,9 @@ class TestMhcPrenormPPU(CustomTestCase):
                 for sublayer in ("attn", "ffn"):
                     weight = getattr(layer, f"hc_{sublayer}_fn")
                     hc = model_mhc.HcSubLayer(
-                        model_mhc.HcConfig(HC, ITERS, EPS, RMS_EPS, HIDDEN, True, False),
+                        model_mhc.HcConfig(
+                            HC, ITERS, EPS, RMS_EPS, HIDDEN, True, False
+                        ),
                         weight,
                         scale,
                         base,
@@ -184,11 +186,14 @@ class TestMhcPrenormPPU(CustomTestCase):
                         None,
                         getattr(layer, f"_hc_{sublayer}_bf16_parts"),
                     )
-                    with self.subTest(layer=layer_id, sublayer=sublayer), patch.object(
-                        kernels,
-                        "hc_mix_stats_sinkhorn_bf16x3",
-                        wraps=kernels.hc_mix_stats_sinkhorn_bf16x3,
-                    ) as project:
+                    with (
+                        self.subTest(layer=layer_id, sublayer=sublayer),
+                        patch.object(
+                            kernels,
+                            "hc_mix_stats_sinkhorn_bf16x3",
+                            wraps=kernels.hc_mix_stats_sinkhorn_bf16x3,
+                        ) as project,
+                    ):
                         actual = model_mhc._mix_stats_impl(hc, x.view(rows, HC, HIDDEN))
                         project.assert_called_once()
                         self.assert_triplet_close(

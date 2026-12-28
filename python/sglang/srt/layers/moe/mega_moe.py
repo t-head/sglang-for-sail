@@ -649,9 +649,9 @@ def run_mega_routed_experts(
         activation=activation,
     )
 
+    ppu_sm90 = _is_sail and _device_sm == 90
     ppu_input_ready = (
-        _is_sail
-        and _device_sm == 90
+        ppu_sm90
         and mma_type in ("fp4xfp4", "fp8xfp4")
         and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
     )
@@ -664,8 +664,7 @@ def run_mega_routed_experts(
         # K128 pre-dispatch accepts both ID widths. Avoid a cast-only launch.
         topk_ids_in = (
             topk_ids
-            if _is_sail
-            and _device_sm == 90
+            if ppu_sm90
             and mma_type == "fp8xfp8"
             and topk_ids.dtype in (torch.int32, torch.int64)
             else topk_ids.to(topk_ids_dtype)
@@ -675,7 +674,7 @@ def run_mega_routed_experts(
         topk_ids_in = hidden_states.new_empty((0, top_k), dtype=topk_ids_dtype)
         topk_weights_in = hidden_states.new_empty((0, top_k), dtype=torch.float32)
 
-    if _is_sail and _device_sm == 90:
+    if ppu_sm90:
         tag = getattr(hidden_states, MEGA_MOE_INPUT_TAG, ()) if ppu_input_ready else ()
         from sglang.srt.layers.moe.mega_moe_ppu import run_ppu_mega_routed
 

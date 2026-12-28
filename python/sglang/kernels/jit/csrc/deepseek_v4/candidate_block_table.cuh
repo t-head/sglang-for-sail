@@ -165,7 +165,8 @@ __launch_bounds__(CandidateBlockTableConfig<kWords>::kBlockSize, CandidateBlockT
       emit(rank++, tx * 32 + __ffs(bits) - 1);
       bits &= bits - 1;
     }
-    for (uint32_t t = total + tx; t < params.topk; t += C::kBlockSize) pad(t);
+    for (uint32_t t = total + tx; t < params.topk; t += C::kBlockSize)
+      pad(t);
     return;
   }
 #endif

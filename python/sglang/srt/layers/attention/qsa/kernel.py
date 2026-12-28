@@ -36,12 +36,12 @@ def qsa_relative_prefill_topk(
     Decode callers must score short rows too: FP32 checks valid NaNs.
     """
     global _unaligned_rejected_by
+    fast_k512 = topk == 512 and not is_batch_invariant_mode_enabled()
     if (
-        is_sail()
+        fast_k512
+        and is_sail()
         and logits.dtype == torch.float32
         and get_device_sm() == 90
-        and topk == 512
-        and not is_batch_invariant_mode_enabled()
     ):
         import deep_select
 
@@ -77,7 +77,7 @@ def qsa_relative_prefill_topk(
                 if aligned or not str(exc).startswith("input.stride(0) (currently "):
                     raise
                 _unaligned_rejected_by = deep_select.topk
-    if logits.is_cuda and topk == 512 and not is_batch_invariant_mode_enabled():
+    if fast_k512 and logits.is_cuda:
         from sglang.kernels.ops.attention.fast_topk import fast_topk
 
         return fast_topk(logits, lengths.to(torch.int32), topk=topk, row_starts=None)
