@@ -481,6 +481,22 @@ def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
     assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
+def test_wo_a_bf16_bmm_sail_requires_sm80():
+    spec = K.registry.get_backend("gemm.wo_a_bf16_bmm_bf16_sail", KernelBackend.TRITON)
+    assert spec.capabilities == frozenset({Cap.cuda(min_sm=(8, 0))})
+    for sm, expected in (
+        ((7, 5), False),
+        ((8, 0), True),
+        ((8, 9), True),
+        ((9, 0), True),
+    ):
+        platform = PlatformInfo(
+            device_type="cuda", cuda_arch_major=sm[0], cuda_arch_minor=sm[1]
+        )
+        assert K.capabilities_satisfied(spec.capabilities, platform) is expected
+    assert not K.capabilities_satisfied(spec.capabilities, _CPU)
+
+
 def test_convrot_int8_specs_match_wrapper_capabilities():
     """The gemm group cannot import the wrapper, so this pins its three registry
     entries to the wrapper's SUPPORTED_CAPABILITIES table."""

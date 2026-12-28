@@ -3122,6 +3122,10 @@ class Envs:
     # SAIL
     SGLANG_SAIL_FUSEDMOE_OPT = EnvBool(False)
     SGLANG_SAIL_FUSEDMOE_MAX_TOKENS = EnvInt(32768)
+    # SAIL SM89+: route the DSpark draft attention's BF16 wo_a batched einsum
+    # (o [T,G,D] @ wo_a [G,R,D] -> [T,G,R]) to one token-major Triton GEMM
+    # instead of torch.einsum's acBLAS bmm + split-k reduction + permute copy.
+    SGLANG_OPT_SAIL_DSPARK_WO_A_BMM = EnvBool(_default_sail)
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
     # QSA (Qwen sparse attention) sparse-attention compute: route through the
     # SAIL FA3 flash_attn_with_kvcache, passing the per-row top-k token-slot

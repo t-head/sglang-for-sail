@@ -522,6 +522,12 @@ _register_op(
     module="sm12x_bf16_gemv",
     capabilities=CUDA_SM12X,
 )
+_register_op(
+    "gemm.wo_a_bf16_bmm_bf16_sail",
+    KernelBackend.TRITON,
+    module="dsv4_wo_a",
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+)
 for _name, _backend in (
     ("nvfp4_expert_matmul", KernelBackend.FLASHINFER),
     ("mxfp8_expert_matmul", KernelBackend.FLASHINFER),
