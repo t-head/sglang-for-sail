@@ -189,10 +189,20 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: /scripts/ci/ppu/
           persist-credentials: false
-      - name: Load the target release's trusted policy resolver
+      - name: Load the release/v1.0.0 policy resolver
+        if: needs.pr-gate.outputs.target_branch == 'release/v1.0.0'
         uses: actions/checkout@v4
         with:
-          ref: refs/heads/${{ needs.pr-gate.outputs.target_branch }}
+          ref: refs/heads/release/v1.0.0
+          path: release
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/
+          persist-credentials: false
+      - name: Load the sail/v1.0.1 policy resolver
+        if: needs.pr-gate.outputs.target_branch == 'sail/v1.0.1'
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/sail/v1.0.1
           path: release
           sparse-checkout-cone-mode: false
           sparse-checkout: /scripts/ci/ppu/

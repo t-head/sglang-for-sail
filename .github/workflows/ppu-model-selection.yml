@@ -86,9 +86,23 @@ jobs:
             /scripts/ci/ppu/
             /.github/scripts/
             /.github/workflows/
-      - uses: actions/checkout@v4
+      - name: Load the release/v1.0.0 policy resolver
+        if: matrix.branch == 'release/v1.0.0'
+        uses: actions/checkout@v4
         with:
-          ref: refs/heads/${{ matrix.branch }}
+          ref: refs/heads/release/v1.0.0
+          path: release
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+            /test/ppu/
+            /python/sglang/srt/environ.py
+      - name: Load the sail/v1.0.1 policy resolver
+        if: matrix.branch == 'sail/v1.0.1'
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/sail/v1.0.1
           path: release
           persist-credentials: false
           sparse-checkout-cone-mode: false

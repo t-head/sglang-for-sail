@@ -1106,18 +1106,41 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
         )
 
+    def test_policy_resolvers_only_check_out_literal_version_branches(self):
+        selection = yaml.load(
+            (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
+            Loader=WorkflowLoader,
+        )["jobs"]["test-selection"]
+        versions = ("release/v1.0.0", "sail/v1.0.1")
+        self.assertCountEqual(selection["strategy"]["matrix"]["branch"], versions)
+        for job, selector in (
+            (
+                self.workflows["pr"]["jobs"]["plan-model-sanity"],
+                "needs.pr-gate.outputs.target_branch",
+            ),
+            (selection, "matrix.branch"),
+        ):
+            with self.subTest(selector=selector):
+                checkouts = [
+                    step
+                    for step in job["steps"]
+                    if step.get("with", {}).get("path") == "release"
+                ]
+                self.assertCountEqual(
+                    [(step["if"], step["with"]["ref"]) for step in checkouts],
+                    [
+                        (f"{selector} == '{branch}'", f"refs/heads/{branch}")
+                        for branch in versions
+                    ],
+                )
+                for step in checkouts:
+                    self.assertTrue(step["uses"].startswith("actions/checkout@"))
+                    self.assertNotIn("repository", step["with"])
+                    self.assertEqual(step["with"]["persist-credentials"], "false")
+
     def test_sail_dispatch_uses_the_approved_version_and_push(self):
         jobs = self.workflows["pr"]["jobs"]
         self.assertEqual(jobs["sail-v101"]["with"], jobs["release-v100"]["with"])
-        resolver = next(
-            step
-            for step in jobs["plan-model-sanity"]["steps"]
-            if step.get("with", {}).get("path") == "release"
-        )
-        self.assertEqual(
-            resolver["with"]["ref"],
-            "refs/heads/${{ needs.pr-gate.outputs.target_branch }}",
-        )
         for change in (
             {},
             {"selection_push": "102"},
