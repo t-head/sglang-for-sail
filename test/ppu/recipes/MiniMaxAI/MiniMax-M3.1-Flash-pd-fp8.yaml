@@ -11,6 +11,7 @@ model:
 variants:
   # Doc 2.1.3 PD disaggregation: Zhenwu M890 FP8-Channelwise (Prefill TP8+DP8 1 node, Decode TP8+EP8+DP8+DSPARK 1 node)
   default:
+    pd_only: true
     precision: fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 8}

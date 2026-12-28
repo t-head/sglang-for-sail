@@ -27,6 +27,7 @@ model:
 variants:
   # Doc 3.1.3 PD disaggregation: Zhenwu 810E INT4-W4A16 (Prefill TP32-PP1 2 nodes x16, Decode TP32-EP32+DSpark 2 nodes x16)
   default:
+    pd_only: true
     precision: int4_w4a16
     hardware: zhenwu_810e
     requires_assets_map: true

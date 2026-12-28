@@ -12,6 +12,7 @@ model:
 variants:
   # Doc 2.1.3 PD disaggregation: Zhenwu M890 MXFP4-FP8
   default:
+    pd_only: true
     precision: mxfp4_fp8
     hardware: zhenwu_m890
     topology: {kind: single_node, nodes: 1, devices_per_node: 8}
