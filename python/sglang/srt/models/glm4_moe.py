@@ -1299,6 +1299,14 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
             and get_moe_a2a_backend().is_megamoe()
         ):
             return "PPU SM80 INT8 MegaMoE requires separate shared experts."
+        from sglang.srt.layers.moe.mega_moe import (
+            ppu_fp8_megamoe_shared_experts_disable_reason,
+        )
+
+        if reason := ppu_fp8_megamoe_shared_experts_disable_reason(
+            hf_config, quant_config, model_arch=cls.__name__
+        ):
+            return reason
         return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
 
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
@@ -1388,6 +1396,14 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
             and get_moe_a2a_backend().is_megamoe()
         ):
             return "PPU SM80 INT8 MegaMoE requires separate shared experts."
+        from sglang.srt.layers.moe.mega_moe import (
+            ppu_fp8_megamoe_shared_experts_disable_reason,
+        )
+
+        if reason := ppu_fp8_megamoe_shared_experts_disable_reason(
+            hf_config, quant_config, model_arch=cls.__name__
+        ):
+            return reason
         # The PTPC cast only rewrites routed experts, so the shared expert never
         # matches the FP8 per-channel slot it would be fused into.
         if should_apply_glm_nextn_moe_ptpc(quant_config, hf_config.num_hidden_layers):

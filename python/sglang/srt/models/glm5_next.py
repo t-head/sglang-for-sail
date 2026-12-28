@@ -1463,6 +1463,14 @@ class Glm5NextForConditionalGeneration(nn.Module):
             and get_moe_a2a_backend().is_megamoe()
         ):
             return "PPU SM80 INT8 MegaMoE requires separate shared experts."
+        from sglang.srt.layers.moe.mega_moe import (
+            ppu_fp8_megamoe_shared_experts_disable_reason,
+        )
+
+        if reason := ppu_fp8_megamoe_shared_experts_disable_reason(
+            hf_config, quant_config, model_arch=cls.__name__
+        ):
+            return reason
         # Kept in lockstep with the wrapper gate below: a divergence drops the
         # shared-expert weights and runs the fused slot uninitialized.
         text_config = getattr(hf_config, "text_config", hf_config)

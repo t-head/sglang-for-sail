@@ -2155,6 +2155,14 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
             return "Shared experts fusion is not supported together with expert parallelism yet."
         if _uses_sm80_int8_megamoe(quant_config):
             return "MiniMax SM80 INT8 MegaMoE dispatches only routed expert slots."
+        from sglang.srt.layers.moe.mega_moe import (
+            ppu_fp8_megamoe_shared_experts_disable_reason,
+        )
+
+        if reason := ppu_fp8_megamoe_shared_experts_disable_reason(
+            hf_config, quant_config, model_arch=cls.__name__
+        ):
+            return reason
         if get_moe_a2a_backend().is_deepep():
             return "Shared experts fusion is not supported when Deepep MoE backend is enabled."
         return None

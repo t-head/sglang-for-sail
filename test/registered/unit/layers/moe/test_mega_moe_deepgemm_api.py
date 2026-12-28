@@ -33,6 +33,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_model,
     get_parallel,
+    override_platform,
 )
 from sglang.srt.utils import is_sail
 
@@ -710,7 +711,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         input_strategy="token",
         dynamic=True,
         a2a=MoeA2ABackend.MEGAMOE,
-        architecture="MiniMaxM3SparseForCausalLM",
+        architecture="Glm5NextForConditionalGeneration",
         cpu_offload_gb=0,
         offload_group_size=0,
     ):
@@ -731,6 +732,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         with (
             patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
             patch.object(fp8_moe, "is_sail", return_value=True),
+            override_platform(device_sm=89),
             patch.object(
                 fp8_moe,
                 "process_model_config",
@@ -754,7 +756,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         ):
             yield fp8_moe.CompressedTensorsW8A8Fp8MoE(weights, inputs)
 
-    def test_ppu_fp8_channelwise_weight_layout_and_idempotency(self):
+    def test_ppu_fp8_channelwise_weight_and_scale_layout(self):
         def transform(l1, l2, *, quantization):
             self.assertEqual(quantization, "channelwise")
             self.assertEqual(l1[0].dtype, torch.float8_e4m3fn)
@@ -770,6 +772,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         with self._ppu_fp8_scheme() as method:
             layer = torch.nn.Module()
             layer.moe_runner_config = SimpleNamespace(is_gated=True)
+            layer.with_bias = False
+            layer.moe_tp_size = 1
             layer.num_fused_shared_experts = 0
             layer._mega_moe_weights_built = False
             method.create_weights(layer, 1, 256, 128, torch.bfloat16)
@@ -811,8 +815,190 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             torch.testing.assert_close(
                 layer.w13_weight.view(torch.uint8)[:, 8:16], original[:, 128:136]
             )
-            with self.assertRaisesRegex(RuntimeError, "ordinary MoE runner"):
+            with self.assertRaisesRegex(RuntimeError, "MegaMoE forward path"):
                 method.apply_weights(layer, None)
+            with self.assertRaisesRegex(RuntimeError, "In-place reload"):
+                method.restore_weights_before_loading(layer)
+
+    def test_ppu_fp8_workspace_selects_channelwise_quantization(self):
+        self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
+            side_effect=(object(), object())
+        )
+        group = object()
+        stream_a, stream_b = object(), object()
+        with (
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(
+                torch.cuda, "current_stream", side_effect=(stream_a, stream_a, stream_b)
+            ),
+        ):
+            fp8_a = mega_moe._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 256, 128, mma_type="fp8xfp8_channelwise"
+            )
+            fp8_a_again = mega_moe._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 256, 128, mma_type="fp8xfp8_channelwise"
+            )
+            fp8_b = mega_moe._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 256, 128, mma_type="fp8xfp8_channelwise"
+            )
+            fp4 = mega_moe._get_mega_moe_symm_buffer(
+                group, 8, 64, 2, 256, 128, mma_type="fp8xfp4"
+            )
+        self.assertIs(fp8_a, fp8_a_again)
+        self.assertIs(fp8_a, fp8_b)
+        self.assertIsNot(fp8_a, fp4)
+        kwargs = self.deep_gemm.get_symm_buffer_for_mega_moe.call_args_list
+        self.assertEqual(len(kwargs), 2)
+        self.assertEqual(kwargs[0].kwargs["quantization"], "channelwise")
+        self.assertNotIn("quantization", kwargs[1].kwargs)
+
+    def test_ppu_fp8_runtime_active_idle_and_guards(self):
+        deep_gemm = ModuleType("deep_gemm")
+        deep_gemm.mega_moe_pre_dispatch = MagicMock()
+        deep_gemm.fp8_fp8_mega_moe = MagicMock(
+            side_effect=lambda output, *_args, **_kwargs: output.fill_(2)
+        )
+        buffer = SimpleNamespace(
+            x=object(), x_sf=object(), topk_idx=object(), topk_weights=object()
+        )
+        experts = SimpleNamespace(
+            num_experts=8,
+            mega_l1_weights=object(),
+            mega_l2_weights=object(),
+            _mega_moe_weights_built=True,
+            _mega_moe_mma_type="fp8xfp8_channelwise",
+            _mega_moe_nvfp4=False,
+        )
+        group = SimpleNamespace(device_group=object())
+
+        @contextmanager
+        def common():
+            with ExitStack() as stack:
+                for manager in (
+                    patch.dict(sys.modules, {"deep_gemm": deep_gemm}),
+                    patch.object(mega_moe, "_is_sail", True),
+                    patch.object(mega_moe, "_device_sm", 89),
+                    patch.object(
+                        mega_moe, "is_mega_moe_experts_ready", return_value=True
+                    ),
+                    patch.object(
+                        mega_moe, "_get_mega_moe_symm_buffer", return_value=buffer
+                    ),
+                    patch.object(
+                        mega_moe,
+                        "_configure_mega_moe_deep_gemm_num_sms",
+                        return_value=nullcontext(),
+                    ),
+                    patch.object(
+                        mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK,
+                        "get",
+                        return_value=8,
+                    ),
+                    patch(
+                        "sglang.srt.runtime_context.get_parallel",
+                        return_value=SimpleNamespace(moe_ep_group=group),
+                    ),
+                ):
+                    stack.enter_context(manager)
+                yield
+
+        with (
+            common(),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        ):
+            output = mega_moe.run_mega_routed_experts(
+                experts,
+                torch.ones((2, 4), dtype=torch.bfloat16),
+                torch.tensor([[0, 1], [2, 3]]),
+                torch.full((2, 2), 0.5),
+                hidden_size=4,
+                intermediate_size=8,
+                top_k=2,
+                num_tokens=2,
+                routed_scaling_factor=3.0,
+            )
+            idle = mega_moe.run_mega_routed_experts(
+                experts,
+                torch.empty((0, 4), dtype=torch.bfloat16),
+                None,
+                None,
+                hidden_size=4,
+                intermediate_size=8,
+                top_k=2,
+                num_tokens=0,
+            )
+            with self.assertRaisesRegex(ValueError, "separate shared experts"):
+                mega_moe.run_mega_routed_experts(
+                    experts,
+                    torch.ones((1, 4), dtype=torch.bfloat16),
+                    torch.tensor([[0, 1]]),
+                    torch.full((1, 2), 0.5),
+                    hidden_size=4,
+                    intermediate_size=8,
+                    top_k=2,
+                    num_tokens=1,
+                    num_shared_experts=1,
+                )
+        torch.testing.assert_close(output, torch.full_like(output, 6))
+        self.assertEqual(idle.shape, (0, 4))
+        self.assertEqual(deep_gemm.mega_moe_pre_dispatch.call_count, 2)
+        self.assertEqual(
+            deep_gemm.mega_moe_pre_dispatch.call_args_list[1].kwargs["num_tokens"],
+            0,
+        )
+        self.assertEqual(deep_gemm.fp8_fp8_mega_moe.call_count, 2)
+        self.assertEqual(
+            deep_gemm.fp8_fp8_mega_moe.call_args_list[1].args[0].shape, (1, 4)
+        )
+        self.assertEqual(
+            deep_gemm.mega_moe_pre_dispatch.call_args.kwargs["group_size"], 0
+        )
+        with (
+            common(),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
+        ):
+            captured = mega_moe.run_mega_routed_experts(
+                experts,
+                torch.ones((1, 4), dtype=torch.bfloat16),
+                torch.tensor([[0, 1]]),
+                torch.full((1, 2), 0.5),
+                hidden_size=4,
+                intermediate_size=8,
+                top_k=2,
+                num_tokens=1,
+            )
+            self.assertEqual(captured.shape, (1, 4))
+
+    def test_ppu_fp8_selector_admits_graphs_and_rejects_oversized_batches(self):
+        experts = SimpleNamespace(
+            _mega_moe_weights_built=True,
+            _mega_moe_mma_type="fp8xfp8_channelwise",
+            _mega_moe_nvfp4=False,
+        )
+        moe = SimpleNamespace(experts=experts)
+        hidden_states = torch.empty(2, 256)
+        with (
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(mega_moe, "_device_sm", 89),
+            patch.object(mega_moe, "get_is_capture_mode", return_value=True),
+        ):
+            self.assertTrue(mega_moe.should_use_mega_moe(moe, hidden_states))
+        with (
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(mega_moe, "_device_sm", 89),
+            patch.object(mega_moe, "get_is_capture_mode", return_value=False),
+            patch.object(mega_moe, "get_dp_global_num_tokens", return_value=None),
+            patch.object(
+                mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK,
+                "get",
+                return_value=1,
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no unpacked fallback"):
+                mega_moe.should_use_mega_moe(moe, hidden_states)
 
     def test_ppu_fp8_megamoe_rejects_incompatible_build_and_quantization(self):
         with self.assertRaisesRegex(ValueError, "fp8_fp8_mega_moe"):
@@ -844,7 +1030,12 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 method.create_weights(layer, 1, 128, 128, torch.bfloat16)
             with self.assertRaisesRegex(ValueError, "multiple"):
                 method.create_weights(layer, 1, 256, 64, torch.bfloat16)
-            cfg = SimpleNamespace(is_gated=True, apply_router_weight_on_input=False)
+            cfg = SimpleNamespace(
+                is_gated=True,
+                activation="silu",
+                apply_router_weight_on_input=False,
+                no_combine=False,
+            )
             method.create_moe_runner(layer, cfg)
             self.assertIsNone(method.get_moe_runner_backend(layer))
 
@@ -856,6 +1047,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         with (
             patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
             patch.object(mega_moe, "_is_sail", True),
+            patch.object(torch.cuda, "current_stream", return_value=object()),
         ):
             buffers = [
                 mega_moe._get_mega_moe_symm_buffer(
@@ -1514,6 +1706,11 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         mega_moe.check_mega_moe_shapes(2048, 768, "nvfp4xnvfp4")
         with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 256"):
             mega_moe.check_mega_moe_shapes(2048, 384, "nvfp4xnvfp4")
+        # CUDA fp8xfp8 keeps hidden % 512; only PPU fp8xfp8_channelwise allows 256.
+        with self.assertRaisesRegex(ValueError, "hidden_size.*multiple of 512"):
+            mega_moe.check_mega_moe_shapes(256, 128, "fp8xfp8")
+        mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp8")
+        mega_moe.check_mega_moe_shapes(256, 128, "fp8xfp8_channelwise")
 
     def test_shape_check_mxf4_takes_intermediate_multiples_of_128(self):
         # The MXFP4 intermediate SFs are MN-major like fp8xfp4's, so DeepSeek-V4.1-Flash's
@@ -1697,6 +1894,16 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         mega_moe.is_mega_moe_experts_ready(
                             SimpleNamespace(_mega_moe_weights_built=False)
                         )
+                    )
+            fp8_experts = SimpleNamespace(
+                _mega_moe_weights_built=True,
+                _mega_moe_mma_type="fp8xfp8_channelwise",
+                _mega_moe_nvfp4=False,
+            )
+            for sm in (88, 89, 90):
+                with patch.object(mega_moe, "_device_sm", sm):
+                    self.assertEqual(
+                        mega_moe.is_mega_moe_experts_ready(fp8_experts), sm == 89
                     )
 
     def test_kimi_k3_situ_selects_ppu_mma_api_without_changing_cuda_path(self):
@@ -2090,6 +2297,177 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             torch.zeros(0, dtype=torch.uint8), requires_grad=False
         )
         return experts
+
+    def test_allocate_mega_moe_buffers_preallocates_capture_alt_stream(self):
+        from contextlib import contextmanager
+
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+        default_stream = object()
+        alt_stream = object()
+        active_stream = [default_stream]
+
+        @contextmanager
+        def _fake_stream(stream):
+            prev = active_stream[0]
+            active_stream[0] = stream
+            try:
+                yield
+            finally:
+                active_stream[0] = prev
+
+        allocated = []
+
+        def _fake_symm_buffer(*_args, **_kwargs):
+            buf = SimpleNamespace(buffer=SimpleNamespace(nbytes=1 << 20))
+            allocated.append((active_stream[0], buf))
+            return buf
+
+        self.deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
+            side_effect=_fake_symm_buffer
+        )
+
+        moe = object.__new__(DeepseekV2MoE)
+        moe.experts = SimpleNamespace(
+            num_experts=8,
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+            _mega_moe_mma_type="fp8xfp8_channelwise",
+            _mega_moe_weights_built=True,
+        )
+        moe.config = SimpleNamespace(
+            num_experts_per_tok=2,
+            hidden_size=256,
+            moe_intermediate_size=128,
+        )
+        moe.num_fused_shared_experts = 0
+        moe.mega_shared_l1_weights = None
+        moe.n_shared_experts = 0
+        moe.alt_stream = alt_stream
+        model = SimpleNamespace(modules=lambda: [moe])
+
+        with (
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            patch.object(mega_moe, "_is_sail", True),
+            patch.object(mega_moe, "_device_sm", 89),
+            patch.object(mega_moe, "_use_amd_flydsl_mega_moe", return_value=False),
+            patch.object(
+                mega_moe, "_is_mega_moe_localization_enabled", return_value=False
+            ),
+            patch.object(
+                mega_moe.torch.cuda,
+                "current_stream",
+                side_effect=lambda: active_stream[0],
+            ),
+            patch.object(mega_moe.torch.cuda, "stream", side_effect=_fake_stream),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            get_parallel().override(
+                moe_ep_group=SimpleNamespace(device_group=object())
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
+        ):
+            mega_moe.allocate_mega_moe_buffers(model)
+            self.assertEqual(len(allocated), 1)
+            self.assertEqual([stream for stream, _ in allocated], [default_stream])
+
+            # Subsequent default-stream and capture alt-stream lookups share the single workspace.
+            self.assertIs(mega_moe._mega_moe_buffer(moe), allocated[0][1])
+            with _fake_stream(alt_stream):
+                self.assertIs(mega_moe._mega_moe_buffer(moe), allocated[0][1])
+            self.assertEqual(len(allocated), 1)
+
+    def test_ppu_fp8_megamoe_tp1_ep1_disables_shared_experts_fusion(self):
+        from sglang.srt.layers.moe.utils import resolve_shared_experts_config
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsConfig,
+        )
+        from sglang.srt.models.glm4_moe import GlmMoeDsaForCausalLM
+        from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+        from sglang.srt.models.minimax_m3 import MiniMaxM3SparseForCausalLM
+        from sglang.srt.models.minimax_m3_vl import (
+            MiniMaxM3SparseForConditionalGeneration,
+        )
+
+        quant_dict = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "channel",
+                        "dynamic": False,
+                        "symmetric": True,
+                    },
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "token",
+                        "dynamic": True,
+                        "symmetric": True,
+                    },
+                }
+            },
+        }
+        quant_config = CompressedTensorsConfig.from_config(quant_dict)
+        self.assertEqual(quant_config.get_name(), "compressed_tensors")
+
+        cases = (
+            (
+                Glm5NextForConditionalGeneration,
+                SimpleNamespace(
+                    architectures=["Glm5NextForConditionalGeneration"],
+                    num_hidden_layers=2,
+                    n_routed_experts=256,
+                    n_shared_experts=1,
+                ),
+            ),
+            (
+                GlmMoeDsaForCausalLM,
+                SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"],
+                    num_hidden_layers=2,
+                    n_routed_experts=256,
+                    n_shared_experts=1,
+                ),
+            ),
+            (
+                MiniMaxM3SparseForCausalLM,
+                SimpleNamespace(
+                    architectures=["MiniMaxM3SparseForCausalLM"],
+                    num_hidden_layers=2,
+                    n_shared_experts=1,
+                ),
+            ),
+            (
+                MiniMaxM3SparseForConditionalGeneration,
+                SimpleNamespace(
+                    architectures=["MiniMaxM3SparseForConditionalGeneration"],
+                    text_config=SimpleNamespace(
+                        num_hidden_layers=2,
+                        n_shared_experts=1,
+                    ),
+                ),
+            ),
+        )
+        with (
+            override_platform(is_sail=True, device_sm=89, is_hip=False),
+            get_context().override_server_args(
+                model_path="dummy",
+                disable_shared_experts_fusion=False,
+            ),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            get_parallel().override(moe_ep_size=1),
+        ):
+            for model_cls, hf_config in cases:
+                with self.subTest(model=model_cls.__name__):
+                    shared_cfg = resolve_shared_experts_config(
+                        model_cls, hf_config, quant_config
+                    )
+                    self.assertTrue(shared_cfg.fusion_disabled)
+                    self.assertEqual(shared_cfg.num_fused_shared_experts, 0)
 
     def _get_test_buffer(self, group):
         with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):

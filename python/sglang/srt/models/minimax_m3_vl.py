@@ -160,6 +160,14 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built; the experts live on the text
         config."""
+        from sglang.srt.layers.moe.mega_moe import (
+            ppu_fp8_megamoe_shared_experts_disable_reason,
+        )
+
+        if reason := ppu_fp8_megamoe_shared_experts_disable_reason(
+            hf_config, quant_config, model_arch=cls.__name__
+        ):
+            return reason
         text_config = getattr(hf_config, "text_config", hf_config)
         return MiniMaxM3SparseForCausalLM.shared_experts_fusion_disable_reason(
             text_config, quant_config

@@ -94,6 +94,15 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="moe.prepare_megamoe_routes",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.prepare_megamoe_routes:prepare_megamoe_routes",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.shuffle_weighted_sum",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.shuffle_weighted_sum:shuffle_weighted_sum",
