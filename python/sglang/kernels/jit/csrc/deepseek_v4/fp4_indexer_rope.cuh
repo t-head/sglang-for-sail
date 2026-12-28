@@ -104,6 +104,16 @@ SGL_DEVICE uint32_t index_q_pack_e2m1(fp32x2_t x) {
   asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t; }" : "=r"(packed) : "f"(x.x), "f"(x.y));
   return packed;
 }
+
+#if SGL_CUDA_ARCH == 900
+// E2M1 normal codes 2..7 already contain the low exponent and mantissa
+// bits of the FP32 value after rebiasing. Codes 0 and 1 encode 0 and 0.5.
+SGL_DEVICE float index_q_decode_e2m1(uint32_t code) {
+  const uint32_t mag = code & 7u;
+  const uint32_t bits = mag < 2 ? mag * 0x3f000000u : (mag + 252u) << 22;
+  return __uint_as_float(bits | ((code & 8u) << 28));
+}
+#endif
 #endif
 
 /// \brief The whole shared body of both directions: RoPE tail, both fp4 stages,
@@ -149,8 +159,11 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
     const fp32x2_t pair{data[half * 2], data[half * 2 + 1]};
 #ifdef SGL_DSV4_INDEX_Q_PPU_E2M1
     const auto code = index_q_pack_e2m1({__fmaf_rn(pair.x, inv_scale, 0.0f), __fmaf_rn(pair.y, inv_scale, 0.0f)});
-    // Decode the nibbles in software on PPU.
+#if SGL_CUDA_ARCH == 900
+    const fp32x2_t q{index_q_decode_e2m1(code) * scale, index_q_decode_e2m1(code >> 4) * scale};
+#else
     const fp32x2_t q{fp4::e2m1_value(code) * scale, fp4::e2m1_value(code >> 4) * scale};
+#endif
 #else
     const auto q = fp4::fake_quant_x2(pair, scale, inv_scale);
 #endif
@@ -164,7 +177,15 @@ SGL_DEVICE IndexPacked index_rope_quant_pack(fp32x2_t head, fp32x2_t tail, fp32x
 #pragma unroll
   for (uint32_t half = 0; half < 2; ++half) {
     const auto amax = warp::reduce_max<kHalfLanes>(fmaxf(fabsf(data[half * 2]), fabsf(data[half * 2 + 1])));
+#if defined(SGL_DSV4_INDEX_Q_PPU_E2M1) && SGL_CUDA_ARCH == 900
+    // After fake quantization every positive normal value is 1 or 1.5
+    // times 2^e. For both, ceil(log2(value / 6)) = e - 2.
+    // The packer's 1e-4 floor rounds up to 2^-13 (biased exponent 114).
+    const int exp = __float_as_uint(fmaxf(amax, 0.0f)) >> 23;
+    out.exponent[half] = exp == 255 ? 254 : max(114, exp - 2);
+#else
     out.exponent[half] = index_pack_exponent(amax);
+#endif
     // `inv_scale_ue8m0` instead of the reference's division: the scale is a
     // power of two, so both are exact except at the unreachable exponent 254.
     const auto inv_scale = deepseek_v4::fp8::inv_scale_ue8m0(static_cast<int32_t>(out.exponent[half]));
@@ -305,7 +326,12 @@ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel
   if (row >= params.num_rows) return;
 
   // The position lookup is independent of the PDL producer.
+#if defined(SGL_SAIL_DSV4_INDEX_Q_BUILD) && defined(__HGGCCC__) && SGL_CUDA_ARCH == 900
+  // The V4.1 Flash indexer uses 32 heads. Avoid dynamic division on that path.
+  const auto token = params.heads == 32 ? row / 32 : row / params.heads;
+#else
   const auto token = row / params.heads;
+#endif
   const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[token]);
   PDLWaitPrimary<kUsePDL>();
 
