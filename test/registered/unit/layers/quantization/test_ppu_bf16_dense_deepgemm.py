@@ -276,6 +276,69 @@ class TestPpuBf16DenseKernel(CustomTestCase):
         backend.bf16_gemm_nt.assert_called_once_with(x, w, out)
 
 
+class TestPpuEngramWkvRoute(CustomTestCase):
+    def test_route_declares_default_off(self):
+        self.assertIs(
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.default,
+            False,
+        )
+
+    def test_engram_route_uses_on_demand_kernel(self):
+        kernel = Mock()
+
+        def _fake_kernel(lhs, rhs, out):
+            out.fill_(1.0)
+
+        kernel.side_effect = _fake_kernel
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        saved = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with patch.object(unquant, "_ppu_engram_wkv_gemm_nt_bf16", kernel):
+                out = unquant._ppu_bf16_dense_linear(x, weight, engram_wkv=True)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved)
+        kernel.assert_called_once()
+        self.assertEqual(kernel.call_args.args[0].shape, (4, 64))
+        self.assertEqual(out.shape, (4, 32))
+        self.assertTrue(torch.all(out == 1.0))
+
+    def test_engram_wkv_op_compiles_on_demand(self):
+        backend = Mock()
+        x, w, out = torch.zeros(2, 4), torch.zeros(3, 4), torch.zeros(2, 3)
+        with patch.dict("sys.modules", {"deep_gemm": backend}):
+            unquant._ppu_engram_wkv_gemm_nt_bf16.__wrapped__(x, w, out)
+        backend.bf16_gemm_nt.assert_called_once_with(x, w, out)
+
+    def test_try_engram_wkv_forwards_to_engram_kernel(self):
+        layer = SimpleNamespace(
+            quant_method=unquant.UnquantizedLinearMethod(),
+            weight=torch.empty((32, 64), dtype=torch.bfloat16),
+            bias=None,
+        )
+        x = torch.empty((4, 64), dtype=torch.bfloat16)
+        expected = torch.empty((4, 32), dtype=torch.bfloat16)
+        with (
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                unquant, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as linear,
+        ):
+            out = unquant.try_ppu_engram_wkv_bf16(layer, x)
+        self.assertIs(out, expected)
+        linear.assert_called_once_with(x, layer.weight, engram_wkv=True)
+
+
 if __name__ == "__main__":
     import unittest
 
