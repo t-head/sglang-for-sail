@@ -2,7 +2,9 @@
 
 **PR authors can retry failed jobs on their own approved revision** with `/rerun-failed-ci ppu` or `/rerun-failed-ci`. This applies to fork PRs too. Only people with Write, Maintain or Admin access can approve PPU CI, add the approval label or restart the full suite. They can retry immediately, including on someone else's PR. Other commenters cannot retry PPU jobs.
 
-Authors without write access wait **15 minutes after the first failed PPU run, 30 after the second, and 60 after each subsequent failure** on the same PR and head SHA. The clock starts when the attempt finishes, including attempts requested by maintainers. During the wait, the bot replies with the earliest retry time in UTC without starting another attempt. Post a new comment when the wait ends.
+Authors without write access wait **120 minutes by default** after a failed PPU attempt on the same PR and head SHA. The interval stays the same after repeated failures. The clock starts when the most recent failed attempt finishes, including attempts requested by maintainers. During the wait, the bot replies with the earliest retry time in UTC without starting another attempt. Post a new comment when the wait ends.
+
+To shorten the wait for a contributor, set `cooldown_interval_minutes` to `15`, `30` or `60` under their GitHub login in [CI_PERMISSIONS.json on sail_ci_cd](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/.github/CI_PERMISSIONS.json). Both the comment handler and the shared action read the trusted default branch. An entry changes only the wait for that user. Other values, including `0`, use 120 minutes for PPU unless the requester has Write, Maintain or Admin access.
 
 The workflow also checks the current requester before building or testing. For a comment retry, it verifies the bot's receipt for this run and attempt and checks the original commenter's current access. Automated retries without a verified writer observe the same wait. Reapplying a label or retrying only failed jobs preserves the failure history.
 
