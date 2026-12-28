@@ -196,7 +196,7 @@ class TestNvtxBatchIteration(CustomTestCase):
         class MtpBoundary:
             target_worker = test.scheduler.tp_worker
 
-            @nvtx_profile.profile_mtp_stage("mtp_draft_decode", draft_decode=True)
+            @nvtx_profile.profile_mtp_stage("mtp_draft_decode")
             def draft(self):
                 test._forward("draft", profiler=draft_profiler)
 
@@ -396,6 +396,18 @@ class TestNvtxBatchIteration(CustomTestCase):
                     self.assertIs(
                         nvtx_profile.profile_batch_iteration(run_batch), run_batch
                     )
+
+    def test_standalone_model_batch_advances_once_and_skips_known_idle(self):
+        model_runner = SimpleNamespace(nvtx_profiler=self.profiler)
+        with patch.object(nvtx_profile, "batch_iteration_enabled", return_value=True):
+            with patch.object(
+                self.profiler, "before_forward", wraps=self.profiler.before_forward
+            ) as before_forward:
+                nvtx_profile.profile_model_batch_iteration(model_runner)
+                nvtx_profile.profile_model_batch_iteration(
+                    model_runner, SimpleNamespace(nvtx_has_global_work=False)
+                )
+        before_forward.assert_called_once_with()
 
     def test_model_forward_does_not_advance_batch_iteration(self):
         """Leaving the old runner call would swap ranges again inside target forward."""

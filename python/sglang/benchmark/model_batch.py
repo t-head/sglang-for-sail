@@ -103,6 +103,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.runner_utils.nvtx_profile import (
+    profile_model_batch_iteration,
+)
 from sglang.srt.runtime_context import (
     SpawnRanks,
     get_device,
@@ -579,6 +582,7 @@ def extend(reqs, model_runner):
         model_runner,
         return_hidden_states_before_norm=False,
     )
+    profile_model_batch_iteration(model_runner, batch)
     logits_output = model_runner.forward(forward_batch).logits_output
     next_token_ids = model_runner.sample(logits_output, forward_batch)
     return next_token_ids, logits_output.next_token_logits, batch
@@ -595,6 +599,7 @@ def decode(input_token_ids, batch, model_runner):
         model_runner,
         return_hidden_states_before_norm=False,
     )
+    profile_model_batch_iteration(model_runner, batch)
     logits_output = model_runner.forward(forward_batch).logits_output
     next_token_ids = model_runner.sample(logits_output, forward_batch)
     return next_token_ids, logits_output.next_token_logits
@@ -735,6 +740,7 @@ class _SpecBenchRunner:
         batch.prepare_for_decode()
         _set_sampling_launch_state(batch, self._model_runner)
         _maybe_prepare_mlp_sync_batch(batch, self._model_runner)
+        profile_model_batch_iteration(self._model_runner, batch)
         next_token_ids, logits, _ = self._forward(batch)
         return next_token_ids, logits
 

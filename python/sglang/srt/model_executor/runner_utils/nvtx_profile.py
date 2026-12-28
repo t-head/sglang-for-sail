@@ -40,6 +40,15 @@ def batch_iteration_enabled():
     return _ENABLED and _prof_iter is not None
 
 
+def profile_model_batch_iteration(model_runner, batch=None):
+    """Advance model_prof once for a standalone logical benchmark batch."""
+    if not batch_iteration_enabled():
+        return
+    if batch is not None and batch.nvtx_has_global_work is False:
+        return
+    model_runner.nvtx_profiler.before_forward()
+
+
 def profile_batch_iteration(fn):
     if not batch_iteration_enabled():
         return fn
@@ -62,7 +71,7 @@ def profile_batch_iteration(fn):
     return wrapped
 
 
-def profile_mtp_stage(name, *, draft_decode=False):
+def profile_mtp_stage(name):
     def decorate(fn):
         @wraps(fn)
         def wrapped(self, *args, **kwargs):
