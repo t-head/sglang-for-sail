@@ -247,7 +247,9 @@ class TestDPBalanceStats(CustomTestCase):
     def test_disabled_profiling_skips_prebuilt_and_inner_idle_votes(self):
         inner = SimpleNamespace(forward_mode=ForwardMode.IDLE, reqs=[])
         batch = self._prepare_dp2_batch(
-            ForwardMode.PREBUILT, local_tokens=0, peer_tokens=7,
+            ForwardMode.PREBUILT,
+            local_tokens=0,
+            peer_tokens=7,
             get_idle_batch=lambda: inner,
         )
         self.assertIs(batch.inner_idle_batch, inner)
@@ -258,11 +260,15 @@ class TestDPBalanceStats(CustomTestCase):
     @patch.object(dp_attn, "_PROFILE_BATCH_ITERATION", True)
     def test_nvtx_work_vote_uses_full_dp_counts_for_local_only_batches(self):
         idle = self._prepare_dp2_batch(
-            ForwardMode.IDLE, local_tokens=0, peer_tokens=7,
+            ForwardMode.IDLE,
+            local_tokens=0,
+            peer_tokens=7,
             require_mlp_tp_gather=False,
         )
         peer = self._prepare_dp2_batch(
-            ForwardMode.DECODE, local_tokens=7, peer_tokens=0,
+            ForwardMode.DECODE,
+            local_tokens=7,
+            peer_tokens=0,
             require_mlp_tp_gather=False,
         )
         self.assertEqual(idle.global_num_tokens, [0])
@@ -283,8 +289,11 @@ class TestDPBalanceStats(CustomTestCase):
     def test_nvtx_work_vote_reaches_prebuilt_and_inner_idle(self):
         inner_idle = SimpleNamespace(forward_mode=ForwardMode.IDLE, reqs=[])
         batch = self._prepare_dp2_batch(
-            ForwardMode.PREBUILT, local_tokens=0, peer_tokens=7,
-            require_mlp_tp_gather=False, get_idle_batch=lambda: inner_idle,
+            ForwardMode.PREBUILT,
+            local_tokens=0,
+            peer_tokens=7,
+            require_mlp_tp_gather=False,
+            get_idle_batch=lambda: inner_idle,
         )
         self.assertIs(batch.inner_idle_batch, inner_idle)
         self.assertEqual(inner_idle.global_num_tokens, [0])
@@ -297,14 +306,19 @@ class TestDPBalanceStats(CustomTestCase):
             with self.subTest(previous=previous):
                 batch = SimpleNamespace(nvtx_has_global_work=previous)
                 info = SimpleNamespace(
-                    num_tokens=0, num_tokens_for_logprob=0,
-                    can_run_decode_cuda_graph=True, can_run_draft_cuda_graph=True,
+                    num_tokens=0,
+                    num_tokens_for_logprob=0,
+                    can_run_decode_cuda_graph=True,
+                    can_run_draft_cuda_graph=True,
                     can_run_prefill_cuda_graph=False,
-                    prefill_cuda_graph_max_prefix_len=0, global_num_tokens=None,
+                    prefill_cuda_graph_max_prefix_len=0,
+                    global_num_tokens=None,
                 )
                 with envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.override(False):
                     dp_attn._update_gather_batch(
-                        batch, info, require_mlp_tp_gather=False,
+                        batch,
+                        info,
+                        require_mlp_tp_gather=False,
                         skip_global_metadata=True,
                     )
                 self.assertEqual(batch.global_num_tokens, [0])
