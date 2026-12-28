@@ -1029,11 +1029,17 @@ class DSV4AttnMetadata:
             _create_flashmla_metadata() if self.has_c128 else None
         )
         if low_ratio_buffers is not None:
-            assert not is_prefill and self.low_ratios == (1, 2)
+            assert self.low_ratios == (1, 2)
             self.c1_sparse_topk_lengths = low_ratio_buffers.c1_sparse_lens
             self.c1_sparse_page_indices = low_ratio_buffers.c1_page_indices
+            self.c1_sparse_raw_indices = (
+                torch.empty_like(self.c1_sparse_page_indices) if is_prefill else None
+            )
             self.c2_sparse_topk_lengths = low_ratio_buffers.c2_sparse_lens
             self.c2_sparse_page_indices = low_ratio_buffers.c2_page_indices
+            self.c2_sparse_raw_indices = (
+                torch.empty_like(self.c2_sparse_page_indices) if is_prefill else None
+            )
             self.c1_flashmla_metadata = _create_flashmla_metadata()
             self.c2_flashmla_metadata = _create_flashmla_metadata()
             return
@@ -5545,11 +5551,37 @@ class DeepseekV4AttnBackend(
         )
 
         if need_compress:
-            low_ratio_buffers = (
-                build_low_ratio_metadata(seq_lens_casual, out_loc, self.index_topk)
-                if small_metadata
-                else None
-            )
+            if small_metadata:
+                low_ratio_buffers = build_low_ratio_metadata(
+                    seq_lens_casual, out_loc, self.index_topk
+                )
+            elif (
+                _is_sail
+                and is_prefill
+                and get_parallel().attn_cp_size == 1
+                and self.token_to_kv_pool.request_window is None
+                and set(self.present_ratios) == {1, 2}
+                and seq_lens_casual.ndim == out_loc.ndim == 1
+                and seq_lens_casual.is_contiguous()
+                and out_loc.is_contiguous()
+                and seq_lens_casual.device == out_loc.device
+                and seq_lens_casual.dtype in (torch.int32, torch.int64)
+                and out_loc.dtype in (torch.int32, torch.int64)
+                and self.low_ratios == (1, 2)
+                and seq_lens_casual.numel() == out_loc.numel()
+                and seq_lens_casual.is_cuda
+            ):
+                from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
+                    build_low_ratio_prefill_metadata,
+                )
+
+                low_ratio_buffers = build_low_ratio_prefill_metadata(
+                    seq_lens_casual,
+                    out_loc,
+                    self.index_topk,
+                )
+            else:
+                low_ratio_buffers = None
             core_attn_metadata.init_compression_metadata(num_tokens, low_ratio_buffers)
             core_attn_metadata.init_flashmla_related(
                 is_prefill=is_prefill, low_ratio_buffers=low_ratio_buffers
