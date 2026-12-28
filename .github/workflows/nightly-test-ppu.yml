@@ -20,6 +20,7 @@ on:
           - model_sanity
           - light_perf
           - fast_sanity
+          - rtc_receipts
           - cpu_unit_test
           - ppu_unit_test
       target_ref:
@@ -130,6 +131,46 @@ env:
   TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
 
 jobs:
+  rtc-receipt-gate:
+    if: >-
+      github.repository == 't-head/sglang-for-sail' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/Soda4542/rtc-fast-live-1228' &&
+      inputs.tier == 'rtc_receipts' && inputs.collection == 'ptg' &&
+      inputs.target_ref == 'release/v1.0.0' && inputs.model_filter == 'glm-5.3-flash'
+    uses: ./.github/workflows/ppu-approval.yml
+    with:
+      label: run-ci-ppu
+      ref: ${{ inputs.target_ref }}
+      allow_release_target: true
+
+  rtc-receipts:
+    name: Compare the two retained GLM receipts on CPU
+    needs: rtc-receipt-gate
+    if: >-
+      needs.rtc-receipt-gate.outputs.approved == 'true' &&
+      needs.rtc-receipt-gate.outputs.protected_sha != '' &&
+      needs.rtc-receipt-gate.outputs.protected_sha == needs.rtc-receipt-gate.outputs.sha
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: 0ef9756fe814ab970d4039847a903da2931b5f00
+          sparse-checkout: cluster-run
+          path: .ppu-infra
+          persist-credentials: false
+      - run: python3 -IB scripts/ci/ppu/rtc_receipts.py
+
   pr-gate:
     if: >-
       github.event_name == 'workflow_dispatch' &&
@@ -157,7 +198,7 @@ jobs:
 
   pr-gate-multinode:
     if: >-
-      github.repository == 't-head/sglang-for-sail' &&
+      github.repository == 't-head/sglang-for-sail' && inputs.tier != 'rtc_receipts' &&
       inputs.tier != 'cluster_preflight' && (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test')
     uses: ./.github/workflows/ppu-approval.yml
     with:
