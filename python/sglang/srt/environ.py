@@ -2476,6 +2476,9 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    # Opt-in SAIL DeepGEMM route for eligible Engram BF16 WKV projections.
+    # Disabled by default; set to 1 to enable.
+    SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
