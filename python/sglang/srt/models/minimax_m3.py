@@ -552,16 +552,22 @@ class MiniMaxM3MoE(nn.Module):
         shared = self._forward_shared_experts(hidden_states) if num_tokens else None
         topk_ids = topk_weights = None
         if num_tokens:
-            output = self.topk(
-                hidden_states,
-                self._compute_router_logits(hidden_states),
-                num_token_non_padded=forward_batch.num_token_non_padded,
-                expert_location_dispatch_info=(
-                    ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
-                    if get_exec().moe.enable_eplb
-                    else None
-                ),
-            )
+            from sglang.srt.layers.moe.mega_gate import ppu_plain_gate
+
+            output = None
+            if forward_batch.num_token_non_padded is None or valid_rows is not None:
+                output = ppu_plain_gate(self.topk, self.gate.weight, hidden_states)
+            if output is None:
+                output = self.topk(
+                    hidden_states,
+                    self._compute_router_logits(hidden_states),
+                    num_token_non_padded=forward_batch.num_token_non_padded,
+                    expert_location_dispatch_info=(
+                        ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
+                        if get_exec().moe.enable_eplb
+                        else None
+                    ),
+                )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
             if valid_rows is not None:
                 topk_ids = topk_ids.masked_fill(~valid_rows[:, None], -1)

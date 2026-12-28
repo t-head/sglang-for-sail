@@ -653,12 +653,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         topk_ids = None
         topk_weights = None
         if num_tokens > 0:
-            router_logits, _ = self.gate(hidden_states)
+            from sglang.srt.layers.moe.mega_gate import ppu_plain_gate
+
+            topk_output = ppu_plain_gate(self.topk, self.gate.weight, hidden_states)
+            if topk_output is None:
+                router_logits, _ = self.gate(hidden_states)
+                topk_output = self.topk(hidden_states, router_logits)
             shared_output = self._forward_shared_experts(hidden_states)
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-            )
             if self.enable_shared_expert_fusion:
                 topk_output = self._append_shared_to_topk_output(
                     topk_output, hidden_states

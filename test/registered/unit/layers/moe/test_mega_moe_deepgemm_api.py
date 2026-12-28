@@ -1151,6 +1151,57 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             )
             yield
 
+    def test_ppu_glm_sigmoid_requires_single_group(self):
+        rt = mega_gate_runtime
+        moe = self._mega_gate_moe()
+        cfg = moe.topk.topk_config
+        cfg.scoring_func = "sigmoid"
+        cfg.use_grouped_topk = True
+        cfg.topk_group = 1
+        with (
+            self._mega_gate_env(),
+            patch.object(rt, "_is_sail", True),
+            patch.object(rt, "_device_sm", 90),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
+        ):
+            for model in ("glm_moe_dsa", "glm5_next_text"):
+                moe.config.model_type = model
+                cfg.num_expert_group = 1
+                self.assertTrue(rt.mega_gate_supported(moe))
+                cfg.num_expert_group = 2
+                self.assertFalse(rt.mega_gate_supported(moe))
+
+    def test_ppu_plain_gate_routes_large_expert_sets(self):
+        rt = mega_gate_runtime
+        x = torch.ones(2, 256, dtype=torch.bfloat16)
+        with (
+            self._mega_gate_env(),
+            patch.object(rt, "_is_sail", True),
+            patch.object(rt, "_device_sm", 90),
+            patch.object(
+                rt, "get_parallel", return_value=SimpleNamespace(moe_ep_rank=0)
+            ),
+            patch.object(
+                topk_module, "precomputed_topk_postprocess_is_noop", return_value=True
+            ),
+            patch.object(
+                topk_module, "build_precomputed_topk_output", return_value="fused"
+            ),
+            patch.object(rt, "bf16_mega_gate", return_value=(None, None)) as gate,
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.override(True),
+        ):
+            for experts, score in ((768, "softmax"), (896, "sigmoid")):
+                weight = torch.ones(experts, 256, dtype=x.dtype)
+                cfg = topk_module.TopKConfig(top_k=8, scoring_func=score)
+                router = SimpleNamespace(
+                    topk_config=cfg, enable_waterfill=False, layer_id=0
+                )
+                self.assertEqual(rt.ppu_plain_gate(router, weight, x), "fused")
+                self.assertEqual(gate.call_args.kwargs["scoring_func"], score)
+                cfg.num_expert_group = 2
+                self.assertIsNone(rt.ppu_plain_gate(router, weight, x))
+            self.assertEqual(gate.call_count, 2)
+
     def test_mega_gate_admission_falls_back_for_unsupported_routers(self):
         moe = self._mega_gate_moe()
         supported = mega_gate_runtime.mega_gate_supported

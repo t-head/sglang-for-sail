@@ -1110,8 +1110,11 @@ class KimiK3MoE(nn.Module):
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.alt_stream):
-            router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            from sglang.srt.layers.moe.mega_gate import ppu_plain_gate
+
+            topk_output = ppu_plain_gate(self.topk, self.gate.weight, hidden_states)
+            if topk_output is None:
+                topk_output = self.topk(hidden_states, self.gate(hidden_states))
 
         routed_input, _ = self.routed_expert_down_proj(hidden_states)
         current_stream.wait_stream(self.alt_stream)
@@ -1327,8 +1330,11 @@ class KimiK3MoE(nn.Module):
             # MoEGate produces fp32 router logits on CUDA (via linear_bf16_fp32
             # or tiny_gemm_bf16); non-CUDA falls back to F.linear (bf16). The
             # fp32 logits reach the radix router from moe_fused_gate.
-            router_logits = self.gate(hidden_states)
-            topk_output = self.topk(hidden_states, router_logits)
+            from sglang.srt.layers.moe.mega_gate import ppu_plain_gate
+
+            topk_output = ppu_plain_gate(self.topk, self.gate.weight, hidden_states)
+            if topk_output is None:
+                topk_output = self.topk(hidden_states, self.gate(hidden_states))
         if not (_is_npu and self._sbo_shared_overlap):
             issue_shared()
 
