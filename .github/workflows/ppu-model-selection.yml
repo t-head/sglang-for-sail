@@ -19,7 +19,7 @@ on:
       - '.github/workflows/ppu-review-recovery.yml'
       - 'scripts/ci/ppu/ppu_review_recovery.cjs'
       - 'scripts/ci/ppu/ppu_approval.cjs'
-      - 'scripts/ci/ppu/*copilot_review.py'
+      - 'scripts/ci/ppu/*copilot_*.py'
       - 'scripts/ci/ppu/test_workflow_triggers.py'
       - 'scripts/ci/ppu/*model_sanity*'
       - 'scripts/ci/ppu/ppu_pr_result.cjs'

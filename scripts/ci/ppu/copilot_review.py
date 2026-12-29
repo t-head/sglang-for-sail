@@ -4,13 +4,21 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import time
 
-COPILOT = 175728472
-BLOCKING_ROUNDS = 3
+from copilot_policy import BLOCKING_ROUNDS, PLAN, blocking_reviews, parse_selection
+
 SNAPSHOT_BACKOFF = (1, 2)
-PLAN = "PPU_SANITY_V1="
+POLL_BACKOFF = (10, 20, 30, 60)
+MAX_API_BACKOFF = 60
+
+# gh --include --paginate --slurp prints one HTTP header block after the
+# opening bracket and each page separator. JSON strings cannot contain raw LF.
+PAGE_HEADERS = re.compile(
+    rb"(?m)^([\[,])HTTP/[0-9.]+ (\d{3})[^\n]*\n(?:[^\r\n]+\r?\n)*\r?\n"
+)
 
 THREADS = """
 query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
@@ -33,41 +41,13 @@ query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
 """
 
 
-def blocking_reviews(reviews):
-    """Same-SHA retries share a round. Dismissing a review never renumbers later ones."""
-    submitted = [
-        review
-        for review in reviews
-        if (review.get("user") or {}).get("id") == COPILOT
-        and review["user"]["type"] == "Bot"
-        and review.get("submitted_at")
-        and review.get("commit_id")
-    ]
-    rounds = {}
-    active = {}
-    for review in sorted(submitted, key=lambda r: (r["submitted_at"], r["id"])):
-        sha = review["commit_id"]
-        number = rounds.setdefault(sha, len(rounds) + 1)
-        if number <= BLOCKING_ROUNDS and review["state"] != "DISMISSED":
-            active[review["id"]] = number
-    return rounds, active
-
-
 def selection_only(body):
     # A machine-readable test recommendation has no code change to resolve.
     # Never exempt a finding just because it also contains a marker.
     text = body.strip()
     if not text.startswith(PLAN) or len(text.splitlines()) != 1:
         return False
-    try:
-        data = json.loads(text[len(PLAN) :])
-    except (ValueError, RecursionError):
-        return False
-    return (
-        isinstance(data, dict)
-        and bool(data)
-        and all(isinstance(reason, str) and reason.strip() for reason in data.values())
-    )
+    return isinstance(parse_selection(text[len(PLAN) :]), dict)
 
 
 def graphql_field(parent, key, expected=dict):
@@ -102,19 +82,46 @@ def unresolved(threads, active):
             yield f"Round {active[review_id]}: {graphql_field(root, 'url', str)}"
 
 
+def api_retry_delay(error, attempt):
+    delay = 2**attempt
+    if not isinstance(error, subprocess.CalledProcessError):
+        return delay
+    # A later page can fail after successful pages. Honor only its headers.
+    headers = list(PAGE_HEADERS.finditer(error.output or b""))
+    if not headers:
+        return delay
+    last = headers[-1]
+    fields = {}
+    for line in last[0].splitlines()[1:]:
+        name, _, value = line.partition(b":")
+        fields[name.lower()] = value.strip()
+    retry = fields.get(b"retry-after", b"")
+    reset = fields.get(b"x-ratelimit-reset", b"")
+    if retry.isdigit():
+        delay = max(delay, int(retry))
+    elif last[2] == b"429":
+        delay = MAX_API_BACKOFF
+    if fields.get(b"x-ratelimit-remaining") == b"0" and reset.isdigit():
+        delay = max(delay, int(reset) - int(time.time()))
+    if delay > MAX_API_BACKOFF:
+        raise RuntimeError(
+            "GitHub rate limit exceeds the review check retry window"
+        ) from error
+    return delay
+
+
 def pages(*args):
     # A transient API or connection failure should not discard an expensive run.
     for attempt in range(3):
         try:
-            return json.loads(
-                subprocess.check_output(
-                    ["gh", "api", "--paginate", "--slurp", *args], timeout=30
-                )
+            response = subprocess.check_output(
+                ["gh", "api", "--include", "--paginate", "--slurp", *args], timeout=30
             )
-        except (subprocess.SubprocessError, json.JSONDecodeError):
+            return json.loads(PAGE_HEADERS.sub(rb"\1", response))
+        except (subprocess.SubprocessError, json.JSONDecodeError) as error:
             if attempt == 2:
                 raise
-            time.sleep(2**attempt)
+            time.sleep(api_retry_delay(error, attempt))
 
 
 def review_threads(repo, pr, sha):
@@ -145,8 +152,8 @@ def review_threads(repo, pr, sha):
 
 def pull_items(repo, pr, endpoint):
     results = pages(f"repos/{repo}/pulls/{pr}/{endpoint}?per_page=100")
-    if not results:
-        raise RuntimeError(f"No {endpoint} response from GitHub")
+    if not results or not all(isinstance(page, list) for page in results):
+        raise RuntimeError(f"Missing or invalid {endpoint} response from GitHub")
     return [item for page in results for item in page]
 
 
@@ -160,6 +167,7 @@ def check(
     """Return True/False for blocking/advisory, or None for a verified no-response."""
     deadline = time.monotonic() + wait_seconds
     retries = 0
+    poll = 0
     while True:
         reviews = pull_items(repo, pr, "reviews")
         rounds, active = blocking_reviews(reviews)
@@ -224,12 +232,18 @@ def check(
             return required
         print("\n".join(blockers), flush=True)
         if remaining <= 0:
+            if wait_seconds <= 0:
+                raise ReviewPending(
+                    "::error::Request a missing Copilot review or resolve the linked "
+                    "threads, then rerun failed jobs for the same approved push."
+                )
             raise ReviewPending(
                 "::error::Request a missing Copilot review or resolve the linked "
                 "threads. Approved PPU runs are checked for automatic recovery."
             )
         retries = 0
-        time.sleep(min(30, remaining))
+        time.sleep(min(POLL_BACKOFF[poll], remaining))
+        poll = min(poll + 1, len(POLL_BACKOFF) - 1)
 
 
 def main():

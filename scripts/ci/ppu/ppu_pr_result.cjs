@@ -61,17 +61,19 @@ function latestExecutions(jobs, target) {
   return latest;
 }
 
-async function verifyCurrentApproval({github, context, pr, targetBranch, config}) {
+async function verifyCurrentApproval({github, context, pr, gate, config}) {
   const current = await approval.resolve({
     github, context, label: config.label, ref: pr.head.sha, includeReason: true,
   });
-  if (!current.approved || current.sha !== pr.head.sha || current.targetBranch !== targetBranch) {
+  if (!current.approved || current.sha !== pr.head.sha || current.targetBranch !== gate.outputs.target_branch) {
     const detail = !current.approved && current.reason
       ? ` ${approval.formatDenialMessage(current.reason, {label: config.label, sha: pr.head.sha})}`
       : "";
     throw new Error(`PR approval or target branch changed while ${config.model} was running.${detail}`);
   }
-  return current;
+  if (!gate.outputs.push_id || current.pushId !== gate.outputs.push_id) {
+    throw new Error("PPU results belong to a previous push. Run CI for the latest approved push.");
+  }
 }
 
 module.exports = async function requirePpuLane({github, context, needs, runAttempt, lane = "fast_sanity"}) {
@@ -92,6 +94,11 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
       sha: pr.head.sha,
     }));
   }
+  // A partial rerun can carry forward the review gate even if pr-gate ran again.
+  const review = needs["copilot-review-gate"]?.outputs;
+  if (review?.timeout_sha && (review.timeout_sha !== pr.head.sha || review.timeout_push_id !== gate.outputs.push_id)) {
+    throw new Error("The Copilot timeout does not belong to this approved push. Re-run all jobs.");
+  }
   const target = targets.get(targetBranch);
   if (lane === "e2e-perf") {
     const plan = needs["plan-performance"];
@@ -100,7 +107,7 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
       throw new Error("E2E Performance could not determine the approved PR's performance cases.");
     }
     if (hasCases === "false" && needs[target]?.result === "skipped") {
-      await verifyCurrentApproval({github, context, pr, targetBranch, config});
+      await verifyCurrentApproval({github, context, pr, gate, config});
       return "no-cases";
     }
     if (hasCases === "false") throw new Error("Expected E2E Performance to skip an empty plan.");
@@ -134,7 +141,7 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
   if (!passed(build) || !stepPassed(build, "Upload PPU wheels") || !passed(plan) || !passed(summary) ||
       build.executedIn > plan.executedIn || summary.executedIn < plan.executedIn ||
       [target, sanity].some(name => latestByName.get(name)?.run_attempt >= plan.run_attempt)) {
-    await verifyCurrentApproval({github, context, pr, targetBranch, config});
+    await verifyCurrentApproval({github, context, pr, gate, config});
     throw new Error(`The delegated workflow did not complete ${config.model} for this PR head.`);
   }
   // A new plan can change the matrix. Validate every model listed since that
@@ -165,8 +172,5 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
     throw new Error(`The ${config.model} wheel bundle is missing for the approved PR head and build attempt.`);
   }
 
-  const current = await verifyCurrentApproval({github, context, pr, targetBranch, config});
-  if (lane === "fast_sanity" && supportsModelSanity(targetBranch) && current.pushId !== gate.outputs.push_id) {
-    throw new Error("PPU results belong to a previous push. Run CI for the latest approved push.");
-  }
+  await verifyCurrentApproval({github, context, pr, gate, config});
 };

@@ -1323,6 +1323,13 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertEqual(
             gate["outputs"]["timeout_sha"], "${{ steps.no_response.outputs.sha }}"
         )
+        self.assertIn(
+            "core.setOutput('push_id', gate.outputs.push_id)", timeout["with"]["script"]
+        )
+        self.assertEqual(
+            gate["outputs"]["timeout_push_id"],
+            "${{ steps.no_response.outputs.push_id }}",
+        )
         finish = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"][-1]
         self.assertEqual(
             finish["env"]["COPILOT_TIMEOUT_SHA"],

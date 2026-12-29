@@ -206,6 +206,7 @@ jobs:
       copilot_advice: ${{ steps.review.outputs.copilot_advice }}
       timed_out: ${{ steps.review.outputs.timed_out }}
       timeout_sha: ${{ steps.no_response.outputs.sha }}
+      timeout_push_id: ${{ steps.no_response.outputs.push_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -229,11 +230,13 @@ jobs:
           retries: 3
           script: |
             const {acceptNoResponse} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
-            const sha = await acceptNoResponse({github, context, gate: JSON.parse(process.env.PR_GATE)});
+            const gate = JSON.parse(process.env.PR_GATE);
+            const sha = await acceptNoResponse({github, context, gate});
             const message = 'Copilot service timeout after 15 minutes. No open blocking findings. Continuing PPU CI for the approved push.';
             core.warning(message);
             await core.summary.addRaw(message, true).write();
             core.setOutput('sha', sha);
+            core.setOutput('push_id', gate.outputs.push_id);
 
   plan-model-sanity:
     name: Select required Model Sanity cases

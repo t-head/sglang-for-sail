@@ -870,14 +870,13 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
     return jobs.filter(job => job.run_attempt === args.attempt_number);
   };
   f.needs = {
-    "pr-gate": {result: "success", outputs: {approved: "true", sha: head, target_branch: branch}},
+    "pr-gate": {result: "success", outputs: {approved: "true", sha: head, target_branch: branch, push_id: "101"}},
     [target]: {result: "success"},
   };
   if (lane === "e2e-perf") {
     f.needs["plan-performance"] = {result: "success", outputs: {has_cases: "true"}};
   }
   if (target !== "release-v0523" && lane === "fast_sanity") {
-    f.needs["pr-gate"].outputs.push_id = "101";
     f.needs["plan-model-sanity"] = {result: "success", outputs: {
       source: head, push_id: "101", attempt: "1", count: "0", matrix: "[]",
     }};
@@ -1861,6 +1860,35 @@ function selectedFixture(branch = "release/v1.0.0") {
   f.jobs.push(plan, ...cases);
   return {...f, rows, plan, cases};
 }
+
+test("a partial rerun cannot reuse a Copilot timeout from another push of the same SHA", async () => {
+  for (const [branch, lane, empty] of [
+    [base, "fast_sanity"], ["release/v1.0.0", "fast_sanity"],
+    ["release/v1.0.0", "e2e-perf"], ["sail/v1.0.1", "e2e-perf", true],
+  ]) {
+    const f = fastSanityFixture(branch, lane);
+    if (empty) {
+      f.needs[f.target].result = "skipped";
+      f.needs["plan-performance"].outputs.has_cases = "false";
+    }
+    const timeout = {timeout_sha: head, timeout_push_id: "101"};
+    f.needs["copilot-review-gate"] = {result: "success", outputs: timeout};
+    const retry = {...f, runAttempt: 2};
+    assert.equal(await requireFastSanity(retry), empty ? "no-cases" : undefined);
+    delete timeout.timeout_push_id;
+    await assert.rejects(requireFastSanity(retry), /timeout.*push/);
+    timeout.timeout_push_id = "101";
+    // A fresh label and the same SHA do not transfer the earlier timeout.
+    Object.assign(f.change, {id: 103, timestamp: "2026-11-20T10:03:00Z"});
+    f.timeline.push(
+      {...f.timeline[0], id: 2, event: "unlabeled", created_at: "2026-11-20T10:04:00Z"},
+      {...f.timeline[0], id: 3, created_at: "2026-11-20T10:05:00Z"},
+    );
+    await assert.rejects(requireFastSanity(retry), /previous push/);
+    f.needs["pr-gate"].outputs.push_id = "103";
+    await assert.rejects(requireFastSanity(retry), /timeout.*push/);
+  }
+});
 
 test("a fresh approval after a force-push back to the same SHA cannot reuse old evidence", async () => {
   for (const f of [fastSanityFixture("release/v1.0.0"), selectedFixture()]) {

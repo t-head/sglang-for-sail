@@ -8,12 +8,13 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 import copilot_review as gate
+from copilot_policy import COPILOT
 
 
 def review(n, sha, **extra):
     return {
         "id": n,
-        "user": {"type": "Bot", "id": gate.COPILOT},
+        "user": {"type": "Bot", "id": COPILOT},
         "commit_id": sha,
         "state": "COMMENTED",
         "submitted_at": f"2026-12-01T00:00:{n:02d}Z",
@@ -47,7 +48,7 @@ def page(sha, *threads, state="OPEN"):
 
 def suggestion(n, body, **extra):
     return {
-        "user": {"type": "Bot", "id": gate.COPILOT},
+        "user": {"type": "Bot", "id": COPILOT},
         "pull_request_review_id": n,
         "original_commit_id": "a",
         "subject_type": "line",
@@ -207,7 +208,7 @@ class TestCopilotReview(unittest.TestCase):
 
     def test_rounds_use_first_submission_per_sha_and_only_the_copilot_bot(self):
         reviews = [
-            review(1, "a", user={"type": "User", "id": gate.COPILOT}),
+            review(1, "a", user={"type": "User", "id": COPILOT}),
             review(2, "b", user={"type": "Bot", "id": 123}),
             review(3, "c", submitted_at=None),
             review(4, "d", state="DISMISSED"),
@@ -224,7 +225,19 @@ class TestCopilotReview(unittest.TestCase):
         marker = 'PPU_SANITY_V1={"skip":"Documentation only"}'
         self.assertTrue(gate.selection_only(marker + "\n"))
         self.assertTrue(gate.selection_only('PPU_SANITY_V1={"model-a":"coverage"}'))
-        for text in (marker + "\nFix this", "Issue\n" + marker, "PPU_SANITY_V1={", ""):
+        for text in (
+            marker + "\nFix this",
+            "Issue\n" + marker,
+            "PPU_SANITY_V1={",
+            "PPU_SANITY_V1={}",
+            'PPU_SANITY_V1={"model-a":"one","model-a":"two"}',
+            'PPU_SANITY_V1={"skip":"docs","model-a":"test"}',
+            'PPU_SANITY_V1={"skip":"  "}',
+            'PPU_SANITY_V1={"":"test"}',
+            'PPU_SANITY_V1={"bad key":"test"}',
+            'PPU_SANITY_V1={"model-a":"' + "x" * 2049 + '"}',
+            "",
+        ):
             self.assertFalse(gate.selection_only(text))
 
     def test_first_three_rounds_pass_early_but_never_skip_the_current_review(self):
@@ -277,6 +290,36 @@ class TestCopilotReview(unittest.TestCase):
         ):
             self.assertTrue(gate.check("org/repo", 42, "a", 900))
             self.assertEqual(sleep.call_count, 2)
+
+    def test_only_the_polling_gate_promises_recovery_for_unresolved_threads(self):
+        for wait in (0, 900):
+            with (
+                patch.object(gate.time, "monotonic", side_effect=[0, 900]),
+                patch.object(
+                    gate,
+                    "pages",
+                    side_effect=[[[review(1, "a")]], [page("a", thread(1))]],
+                ),
+                self.assertRaises(gate.ReviewPending) as raised,
+            ):
+                gate.check("org/repo", 42, "a", wait)
+            message = str(raised.exception)
+            self.assertEqual("automatic recovery" in message, wait > 0)
+            self.assertEqual("rerun failed jobs" in message, wait == 0)
+
+    def test_poll_backoff_caps_at_one_minute_and_stops_at_the_deadline(self):
+        times = [0, 10, 30, 60, 120, 180, 185]
+        with (
+            patch.object(gate.time, "monotonic", side_effect=[0, *times]),
+            patch.object(gate.time, "sleep") as sleep,
+            patch.object(
+                gate, "pages", side_effect=[[[]], [page("a")]] * len(times) + [[[]]]
+            ),
+        ):
+            self.assertIsNone(gate.check("org/repo", 42, "a", 185))
+        self.assertEqual(
+            sleep.call_args_list, [call(n) for n in (10, 20, 30, 60, 60, 5)]
+        )
 
     def test_clean_late_review_and_same_sha_retry_pass_a_zero_wait_recheck(self):
         first = [[review(1, "a")]]
@@ -441,6 +484,55 @@ class TestCopilotReview(unittest.TestCase):
                 self.assertFalse(
                     any("/comments?" in call.args[0] for call in reads.call_args_list)
                 )
+
+    def test_paginated_reads_keep_headers_in_review_text_as_data(self):
+        ok = b"HTTP/2.0 200 OK\nX-RateLimit-Remaining: 5\r\n\r\n"
+        text = b'[{"body":"HTTP/2.0 429\\nRetry-After: 60\\n\\n"}]'
+        response = b"[" + ok + text + b"\n," + ok + b"[]]"
+        with patch.object(gate.subprocess, "check_output", return_value=response):
+            self.assertEqual(
+                gate.pages("reviews"),
+                [[{"body": "HTTP/2.0 429\nRetry-After: 60\n\n"}], []],
+            )
+
+    def test_api_retries_honor_the_rate_limit_on_the_failed_page(self):
+        first = b"[HTTP/2.0 200 OK\nX-RateLimit-Remaining: 1\r\n\r\n[]\n,"
+        for headers, delay in (
+            (b"429 Too Many Requests\nretry-after: 12", 12),
+            (b"403 Forbidden\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1030", 30),
+            (b"429 Too Many Requests", 60),
+        ):
+            failure = subprocess.CalledProcessError(
+                1, "gh", output=first + b"HTTP/2.0 " + headers + b"\r\n\r\n{}]"
+            )
+            with (
+                patch.object(gate.time, "time", return_value=1000),
+                patch.object(gate.time, "sleep") as sleep,
+                patch.object(
+                    gate.subprocess, "check_output", side_effect=[failure, b"[[]]"]
+                ),
+            ):
+                self.assertEqual(gate.pages("reviews"), [[]])
+                sleep.assert_called_once_with(delay)
+
+    def test_long_api_rate_limit_is_never_a_copilot_service_timeout(self):
+        failure = subprocess.CalledProcessError(
+            1, "gh", output=b"[HTTP/2.0 403 Forbidden\nRetry-After: 300\r\n\r\n{}]"
+        )
+        with (
+            patch.object(gate.time, "sleep") as sleep,
+            patch.object(gate.subprocess, "check_output", side_effect=failure) as reads,
+            self.assertRaisesRegex(RuntimeError, "rate limit"),
+        ):
+            gate.check("org/repo", 42, "a", 900)
+        sleep.assert_not_called()
+        reads.assert_called_once()
+
+    def test_malformed_rest_pages_cannot_count_as_missing_feedback(self):
+        for response in ([], [{}], [None], [[], {}]):
+            with patch.object(gate, "pages", return_value=response):
+                with self.assertRaisesRegex(RuntimeError, "reviews"):
+                    gate.check("org/repo", 42, "a", 0, allow_missing=True)
 
     def test_retry_transient_api_errors_but_fail_closed_after_three_attempts(self):
         failure = subprocess.CalledProcessError(1, "gh")

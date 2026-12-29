@@ -365,6 +365,29 @@ class PRModelSanityTest(unittest.TestCase):
             self.assertEqual(rows[0]["source"], "Rules")
         self.assertEqual(select_matrix("head", [], [], catalog, rules)["include"], rows)
 
+    def test_planning_recomputes_the_round_after_a_copilot_service_timeout(self):
+        rules = {"fixture-tp8": "Changed recipe"}
+        catalog = {"fixture-tp8", "fixture-minimax"}
+        comment = dict(
+            self.comment,
+            pull_request_review_id=4,
+            body=PLAN + '{"fixture-minimax":"coverage"}',
+        )
+        reviews = [dict(self.review, id=4)] + [
+            dict(self.review, id=i, commit_id=str(i)) for i in (1, 2, 3)
+        ]
+        # The head is now the fourth distinct reviewed SHA. File rules still apply.
+        rows = select_matrix("head", reviews, [comment], catalog, rules)["include"]
+        self.assertEqual(
+            [(row["model"], row["source"]) for row in rows], [("fixture-tp8", "Rules")]
+        )
+        # A fourth submission on an already reviewed head keeps its original round.
+        reviews[1]["commit_id"] = "head"
+        rows = select_matrix("head", reviews, [comment], catalog, rules)["include"]
+        self.assertEqual(
+            [row["model"] for row in rows], ["fixture-tp8", "fixture-minimax"]
+        )
+
     def test_rules_first_then_all_distinct_suggestions(self):
         keys = ["fixture-minimax", "fixture-tp8", "fixture-glm", "fixture-kimi"]
         rules = {keys[0]: "Policy", keys[1]: "Recipe"}

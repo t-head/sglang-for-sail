@@ -6,19 +6,16 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from copilot_policy import (
+    BLOCKING_ROUNDS,
+    COPILOT,
+    PLAN,
+    blocking_reviews,
+    parse_selection,
+)
 from markdown_it import MarkdownIt
 
-# Copilot's login differs between the review and inline comment endpoints.
-COPILOT = 175728472
 REVIEWERS = {COPILOT: "Copilot", 176961590: "Gemini"}
-PLAN = "PPU_SANITY_V1="
-
-
-def unique_object(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate key")
-    return result
 
 
 def review_lines(body):
@@ -42,19 +39,7 @@ def parse_plan(bodies, catalog):
         return "Missing marker"
     if len(lines) != 1:
         return "Invalid marker count"
-    try:
-        plan = json.loads(lines[0], object_pairs_hook=unique_object)
-    except (ValueError, RecursionError):
-        return "Invalid JSON or duplicate key"
-    if not isinstance(plan, dict) or not plan:
-        return "Expected at least one policy or an explicit skip"
-    if not all(isinstance(r, str) and r.strip() for r in plan.values()):
-        return "Missing reason"
-    if any(len(r) > 2048 for r in plan.values()):
-        return "Reason too long"
-    if set(plan) != {"skip"} and not set(plan) <= catalog:
-        return "Unknown policy or mixed skip and selection"
-    return {key: " ".join(reason.split()) for key, reason in plan.items()}
+    return parse_selection(lines[0], catalog)
 
 
 def describe(bodies, catalog):
@@ -94,6 +79,10 @@ def current_review(uid, sha, reviews, comments):
 
 def copilot_advice(sha, reviews, comments, catalog):
     """Use the same review and marker validation at planning and finish time."""
+    # Older reviews may have arrived between the service timeout and planning.
+    rounds, _ = blocking_reviews(reviews)
+    if sha not in rounds or rounds[sha] > BLOCKING_ROUNDS:
+        return {}
     _, inline = current_review(COPILOT, sha, reviews, comments)
     advice = parse_plan([c.get("body") for c in inline], catalog)
     return advice if isinstance(advice, dict) and "skip" not in advice else {}
