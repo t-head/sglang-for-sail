@@ -21,6 +21,7 @@ from typing import (
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.environ import envs
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ShardedStateLoader,
@@ -42,6 +43,7 @@ from sglang.srt.utils import (
     get_available_gpu_memory,
     init_custom_process_group,
 )
+from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
@@ -135,17 +137,19 @@ def _unsupported_derived_weight_cache_error(
             "bf16xfp32 GEMM optimization is enabled: the cached weight "
             "split would keep serving the old weights."
         )
-    from sglang.srt.environ import envs
-    from sglang.srt.utils import is_sail
-
     if is_sail() and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get():
-        return (
-            "Online weight updates are not supported while "
-            "SGLANG_SAIL_12BIT_BF16_WEIGHTS is enabled: cached 12-bit "
-            "packed weights and captured CUDA graphs would keep serving "
-            "stale weights. Restart with SGLANG_SAIL_12BIT_BF16_WEIGHTS=0 "
-            "to use online weight updates."
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            is_sail_12bit_bf16_configured,
         )
+
+        if is_sail_12bit_bf16_configured():
+            return (
+                "Online weight updates are not supported while "
+                "SGLANG_SAIL_12BIT_BF16_WEIGHTS is enabled: cached 12-bit "
+                "packed weights and captured CUDA graphs would keep serving "
+                "stale weights. Restart with SGLANG_SAIL_12BIT_BF16_WEIGHTS=0 "
+                "to use online weight updates."
+            )
     return None
 
 

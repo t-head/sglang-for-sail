@@ -50,7 +50,9 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
+    get_flags,
     get_lora,
+    get_parallel,
     get_platform,
 )
 from sglang.srt.utils import (
@@ -223,6 +225,22 @@ def _prefer_triton_a16w16(x: torch.Tensor, weight: torch.Tensor) -> bool:
 _is_ppu = is_sail()
 _SAIL_12BIT_PREPACK = None
 _SAIL_12BIT_ALLOC = None
+_SAIL_12BIT_CONFIGURED = None
+_SAIL_12BIT_MOE_PACK = None
+_SAIL_12BIT_MOE_FORWARD = None
+_SAIL_12BIT_MOE_UNPACK = None
+_SAIL_12BIT_MOE_TYPES = None
+
+
+def _get_sail_12bit_configured():
+    global _SAIL_12BIT_CONFIGURED
+    if _SAIL_12BIT_CONFIGURED is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            is_sail_12bit_bf16_configured,
+        )
+
+        _SAIL_12BIT_CONFIGURED = is_sail_12bit_bf16_configured
+    return _SAIL_12BIT_CONFIGURED
 
 
 def _get_sail_12bit_prepack():
@@ -245,6 +263,133 @@ def _get_sail_12bit_alloc():
 
         _SAIL_12BIT_ALLOC = try_sail_12bit_dense_alloc
     return _SAIL_12BIT_ALLOC
+
+
+def _get_sail_12bit_moe_pack():
+    global _SAIL_12BIT_MOE_PACK
+    if _SAIL_12BIT_MOE_PACK is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+            pack_sail_12bit_moe_weights_inplace,
+        )
+
+        _SAIL_12BIT_MOE_PACK = pack_sail_12bit_moe_weights_inplace
+    return _SAIL_12BIT_MOE_PACK
+
+
+def _get_sail_12bit_moe_forward():
+    global _SAIL_12BIT_MOE_FORWARD
+    if _SAIL_12BIT_MOE_FORWARD is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+            try_sail_12bit_moe_forward,
+        )
+
+        _SAIL_12BIT_MOE_FORWARD = try_sail_12bit_moe_forward
+    return _SAIL_12BIT_MOE_FORWARD
+
+
+def _get_sail_12bit_moe_unpack():
+    global _SAIL_12BIT_MOE_UNPACK
+    if _SAIL_12BIT_MOE_UNPACK is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+            unpack_sail_12bit_moe_weights,
+        )
+
+        _SAIL_12BIT_MOE_UNPACK = unpack_sail_12bit_moe_weights
+    return _SAIL_12BIT_MOE_UNPACK
+
+
+@torch._dynamo.disable
+def _resolve_sail_12bit_moe_layer_for_native(layer: torch.nn.Module):
+    from types import SimpleNamespace
+
+    w13_u, w2_u = _get_sail_12bit_moe_unpack()(layer.w13_weight, layer.w2_weight)
+    return SimpleNamespace(
+        w13_weight=w13_u,
+        w2_weight=w2_u,
+        num_experts=layer.num_experts,
+        w13_weight_bias=getattr(layer, "w13_weight_bias", None),
+        w2_weight_bias=getattr(layer, "w2_weight_bias", None),
+    )
+
+
+def _get_sail_12bit_moe_types():
+    global _SAIL_12BIT_MOE_TYPES
+    if _SAIL_12BIT_MOE_TYPES is None:
+        from sglang.srt.layers.moe.token_dispatcher.base import DispatchOutputChecker
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+        from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        _SAIL_12BIT_MOE_TYPES = (
+            DispatchOutputChecker,
+            TopKOutputChecker,
+            StandardCombineInput,
+        )
+    return _SAIL_12BIT_MOE_TYPES
+
+
+def _sail_12bit_moe_runtime_allowed() -> bool:
+    from sglang.kernels.fused_op import get_fused_op_backend
+
+    if get_fused_op_backend() is not None:
+        return False
+    try:
+        from sglang.srt.runtime_context import get_model
+
+        model_cfg = get_model()
+        load_fmt = getattr(model_cfg, "load_format", None)
+        ri_backend = getattr(model_cfg, "remote_instance_weight_loader_backend", None)
+        if (
+            str(getattr(load_fmt, "value", load_fmt) or "").lower() == "remote_instance"
+            and str(getattr(ri_backend, "value", ri_backend) or "").lower()
+            == "modelexpress"
+        ):
+            return False
+    except Exception:
+        pass
+    try:
+        if get_parallel().dwdp_size > 1:
+            return False
+    except (ValueError, RuntimeError, AttributeError):
+        pass
+    try:
+        lora = get_lora()
+        if lora.enable_lora or lora.lora_paths:
+            return False
+    except ValueError:
+        pass
+    try:
+        from sglang.srt.runtime_context import get_spec
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        spec = get_spec()
+        if (
+            getattr(spec, "uno_lora_path", None)
+            or SpeculativeAlgorithm.from_string(
+                getattr(spec, "speculative_algorithm", None)
+            ).is_uno()
+        ):
+            return False
+    except Exception:
+        pass
+    try:
+        exec_cfg = get_exec()
+        if (
+            exec_cfg.moe.enable_eplb
+            or exec_cfg.moe.enable_paged_experts
+            or getattr(exec_cfg.moe, "elastic_ep_backend", None) is not None
+            or exec_cfg.offload.cpu_offload_gb > 0
+            or exec_cfg.offload.offload_group_size > 0
+            or exec_cfg.graph.enable_torch_compile
+        ):
+            return False
+    except (ValueError, AttributeError):
+        pass
+    try:
+        if get_flags().capture.enable_torch_compile:
+            return False
+    except (ValueError, AttributeError):
+        pass
+    return True
 
 
 def _try_ppu_12bit_bf16_gemm(
@@ -289,6 +434,10 @@ def _is_sail_12bit_prepack_deferred() -> bool:
     return getattr(_SAIL_12BIT_DEFER_TLS, "depth", 0) > 0
 
 
+def _is_sail_12bit_draft_lm_head_deferred() -> bool:
+    return getattr(_SAIL_12BIT_DEFER_TLS, "draft_lm_head_depth", 0) > 0
+
+
 @contextmanager
 def defer_sail_12bit_prepack():
     """Suppress 12-bit prepacking while a loader invokes
@@ -301,15 +450,15 @@ def defer_sail_12bit_prepack():
         _SAIL_12BIT_DEFER_TLS.depth = depth
 
 
-def _cpu_offload_disables_sail_12bit_prepack() -> bool:
-    """Skip GPU 12-bit prepacking when CPU/group weight offload is active."""
+@contextmanager
+def defer_sail_12bit_draft_lm_head():
+    """Defer draft-worker ``lm_head`` prepacking until ownership is inspected."""
+    depth = getattr(_SAIL_12BIT_DEFER_TLS, "draft_lm_head_depth", 0)
+    _SAIL_12BIT_DEFER_TLS.draft_lm_head_depth = depth + 1
     try:
-        offload = get_exec().offload
-        return (getattr(offload, "cpu_offload_gb", 0) or 0) > 0 or (
-            getattr(offload, "offload_group_size", 0) or 0
-        ) > 0
-    except ValueError:
-        return False
+        yield
+    finally:
+        _SAIL_12BIT_DEFER_TLS.draft_lm_head_depth = depth
 
 
 def _lm_head_skips_sail_12bit_prepack(layer: torch.nn.Module) -> bool:
@@ -1388,6 +1537,25 @@ def _finalize_sail_12bit_fused_projections(
     )
 
     prepack = _get_sail_12bit_prepack()
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        par = get_parallel()
+        dcp_rep_q = bool(
+            par.dcp_enabled and par.dcp_replicate_q_proj and par.dcp_size > 1
+        )
+    except Exception:
+        dcp_rep_q = False
+
+    def _drop_shadowed(sub_mod: Optional[torch.nn.Module], *, mark_skip: bool = False):
+        sub_w = getattr(sub_mod, "weight", None)
+        if isinstance(sub_w, torch.Tensor):
+            _evict_tensor_cache(sub_w)
+            if mark_skip:
+                sub_w._sail_12bit_skip_pack = True
+            if seen is not None:
+                seen.add(id(sub_w))
+
     for _, module in model.named_modules():
         for fused_attr, shadowed_attrs in _SAIL_12BIT_FUSED_PROJECTIONS:
             fused = getattr(module, fused_attr, None)
@@ -1400,16 +1568,69 @@ def _finalize_sail_12bit_fused_projections(
             ):
                 continue
             for sub_attr in shadowed_attrs:
-                sub = getattr(module, sub_attr, None)
-                sub_w = getattr(sub, "weight", None)
-                if isinstance(sub_w, torch.Tensor):
-                    _evict_tensor_cache(sub_w)
-                    if seen is not None:
-                        seen.add(id(sub_w))
+                _drop_shadowed(getattr(module, sub_attr, None), mark_skip=True)
             if seen is None or id(fused) not in seen:
                 if seen is not None:
                     seen.add(id(fused))
                 prepack(fused)
+
+        # Kimi-K3/K3.1 KDA fused input projection (_bfa_w shadows fused_qkvg_proj
+        # and executes kimi_k3_tiny_gemm directly rather than bf16_gemm_dispatch).
+        bfa_w = getattr(module, "_bfa_w", None)
+        if (
+            isinstance(bfa_w, torch.Tensor)
+            and getattr(module, "_bfa_scale", None) is None
+            and getattr(module, "_bfa_includes_qkvg", False)
+            and type(bfa_w.data) is torch.Tensor
+            and bfa_w.is_cuda
+            and bfa_w.ndim == 2
+            and bfa_w.dtype == torch.bfloat16
+        ):
+            for sub_attr in ("fused_qkvg_proj", "f_a_proj", "b_proj"):
+                _drop_shadowed(getattr(module, sub_attr, None), mark_skip=True)
+
+        # Kimi-K3/K3.1 MoE fused FP32 front (_front_w shadows underlying BF16 modules).
+        if isinstance(getattr(module, "_front_w", None), torch.Tensor):
+            if getattr(module, "_eligible_for_fused_front", False):
+                shared = getattr(module, "shared_experts", None)
+                for sub_mod in (
+                    getattr(shared, "gate_up_proj", None),
+                    getattr(shared, "down_proj", None),
+                    getattr(module, "gate", None),
+                    getattr(module, "routed_expert_down_proj", None),
+                ):
+                    _drop_shadowed(sub_mod, mark_skip=True)
+            elif getattr(module, "_ep_front_eligible", False):
+                for sub_mod in (
+                    getattr(module, "gate", None),
+                    getattr(module, "routed_expert_down_proj", None),
+                ):
+                    _drop_shadowed(sub_mod, mark_skip=True)
+
+        # MLA dcp_replicate_q_proj rebinds qp.weight.data after alloc_memory_pool.
+        if (
+            dcp_rep_q
+            and getattr(module, "w_kc", None) is not None
+            and hasattr(module, "has_q_b_proj")
+        ):
+            qp = getattr(module, "q_b_proj" if module.has_q_b_proj else "q_proj", None)
+            if isinstance(getattr(qp, "quant_method", None), UnquantizedLinearMethod):
+                _drop_shadowed(qp, mark_skip=True)
+
+        # Step5Indexer on PPU merges sparse_indexer_{q,k,z} into qkz_weight
+        # (qkz_tokens is None) and executes F.linear(hidden_states, qkz_weight).
+        if (
+            isinstance(getattr(module, "qkz_weight", None), torch.Tensor)
+            and getattr(module, "qkz_tokens", "unset") is None
+            and not getattr(module, "use_cutedsl_qkz", False)
+        ):
+            for sub_attr in (
+                "sparse_indexer_q",
+                "sparse_indexer_k",
+                "sparse_indexer_z",
+            ):
+                _drop_shadowed(getattr(module, sub_attr, None), mark_skip=True)
+
         for linear_attr in _SAIL_12BIT_DIRECT_DISPATCH_LINEARS:
             sub = getattr(module, linear_attr, None)
             if (
@@ -1432,6 +1653,73 @@ def _finalize_sail_12bit_fused_projections(
                 prepack(sub_w)
 
 
+def _sail_12bit_lm_heads(model: torch.nn.Module) -> list[torch.nn.Module]:
+    heads: list[torch.nn.Module] = []
+    seen_mods: set[int] = set()
+    for head in _unquantized_lm_heads(model):
+        if id(head) not in seen_mods:
+            seen_mods.add(id(head))
+            heads.append(head)
+    for name, module in model.named_modules(remove_duplicate=False):
+        if id(module) in seen_mods:
+            continue
+        leaf = name.rsplit(".", 1)[-1]
+        qm = getattr(module, "quant_method", None)
+        if (
+            isinstance(qm, UnquantizedLinearMethod)
+            and (_is_parallel_lm_head(module) or leaf == "lm_head")
+        ) or (isinstance(module, torch.nn.Linear) and qm is None and leaf == "lm_head"):
+            seen_mods.add(id(module))
+            heads.append(module)
+    return heads
+
+
+def _mro_class_names(obj: Optional[object]) -> tuple[str, ...]:
+    if obj is None:
+        return ()
+    return tuple(c.__name__ for c in type(obj).__mro__)
+
+
+def _model_bypasses_sail_12bit_lm_head(model: torch.nn.Module) -> bool:
+    """Return True if ``model`` runs a custom FP32/DSpark/centroid LM-head path."""
+    inner = getattr(model, "language_model", None)
+    if getattr(model, "use_ordered_embeddings", False) or getattr(
+        inner, "use_ordered_embeddings", False
+    ):
+        return True
+    lp = getattr(model, "logits_processor", None) or getattr(
+        inner, "logits_processor", None
+    )
+    if getattr(lp, "use_fp32_output", False):
+        return True
+    if any(
+        "DSpark" in cls_name
+        for cls_name in (_mro_class_names(model) + _mro_class_names(inner))
+    ):
+        return True
+    return False
+
+
+def _evict_skipped_model_lm_heads(
+    model: torch.nn.Module, seen: Optional[set[int]] = None
+) -> bool:
+    if not _model_bypasses_sail_12bit_lm_head(model):
+        return False
+    from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+        _evict_tensor_cache,
+    )
+
+    for head in _sail_12bit_lm_heads(model):
+        head._sail_12bit_skip_prepack = True
+        weight = getattr(head, "weight", None)
+        if isinstance(weight, torch.Tensor):
+            _evict_tensor_cache(weight)
+            weight._sail_12bit_skip_pack = True
+            if seen is not None:
+                seen.add(id(weight))
+    return True
+
+
 def finalize_sail_12bit_model_weights(model: torch.nn.Module) -> None:
     """Prepack all eligible BF16 dense and LM-head weights after a deferred load.
 
@@ -1443,36 +1731,47 @@ def finalize_sail_12bit_model_weights(model: torch.nn.Module) -> None:
     if (
         not _is_ppu
         or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
-        or _cpu_offload_disables_sail_12bit_prepack()
         or _is_sail_12bit_prepack_deferred()
+        or not _get_sail_12bit_configured()()
     ):
         return
     seen: set[int] = set()
     _finalize_sail_12bit_fused_projections(model, seen)
+    skip_model_lm_head = _evict_skipped_model_lm_heads(model, seen)
     for _, module in model.named_modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, UnquantizedLinearMethod):
-            if _is_parallel_lm_head(module) and _lm_head_skips_sail_12bit_prepack(
-                module
+            if _is_parallel_lm_head(module) and (
+                skip_model_lm_head
+                or _is_sail_12bit_draft_lm_head_deferred()
+                or _lm_head_skips_sail_12bit_prepack(module)
             ):
                 continue
             weight = getattr(module, "weight", None)
             if (
                 weight is not None
                 and id(weight) not in seen
+                and not weight.requires_grad
                 and type(weight.data) is torch.Tensor
                 and weight.is_cuda
                 and weight.dtype == torch.bfloat16
             ):
                 seen.add(id(weight))
                 _get_sail_12bit_prepack()(weight)
-    for head in _unquantized_lm_heads(model):
+        elif isinstance(quant_method, UnquantizedFusedMoEMethod) and getattr(
+            quant_method, "_moe_weights_post_processed", False
+        ):
+            quant_method._maybe_pack_sail_12bit_moe(module)
+    if skip_model_lm_head or _is_sail_12bit_draft_lm_head_deferred():
+        return
+    for head in _sail_12bit_lm_heads(model):
         if _lm_head_skips_sail_12bit_prepack(head):
             continue
         weight = getattr(head, "weight", None)
         if (
             weight is not None
             and id(weight) not in seen
+            and not weight.requires_grad
             and type(weight.data) is torch.Tensor
             and weight.is_cuda
             and weight.dtype == torch.bfloat16
@@ -1482,34 +1781,130 @@ def finalize_sail_12bit_model_weights(model: torch.nn.Module) -> None:
 
 
 def finalize_sail_12bit_tied_lm_head(model: torch.nn.Module) -> None:
-    """Prepack tied unquantized ``lm_head`` embeddings and fused decode projections.
+    """Prepack tied/plain unquantized ``lm_head``s and fused decode projections.
 
     For models with ``tie_word_embeddings=True``, ``lm_head`` is a
-    ``VocabParallelEmbedding`` (not ``ParallelLMHead``), so its quant method
-    cannot distinguish it from a plain input embedding. Fused non-Parameter
-    decode projections (e.g. ``_fused_in_proj_weight``, ``qkv_gate_weight``)
-    similarly bypass ``process_weights_after_loading`` while shadowing their
-    sub-projections. Finalizing both here keeps VRAM accounting accurate for
+    ``VocabParallelEmbedding`` (not ``ParallelLMHead``), while untied plain
+    ``nn.Linear`` ``lm_head``s carry ``quant_method=None``; both bypass
+    ``process_weights_after_loading``. Fused non-Parameter decode projections
+    (e.g. ``_fused_in_proj_weight``, ``qkv_gate_weight``) similarly shadow their
+    sub-projections. Finalizing them here keeps VRAM accounting accurate for
     KV-cache sizing and memory-saver regions.
     """
     if (
         not _is_ppu
         or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
-        or _cpu_offload_disables_sail_12bit_prepack()
         or _is_sail_12bit_prepack_deferred()
+        or not _get_sail_12bit_configured()()
     ):
         return
     _finalize_sail_12bit_fused_projections(model)
-    for head in _unquantized_lm_heads(model):
-        if _is_parallel_lm_head(head) or _lm_head_skips_sail_12bit_prepack(head):
+    if _evict_skipped_model_lm_heads(model):
+        return
+    if _is_sail_12bit_draft_lm_head_deferred():
+        return
+    for head in _sail_12bit_lm_heads(model):
+        if (
+            _is_parallel_lm_head(head)
+            or isinstance(getattr(head, "quant_method", None), UnquantizedLinearMethod)
+            or _lm_head_skips_sail_12bit_prepack(head)
+        ):
             continue
         weight = getattr(head, "weight", None)
         if (
             weight is not None
+            and not weight.requires_grad
             and type(weight.data) is torch.Tensor
             and weight.is_cuda
             and weight.dtype == torch.bfloat16
         ):
+            _get_sail_12bit_prepack()(weight)
+
+
+def _draft_borrows_target_lm_head(model: torch.nn.Module) -> bool:
+    try:
+        from sglang.srt.runtime_context import get_spec
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
+    except Exception:
+        return False
+    if algo.is_none() or algo.is_standalone():
+        return False
+    inner = getattr(model, "language_model", None)
+    if algo.is_eagle3():
+        return bool(
+            getattr(model, "load_lm_head_from_target", False)
+            or getattr(inner, "load_lm_head_from_target", False)
+        )
+    if not (algo.is_eagle() or algo.is_frozen_kv_mtp()):
+        return False
+    if not hasattr(model, "set_embed_and_head"):
+        return False
+    if getattr(model, "_owns_lm_head", False) or getattr(inner, "_owns_lm_head", False):
+        return False
+    mro_names = _mro_class_names(model) + _mro_class_names(inner)
+    if any(
+        tag in cls_name
+        for cls_name in mro_names
+        for tag in ("Step5MTP", "Step3p5MTP", "IQuestQ1MTP", "Gemma4Assistant")
+    ):
+        return False
+    return True
+
+
+def finalize_sail_12bit_draft_lm_head(model: torch.nn.Module) -> None:
+    """Prepack draft ``lm_head`` only when the draft owns its loaded weights."""
+    if (
+        not _is_ppu
+        or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        or _is_sail_12bit_prepack_deferred()
+        or not _get_sail_12bit_configured()()
+    ):
+        return
+    if _evict_skipped_model_lm_heads(model):
+        return
+    heads = _sail_12bit_lm_heads(model)
+    if _draft_borrows_target_lm_head(model):
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            _DENSE_12BIT_CACHE,
+            _evict_tensor_cache,
+        )
+
+        for head in heads:
+            weight = getattr(head, "weight", None)
+            if isinstance(weight, torch.Tensor):
+                _evict_tensor_cache(weight)
+                weight._sail_12bit_skip_pack = True
+        orig_set = getattr(model, "set_embed_and_head", None)
+        if callable(orig_set) and not getattr(
+            model, "_sail_12bit_wrapped_set_head", False
+        ):
+
+            def _wrapped_set_embed_and_head(embed, head):
+                if isinstance(head, torch.Tensor) and not any(
+                    k[0] == id(head) for k in _DENSE_12BIT_CACHE
+                ):
+                    head._sail_12bit_skip_pack = True
+                return orig_set(embed, head)
+
+            model.set_embed_and_head = _wrapped_set_embed_and_head
+            model._sail_12bit_wrapped_set_head = True
+        return
+    seen: set[int] = set()
+    for head in heads:
+        if _lm_head_skips_sail_12bit_prepack(head):
+            continue
+        weight = getattr(head, "weight", None)
+        if (
+            weight is not None
+            and id(weight) not in seen
+            and not weight.requires_grad
+            and type(weight.data) is torch.Tensor
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+        ):
+            seen.add(id(weight))
             _get_sail_12bit_prepack()(weight)
 
 
@@ -1565,12 +1960,13 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             _is_ppu
             and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
             and not _is_sail_12bit_prepack_deferred()
+            and not _is_sail_12bit_draft_lm_head_deferred()
             and _is_parallel_lm_head(layer)
             and weight is not None
             and type(weight.data) is torch.Tensor
             and weight.is_cuda
             and weight.dtype == torch.bfloat16
-            and not _cpu_offload_disables_sail_12bit_prepack()
+            and _get_sail_12bit_configured()()
             and not _lm_head_skips_sail_12bit_prepack(layer)
         ):
             _get_sail_12bit_prepack()(weight)
@@ -1665,9 +2061,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and type(layer.weight.data) is torch.Tensor
             and layer.weight.is_cuda
             and layer.weight.dtype == torch.bfloat16
-            and not _cpu_offload_disables_sail_12bit_prepack()
+            and _get_sail_12bit_configured()()
             and not (
-                _is_parallel_lm_head(layer) and _lm_head_skips_sail_12bit_prepack(layer)
+                _is_parallel_lm_head(layer)
+                and (
+                    _is_sail_12bit_draft_lm_head_deferred()
+                    or _lm_head_skips_sail_12bit_prepack(layer)
+                )
             )
         ):
             _get_sail_12bit_prepack()(layer.weight)
@@ -2015,6 +2415,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # Set by process_weights_after_loading when w13 rows are permuted to
         # interleave gate/up for the fused swiglu up-GEMM epilogue.
         self.w13_swiglu_interleaved = False
+        self._has_sail_12bit_moe = False
 
     def create_weights(
         self,
@@ -2195,7 +2596,66 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
 
         prepare_gluon_moe_weights(layer)
+        self._moe_weights_post_processed = True
+        self._maybe_pack_sail_12bit_moe(layer)
         return
+
+    def _maybe_pack_sail_12bit_moe(self, layer: torch.nn.Module) -> None:
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        if type(self) is not UnquantizedFusedMoEMethod or type(layer) is not FusedMoE:
+            self._has_sail_12bit_moe = False
+            return
+        if _is_sail_12bit_prepack_deferred():
+            self._has_sail_12bit_moe = (
+                getattr(layer.w13_weight, "_sail_12bit_moe", None) is not None
+            )
+            return
+        if getattr(layer, "_sail_12bit_moe_pack_attempted", False):
+            self._has_sail_12bit_moe = (
+                getattr(layer.w13_weight, "_sail_12bit_moe", None) is not None
+            )
+            return
+        layer._sail_12bit_moe_pack_attempted = True
+        runner_backend = self.get_moe_runner_backend(layer)
+        moe_cfg = getattr(self, "moe_runner_config", None) or getattr(
+            layer, "moe_runner_config", None
+        )
+        if (
+            _is_ppu
+            and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+            and _get_sail_12bit_configured()()
+            and moe_cfg is not None
+            and runner_backend is not None
+            and (runner_backend.is_triton() or runner_backend.is_deep_gemm())
+            and not self.use_flashinfer_cutlass
+            and not self.use_flashinfer_trtllm_moe
+            and self._aiter_runner is None
+            and getattr(layer, "_gluon_moe_backend", None) is None
+            and get_moe_a2a_backend().is_none()
+            and _sail_12bit_moe_runtime_allowed()
+            and not self.w13_swiglu_interleaved
+            and not hasattr(layer, "inference_moe_w13_interleaved")
+            and getattr(layer, "w13_weight_bias", None) is None
+            and getattr(layer, "w2_weight_bias", None) is None
+            and moe_cfg.activation == "silu"
+            and moe_cfg.is_gated
+            and not moe_cfg.no_combine
+            and not getattr(moe_cfg, "use_tp_all_gather_activation", False)
+            and (
+                not moe_cfg.apply_router_weight_on_input
+                or getattr(moe_cfg, "top_k", None) == 1
+            )
+            and moe_cfg.gemm1_alpha is None
+            and getattr(moe_cfg, "gemm1_beta", None) is None
+            and moe_cfg.gemm1_clamp_limit is None
+            and moe_cfg.swiglu_limit is None
+            and getattr(moe_cfg, "silu_clamp_mode", None) is None
+        ):
+            _get_sail_12bit_moe_pack()(layer, sync_tp_peers=True)
+        self._has_sail_12bit_moe = (
+            getattr(layer.w13_weight, "_sail_12bit_moe", None) is not None
+        )
 
     def _maybe_interleave_w13_for_fused_swiglu(self, layer: torch.nn.Module) -> None:
         """Permute W13 rows so the triton up-GEMM epilogue can apply the SwiGLU.
@@ -2565,6 +3025,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
     # (pre-existing behavior); under torch.compile the dedicated
     # fused_moe_forward_native is installed instead via this hook.
     def _torch_compile_forward(self, num_tokens: int) -> Optional[Callable]:
+        if getattr(self, "_has_sail_12bit_moe", False):
+            # Raw BF16 weights may have been released in favor of 12-bit packed
+            # weights; keep forward_cuda so the 12-bit kernel or unpack runs.
+            return None
         # torch.compile on this layer only pays off at bs=1; keep the
         # optimized dispatch otherwise.
         if num_tokens == 1:
@@ -2581,11 +3045,54 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
         x = dispatch_output.hidden_states
+        w13_weight = layer.w13_weight
+        w2_weight = layer.w2_weight
+
+        if (
+            _is_ppu
+            and getattr(w13_weight, "_sail_12bit_moe", None) is not None
+            and getattr(w2_weight, "_sail_12bit_moe", None) is not None
+        ):
+            (
+                DispatchOutputChecker,
+                TopKOutputChecker,
+                StandardCombineInput,
+            ) = _get_sail_12bit_moe_types()
+            if (
+                not torch.compiler.is_compiling()
+                and not x.requires_grad
+                and DispatchOutputChecker.format_is_standard(dispatch_output)
+                and dispatch_output.hidden_states_scale is None
+                and TopKOutputChecker.format_is_standard(dispatch_output.topk_output)
+            ):
+                topk_output = dispatch_output.topk_output
+                cfg = self.moe_runner_config
+                out_12bit = _get_sail_12bit_moe_forward()(
+                    x,
+                    w13_weight,
+                    w2_weight,
+                    topk_output.topk_weights,
+                    topk_output.topk_ids,
+                    activation=cfg.activation,
+                    is_gated=cfg.is_gated,
+                    no_combine=cfg.no_combine,
+                    apply_router_weight_on_input=cfg.apply_router_weight_on_input,
+                    routed_scaling_factor=cfg.routed_scaling_factor,
+                    gemm1_alpha=cfg.gemm1_alpha,
+                    gemm1_beta=getattr(cfg, "gemm1_beta", None),
+                    gemm1_clamp_limit=cfg.gemm1_clamp_limit,
+                    swiglu_limit=cfg.swiglu_limit,
+                    silu_clamp_mode=getattr(cfg, "silu_clamp_mode", None),
+                    use_tp_all_gather_activation=getattr(
+                        cfg, "use_tp_all_gather_activation", False
+                    ),
+                )
+                if out_12bit is not None:
+                    return StandardCombineInput(hidden_states=out_12bit)
+            w13_weight, w2_weight = _get_sail_12bit_moe_unpack()(w13_weight, w2_weight)
 
         backend = self.runner.runner_backend
         if backend.is_deep_gemm():
-            w13_weight = layer.w13_weight
-            w2_weight = layer.w2_weight
             from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 
             # Only use_fp8=False when SGLANG_DEEPEP_BF16_DISPATCH is true,
@@ -2605,8 +3112,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
             quant_info = FlashInferCutlassMoeQuantInfo(
                 quant_type="bf16",
-                w13_weight=layer.w13_weight,
-                w2_weight=layer.w2_weight,
+                w13_weight=w13_weight,
+                w2_weight=w2_weight,
                 output_dtype=x.dtype,
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
@@ -2620,8 +3127,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             )
 
             quant_info = FlashInferTrtllmBf16MoeQuantInfo(
-                gemm1_weights=layer.w13_weight,
-                gemm2_weights=layer.w2_weight,
+                gemm1_weights=w13_weight,
+                gemm2_weights=w2_weight,
                 global_num_experts=layer.num_experts,
                 local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
                 gemm1_clamp_limit=getattr(
@@ -2639,16 +3146,16 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 )
 
                 quant_info = AiterMoeQuantInfo(
-                    w13_weight=layer.w13_weight,
-                    w2_weight=layer.w2_weight,
+                    w13_weight=w13_weight,
+                    w2_weight=w2_weight,
                     expert_mask=layer.dispatcher.expert_mask_gpu,
                     swiglu_limit=aiter_swiglu_oai_limit(self.moe_runner_config) or 0.0,
                 )
                 return self._aiter_runner.run(dispatch_output, quant_info)
 
             quant_info = TritonMoeQuantInfo(
-                w13_weight=layer.w13_weight,
-                w2_weight=layer.w2_weight,
+                w13_weight=w13_weight,
+                w2_weight=w2_weight,
                 b13=getattr(layer, "w13_weight_bias", None),
                 b2=getattr(layer, "w2_weight_bias", None),
                 fuse_swiglu_interleaved=self.w13_swiglu_interleaved,
@@ -2698,8 +3205,18 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         else:
             from sglang.srt.layers.moe.fused_moe_native import moe_forward_native
 
+            native_layer = (
+                _resolve_sail_12bit_moe_layer_for_native(layer)
+                if _is_ppu
+                and getattr(layer.w13_weight, "_sail_12bit_moe", None) is not None
+                and (
+                    not getattr(layer.w13_weight, "_sail_12bit_bf16_kept", True)
+                    or not getattr(layer.w2_weight, "_sail_12bit_bf16_kept", True)
+                )
+                else layer
+            )
             output = moe_forward_native(
-                layer,
+                native_layer,
                 x,
                 topk_output,
                 moe_runner_config,
@@ -2707,6 +3224,13 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             return StandardCombineInput(hidden_states=output)
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
+        if not getattr(layer.w13_weight, "_sail_12bit_bf16_kept", True) or not getattr(
+            layer.w2_weight, "_sail_12bit_bf16_kept", True
+        ):
+            raise RuntimeError(
+                "get_triton_quant_info requires retained BF16 MoE weights; "
+                "disable SGLANG_SAIL_12BIT_BF16_WEIGHTS for external Triton MoE consumers."
+            )
         return TritonMoeQuantInfo(
             w13_weight=layer.w13_weight,
             w2_weight=layer.w2_weight,

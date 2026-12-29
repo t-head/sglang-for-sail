@@ -16,8 +16,9 @@ import torch
 
 try:
     # Prefer external standalone `sinian-ops` wheel when installed
-    # (https://github.com/sinian-infra/SinianOps), falling back transparently
-    # to the in-tree `sglang.kernels.plugin_kernels.sinian_ops` copy.
+    # (https://github.com/sinian-infra/SinianOps), requiring the 0.2+/MoE
+    # contract so stale pre-MoE wheels fall back atomically to the in-tree copy.
+    import sinian_ops.moe as _sinian_ops_moe  # noqa: F401
     from sinian_ops.gemm import (
         PackedBF16_12Bit,
         gemm_bf16_w12bit,
@@ -94,14 +95,25 @@ def _is_cpu_offload_active() -> bool:
         return False
 
 
-def is_sail_12bit_bf16_enabled(device: Optional[torch.device] = None) -> bool:
-    """Return True when 12-bit BF16 weight compression is opted in on PPU SM89+."""
+def is_sail_12bit_bf16_configured() -> bool:
+    """Rank-uniform check for whether SAIL 12-bit BF16 weight caching is active.
+
+    Accounts for the opt-in env flag and rank-uniform settings that disable
+    both prepacking and dispatch (deterministic / batch-invariant inference and
+    CPU / layer-group offloading). Per-device SM capability is intentionally
+    excluded so multi-rank guards stay uniform across mixed devices.
+    """
     return (
-        envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        is_sail()
+        and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
         and not _is_deterministic_inference_active()
         and not _is_cpu_offload_active()
-        and _is_sail_sm89_device(device)
     )
+
+
+def is_sail_12bit_bf16_enabled(device: Optional[torch.device] = None) -> bool:
+    """Return True when 12-bit BF16 weight compression is opted in on PPU SM89+."""
+    return is_sail_12bit_bf16_configured() and _is_sail_sm89_device(device)
 
 
 def clear_sail_12bit_dense_cache() -> None:
@@ -150,14 +162,46 @@ def _store_cache(
         pass
 
 
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
+    if t.numel() == 0:
+        ptr = t.data_ptr()
+        return (ptr, ptr)
+    elem = t.element_size()
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size <= 1:
+            continue
+        delta = (size - 1) * stride
+        if delta < 0:
+            min_off += delta
+        else:
+            max_off += delta
+    base = t.data_ptr()
+    return (base + min_off * elem, base + (max_off + 1) * elem)
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+    a_lo, a_hi = _tensor_byte_span(a)
+    b_lo, b_hi = _tensor_byte_span(b)
+    return a_lo < b_hi and b_lo < a_hi
+
+
 def _pack_dense_cached(
     weight: torch.Tensor, n: int, k: int, *, allow_small_shape: bool = False
 ) -> Optional[PackedBF16_12Bit | bool]:
-    # Never cache inference tensors (no version tracking for in-place mutations)
+    # Never cache inference tensors (no version tracking for in-place mutations),
+    # explicitly excluded tensors (e.g. post-KV-sizing speculative hot-token heads),
     # or transient sliced views (e.g. `weight[:num_org]` rebuilt every decode step).
-    if weight.is_inference() or (
-        not isinstance(weight, torch.nn.Parameter)
-        and getattr(weight, "_base", None) is not None
+    if (
+        weight.is_inference()
+        or getattr(weight, "_sail_12bit_skip_pack", False)
+        or (
+            not isinstance(weight, torch.nn.Parameter)
+            and getattr(weight, "_base", None) is not None
+        )
     ):
         return None
     ver = _tensor_version(weight)
@@ -215,6 +259,7 @@ def prepack_sail_12bit_dense(weight: torch.Tensor) -> bool:
         or not weight.is_cuda
         or weight.ndim != 2
         or weight.dtype != torch.bfloat16
+        or getattr(weight, "_sail_12bit_skip_pack", False)
     ):
         return False
     _evict_tensor_cache(weight)
@@ -256,6 +301,8 @@ def try_sail_12bit_dense_alloc(
         return None
     if not is_sail_12bit_bf16_enabled(weight.device):
         return None
+    if out is not None and _tensors_overlap(out, weight):
+        raise ValueError("try_sail_12bit_dense_alloc: `out` must not overlap `weight`")
     n, k = int(weight.shape[0]), int(weight.shape[1])
     if k <= 0 or x.shape[-1] != k:
         return None
@@ -301,6 +348,7 @@ __all__ = [
     "PackedBF16_12Bit",
     "clear_sail_12bit_dense_cache",
     "invalidate_sail_12bit_dense",
+    "is_sail_12bit_bf16_configured",
     "is_sail_12bit_bf16_enabled",
     "is_sail_12bit_dense_shape",
     "prepack_sail_12bit_dense",

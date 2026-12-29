@@ -77,6 +77,7 @@ class TestSinianOpsStandaloneIsolation(CustomTestCase):
 class TestSinianOpsBf1612BitDense(CustomTestCase):
     def tearDown(self):
         clear_sail_12bit_dense_cache()
+        super().tearDown()
 
     def test_opt_in_flag_default_off_and_batch_invariant_guard(self):
         self.assertIs(envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.default, False)
@@ -703,10 +704,13 @@ class TestSinianOpsBf1612BitDense(CustomTestCase):
 
             with (
                 patch(
-                    "sglang.srt.layers.quantization.unquant.get_exec",
+                    "sglang.srt.runtime_context.get_exec",
                     return_value=SimpleNamespace(
                         features=SimpleNamespace(enable_fp32_lm_head=False),
-                        deterministic=SimpleNamespace(rl_on_policy_target=None),
+                        deterministic=SimpleNamespace(
+                            rl_on_policy_target=None,
+                            enable_deterministic_inference=False,
+                        ),
                         offload=SimpleNamespace(cpu_offload_gb=4, offload_group_size=0),
                     ),
                 ),
@@ -921,6 +925,7 @@ class TestSinianOpsBf1612BitDense(CustomTestCase):
                 modelopt_quant=False,
                 is_multimodal=False,
                 is_generation=True,
+                model_impl="auto",
             )
             reason = StartupWeightLoadManager._get_unsupported_reason(
                 loader=DefaultModelLoader(overlap_load_cfg),
@@ -930,6 +935,466 @@ class TestSinianOpsBf1612BitDense(CustomTestCase):
             )
             self.assertIsNotNone(reason)
             self.assertIn("SGLANG_SAIL_12BIT_BF16_WEIGHTS", reason)
+
+            # Shared rank-uniform startup predicate: when CPU offload or deterministic
+            # inference disables 12-bit prepacking & dispatch, weight-update,
+            # weight-release, and startup-overlap guards must not blame 12-bit.
+            for disabled_exec in (
+                SimpleNamespace(
+                    features=SimpleNamespace(enable_weights_cpu_backup=False),
+                    deterministic=SimpleNamespace(enable_deterministic_inference=False),
+                    offload=SimpleNamespace(cpu_offload_gb=8, offload_group_size=0),
+                ),
+                SimpleNamespace(
+                    features=SimpleNamespace(enable_weights_cpu_backup=False),
+                    deterministic=SimpleNamespace(enable_deterministic_inference=True),
+                    offload=SimpleNamespace(cpu_offload_gb=0, offload_group_size=0),
+                ),
+            ):
+                with patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    return_value=disabled_exec,
+                ):
+                    self.assertFalse(sail_12bit.is_sail_12bit_bf16_configured())
+                    self.assertIsNone(_unsupported_derived_weight_cache_error(None))
+                    reason_disabled = StartupWeightLoadManager._get_unsupported_reason(
+                        loader=DefaultModelLoader(overlap_load_cfg),
+                        model_config=overlap_model_cfg,
+                        load_config=overlap_load_cfg,
+                        options=overlap_opts,
+                    )
+                    if reason_disabled is not None:
+                        self.assertNotIn(
+                            "SGLANG_SAIL_12BIT_BF16_WEIGHTS", reason_disabled
+                        )
+
+                    from sglang.srt.managers.io_struct import (
+                        ReleaseMemoryOccupationReqInput,
+                    )
+                    from sglang.srt.managers.scheduler_components import weight_updater
+
+                    class _TestWeightUpdater(
+                        weight_updater.SchedulerWeightUpdaterManager
+                    ):
+                        def __init__(self):
+                            pass
+
+                    upd_dis = _TestWeightUpdater()
+                    upd_dis.scheduler = None
+                    upd_dis.is_fully_idle = lambda **kwargs: True
+                    upd_dis.offload_tags = set()
+                    upd_dis.tp_worker = SimpleNamespace(
+                        model_runner=SimpleNamespace(model=torch.nn.Module())
+                    )
+                    upd_dis.memory_saver_adapter = SimpleNamespace(
+                        pause=lambda tag: None
+                    )
+                    with (
+                        patch.object(weight_updater, "assert_weight_cache_inactive"),
+                        patch.object(
+                            weight_updater,
+                            "control_request_all_gather_object",
+                            side_effect=lambda value: [value],
+                        ),
+                        patch.object(weight_updater, "control_request_barrier"),
+                    ):
+                        res_dis = upd_dis.release_memory_occupation(
+                            ReleaseMemoryOccupationReqInput(tags=["weights"])
+                        )
+                        self.assertTrue(res_dis.success)
+
+            # Flag-off zero-import & mock-adapter safety: when SGLANG_SAIL_12BIT_BF16_WEIGHTS=0,
+            # startup-overlap, weight-updater, LoRA LMHead, and release/resume memory
+            # occupation must not import bf16_12bit_weights/bf16_12bit_moe/sinian_ops
+            # and must not touch memory_saver_adapter.region on plain Mock() adapters.
+            import sys
+            from unittest.mock import Mock
+
+            from sglang.srt.managers.io_struct import (
+                ReleaseMemoryOccupationReqInput,
+                ResumeMemoryOccupationReqInput,
+            )
+            from sglang.srt.managers.scheduler_components import weight_updater
+
+            saved_mods = {}
+            tracked_prefixes = (
+                "sglang.srt.hardware_backend.sail.bf16_12bit",
+                "sglang.kernels.plugin_kernels.sinian_ops",
+                "sinian_ops",
+            )
+            for mod_name in list(sys.modules):
+                if mod_name.startswith(tracked_prefixes):
+                    saved_mods[mod_name] = sys.modules.pop(mod_name)
+            try:
+                with envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.override(False):
+                    _ = StartupWeightLoadManager._get_unsupported_reason(
+                        loader=DefaultModelLoader(overlap_load_cfg),
+                        model_config=overlap_model_cfg,
+                        load_config=overlap_load_cfg,
+                        options=overlap_opts,
+                    )
+                    self.assertIsNone(_unsupported_derived_weight_cache_error(None))
+
+                    class _PlainMockUpdater(
+                        weight_updater.SchedulerWeightUpdaterManager
+                    ):
+                        def __init__(self):
+                            pass
+
+                    plain_adapter = Mock()
+                    plain_upd = _PlainMockUpdater()
+                    plain_upd.scheduler = None
+                    plain_upd.is_fully_idle = lambda **kwargs: True
+                    plain_upd.offload_tags = set()
+                    plain_upd.tp_worker = SimpleNamespace(
+                        model_runner=SimpleNamespace(model=torch.nn.Module())
+                    )
+                    plain_upd.memory_saver_adapter = plain_adapter
+                    with (
+                        patch.object(weight_updater, "assert_weight_cache_inactive"),
+                        patch.object(
+                            weight_updater,
+                            "control_request_all_gather_object",
+                            side_effect=lambda value: [value],
+                        ),
+                        patch.object(weight_updater, "control_request_barrier"),
+                    ):
+                        rel_out = plain_upd.release_memory_occupation(
+                            ReleaseMemoryOccupationReqInput(tags=["weights"])
+                        )
+                        self.assertTrue(rel_out.success)
+                        plain_upd.resume_memory_occupation(
+                            ResumeMemoryOccupationReqInput(tags=["weights"])
+                        )
+                    self.assertEqual(plain_adapter.region.call_count, 0)
+                    leaked = [m for m in sys.modules if m.startswith(tracked_prefixes)]
+                    self.assertEqual(leaked, [])
+            finally:
+                sys.modules.update(saved_mods)
+
+            # LayeredModelLoader.load_model must finalize 12-bit LM-head prepacking
+            # before returning so KV sizing and weights memory region see it.
+            from sglang.srt.configs.device_config import DeviceConfig
+            from sglang.srt.model_loader.loader import LayeredModelLoader
+
+            class _LayeredDummyModel(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    head = TestLMHead()
+                    head.quant_method = UnquantizedEmbeddingMethod()
+                    head.register_parameter(
+                        "weight",
+                        torch.nn.Parameter(
+                            torch.empty((16384, 2048), dtype=torch.bfloat16),
+                            requires_grad=False,
+                        ),
+                    )
+                    self.lm_head = head
+
+                def load_weights_to_module(self, fqn, weights):
+                    if fqn == "lm_head":
+                        self.lm_head.weight.data.copy_(weights["lm_head.weight"])
+
+            layered_real_w = (
+                torch.randn((16384, 2048), dtype=torch.bfloat16, device="cuda") * 0.02
+            )
+            clear_sail_12bit_dense_cache()
+            layered_loader = LayeredModelLoader(LoadConfig())
+            with (
+                patch(
+                    "sglang.srt.model_loader.loader._get_quantization_config",
+                    return_value=None,
+                ),
+                patch(
+                    "sglang.srt.model_loader.loader._initialize_model",
+                    side_effect=lambda *a, **k: _LayeredDummyModel(),
+                ),
+                patch.object(
+                    LayeredModelLoader,
+                    "_get_all_weights",
+                    return_value={"lm_head.weight": layered_real_w},
+                ),
+            ):
+                layered_model = layered_loader.load_model(
+                    model_config=SimpleNamespace(
+                        dtype=torch.bfloat16, model_path="dummy-layered"
+                    ),
+                    device_config=DeviceConfig("cuda", 0),
+                )
+            self.assertIn(
+                id(layered_model.lm_head.weight),
+                {k[0] for k in sail_12bit._DENSE_12BIT_CACHE},
+            )
+            clear_sail_12bit_dense_cache()
+
+            # ParallelLMHeadWithLoRA must consume the prepacked 12-bit base projection
+            # (both without and with an active LoRA adapter) rather than stranding it.
+            from sglang.srt.lora.layers import ParallelLMHeadWithLoRA
+
+            lora_base_head = TestLMHead()
+            lora_base_head.quant_method = UnquantizedEmbeddingMethod()
+            lora_base_head.register_parameter(
+                "weight",
+                torch.nn.Parameter(lm_head_aligned.weight.detach().clone(), False),
+            )
+            lora_base_head.embedding_dim = 2048
+            lora_base_head.org_vocab_size = 16384
+            lora_base_head.tp_size = 1
+            lora_base_head.bias = None
+            clear_sail_12bit_dense_cache()
+            lora_base_head.quant_method.process_weights_after_loading(lora_base_head)
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 1)
+
+            batch_info_state = {"info": None}
+            dummy_lora_backend = SimpleNamespace(
+                get_batch_info=lambda: batch_info_state["info"],
+                skip_inactive_lora_batches=True,
+                skip_inactive_dense_lora=True,
+                _lm_head_pass_idx=None,
+                lm_head_pass_batch_infos=None,
+                lm_head_batch_info=None,
+                forward_with_base=lambda layer, x, base_fn, *a, **k: base_fn() + 0.25,
+            )
+            with patch(
+                "sglang.srt.layers.quantization.unquant.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_fp32_lm_head=False),
+                    deterministic=SimpleNamespace(rl_on_policy_target=None),
+                ),
+            ):
+                lora_head = ParallelLMHeadWithLoRA(lora_base_head, dummy_lora_backend)
+            with patch(
+                "sglang.srt.hardware_backend.sail.bf16_12bit_weights.gemm_bf16_w12bit",
+                wraps=sail_12bit.gemm_bf16_w12bit,
+            ) as spy_lora_head:
+                out_no_adapter = lora_head(x_mut)
+                self.assertEqual(spy_lora_head.call_count, 1)
+                lora_head.set_lora = True
+                batch_info_state["info"] = SimpleNamespace(has_active_lora=True)
+                lora_head.lm_head_A_buffer = torch.empty(0, device="cuda")
+                lora_head.lm_head_B_buffer = torch.empty(0, device="cuda")
+                out_with_adapter = lora_head(x_mut)
+                self.assertEqual(spy_lora_head.call_count, 2)
+            ref_lora = torch.matmul(x_mut, lora_base_head.weight.T)
+            self.assertGreater(
+                F.cosine_similarity(
+                    ref_lora.float().flatten(), out_no_adapter.float().flatten(), dim=0
+                ).item(),
+                0.9999,
+            )
+            self.assertTrue(torch.allclose(out_with_adapter, out_no_adapter + 0.25))
+            with patch(
+                "sglang.srt.layers.quantization.unquant.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_fp32_lm_head=True),
+                    deterministic=SimpleNamespace(rl_on_policy_target=None),
+                ),
+            ):
+                lora_head_fp32 = ParallelLMHeadWithLoRA(
+                    lora_base_head, dummy_lora_backend
+                )
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+            _ = lora_head_fp32(x_mut)
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+            clear_sail_12bit_dense_cache()
+
+            # gemm_bf16_w12bit must reject `out` overlapping packed.{lo, hi, luts}
+            # before launch so copy-back paths never corrupt reusable packed weights
+            # (both with and without bias).
+            w_alias = (
+                torch.randn((6144, 2048), dtype=torch.bfloat16, device="cuda") * 0.02
+            )
+            p_alias = pack_dense(w_alias)
+            self.assertIsNotNone(p_alias)
+            b_alias = torch.randn((6144,), dtype=torch.bfloat16, device="cuda") * 0.01
+            x1_alias = torch.randn((1, 2048), dtype=torch.bfloat16, device="cuda") * 0.5
+            lo_snap = p_alias.lo.clone()
+            hi_snap = p_alias.hi.clone()
+            luts_snap = p_alias.luts.clone()
+            ref_before = gemm_bf16_w12bit(x1_alias, p_alias).clone()
+            # Packed luts for (6144, 2048) is 384*8 = 3072 bytes (< 6144*2 bytes),
+            # so use a zero-copy strided view into p_alias.luts alongside lo and hi views.
+            for bad_out in (
+                p_alias.lo.view(torch.bfloat16).flatten()[:6144].view(1, 6144),
+                p_alias.hi.view(torch.bfloat16).flatten()[:6144].view(1, 6144),
+                p_alias.luts.view(torch.bfloat16).as_strided((1, 6144), (0, 0)),
+            ):
+                for maybe_bias in (None, b_alias):
+                    with self.assertRaises(ValueError):
+                        gemm_bf16_w12bit(
+                            x1_alias, p_alias, bias=maybe_bias, out=bad_out
+                        )
+                    self.assertTrue(torch.equal(p_alias.lo, lo_snap))
+                    self.assertTrue(torch.equal(p_alias.hi, hi_snap))
+                    self.assertTrue(torch.equal(p_alias.luts, luts_snap))
+            self.assertTrue(
+                torch.equal(gemm_bf16_w12bit(x1_alias, p_alias), ref_before)
+            )
+
+            # try_sail_12bit_dense / try_sail_12bit_dense_alloc must reject `out`
+            # overlapping `weight`, and direct `dst is out` (bias=None & Split-K)
+            # C++ launches must bump `out._version`.
+            with self.assertRaises(ValueError):
+                sail_12bit.try_sail_12bit_dense_alloc(
+                    x1_alias, w_alias, out=w_alias[:1]
+                )
+            with self.assertRaises(ValueError):
+                try_sail_12bit_dense(x1_alias, w_alias, w_alias[:1])
+            direct_out = torch.empty((1, 6144), dtype=torch.bfloat16, device="cuda")
+            v0 = direct_out._version
+            res_direct = gemm_bf16_w12bit(x1_alias, p_alias, out=direct_out)
+            self.assertIs(res_direct, direct_out)
+            self.assertGreater(direct_out._version, v0)
+            w_sk = (
+                torch.randn((4096, 12288), dtype=torch.bfloat16, device="cuda") * 0.02
+            )
+            p_sk = pack_dense(w_sk)
+            x_sk = torch.randn((4, 12288), dtype=torch.bfloat16, device="cuda") * 0.5
+            sk_out = torch.empty((4, 4096), dtype=torch.bfloat16, device="cuda")
+            v_sk0 = sk_out._version
+            res_sk = gemm_bf16_w12bit(x_sk, p_sk, out=sk_out)
+            self.assertIs(res_sk, sk_out)
+            self.assertGreater(sk_out._version, v_sk0)
+            clear_sail_12bit_dense_cache()
+
+            # Speculative draft lm_head deferral: target-borrowing MTP/EAGLE drafts
+            # skip uninitialized lm_head prepacking and mark _sail_12bit_skip_pack,
+            # while standalone / own-head drafts still prepack inside weights region.
+            from sglang.srt.layers.quantization.unquant import (
+                defer_sail_12bit_draft_lm_head,
+                finalize_sail_12bit_draft_lm_head,
+            )
+
+            class _DraftMTPDummy(torch.nn.Module):
+                def __init__(self, w_t):
+                    super().__init__()
+                    head = TestLMHead()
+                    head.quant_method = UnquantizedEmbeddingMethod()
+                    head.register_parameter(
+                        "weight", torch.nn.Parameter(w_t.detach().clone(), False)
+                    )
+                    self.lm_head = head
+
+                def set_embed_and_head(self, embed, head):
+                    del self.lm_head.weight
+                    self.lm_head.weight = head
+
+            draft_mtp = _DraftMTPDummy(lm_head_aligned.weight)
+            clear_sail_12bit_dense_cache()
+            with defer_sail_12bit_draft_lm_head():
+                draft_mtp.lm_head.quant_method.process_weights_after_loading(
+                    draft_mtp.lm_head
+                )
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+            with patch(
+                "sglang.srt.runtime_context.get_spec",
+                return_value=SimpleNamespace(speculative_algorithm="NEXTN"),
+            ):
+                finalize_sail_12bit_draft_lm_head(draft_mtp)
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+            self.assertTrue(
+                getattr(draft_mtp.lm_head.weight, "_sail_12bit_skip_pack", False)
+            )
+            self.assertIsNone(
+                sail_12bit.try_sail_12bit_dense_alloc(x_mut, draft_mtp.lm_head.weight)
+            )
+            # Post-KV-sizing hot_token_id sliced head bound via set_embed_and_head
+            # must also receive _sail_12bit_skip_pack automatically.
+            hot_head = lm_head_aligned.weight.detach().clone()[:4096].contiguous()
+            draft_mtp.set_embed_and_head(None, hot_head)
+            self.assertTrue(getattr(hot_head, "_sail_12bit_skip_pack", False))
+            self.assertIsNone(
+                sail_12bit.try_sail_12bit_dense_alloc(x_mut, draft_mtp.lm_head.weight)
+            )
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+
+            draft_own = _DraftMTPDummy(lm_head_aligned.weight)
+            with patch(
+                "sglang.srt.runtime_context.get_spec",
+                return_value=SimpleNamespace(speculative_algorithm="STANDALONE"),
+            ):
+                finalize_sail_12bit_draft_lm_head(draft_own)
+            self.assertEqual(
+                {k[0] for k in sail_12bit._DENSE_12BIT_CACHE},
+                {id(draft_own.lm_head.weight)},
+            )
+            clear_sail_12bit_dense_cache()
+
+            # Own-head MTP/assistant draft architectures (Step5MTP, Step3p5MTP,
+            # IQuestQ1MTP, Gemma4AssistantForCausalLM) must prepack their own
+            # lm_head even under NEXTN/EAGLE/FROZEN_KV_MTP.
+            for own_cls_name in (
+                "Step5MTP",
+                "Step3p5MTP",
+                "IQuestQ1MTP",
+                "Gemma4AssistantForCausalLM",
+            ):
+                OwnCls = type(own_cls_name, (_DraftMTPDummy,), {})
+                own_inst = OwnCls(lm_head_aligned.weight)
+                with patch(
+                    "sglang.srt.runtime_context.get_spec",
+                    return_value=SimpleNamespace(speculative_algorithm="NEXTN"),
+                ):
+                    finalize_sail_12bit_draft_lm_head(own_inst)
+                self.assertEqual(
+                    {k[0] for k in sail_12bit._DENSE_12BIT_CACHE},
+                    {id(own_inst.lm_head.weight)},
+                )
+                clear_sail_12bit_dense_cache()
+
+            # Subclasses of Gemma4AssistantForCausalLM (Gemma4UnifiedAssistantForCausalLM)
+            # with untied plain nn.Linear lm_head must prepack via MRO + _sail_12bit_lm_heads,
+            # while centroid-ordered models (use_ordered_embeddings=True) skip/evict lm_head.
+            GemmaBaseCls = type("Gemma4AssistantForCausalLM", (torch.nn.Module,), {})
+            GemmaSubCls = type(
+                "Gemma4UnifiedAssistantForCausalLM",
+                (GemmaBaseCls,),
+                {"set_embed_and_head": lambda self, embed, head: None},
+            )
+            gemma_untied = GemmaSubCls()
+            gemma_untied.lm_head = torch.nn.Linear(
+                2048, 16384, bias=False, dtype=torch.bfloat16, device="cuda"
+            )
+            gemma_untied.lm_head.weight.data.copy_(lm_head_aligned.weight)
+            gemma_untied.lm_head.requires_grad_(False)
+            with patch(
+                "sglang.srt.runtime_context.get_spec",
+                return_value=SimpleNamespace(speculative_algorithm="FROZEN_KV_MTP"),
+            ):
+                finalize_sail_12bit_draft_lm_head(gemma_untied)
+            self.assertEqual(
+                {k[0] for k in sail_12bit._DENSE_12BIT_CACHE},
+                {id(gemma_untied.lm_head.weight)},
+            )
+            gemma_untied.use_ordered_embeddings = True
+            with patch(
+                "sglang.srt.runtime_context.get_spec",
+                return_value=SimpleNamespace(speculative_algorithm="FROZEN_KV_MTP"),
+            ):
+                finalize_sail_12bit_draft_lm_head(gemma_untied)
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+            self.assertTrue(
+                getattr(gemma_untied.lm_head.weight, "_sail_12bit_skip_pack", False)
+            )
+            clear_sail_12bit_dense_cache()
+
+            # Kimi-K3 _bfa_w (shadows fused_qkvg_proj and runs kimi_k3_tiny_gemm)
+            # must evict shadowed sub-projections without wasting VRAM on _bfa_w.
+            k3_kda = torch.nn.Module()
+            k3_qkvg = torch.nn.Module()
+            k3_qkvg.quant_method = UnquantizedLinearMethod()
+            k3_qkvg.register_parameter(
+                "weight", torch.nn.Parameter(fused_w[:6176], requires_grad=False)
+            )
+            k3_kda.fused_qkvg_proj = k3_qkvg
+            k3_kda._bfa_w = fused_w
+            k3_kda._bfa_scale = None
+            k3_kda._bfa_includes_qkvg = True
+            k3_qkvg.quant_method.process_weights_after_loading(k3_qkvg)
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 1)
+            finalize_sail_12bit_tied_lm_head(k3_kda)
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+            clear_sail_12bit_dense_cache()
 
             out_aligned = torch.empty((4, 16384), dtype=torch.bfloat16, device="cuda")
             with patch(
@@ -986,6 +1451,81 @@ class TestSinianOpsBf1612BitDense(CustomTestCase):
                 g.replay()
                 torch.cuda.synchronize()
                 self.assertTrue(torch.equal(out_d, out_cg["y"]))
+
+            # Standalone gemm_bf16_w12bit rejects requires_grad on x / bias / out
+            # so autograd callers fall back cleanly without dropping grad_fn.
+            x_grad = torch.randn(
+                (4, 2048), dtype=torch.bfloat16, device="cuda"
+            ).requires_grad_(True)
+            self.assertIsNone(gemm_bf16_w12bit(x_grad, p_pad))
+            b_grad = torch.randn(
+                (6176,), dtype=torch.bfloat16, device="cuda"
+            ).requires_grad_(True)
+            self.assertIsNone(gemm_bf16_w12bit(x_mut, p_pad, bias=b_grad))
+            out_grad = torch.empty(
+                (4, 6176), dtype=torch.bfloat16, device="cuda"
+            ).requires_grad_(True)
+            self.assertIsNone(gemm_bf16_w12bit(x_mut, p_pad, out=out_grad))
+
+            # Step5Indexer qkz_weight (qkz_tokens=None) and FP32 LogitsProcessor
+            # (e.g. MuseSpark1xLogitsProcessor.use_fp32_output=True) / DSpark heads
+            # evict and skip dead 12-bit prepack caches.
+            clear_sail_12bit_dense_cache()
+            indexer_mod = torch.nn.Module()
+            for sub_name, rows in (
+                ("sparse_indexer_q", 4096),
+                ("sparse_indexer_k", 4096),
+                ("sparse_indexer_z", 4096),
+            ):
+                sub_lin = torch.nn.Linear(
+                    4096, rows, bias=False, device="cuda", dtype=torch.bfloat16
+                )
+                sub_lin.weight.data.normal_(0.0, 0.02)
+                sub_lin.weight.requires_grad_(False)
+                sub_lin.quant_method = UnquantizedLinearMethod()
+                sub_lin.quant_method.process_weights_after_loading(sub_lin)
+                setattr(indexer_mod, sub_name, sub_lin)
+            indexer_mod.qkz_weight = (
+                torch.randn((12288, 4096), dtype=torch.bfloat16, device="cuda") * 0.02
+            )
+            indexer_mod.qkz_tokens = None
+            indexer_mod.use_cutedsl_qkz = False
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 3)
+
+            class ParallelLMHead(torch.nn.Module):
+                pass
+
+            fp32_model = torch.nn.Module()
+            fp32_model.indexer = indexer_mod
+            fp32_head = ParallelLMHead()
+            fp32_head.weight = torch.nn.Parameter(
+                torch.randn((4096, 4096), dtype=torch.bfloat16, device="cuda") * 0.02,
+                requires_grad=False,
+            )
+            fp32_head.quant_method = UnquantizedLinearMethod()
+            fp32_head.quant_method.process_weights_after_loading(fp32_head)
+            fp32_model.lm_head = fp32_head
+            fp32_lp = torch.nn.Module()
+            fp32_lp.use_fp32_output = True
+            fp32_model.logits_processor = fp32_lp
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 4)
+
+            finalize_sail_12bit_model_weights(fp32_model)
+            self.assertEqual(len(sail_12bit._DENSE_12BIT_CACHE), 0)
+            self.assertTrue(getattr(fp32_head, "_sail_12bit_skip_prepack", False))
+            self.assertTrue(getattr(fp32_head.weight, "_sail_12bit_skip_pack", False))
+            for sub_name in (
+                "sparse_indexer_q",
+                "sparse_indexer_k",
+                "sparse_indexer_z",
+            ):
+                self.assertTrue(
+                    getattr(
+                        getattr(indexer_mod, sub_name).weight,
+                        "_sail_12bit_skip_pack",
+                        False,
+                    )
+                )
 
 
 if __name__ == "__main__":

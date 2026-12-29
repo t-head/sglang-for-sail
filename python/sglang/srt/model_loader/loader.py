@@ -399,6 +399,13 @@ def post_load_weights(model: nn.Module) -> None:
         model.post_load_weights()
 
 
+def _check_model_weight_export_supported(model: nn.Module) -> None:
+    for module in model.modules():
+        reason = getattr(module, "_weight_export_error", None)
+        if reason is not None:
+            raise RuntimeError(reason)
+
+
 def _modules_with_quant_method(model: nn.Module):
     from sglang.srt.lora.layers import BaseLayerWithLoRA
 
@@ -1357,6 +1364,7 @@ class LayeredModelLoader(DefaultModelLoader):
 
             # Start calling on root module
             fill_module(model, [], weights)
+            finalize_sail_12bit_model_weights(model)
 
         return model.eval()
 
@@ -1994,6 +2002,7 @@ class ShardedStateLoader(BaseModelLoader):
         pattern: Optional[str] = None,
         max_size: Optional[int] = None,
     ) -> None:
+        _check_model_weight_export_supported(model)
         from safetensors.torch import save_file
 
         if pattern is None:
@@ -2458,18 +2467,21 @@ class PreshardedModelLoader(DefaultModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
-            self.load_weights_and_postprocess(
-                model,
-                self._get_all_weights(model_config, model),
-                target_device,
-            )
+            with defer_sail_12bit_prepack():
+                self.load_weights_and_postprocess(
+                    model,
+                    self._get_all_weights(model_config, model),
+                    target_device,
+                )
 
+            _check_model_weight_export_supported(model)
             state_dict = dict(model.state_dict())
             extras = self._collect_extra_tensors(model)
             self._dump_state_to_disk(state_dict, extras, presharded_dir, shard_config)
             del state_dict
             del extras
             gc.collect()
+            finalize_sail_12bit_model_weights(model)
 
         return model.eval()
 
@@ -3781,6 +3793,7 @@ class RemoteModelLoader(BaseModelLoader):
         model_path: str,
         url: str,
     ) -> None:
+        _check_model_weight_export_supported(model)
         with create_remote_connector(url) as client:
             assert get_connector_type(client) == ConnectorType.KV
             model_name = parse_model_name(url)

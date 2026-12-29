@@ -31,6 +31,7 @@ from sglang.srt.distributed.communication_op import (
     control_request_all_gather_object,
     control_request_barrier,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -71,12 +72,14 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_sail
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+_is_sail = is_sail()
 
 # The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
 RPC_METHODS = ("save_remote_model", "save_sharded_model")
@@ -575,14 +578,18 @@ class SchedulerWeightUpdaterManager:
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
 
-        if GPU_MEMORY_TYPE_WEIGHTS in tags:
-            from sglang.srt.environ import envs
+        if (
+            GPU_MEMORY_TYPE_WEIGHTS in tags
+            and _is_sail
+            and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+        ):
+            from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+                is_sail_12bit_bf16_configured,
+            )
             from sglang.srt.runtime_context import get_exec
-            from sglang.srt.utils import is_sail
 
             if (
-                is_sail()
-                and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+                is_sail_12bit_bf16_configured()
                 and not get_exec().features.enable_weights_cpu_backup
             ):
                 return ReleaseMemoryOccupationReqOutput(
@@ -616,6 +623,12 @@ class SchedulerWeightUpdaterManager:
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             assert_weight_cache_inactive("release_memory_occupation")
             self._drain_eplb()
+            if _is_sail and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get():
+                from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+                    clear_sail_12bit_moe_scratch,
+                )
+
+                clear_sail_12bit_moe_scratch()
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )
@@ -649,6 +662,15 @@ class SchedulerWeightUpdaterManager:
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             assert_weight_cache_inactive("resume_memory_occupation")
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
+            if _is_sail and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get():
+                from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+                    materialize_sail_12bit_moe_scratch,
+                )
+
+                materialize_sail_12bit_moe_scratch(
+                    memory_saver_adapter=self.memory_saver_adapter,
+                    weight_memory_tag=GPU_MEMORY_TYPE_WEIGHTS,
+                )
             control_request_barrier()
             _import_static_state(
                 self.tp_worker.model_runner.model,
@@ -685,9 +707,24 @@ class SchedulerWeightUpdaterManager:
         return ResumeMemoryOccupationReqOutput()
 
     def check_weights(self, recv_req: CheckWeightsReqInput):
+        err_msg: Optional[str] = None
+        payload = None
         try:
             role_payloads = []
             for role, runner in self._select_runners(recv_req.selector):
+                if recv_req.action == "raw_checksum":
+                    runner_model = getattr(runner, "model", None)
+                    if isinstance(runner_model, torch.nn.Module):
+                        wanted = None if recv_req.names is None else set(recv_req.names)
+                        for name, param in runner_model.named_parameters():
+                            if (wanted is None or name in wanted) and not getattr(
+                                param, "_sail_12bit_bf16_kept", True
+                            ):
+                                raise RuntimeError(
+                                    f"raw_checksum is unavailable for {name!r}: "
+                                    "raw BF16 MoE weights were released by "
+                                    "SGLANG_SAIL_12BIT_BF16_WEIGHTS."
+                                )
                 p = runner.check_weights(
                     action=recv_req.action,
                     allow_quant_error=recv_req.allow_quant_error,
@@ -698,13 +735,29 @@ class SchedulerWeightUpdaterManager:
                 if p is not None:
                     role_payloads.append((role, p))
             payload = _merge_checksum_payloads(role_payloads) if role_payloads else None
+        except Exception as e:
+            logger.warning(f"check_weights see error: {e}")
+            traceback.print_exc()
+            err_msg = f"{e}"
 
-            if payload is not None:
-                # One ChecksumInfo per rank, so the wire shape is a uniform List[ChecksumInfo].
-                payload = [
-                    msgspec.convert(p, ChecksumInfo)
-                    for p in control_request_all_gather_object(payload)
+        try:
+            outcomes = control_request_all_gather_object((payload, err_msg))
+            errors = (
+                [
+                    f"rank={rank}: {msg}"
+                    for rank, (_, msg) in enumerate(outcomes)
+                    if msg is not None
                 ]
+                if len(outcomes) > 1
+                else ([err_msg] if err_msg is not None else [])
+            )
+            if errors:
+                return CheckWeightsReqOutput(success=False, message="; ".join(errors))
+            if any(p is not None for p, _ in outcomes):
+                # One ChecksumInfo per rank, so the wire shape is a uniform List[ChecksumInfo].
+                payload = [msgspec.convert(p, ChecksumInfo) for p, _ in outcomes]
+            else:
+                payload = None
             return CheckWeightsReqOutput(
                 success=True, message="Success.", payload=payload
             )

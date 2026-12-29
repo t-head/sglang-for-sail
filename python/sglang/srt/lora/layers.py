@@ -325,6 +325,24 @@ class ParallelLMHeadWithLoRA(BaseLayerWithLoRA):
             device="cpu",
             pin_memory=True,
         )
+        from sglang.srt.layers.quantization.unquant import (
+            _is_ppu,
+            _lm_head_skips_sail_12bit_prepack,
+        )
+
+        self._allow_sail_12bit_base = _is_ppu and not _lm_head_skips_sail_12bit_prepack(
+            base_layer
+        )
+        if (
+            _is_ppu
+            and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+            and not self._allow_sail_12bit_base
+        ):
+            from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+                invalidate_sail_12bit_dense,
+            )
+
+            invalidate_sail_12bit_dense(self.weight)
 
     def set_lora_info(
         self,
@@ -405,10 +423,35 @@ class ParallelLMHeadWithLoRA(BaseLayerWithLoRA):
         return lora_output
 
     def forward(self, hidden_states: torch.Tensor):
+        bias = getattr(self.base_layer, "bias", None)
+
         def base_fn():
-            return F.linear(
-                hidden_states, self.weight, bias=getattr(self.base_layer, "bias", None)
-            )
+            if (
+                getattr(self, "_allow_sail_12bit_base", False)
+                and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+                and (bias is None or (bias.ndim == 1 and bias.dtype == torch.bfloat16))
+                and hidden_states.is_cuda
+                and hidden_states.dim() == 2
+                and 1 <= hidden_states.shape[0] <= 64
+                and hidden_states.shape[1] > 0
+                and hidden_states.dtype == torch.bfloat16
+                and type(self.weight.data) is torch.Tensor
+                and self.weight.dtype == torch.bfloat16
+                and not hidden_states.requires_grad
+                and not self.weight.requires_grad
+                and (bias is None or not bias.requires_grad)
+                and not torch.compiler.is_compiling()
+            ):
+                from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+                    try_sail_12bit_dense_alloc,
+                )
+
+                out_12bit = try_sail_12bit_dense_alloc(
+                    hidden_states, self.weight, bias=bias
+                )
+                if out_12bit is not None:
+                    return out_12bit
+            return F.linear(hidden_states, self.weight, bias=bias)
 
         if self.lora_active:
             return self.lora_backend.forward_with_base(
@@ -1030,6 +1073,15 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         if getattr(base_layer, "_mega_moe_mma_type", None) == SM80_INT8_MMA_TYPE:
             raise ValueError(
                 "PPU SM80 INT8 MegaMoE does not support routed-expert LoRA."
+            )
+        if not getattr(
+            getattr(base_layer, "w13_weight", None), "_sail_12bit_bf16_kept", True
+        ) or not getattr(
+            getattr(base_layer, "w2_weight", None), "_sail_12bit_bf16_kept", True
+        ):
+            raise ValueError(
+                "Routed-expert LoRA requires retained BF16 MoE weights; "
+                "restart with SGLANG_SAIL_12BIT_BF16_WEIGHTS=0."
             )
 
         # initializes FusedMoE with its own moe_runner for base path

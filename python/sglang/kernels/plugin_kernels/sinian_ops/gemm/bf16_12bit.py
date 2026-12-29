@@ -251,6 +251,33 @@ def unpack_dense(packed: PackedBF16_12Bit) -> torch.Tensor:
     return dst if packed.n_pad == packed.n else dst[: packed.n].contiguous()
 
 
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
+    if t.numel() == 0:
+        ptr = t.data_ptr()
+        return (ptr, ptr)
+    elem = t.element_size()
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size <= 1:
+            continue
+        delta = (size - 1) * stride
+        if delta < 0:
+            min_off += delta
+        else:
+            max_off += delta
+    base = t.data_ptr()
+    return (base + min_off * elem, base + (max_off + 1) * elem)
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+    a_lo, a_hi = _tensor_byte_span(a)
+    b_lo, b_hi = _tensor_byte_span(b)
+    return a_lo < b_hi and b_lo < a_hi
+
+
 def gemm_bf16_w12bit(
     x: torch.Tensor,
     packed: PackedBF16_12Bit,
@@ -270,6 +297,7 @@ def gemm_bf16_w12bit(
         or packed.k <= 0
         or x.dtype != torch.bfloat16
         or not x.is_cuda
+        or x.requires_grad
         or x.device != packed.device
         or x.shape[-1] != packed.k
     ):
@@ -277,15 +305,29 @@ def gemm_bf16_w12bit(
     orig_shape = x.shape
     expected_out_shape = (*orig_shape[:-1], packed.n)
     if bias is not None and (
-        bias.ndim != 1 or bias.shape[0] != packed.n or bias.device != x.device
+        bias.requires_grad
+        or bias.ndim != 1
+        or bias.shape[0] != packed.n
+        or bias.device != x.device
     ):
         return None
-    if out is not None and (
-        out.device != x.device
-        or out.dtype != torch.bfloat16
-        or tuple(out.shape) != expected_out_shape
-    ):
-        return None
+    if out is not None:
+        if (
+            _tensors_overlap(out, packed.lo)
+            or _tensors_overlap(out, packed.hi)
+            or _tensors_overlap(out, packed.luts)
+        ):
+            raise ValueError(
+                "gemm_bf16_w12bit: `out` must not overlap packed weight buffers "
+                "(lo, hi, luts)"
+            )
+        if (
+            out.requires_grad
+            or out.device != x.device
+            or out.dtype != torch.bfloat16
+            or tuple(out.shape) != expected_out_shape
+        ):
+            return None
     m = x.numel() // packed.k
     n, n_pad, k = packed.n, packed.n_pad, packed.k
     if m < 1 or m > max_dense_batch(n, k, has_bias=(bias is not None)):
@@ -319,17 +361,8 @@ def gemm_bf16_w12bit(
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
         and out.data_ptr() % 16 == 0
-        and out.untyped_storage().data_ptr() != x2d.untyped_storage().data_ptr()
-        and out.untyped_storage().data_ptr()
-        not in (
-            packed.lo.untyped_storage().data_ptr(),
-            packed.hi.untyped_storage().data_ptr(),
-            packed.luts.untyped_storage().data_ptr(),
-        )
-        and (
-            bias is None
-            or out.untyped_storage().data_ptr() != bias.untyped_storage().data_ptr()
-        )
+        and not _tensors_overlap(out, x2d)
+        and (bias is None or not _tensors_overlap(out, bias))
     ):
         dst = out
     else:
