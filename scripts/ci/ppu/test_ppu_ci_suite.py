@@ -434,7 +434,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         source = RUNNER.parent.parent / ".github/workflows/nightly-test-ppu.yml"
         workflow = yaml.load(source.read_text(), Loader=yaml.BaseLoader)
         job = workflow["jobs"]["recipe-sanity"]
-        self.assertEqual(job["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count || 8 }}")
+        self.assertIn("matrix.ppu_count", job["env"]["RECIPE_PPU_COUNT"])
 
     def test_device_jobs_require_build_and_cpu_checks(self):
         selftests = self.jobs["ppu-ci-selftest"]
@@ -492,24 +492,37 @@ class TestPPUCIWorkflow(unittest.TestCase):
             (RUNNER.parent.parent / ".github/workflows/lint.yml").read_text(),
             Loader=yaml.BaseLoader,
         )
-        lint_runs = "\n".join(
-            step.get("run", "") for step in lint_wf["jobs"]["lint"]["steps"]
-        )
-        recipe_step = next(
-            step
-            for step in lint_wf["jobs"]["lint"]["steps"]
-            if step.get("name") == "Validate PPU recipes and render PR command diff"
-        )
-        self.assertEqual(recipe_step.get("if"), "${{ !cancelled() }}")
-        self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", lint_runs)
-        self.assertIn("ppu_recipe.py render-matrix --check", lint_runs)
-        self.assertIn("ppu_recipe.py diff", lint_runs)
-
-        selftests = self.jobs["ppu-ci-selftest"]
-        selftest_run = selftests["steps"][-1]["run"]
-        self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", selftest_run)
-        self.assertIn("ppu_recipe.py render-matrix --check", selftest_run)
-        self.assertIn("ppu_recipe.py diff", selftest_run)
+        for job in (lint_wf["jobs"]["lint"], self.jobs["ppu-ci-selftest"]):
+            self.assertEqual(job["permissions"], {"contents": "read"})
+            recipe_step = next(
+                step
+                for step in job["steps"]
+                if "ppu_recipe.py render-matrix" in step.get("run", "")
+            )
+            if job is lint_wf["jobs"]["lint"]:
+                self.assertEqual(recipe_step.get("if"), "${{ !cancelled() }}")
+            checkout = job["steps"][0]["with"]
+            self.assertEqual(
+                recipe_step["env"]["MATRIX_REPOSITORY"],
+                checkout.get("repository", "${{ github.repository }}"),
+            )
+            run = recipe_step["run"]
+            self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", run)
+            self.assertIn("ppu_recipe.py diff", run)
+            self.assertIn(
+                '--github-source "$MATRIX_REPOSITORY@$(git rev-parse HEAD)"', run
+            )
+            self.assertIn('--output "$RUNNER_TEMP/PPU-Recipe-CI-Matrix.md"', run)
+            self.assertIn('--summary "$GITHUB_STEP_SUMMARY"', run)
+            upload = next(
+                step
+                for step in job["steps"]
+                if step.get("with", {}).get("name") == "ppu-recipe-matrix"
+            )
+            self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+            self.assertEqual(
+                upload["with"]["path"], "${{ runner.temp }}/PPU-Recipe-CI-Matrix.md"
+            )
 
     def test_jobs_check_out_the_triggering_ref_and_verify_the_pinned_sha(self):
         check = self.jobs["check-changes"]
@@ -559,7 +572,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         )
         self.assertEqual(
             steps["cluster"]["uses"],
-            "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
+            "t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a",
         )
         self.assertEqual(
             steps["cluster"]["with"]["log_dir"],

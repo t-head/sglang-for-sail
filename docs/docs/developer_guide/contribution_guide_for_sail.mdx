@@ -89,24 +89,24 @@ PPU recipe CI is configured under `test/ppu/`, with orchestration under `scripts
 | Location | Purpose |
 | --- | --- |
 | `test/ppu/recipes/` | Serving arguments, environment, features, presets, and hardware overrides. |
-| `test/ppu/policy/models/` | Per-model `fast_sanity` and `model_sanity` policies and resource requirements. |
-| `test/ppu/policy/datasets/` and `test/ppu/golden/` | Dataset definitions and accuracy references. |
+| `test/ppu/policy/models/` | CI workloads, references to recipe variants and presets, and Light Perf throughput checks. |
+| `test/ppu/policy/datasets/` and `test/ppu/golden/` | Dataset definitions, accuracy references, and end-to-end performance references. |
 | `test/ppu/unit/`, `test/ppu/module/`, `test/ppu/e2e/` | Device-facing tests, separate from recipe selection. |
 | `test/registered/` | Registered suites, including the single-device PPU suite. |
 
-See `scripts/ci/ppu/README.md` for runner prerequisites. The two tiers differ:
+See `scripts/ci/ppu/README.md` for runner prerequisites and workflow labels.
 
-- **Fast Sanity**: full-layer dummy weights, with streaming and non-streaming probes.
-- **Model Sanity**: real weights, full GSM8K evaluation, KV-cache checks, and diagnostic microbenchmarks.
-
-Recipe jobs request 2, 4, or 8 PPU cards; they are not an A → B → C single-/dual-device pipeline.
+- **Fast Sanity** uses dummy weights for streaming and non-streaming probes.
+- **Model Sanity** uses real weights for GSM8K evaluation, KV-cache checks and diagnostic microbenchmarks.
+- **Light Perf** selects serving settings from the recipe and runs the benchmark cases defined in the policy.
+- **E2E Perf** tests a disaggregated deployment selected by the policy.
 
 #### Add or update a Model Recipe
 
-Treat the committed `ppu-serving/v1` recipe as the source of serving parameters. When adding a model or changing its serving features or parameters, update `test/ppu/recipes/<org>/<model>.yaml` in the same PR. Use `test/ppu/recipes/zai-org/GLM-5.3.yaml` as a starting point and consult the [Model Recipe authoring guide](https://github.com/t-head/sglang-for-sail/blob/9b9cb110c178187bdf2bcdbfd0147a321afab0bc/test/ppu/AUTHORING.md). Use the supported preset slots as applicable (`prefill`, `decode`, `decode_ep`, and the PD pair `pd_prefill` / `pd_decode`) and place board-specific settings under `zhenwu_m890` or `zhenwu_810e`.
+Treat the committed `ppu-serving/v1` recipe as the source of serving parameters. When adding a model or changing its serving features or parameters, update `test/ppu/recipes/<org>/<model>.yaml` in the same PR. Consult `test/ppu/AUTHORING.md` in your checkout for the authoring rules. Use the supported preset slots as applicable (`prefill`, `decode`, `decode_ep`, and the PD pair `pd_prefill` / `pd_decode`) and place board-specific settings under `zhenwu_m890` or `zhenwu_810e`.
 
 - Keep private IPs, registry domains, host paths, physical NIC names, credentials, and shell commands out of YAML. Use `ppu.assets`, `hf_model_id`, and supported placeholders such as `{master_addr}` and `{ib_devices}`.
-- Leave cache switches and runner-injected options out of recipe arguments. The runner enables cache for accuracy validation and disables it for performance benchmarking. It supplies options such as `--host`, `--port`, `--load-format`, `--model-path`, and `--served-model-name`.
+- Leave cache switches and runner-injected options out of recipe arguments. The policy sets the cache mode for each workload. The runner supplies options such as `--host`, `--port`, `--load-format`, `--model-path`, and `--served-model-name`.
 - Coordinate with the test team before changing the recipe parser, PPU workflows, model gate eligibility, or accuracy tolerances. Confirm model weights and runner capacity before enabling a gate. Update `replaces_legacy_cases` in the model policy when a Model Sanity policy replaces existing cases.
 
 Update your checkout with the target branch before editing. Run these checks from the repository root with Python 3.12 and PyYAML. Use the `BASE_BRANCH` value you set above. If you cloned the main repository directly, replace `upstream` with `origin`.
@@ -115,12 +115,11 @@ Update your checkout with the target branch before editing. Run these checks fro
 python3 -m pip install PyYAML
 python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
 python3 -B scripts/ci/ppu/ppu_recipe.py diff --base-ref "upstream/$BASE_BRANCH"
-python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
 python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
 ```
 
-Commit the regenerated `test/ppu/README.md` with the recipe and let the generator own its contents. In a provisioned SAIL runtime, also run `validate --all --require-sglang-parser` to check the installed server parser.
+Lint and PR Test (PPU) automatically render the matrix during recipe validation. See `test/ppu/README.md` to find the run summary and download the `ppu-recipe-matrix` artifact. Use `render-matrix` without `--check` to preview the Markdown locally. In a provisioned SAIL runtime, also run `validate --all --require-sglang-parser` to check the installed server parser.
 
 If you are backporting to an older commit whose recipe CLI only provides `validate` and `resolve`, run `validate` and compare the output of `resolve` from the base and candidate with matching hardware, variant, and preset options.
 

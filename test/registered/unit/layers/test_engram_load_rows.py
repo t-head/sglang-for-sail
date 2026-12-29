@@ -1,14 +1,16 @@
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
 import unittest
+from unittest.mock import Mock
 
 import torch
 from torch import nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.arg_groups.engram_config import EngramReplication
 from sglang.srt.layers.engram import EngramEmbedding, _scale_region_bytes
+from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 DIM = 256
 BLOCK = 32
@@ -71,6 +73,49 @@ def _rows(embed: EngramEmbedding, ids: list[int]) -> torch.Tensor:
 
 
 class TestEngramLoadRows(unittest.TestCase):
+    def test_dummy_shared_host_writes_only_owned_rows(self):
+        """Initializing a full shared table on every rank races other writers."""
+        embed = _engram(8, row_start=4, rows=4, host_layout="shared")
+        embed.host_table.group = Mock()
+        # A second reference must not send the full table through generic init.
+        model = nn.Sequential(embed, nn.Linear(DIM, 1, bias=False), embed)
+        initialize_dummy_weights(model, low=0.25, high=0.75)
+
+        weight = embed.weight.float()
+        scales = embed.scale.view(torch.uint8)
+        self.assertTrue(torch.all(weight[:4] == 0))
+        self.assertTrue(torch.all(scales[:4] == 0))
+        self.assertTrue(torch.all((weight[4:] >= 0.25) & (weight[4:] <= 0.75)))
+        self.assertTrue(torch.all(scales[4:] == 127))
+        self.assertTrue(torch.all(model[1].weight >= 0.25))
+        embed.host_table.group.barrier.assert_called_once_with()
+
+    def test_dummy_host_scratch_is_bounded(self):
+        """A large FP8 table must not allocate a full-size FP16 temporary."""
+
+        class TrackScratch(TorchDispatchMode):
+            peak = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                if isinstance(out, torch.Tensor) and out.dtype == torch.float16:
+                    self.peak = max(self.peak, out.numel() * out.element_size())
+                return out
+
+        embed = _engram(32769, host_layout="sharded")
+        with TrackScratch() as track:
+            initialize_dummy_weights(embed, low=0.25, high=0.75, seed=82)
+        self.assertLessEqual(track.peak, 8 * 1024 * 1024)
+        # Check continuity of the seeded stream across chunks and the final row.
+        ref = torch.empty(embed.weight.shape, dtype=torch.float16)
+        ref.uniform_(0.25, 0.75, generator=torch.Generator().manual_seed(82))
+        self.assertTrue(
+            torch.equal(
+                embed.weight.view(torch.uint8),
+                ref.to(embed.weight.dtype).view(torch.uint8),
+            )
+        )
+
     def test_block_scale_lookup(self):
         embed = _engram(4)
         embed.weight.data.copy_(torch.full((4, DIM), 2.0).to(torch.float8_e4m3fn))
