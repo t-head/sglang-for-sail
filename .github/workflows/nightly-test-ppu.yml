@@ -22,7 +22,7 @@ on:
           - cpu_unit_test
           - ppu_unit_test
       target_ref:
-        description: Supported target branch or its current 40-char head SHA (blank uses selected branch)
+        description: Leave blank to test the selected branch, or confirm its name or exact commit SHA
         type: string
         default: ''
       model_filter:
@@ -150,7 +150,6 @@ jobs:
            (github.event_name == 'pull_request_target' && inputs.tier == 'model_sanity' &&
             inputs.pr_model_matrix != '')) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   pr-gate-multinode:
     if: >-
@@ -166,7 +165,6 @@ jobs:
           startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
           'run-ci-ppu' || 'run-ci-ppu-multinode' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   cluster-preflight:
     outputs:
@@ -210,6 +208,7 @@ jobs:
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
       pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
+      contracts: ${{ steps.contracts.outputs.cases }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
       has-single-node: ${{ steps.plan.outputs.has_single_node }}
@@ -319,7 +318,6 @@ jobs:
               --jq '.[].filename' > "$changed_files_tmp"
             select_args+=(--changed-files-file "$changed_files_tmp")
           fi
-          # Call the existing selector interface once so older PR heads remain compatible.
           if [[ "$TIER" == unit_test ]]; then
             if [[ ! -f scripts/ci/ppu/run_unit_suite.sh ]]; then
               echo "::error::The target revision must contain the PPU unit-test runner" >&2
@@ -345,8 +343,15 @@ jobs:
             all_models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           fi
           rm -f "${changed_files_tmp:-}"
-          models=$(jq -c '{include: [.include[] | select((.nnodes // 1) == 1)]}' <<< "$all_models")
-          multinode_models=$(jq -c '{include: [.include[] | select((.nnodes // 1) > 1)]}' <<< "$all_models")
+          # Only runnable PD cases use the approved full-host pool. Invalid
+          # selections stay on the unprivileged preflight failure path.
+          split=$(jq -c --arg tier "$TIER" '
+            def full_host: (.nnodes // 1) > 1 or ($tier == "e2e_perf" and .validation_error != true);
+            {single: {include: [.include[] | select(full_host | not)]},
+             multi: {include: [.include[] | select(full_host) | .nnodes //= 1]}}
+          ' <<< "$all_models")
+          models=$(jq -c .single <<< "$split")
+          multinode_models=$(jq -c .multi <<< "$split")
           has_single_node=$(jq -r 'if (.include | length) > 0 then "true" else "false" end' <<< "$models")
           has_multi_node=$(jq -r 'if (.include | length) > 0 then "true" else "false" end' <<< "$multinode_models")
           deduped_noop=false
@@ -517,6 +522,17 @@ jobs:
             echo '::error::Model Sanity dispatch differs from the approved plan or candidate build.'
             exit 1
           }
+      - name: Freeze evidence inputs from the tested revision
+        id: contracts
+        env:
+          SOURCE_SHA: ${{ steps.plan.outputs.source }}
+          PLAN: ${{ steps.plan.outputs.all_models }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          contracts=$(python3 -B scripts/ci/ppu/recipe_contract.py)
+          jq -e 'type == "object"' <<< "$contracts" >/dev/null
+          printf 'cases=%s\n' "$(jq -c . <<< "$contracts")" >> "$GITHUB_OUTPUT"
       - name: Prepare offline test dependencies for PPU workers
         if: env.TIER == 'unit_test'
         run: |
@@ -656,6 +672,7 @@ jobs:
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
@@ -772,16 +789,6 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
-        uses: actions/checkout@v4
-        with:
-          repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
-          path: .ppu-trusted-ci/.deepgemm-ci
-          sparse-checkout: /scripts/ci/ppu/deepgemm/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -799,11 +806,6 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
-          trusted="$RUNNER_TEMP/ppu-trusted-ci"
-          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
-          if [[ -d "$component" ]]; then
-            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
-          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
@@ -949,6 +951,7 @@ jobs:
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
       PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES: ${{ matrix.model == 'glm-5.3-flash-810e-w8a8' && '75' || '' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
@@ -1028,16 +1031,6 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
-        uses: actions/checkout@v4
-        with:
-          repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
-          path: .ppu-trusted-ci/.deepgemm-ci
-          sparse-checkout: /scripts/ci/ppu/deepgemm/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -1055,11 +1048,6 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
-          trusted="$RUNNER_TEMP/ppu-trusted-ci"
-          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
-          if [[ -d "$component" ]]; then
-            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
-          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
@@ -1203,6 +1191,7 @@ jobs:
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       RECIPE_NNODES: ${{ matrix.nnodes || 2 }}
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}

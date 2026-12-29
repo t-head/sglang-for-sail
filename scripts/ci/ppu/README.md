@@ -36,6 +36,23 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
 
+## Revision used for tests
+
+PR approval pins a commit. The hosted planner runs that commit's
+`pr_model_sanity.py`, `recipe_select.py` and policy resolver together. The PR
+merge base supplies comparison data only. Both PR and Nightly jobs build the
+wheel, select the matrix and run the workload from the tested commit.
+
+The planner sends only per-case identity, allocation, Golden key and E2E
+workload fields to the cluster workflow. The trusted workflow checks that the
+case matches the requested SHA, tier, model, board and allocation. It checks
+metrics against the tested commit's Golden files without importing its scripts
+or parsing its Recipe and Policy YAML. Approval, private image settings, job
+submission and public evidence validation stay in the trusted workflow.
+
+A PR opened before these entry points were introduced must rebase to include
+them. A missing planner fails the run. No other version supplies a fallback.
+
 ## Model Sanity execution interface for approved PRs
 
 The default-branch dispatcher can pass `pr_model_matrix` to the reusable
@@ -73,8 +90,7 @@ estimate for each file.
 Tests with chip requirements use their existing device checks to skip unsupported cases.
 Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
 on manual runs. Raw logs are kept in the private results archive under
-`unit_test`. Use `target_ref` to test
-another supported branch as described below.
+`unit_test`. Select the branch that contains the tests you want to run.
 
 The single-card jobs include serving tests. They prepare the offline Hugging Face
 and MMLU caches using the configured target, EAGLE3, DFlash and evaluation
@@ -191,11 +207,11 @@ The job summary shows case status and measured throughput for each input shape.
 Benchmark logs and JSONL measurements are retained in the private results
 directory under the `light_perf` tier.
 
-For manual Light Perf and Unit Tests in Nightly, **Use workflow from** selects the
-workflow revision. Leave `target_ref` blank to test that revision, or enter
-a protected release branch supported by the workflow or its current head SHA. Cross-branch dispatch requires repository write access.
-The target revision must already contain the selected tests and their CI
-scripts. CI pins the approved SHA for checkout, wheel build, and test execution.
+For manual Nightly runs, **Use workflow from** selects both the workflow and
+the code under test. Leave `target_ref` blank, or specify the same branch name
+or exact commit SHA. CI rejects a different revision. To test another branch,
+select it in **Use workflow from**. CI uses the approved SHA for checkout,
+wheel build and test execution.
 For Light Perf and PPU Unit Tests, build the wheel or supply a wheel artifact
 from that SHA.
 
@@ -299,11 +315,11 @@ Use a runner configured for reviewed public PR revisions with public-safe runner
 
 ### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
 
-The cache component is maintained on `sail_ci_cd` under
-`scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
-trusted runner directory, then stages the worker files from that checkout into
-the Pod source bundle. The runner uses that same checkout to publish after
-result validation. Release workflow triggers accept `release/**`; protected
+DeepGEMM cache code lives in `scripts/ci/ppu/deepgemm/` alongside the cluster
+runner. Both come from the same trusted workflow commit. The runner stages
+the worker files in the Pod source bundle and publishes snapshots only after
+result validation. PR selftests exercise the copy in the tested commit.
+Release workflow triggers accept `release/**`; protected
 pushes publish only for their own ref.
 
 With a pinned runtime digest, the runner looks under its private scratch root
@@ -368,6 +384,7 @@ For local structure checks, install PyYAML and use these commands. `test/ppu/REA
 python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
 python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+python3 -B scripts/ci/ppu/deepgemm/test_recipe_deepgemm_cache.py
 ```
 
 The release runtime validates these flags again using the installed candidate's `ServerArgs` parser before serving.

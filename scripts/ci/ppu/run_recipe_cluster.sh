@@ -637,7 +637,9 @@ PY
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
             if [[ "$mode" == e2e_perf ]]; then
-                [[ "$RECIPE_NNODES" == 4 && "$PPU_CI_BOARD" == ZW-M890P &&
+                # A PD deployment may occupy fewer than the original four hosts.
+                # Keep the existing full-host pool and reservation ceiling.
+                [[ "$RECIPE_NNODES" =~ ^[1-4]$ && "$PPU_CI_BOARD" == ZW-M890P &&
                    "${RECIPE_PPU_COUNT:?}" == 8 &&
                    "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" == true ]] || exit 2
             fi
@@ -660,13 +662,16 @@ PY
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
-            if (( RECIPE_NNODES > 1 )); then
+            if (( RECIPE_NNODES > 1 )) || [[ "$mode" == e2e_perf ]]; then
                 if [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]]; then
                     echo "multi-node host access is not authorized for this run" >&2
                     exit 2
                 fi
                 [[ "$PPU_CI_BOARD" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
-                INPUT_NNODES=$RECIPE_NNODES
+                # Single-host PD uses the regular action with the PD host reservation.
+                if (( RECIPE_NNODES > 1 )); then
+                    INPUT_NNODES=$RECIPE_NNODES
+                fi
                 mkdir -p "$raw/ranks/barrier"
                 for (( _rank = 1; _rank < RECIPE_NNODES; _rank++ )); do
                     mkdir -p "$raw/ranks/rank-$_rank/results"

@@ -141,16 +141,17 @@ function isTrustedReleaseBranchName(branch) {
   return branch === "yuhe/v1.0.0" || branch === "sail/v1.0.1" || branch.startsWith("release/");
 }
 
-async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
-  // The default-branch dispatcher calls the release workflow with a release branch
-  // or forwards a previously pinned 40-char SHA into a nested reusable workflow.
+async function approvedRoutedTarget(github, repo, ref, workflowSha) {
+  // A default-branch dispatcher may route to a release workflow. Reject branch
+  // drift and nested calls that would test a different commit from that workflow.
   if (isTrustedReleaseBranchName(ref)) {
-    return approvedTargetBranch(github, repo, ref);
+    const target = await approvedTargetBranch(github, repo, ref);
+    return target.approved && target.sha === workflowSha ? target : DENIED;
   }
-  if (!isSha(ref)) return DENIED;
+  if (!isSha(ref) || ref !== workflowSha) return DENIED;
   const yuhe = await approvedTargetBranch(github, repo, "yuhe/v1.0.0");
   if (yuhe.approved && yuhe.sha === ref) return yuhe;
-  if (workflowSha === ref && await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
+  if (await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
     return {approved: true, sha: ref};
   }
   const protectedBranches = await github.paginate(github.rest.repos.listBranches, {
@@ -163,7 +164,6 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
 
 async function resolve({
   github, context, label, ref = "", workflowSha = "", allowedDispatchBots = "",
-  allowReleaseTarget = false,
 }) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
@@ -176,6 +176,8 @@ async function resolve({
   if (!context.ref.startsWith("refs/heads/") || !isSha(context.sha)) return DENIED;
   const branch = context.ref.slice("refs/heads/".length);
   const ownRef = !ref || ref === context.sha || ref === context.ref || ref === branch;
+  if (ownRef && ["workflow_dispatch", "schedule"].includes(context.eventName) &&
+      workflowSha !== context.sha) return DENIED;
   if (context.eventName === "workflow_dispatch") {
     const allowedBots = parseAllowedDispatchBots(
       allowedDispatchBots || process.env.PPU_CI_ALLOWED_DISPATCH_BOTS || "",
@@ -200,16 +202,10 @@ async function resolve({
         ? {approved: true, sha: context.sha}
         : DENIED;
     }
-    if (allowReleaseTarget && ["run-ci-ppu", "run-ci-ppu-multinode"].includes(label) &&
-        !actorAuth.isBot && !rerunnerIsBot) {
-      // A manual UT or Light Perf run can select an approved release head from
-      // a different workflow branch. Do not accept historical workflow SHAs here.
-      return approvedCrossBranchTarget(github, context.repo, ref);
-    }
     if (!["main", "sail_ci_cd"].includes(branch)) return DENIED;
     const {data: repository} = await github.rest.repos.get(context.repo);
     if (repository.default_branch !== branch) return DENIED;
-    return approvedCrossBranchTarget(github, context.repo, ref, workflowSha);
+    return approvedRoutedTarget(github, context.repo, ref, workflowSha);
   }
   const isProtectedCaller = process.env.GITHUB_REF_PROTECTED === "true";
   if (context.eventName === "push") {
@@ -227,7 +223,7 @@ async function resolve({
     return DENIED;
   }
   if (ownRef) return {approved: true, sha: context.sha};
-  return approvedCrossBranchTarget(github, context.repo, ref, workflowSha);
+  return approvedRoutedTarget(github, context.repo, ref, workflowSha);
 }
 
 async function ppuApproved(args) {
