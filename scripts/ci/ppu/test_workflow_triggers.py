@@ -719,6 +719,7 @@ console.log(JSON.stringify(Object.fromEntries(
         performance = jobs["performance"]
         self.assertEqual(performance["uses"], jobs["release-v100"]["uses"])
         self.assertEqual(performance["with"]["tier"], "e2e_perf")
+        self.assertEqual(performance["with"]["target_ref"], "release/v1.0.0")
         self.assertNotIn("model_filter", performance["with"])
         self.assertNotIn("hardware_filter", performance["with"])
         self.assertEqual(workflow["concurrency"]["queue"], "max")
@@ -727,7 +728,6 @@ console.log(JSON.stringify(Object.fromEntries(
             "sanity": jobs["plan"]["if"],
             "performance": performance["if"],
             "finish": jobs["performance-finish"]["if"],
-            "target": performance["with"]["target_ref"],
         }
         for cron, event, group, sanity, perf in (
             ("0 16 * * *", "schedule", "nightly-dispatch-m890", True, False),
@@ -736,12 +736,10 @@ console.log(JSON.stringify(Object.fromEntries(
             ("", "workflow_dispatch", "nightly-dispatch-m890", True, False),
         ):
             with self.subTest(cron=cron, event=event):
-                target = "release/v1.0.1"
                 values = self.evaluate_workflow(
-                    expressions, self.nightly_scope(cron, event=event, target=target)
+                    expressions, self.nightly_scope(cron, event=event)
                 )
                 self.assertEqual(values["group"], f"sglang-ppu-{group}")
-                self.assertEqual(values["target"], target)
                 self.assertEqual(values["sanity"], sanity)
                 self.assertEqual(values["performance"], perf)
                 self.assertEqual(values["finish"], perf)
@@ -836,6 +834,9 @@ console.log(JSON.stringify(Object.fromEntries(
         }
         for target, result, evidence in (
             ("", "skipped", ""),
+            ("release/v0.5.23", "success", "success"),
+            ("release/v1.0.1", "success", "success"),
+            ("a" * 40, "success", "success"),
             ("release/v1.0.0", "skipped", ""),
             ("release/v1.0.0", "failure", "success"),
             ("release/v1.0.0", "cancelled", ""),
@@ -850,7 +851,8 @@ console.log(JSON.stringify(Object.fromEntries(
                         target=target, job_result=result, evidence=evidence
                     ),
                 )
-                self.assertEqual(values["performance"], bool(target))
+                supported = target == "release/v1.0.0"
+                self.assertEqual(values["performance"], supported)
                 self.assertTrue(values["finish"])
                 checked = subprocess.run(
                     ["bash", "-e", "-c", step["run"]],
@@ -863,11 +865,15 @@ console.log(JSON.stringify(Object.fromEntries(
                 )
                 self.assertEqual(
                     checked.returncode == 0,
-                    bool(target) and result == evidence == "success",
+                    supported and result == evidence == "success",
                 )
                 if not target:
                     self.assertIn(
                         "PPU_NIGHTLY_TARGET_REF repository variable", checked.stdout
+                    )
+                elif not supported:
+                    self.assertIn(
+                        "must be release/v1.0.0 or sail/v1.0.1", checked.stdout
                     )
 
     def cancel_runs(
@@ -1196,37 +1202,49 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
         )
 
-    def test_policy_resolvers_only_check_out_literal_version_branches(self):
+    def test_only_the_approved_head_supplies_policy_code(self):
         selection = yaml.load(
             (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
             Loader=WorkflowLoader,
         )["jobs"]["test-selection"]
-        versions = ("release/v1.0.0", "sail/v1.0.1")
-        self.assertCountEqual(selection["strategy"]["matrix"]["branch"], versions)
-        for job, selector in (
-            (
-                self.workflows["pr"]["jobs"]["plan-model-sanity"],
-                "needs.pr-gate.outputs.target_branch",
-            ),
-            (selection, "matrix.branch"),
+        self.assertNotIn("refs/heads/", str(selection))
+        self.assertNotIn("PYTHONPATH", str(selection))
+        for name, entrypoint in (
+            ("plan-model-sanity", "pr_model_sanity.py"),
+            ("plan-performance", "recipe_select.py e2e_perf --has-cases"),
         ):
-            with self.subTest(selector=selector):
-                checkouts = [
-                    step
+            with self.subTest(job=name):
+                job = self.workflows["pr"]["jobs"][name]
+                if name == "plan-model-sanity":
+                    self.assertEqual(job["needs"], ["pr-gate", "copilot-review-gate"])
+                    self.assertIn(
+                        "needs.copilot-review-gate.result == 'success'", job["if"]
+                    )
+                else:
+                    self.assertEqual(job["needs"], "pr-gate")
+                self.assertIn("needs.pr-gate.outputs.approved == 'true'", job["if"])
+                self.assertEqual(job["runs-on"], "ubuntu-latest")
+                self.assertEqual(set(job["permissions"].values()), {"read"})
+                self.assertNotIn("secrets.", str(job))
+                self.assertIn("120000|160000", str(job))
+                self.assertNotIn("PYTHONPATH", str(job))
+                (checkout,) = [
+                    step["with"]
                     for step in job["steps"]
-                    if step.get("with", {}).get("path") == "release"
+                    if step.get("uses", "").startswith("actions/checkout@")
                 ]
-                self.assertCountEqual(
-                    [(step["if"], step["with"]["ref"]) for step in checkouts],
-                    [
-                        (f"{selector} == '{branch}'", f"refs/heads/{branch}")
-                        for branch in versions
-                    ],
-                )
-                for step in checkouts:
-                    self.assertTrue(step["uses"].startswith("actions/checkout@"))
-                    self.assertNotIn("repository", step["with"])
-                    self.assertEqual(step["with"]["persist-credentials"], "false")
+                self.assertEqual(checkout["ref"], "${{ needs.pr-gate.outputs.sha }}")
+                self.assertEqual(checkout["persist-credentials"], "false")
+                for path in ("scripts/ci/ppu", "test/ppu"):
+                    self.assertIn(path, checkout["sparse-checkout"])
+                invoke = job["steps"][-1]
+                self.assertIn("env -i", invoke["run"])
+                self.assertIn("scripts/ci/ppu/" + entrypoint, invoke["run"])
+                self.assertNotIn("GH_TOKEN", str(invoke))
+        planner = self.workflows["pr"]["jobs"]["plan-model-sanity"]
+        self.assertEqual(
+            planner["outputs"]["source"], "${{ needs.pr-gate.outputs.sha }}"
+        )
 
     def test_sail_dispatch_uses_the_approved_version_and_push(self):
         jobs = self.workflows["pr"]["jobs"]

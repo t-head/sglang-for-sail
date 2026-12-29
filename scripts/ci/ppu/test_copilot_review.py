@@ -494,6 +494,33 @@ class TestCopilotReview(unittest.TestCase):
         ):
             self.assertFalse(gate.check("org/repo", 42, "d", 0))
 
+    def test_finish_rechecks_inline_advice_without_a_branch_planner(self):
+        marker = 'PPU_SANITY_V1={"model-a":"coverage"}'
+        reviews = [review(1, "a"), review(2, "a")]
+        valid = suggestion(2, marker)
+        for comments in (
+            [suggestion(1, marker)],
+            [suggestion(2, "> " + marker)],
+            [suggestion(2, "    " + marker)],
+            [valid, valid],
+            [dict(valid, user={"id": 1, "type": "Bot"})],
+        ):
+            with self.subTest(comments=comments):
+                self.assertEqual(
+                    gate.copilot_advice("a", reviews, comments, {"model-a"}), {}
+                )
+        self.assertEqual(
+            gate.copilot_advice("a", reviews, [valid], {"model-a"}),
+            {"model-a": "coverage"},
+        )
+        reviews.append(review(3, "a"))
+        reviews[-1]["state"] = "DISMISSED"
+        self.assertEqual(gate.copilot_advice("a", reviews, [valid], {"model-a"}), {})
+        four = [review(i, sha) for i, sha in enumerate("bcda", start=1)]
+        self.assertEqual(
+            gate.copilot_advice("a", four, [suggestion(4, marker)], {"model-a"}), {}
+        )
+
     def test_finish_requires_a_replan_only_for_missing_eligible_cases(self):
         reviews = [[review(1, "a"), review(2, "a")]]
         marker = 'PPU_SANITY_V1={"model-b":"new coverage"}'

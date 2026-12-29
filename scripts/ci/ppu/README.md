@@ -11,11 +11,15 @@ start together. The execution pools limit parallelism to four 890P jobs, two
 For PRs targeting `release/v1.0.0` or `sail/v1.0.1`, a maintainer can approve
 the latest push with `run-ci-ppu`, `/tag-and-rerun-ci ppu` or `/approve-ci`.
 Use `/rerun-failed-ci ppu` to retry failures on that same approved push.
-The `sail_ci_cd` dispatcher selects cases before starting the target workflow. The planner reads
-the complete Git delta from the merge base to the approved head, including
-both sides of renames. It reads the candidate policy, recipe and environment
-data with the trusted release resolver. It never imports candidate scripts.
-The dispatcher keeps every distinct match from
+The dispatcher verifies the push and collects the Git delta and review data.
+A read-only GitHub-hosted job runs the approved head's selection rules, resolver
+and policies together. The merge base supplies comparison data only. There is
+no fallback to another branch if the planner is missing. Rebase older PRs onto
+a release containing the planner before approving them. E2E discovery also
+calls the approved revision's selector. The trusted dispatcher retains approval,
+notification and verification of the executed matrix.
+
+The branch-local planner keeps every distinct match from
 the following rules in priority order.
 
 1. Check affected Model Sanity configurations for deprecated or removed
@@ -41,7 +45,7 @@ the following rules in priority order.
    GLM-5 and Kimi K2. The corresponding serving overrides cover GLM-5 and
    Kimi K2. ROCm- and CPU-only attention paths are excluded.
 
-Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` for
+Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` on the tested revision for
 the model mapping and tie breaks. The report labels each case **Rules**,
 **Copilot** or **Rules + Copilot**.
 
@@ -123,7 +127,8 @@ exemption. Nightly and manual dispatch keep their existing behavior.
 ### Copilot suggestions for Model Sanity
 
 On `release/v1.0.0` and `sail/v1.0.1`, the target branch documents the inline comment format in
-`.github/copilot-instructions.md`. The dispatcher owns validation and selection.
+`.github/copilot-instructions.md`. The approved revision selects the cases. The trusted gate checks the review
+round and rechecks late advice against the executed matrix at completion.
 For rounds 1–3, the planner accepts a single
 standalone `PPU_SANITY_V1=` JSON object in a new top-level line comment from
 the latest submitted review on this SHA. The keys must be runnable policy
@@ -205,7 +210,8 @@ When scheduled runs are enabled, `PPU_NIGHTLY_ACTIVE_REFS` selects a
 comma-separated subset of the three branches. By default both hardware
 pools run all three branches in order. Set `PPU_NIGHTLY_IMAGE_TAG_V101` to
 override the scheduled v1.0.1 image tag. The separate performance schedule
-uses the v1.0.1 workflow when `PPU_NIGHTLY_TARGET_REF` is `sail/v1.0.1`.
+requires `PPU_NIGHTLY_TARGET_REF` to name `release/v1.0.0` or `sail/v1.0.1`.
+Other values fail before any performance job can run.
 
 Before passing secrets to either v1.0.1 Nightly job, the default branch
 checks that `sail/v1.0.1` is still protected. A requested SHA must still be

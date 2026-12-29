@@ -12,6 +12,7 @@ from copilot_policy import (
     BLOCKING_ROUNDS,
     PLAN,
     blocking_reviews,
+    copilot_advice,
     parse_selection,
     review_node_id,
 )
@@ -198,8 +199,6 @@ def check(
         if not blockers and required and not no_response and advice_catalog:
             # Only the finish job has a verified execution matrix. Read inline
             # recommendations inside the same review snapshot as the threads.
-            from pr_model_sanity import copilot_advice
-
             comments = pull_items(repo, pr, "comments")
             advice = copilot_advice(sha, reviews, comments, advice_catalog)
             missing = advice.keys() - executed
