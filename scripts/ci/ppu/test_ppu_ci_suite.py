@@ -592,16 +592,27 @@ class TestPPUCIWorkflow(unittest.TestCase):
             (RUNNER.parent.parent / ".github/workflows/lint.yml").read_text(),
             Loader=yaml.BaseLoader,
         )
-        for job in (lint_wf["jobs"]["lint"], self.jobs["ppu-ci-selftest"]):
-            self.assertEqual(job["permissions"], {"contents": "read"})
+        lint = lint_wf["jobs"]["lint"]
+        selftest = self.jobs["ppu-ci-selftest"]
+        self.assertEqual(lint["permissions"], {"contents": "read"})
+        self.assertEqual(
+            selftest["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "read"},
+        )
+        for job in (lint, selftest):
             recipe_step = next(
                 step
                 for step in job["steps"]
                 if "ppu_recipe.py render-matrix" in step.get("run", "")
             )
-            if job is lint_wf["jobs"]["lint"]:
+            if job is lint:
                 self.assertEqual(recipe_step.get("if"), "${{ !cancelled() }}")
-            checkout = job["steps"][0]["with"]
+            checkout = next(
+                step["with"]
+                for step in job["steps"]
+                if step.get("uses", "").startswith("actions/checkout@")
+                and not step["with"].get("path")
+            )
             self.assertEqual(
                 recipe_step["env"]["MATRIX_REPOSITORY"],
                 checkout.get("repository", "${{ github.repository }}"),
