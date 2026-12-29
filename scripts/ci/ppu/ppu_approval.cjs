@@ -120,6 +120,13 @@ async function approvedPullRequest(github, context, label, ref) {
   return {approved: true, sha: pr.head.sha, targetBranch};
 }
 
+// Keep permission to run a job separate from permission to publish its kernels.
+function approvedCaller(context) {
+  return process.env.GITHUB_REF_PROTECTED === "true"
+    ? {approved: true, sha: context.sha, protectedTarget: true}
+    : {approved: true, sha: context.sha};
+}
+
 async function approvedTargetBranch(github, repo, branch) {
   let target;
   try {
@@ -158,13 +165,6 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
   return protectedBranches.some(item => item.name.startsWith("release/") && item.commit?.sha === ref)
     ? {approved: true, sha: ref, protectedTarget: true}
     : DENIED;
-}
-
-// Keep permission to run a job separate from permission to publish its kernels.
-function approvedCaller(context) {
-  return process.env.GITHUB_REF_PROTECTED === "true"
-    ? {approved: true, sha: context.sha, protectedTarget: true}
-    : {approved: true, sha: context.sha};
 }
 
 async function resolve({

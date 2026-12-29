@@ -627,11 +627,7 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    backend_sha=b8bccd58db59ba91b42fef8dd89749585afae94d
-    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
-        backend_sha=0ef9756fe814ab970d4039847a903da2931b5f00
-    fi
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == "$backend_sha" ]]
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
@@ -801,9 +797,9 @@ PY
         deepgemm_prepare "$mode" "$root"
     fi
 
-    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
-        # The new backend mounts the NAS roots read-only. Only the existing
-        # per-job evidence directory (not the retention root) needs writes.
+    # The worker can replace its JIT mount with isolated snapshot scratch.
+    # Always give it exactly one writable evidence directory.
+    if [[ ",$INPUT_HOST_VOLUMES," != *",$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw,"* ]]; then
         [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
         INPUT_HOST_VOLUMES+="${INPUT_HOST_VOLUMES:+,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
     fi

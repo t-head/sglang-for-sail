@@ -866,7 +866,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
             cluster = step(job, "cluster")
             self.assertEqual(
                 cluster["uses"],
-                "t-head/ci-infra/cluster-run@0ef9756fe814ab970d4039847a903da2931b5f00",
+                "t-head/ci-infra/cluster-run@b8bccd58db59ba91b42fef8dd89749585afae94d",
             )
             self.assertEqual(
                 cluster["with"]["execution_timeout_minutes"],

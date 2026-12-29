@@ -263,47 +263,7 @@ The worker keeps `HF_HOME` job-local and points `HF_HUB_CACHE` and `HUGGINGFACE_
 
 Use a runner configured for reviewed public PR revisions with public-safe runner labels, name and workspace metadata. Kubernetes device requests arbitrate card ownership. The CPU runner and worker must share access to the private per-job directory with mode 0700. The launcher captures Cluster Run diagnostics before exposing scheduler and worker results to GitHub. The evidence gate checks the runtime digest reported by Kubernetes and publishes a typed result. JIT caches for a pinned image can be reused across runs.
 
-### Operator caches for Recipe jobs
-
-The trusted component on `sail_ci_cd` lives under `scripts/ci/ppu/deepgemm/`.
-The release workflow selects `deepgemm,rtc` for Fast Sanity, Light Perf,
-Model Sanity and E2E Perf. Each eligible job stages worker code from the
-default branch. The publisher uses a separate trusted checkout.
-
-#### Shared snapshots
-
-Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to the absolute NAS
-directory containing `deepgemm/` and `rtc/`. An existing
-`PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` ending in `/deepgemm` also works. Its parent
-is used when the generic root is unset. Leave both unset to retain the
-per-branch DeepGEMM cache. No private Cluster Run settings or configuration
-digest changes are required. Actions variables may appear in logs.
-
-The CPU runner only prepares mounts and validates evidence. Compute Pods
-read snapshots from the read-only NAS root. They write to separate private
-directories under `deepgemm/.ci-runs` for each attempt, tier, model, rank
-and Light Perf case. Only a trusted publisher Pod may write `deepgemm/v1`
-and `rtc/v1`. A separate cleanup Pod removes this attempt's scratch for
-the tier, including failed and cancelled cases.
-
-The worker resolves the SDK release and board at runtime. DeepGEMM also
-uses the installed library build. RTC keeps each chip directory and native
-binary filename intact. Each operator has its own snapshot history, integrity
-checks and rollback. A failed restore disables export for that operator.
-Successful protected pushes can populate an empty store and add missing keys.
-
-Scheduled and manual jobs can also publish when the approval gate identifies
-the tested SHA as protected. A protected dispatcher alone is insufficient.
-PRs, unprotected targets and dispatches reusing an external wheel artifact
-cannot publish shared keys. Multi-node workers export to separate rank
-directories. After the matrix finishes, the maintenance job selects passing
-evidence from the current attempt and publishes only those deltas. Maintenance
-uses the default digest-pinned image and trusted code from the release workflow
-and default branch. Its outcome is separate from the recipe verdict.
-See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
-for storage permissions, runtime version detection, retention and rollback.
-
-#### Default per-branch cache
+### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
 
 With the shared root unset, the existing single-node Fast Sanity and Light
 Perf behavior applies. With a pinned runtime digest, the runner looks under its private scratch root
@@ -359,6 +319,52 @@ storage supporting cross-runner file locks and atomic rename.
 
 Existing v2 dispatch snapshots are read directly. Cache publication failures
 leave the Fast Sanity result intact.
+
+### Operator caches for Recipe jobs
+
+The trusted component on `sail_ci_cd` lives under `scripts/ci/ppu/deepgemm/`.
+The release workflow enables DeepGEMM, RTC, Triton, FlashInfer and TileLang
+for Fast Sanity, Light Perf, Model Sanity and E2E Perf. Each eligible job
+stages worker code from the default branch. The publisher uses a separate
+trusted checkout.
+
+#### Shared snapshots
+
+Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to the absolute NAS
+directory containing `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
+`tilelang/` as siblings. An existing `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` ending
+in `/deepgemm` also works. Its parent is used when the generic root is unset.
+Leave both unset to retain the per-branch DeepGEMM cache. No private Cluster
+Run settings or configuration digest changes are required. Actions variables
+may appear in logs.
+
+The CPU runner only prepares mounts and validates evidence. Compute Pods read
+snapshots from the read-only NAS root. They write to separate private
+directories under `deepgemm/.ci-runs` for each attempt, tier, model, rank and
+Light Perf case. A trusted publisher Pod has write access to the `v1/`
+directory under each enabled operator. A separate cleanup Pod removes this
+attempt's scratch for the tier, including failed and cancelled cases.
+
+The worker resolves the SDK and board at runtime. Except for SDK-bundled RTC,
+each operator also uses its exact installed library version. Prebuilt
+snapshots use `<operator>/v1/<sdk>/<library>/<board>/current`, omitting
+`<library>` for RTC. Keep the relative links and hidden directories intact.
+The worker points `TRITON_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE` and
+`TILELANG_CACHE_DIR` at private copies, relocating indexes before launch.
+Each operator has its own snapshot history, integrity checks and rollback. A
+failed restore disables export for that operator. Successful protected pushes
+can populate an empty store and add missing keys.
+
+Scheduled and manual jobs can also publish when the approval gate identifies
+the tested SHA as protected. A protected dispatcher alone is insufficient.
+PRs, unprotected targets and dispatches reusing an external wheel artifact
+cannot publish shared keys. Multi-node workers export to separate rank
+directories. After the matrix finishes, the maintenance job selects passing
+evidence from the current attempt and publishes only those deltas. Maintenance
+uses the default digest-pinned image and trusted code from the release workflow
+and default branch. Its outcome is separate from the recipe verdict.
+See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
+for storage permissions, runtime version detection, retention and rollback.
 
 ### Local structure checks
 
