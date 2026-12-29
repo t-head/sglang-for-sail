@@ -2268,6 +2268,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         must be the tensors later passed to the layer's attention, unmodified:
         the side stream reads them until that join. Stream waits in both
         directions around the gathered K/V's reads replace record_stream."""
+        if QwenSparseAttnBackend._fp4_kv(self, layer.layer_id) is not None:
+            raise NotImplementedError("FP4 QSA KV cache is not supported in prefill CP")
         assert self._cp_kv_pending is None, "unjoined QSA CP K/V prefetch"
         stream = get_stream("qsa_cp_kv")
         stream.wait_stream(torch.cuda.current_stream())
@@ -2304,6 +2306,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             strategy_name = strategy.name if strategy is not None else "none"
             raise NotImplementedError(f"Unsupported QSA prefill CP: {strategy_name}.")
         interleaved = strategy.kind == ContextParallelStrategyKind.INTERLEAVE
+        if QwenSparseAttnBackend._fp4_kv(self, layer.layer_id) is not None:
+            raise NotImplementedError("FP4 QSA KV cache is not supported in prefill CP")
         meta = forward_batch.attn_cp_metadata
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         num_output_rows = q.shape[0]
