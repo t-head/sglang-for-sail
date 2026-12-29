@@ -101,28 +101,75 @@ def inspect_input(source: Path, op=snapshot.DeepGEMM) -> dict:
         raise ValueError("expected a canonical trusted warmup directory")
     cache = source / "cache"
     entries = {
-        key: {name: snapshot.digest(cache / op.folder(key) / name) for name in files}
+        key: {
+            name: snapshot.artifact_digest(cache / op.folder(key) / name, files, op)
+            for name in files
+        }
         for key, files in op.scan(cache, strict=True)
     }
     if not entries:
         raise ValueError("no kernels to publish")
+    if op is snapshot.Triton:
+        for key, files in entries.items():
+            # Validate all child references without rewriting trusted input.
+            op.relocate(cache / key, None, files)
     return entries
 
 
 def verify(path: Path, entries: dict, op=snapshot.DeepGEMM) -> None:
     for key, files in entries.items():
+        folder = snapshot.entry_dir(path, op, key)
         for name, expected in files.items():
-            if (
-                snapshot.digest(snapshot.directory(path / op.folder(key)) / name)
-                != expected
-            ):
+            if snapshot.artifact_digest(folder / name, files, op) != expected:
                 raise ValueError("snapshot verification failed")
 
 
+def warn_conflict(op, key, kept, duplicate):
+    if op.identity:
+        conflict = kept[op.identity] != duplicate[op.identity]
+    else:
+        conflict = kept != duplicate
+    if conflict:
+        field = "source" if op.identity else "binary"
+        print(
+            f"WARNING: {op.label} {field} mismatch for {key}. "
+            "Skipping incoming entry and keeping the published kernel.",
+            file=sys.stderr,
+        )
+
+
+class Batch:
+    """Collect validated, read-only worker deltas before acquiring the store lock."""
+
+    def __init__(self, store, op):
+        self.store = store
+        self.op = op
+        self.entries = {}
+        self.origins = {}
+
+    def add(self, source):
+        entries = inspect_input(source, self.op)
+        if self.op is snapshot.RTC:
+            self.op.check_sdk(self.store, entries)
+        for key, files in entries.items():
+            if key in self.entries:
+                warn_conflict(self.op, key, self.entries[key], files)
+            else:
+                self.entries[key] = files
+                self.origins[key] = source / "cache"
+
+
 def publish(store: Path, source: Path, op=snapshot.DeepGEMM) -> str:
-    incoming = inspect_input(source, op)
-    if op is snapshot.RTC:
-        op.check_sdk(store, incoming)
+    batch = Batch(store, op)
+    batch.add(source)
+    return commit(batch)
+
+
+def commit(batch: Batch) -> str:
+    store, op = batch.store, batch.op
+    incoming = batch.entries.copy()
+    if not incoming:
+        raise ValueError("no kernels to publish")
     with writer(store) as versions:
         # Another machine may have published while the current job compiled.
         previous = {}
@@ -133,18 +180,7 @@ def publish(store: Path, source: Path, op=snapshot.DeepGEMM) -> str:
             # Independent builds can embed different temporary filenames.
             # Keep both the published files and their manifest digests.
             for key in sorted(previous.keys() & incoming.keys()):
-                duplicate = incoming.pop(key)
-                if op.identity:
-                    conflict = previous[key][op.identity] != duplicate[op.identity]
-                else:
-                    conflict = previous[key] != duplicate
-                if conflict:
-                    field = "source" if op.identity else "binary"
-                    print(
-                        f"WARNING: {op.label} {field} mismatch for {key}. "
-                        "Skipping incoming entry and keeping the published kernel.",
-                        file=sys.stderr,
-                    )
+                warn_conflict(op, key, previous[key], incoming.pop(key))
             if not incoming:
                 verify(old, previous, op)
                 prune(versions, head)
@@ -160,20 +196,18 @@ def publish(store: Path, source: Path, op=snapshot.DeepGEMM) -> str:
         for key, files in entries.items():
             dest = cache / op.folder(key)
             dest.mkdir(parents=True, exist_ok=True)
+            origin = snapshot.entry_dir(
+                old if key in previous else batch.origins[key], op, key
+            )
             for name in files:
-                if key in previous:
-                    os.link(
-                        snapshot.regular(
-                            snapshot.directory(old / op.folder(key)) / name
-                        ),
-                        dest / name,
-                    )
-                else:
-                    shutil.copyfile(
-                        snapshot.regular(source / "cache" / op.folder(key) / name),
-                        dest / name,
-                    )
+                snapshot.copy_artifact(
+                    origin / name, dest / name, files, op, hardlink=key in previous
+                )
+                if key not in previous and not (dest / name).is_symlink():
                     (dest / name).chmod(0o444)
+        if op is snapshot.Triton:
+            links = snapshot.triton_links(cache, entries)
+            (candidate / "links.json").write_text(json.dumps(links, sort_keys=True))
         verify(cache, entries, op)
         (candidate / "manifest.json").write_text(json.dumps(entries, sort_keys=True))
         # The pointer is the commit point. The marker distinguishes a complete

@@ -14,10 +14,11 @@ also supported. If only that variable is set, its final component must be
 `deepgemm` and its parent becomes the operator root. The generic root takes
 precedence. No migration of existing DeepGEMM snapshots is necessary.
 
-The release workflow selects `PPU_CI_OPERATOR_CACHES=deepgemm,rtc` and
+The release workflow selects
+`PPU_CI_OPERATOR_CACHES=deepgemm,rtc,triton,flashinfer,tilelang` and
 `PPU_CI_DEEPGEMM_PODS=true`. Callers that omit the list retain DeepGEMM only.
 The existing component path, script entry points and mode variable remain
-compatible with release callers. The two operators share one maintenance job.
+compatible with release callers. All five operators share one maintenance job.
 The CPU job validates the path and prepares mount instructions. It never
 opens the snapshot store. The separate CI configuration, staging and
 evidence mounts are still needed.
@@ -25,13 +26,14 @@ evidence mounts are still needed.
 | Role | Writable storage under the operator root |
 | --- | --- |
 | Compute Pod | `deepgemm/.ci-runs/<run>-<attempt>/<tier>/<board>/<model>` mounted at `/recipe-jit` |
-| Publisher Pod | `deepgemm/v1` and `rtc/v1` only |
+| Publisher Pod | The `v1/` subdirectory of each enabled operator only |
 | Cleanup Pod | `deepgemm/.ci-runs` only |
 | CPU runner | None |
 
 Workers read the shared store and keep JIT output private. Worker exports
-use `exports/rank-<index>/[<light-perf-case>/]<operator>` within that mount. The publisher and cleaner run trusted code in separate
-Pods using the default digest-pinned maintenance image. Neither checks out
+use `exports/rank-<index>/[<light-perf-case>/]<operator>` within that mount.
+The publisher and cleaner run trusted code in separate Pods with the default
+digest-pinned maintenance image. Neither checks out
 the PR head. Use a common storage identity for publishers so each can lock,
 hard-link files and prune old revisions. vLLM SAIL can mount the same store
 under another path.
@@ -39,14 +41,45 @@ under another path.
 ## How the cache grows
 
 In a digest-pinned worker, `hgcc --version` supplies the full SDK release.
-The scheduler supplies the board. DeepGEMM also uses the exact `deep-gemm`
-package version including any local build suffix. RTC ships with the SDK.
-Each adapter defines its compatibility fields, native keys and allowed files.
+The scheduler supplies the board. RTC ships with the SDK. The other four
+operators also use the exact installed package version, including the local
+build suffix. The worker queries the `deep-gemm`, `triton`, `flashinfer-python`
+and `tilelang` distributions.
 
 | Operator | Store under the operator root | Native entry inside the private cache |
 | --- | --- | --- |
 | DeepGEMM | `deepgemm/v1/<sdk>/<library>/<board>` | `cache/kernel.<name>.<hash>/kernel.cu` and one `kernel.cubin` or `kernel.hgbin` |
 | RTC | `rtc/v1/<sdk>/<board>` | `cache/PPU<four digits>/<native filename>.bin` |
+| Triton | `triton/v1/<sdk>/<library>/<board>` | `cache/<hash>/` with kernel groups, launchers or tuning data |
+| FlashInfer | `flashinfer/v1/<sdk>/<library>/<board>` | `cache/.cache/flashinfer/<version>/<arch>/{cached_ops,generated}/<module>/` |
+| TileLang | `tilelang/v1/<sdk>/<library>/<board>` | `cache/<version>/<platform>/kernels/<hash>/` |
+
+### Import an offline seed
+
+Place the five operator directories directly under the configured root.
+The copy must preserve hidden paths and relative symlinks. Each new board
+directory contains `current -> snapshots/v000000000001`. The revision holds
+`cache/`, `manifest.json` and, for Triton, `links.json`. Optional `seed.json`
+records offline provenance. Verify the transfer before making it visible.
+If a namespace already exists, use the trusted publisher to merge a verified
+revision from a separate staging tree. Never overwrite a live pointer or file.
+
+For the three directory caches, the manifest maps each relative directory to
+its filenames and SHA-256 checksums. One directory is one key, so counts can
+include helper modules and generated sources. Workers verify files before
+adjusting paths in their own writable copy.
+
+* Triton uses `TRITON_CACHE_DIR`. Each `links.json` entry maps a relative
+  `.cubin` path to its same-directory, same-stem `.hgbin` filename. Both
+  names carry the target checksum. Workers rebuild group `child_paths` and
+  kernel `cache_dir` fields for the private location.
+* FlashInfer appends `.cache/flashinfer` to `FLASHINFER_WORKSPACE_BASE`.
+  Workers rebase workspace paths in `build.ninja` and `.ninja_log`.
+  Existing seed locks and logs are readable. Live locks and transient files
+  do not create new keys.
+* TileLang uses `TILELANG_CACHE_DIR` and a separate temporary directory.
+  The snapshot tools copy the executable, parameters and any sources as
+  opaque files. Only import cache data from a trusted build environment.
 
 The worker sets `ALIPPU_CONFIG_PATH` to a private configuration directory
 before starting the workload. Its `acompute.cfg` points `RTC_CACHE_PATH`
@@ -87,7 +120,9 @@ reads in a fresh process and check for recompilation and new files.
    never discovers new publication candidates by scanning worker output.
    A separate cleanup step runs even on failure or cancellation and removes
    only this attempt's tier. Other tiers, reruns and snapshots are preserved.
-5. Concurrent producers may compile the same key. Each publisher merges with
+5. The publisher groups approved deltas by operator, SDK, package version
+   and board. Each group builds at most one revision per maintenance job.
+   Concurrent producers may compile the same key. Each publisher merges with
    the latest revision under lock. An unreadable active snapshot disables
    export for that run. Publication errors leave the Recipe result unchanged.
 
@@ -96,7 +131,7 @@ reads in a fresh process and check for recompilation and new files.
 Run from the repository root with Python 3.10+ on a trusted host. Use a writable
 mount for the publisher. Point `TRUSTED_JIT_DIR` at the absolute JIT directory
 from a completed and independently validated warmup. Never ingest PR artifacts.
-The input must contain `cache/kernel.<name>.<32 lowercase hex digits>/` with
+For DeepGEMM the input must contain `cache/kernel.<name>.<32 lowercase hex digits>/` with
 `kernel.cu` and exactly one of `kernel.cubin` or `kernel.hgbin`.
 For these manual commands only, set `sdk` and `library` to the exact builds
 of the source kernels or rollback target and `operator_root` to their common parent.
@@ -115,6 +150,14 @@ rtc=(python3 -IB scripts/ci/ppu/deepgemm/publish_operator_snapshot.py
     --operator rtc --root "$operator_root/rtc" --sdk "$sdk" --board "$PPU_CI_BOARD")
 "${rtc[@]}" --publish "$TRUSTED_RTC_DIR"
 "${rtc[@]}" --rollback v000000000001
+
+# Repeat with operator set to triton, flashinfer or tilelang.
+# library is the installed version of the corresponding distribution.
+native=(python3 -IB scripts/ci/ppu/deepgemm/publish_operator_snapshot.py
+    --operator "$operator" --root "$operator_root/$operator" --sdk "$sdk"
+    --version "$library" --board "$PPU_CI_BOARD")
+"${native[@]}" --publish "$TRUSTED_REVISION_DIR"
+"${native[@]}" --rollback v000000000001
 ```
 
 The filesystem must support exclusive directory creation across nodes, hard links,
@@ -122,9 +165,9 @@ relative symlinks and atomic rename within one mount. Under the namespace lock,
 the writer re-reads the active revision and adds only missing native keys.
 For an existing key it keeps the original files and checksums, even if an
 independent compiler invocation produced a different binary. A different
-DeepGEMM `kernel.cu` digest or RTC `.bin` digest emits a warning naming
-the skipped key. Other new keys
-still publish. With no new keys, the active revision stays unchanged.
+DeepGEMM `kernel.cu` digest, RTC `.bin` digest or native directory manifest
+emits a warning naming the skipped key. Other new keys still publish. With
+no new keys, the active revision stays unchanged.
 
 The writer hard-links existing files, verifies all retained and new files,
 then atomically replaces `current` with a link to `snapshots/vNNNNNNNNNNNN`.
@@ -133,7 +176,7 @@ in place because the change would affect every revision sharing its inode.
 
 Each successful publish keeps the active revision and the two newest other
 published revisions in this namespace. Retention is count-based. It does not
-age out individual keys or remove other SDK, DeepGEMM or board directories.
+age out individual keys or remove other SDK, library or board directories.
 Rollback verifies the target before switching. A subsequent publish extends
 that selected revision. Duplicate publications also retry deferred cleanup.
 

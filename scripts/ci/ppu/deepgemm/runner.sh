@@ -137,7 +137,7 @@ deepgemm_prepare() {
     fi
     if [[ -n "$seed_mode" ]]; then
         mkdir -m 700 -- "$worker_component" || return 1
-        cp -- "$_deepgemm_component"/{worker.sh,worker.py,operator_snapshot.py,operator_cache.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/" || return 1
+        cp -- "$_deepgemm_component"/{worker.sh,worker.py,operator_snapshot.py,native_cache.py,operator_cache.py,recipe_deepgemm_cache.py,recipe_deepgemm_dispatch.py,recipe_deepgemm_usage.py} "$worker_component/" || return 1
         PPU_CI_DEEPGEMM_SEED_MODE=$seed_mode
         deepgemm_seed_publish=$publish
     fi

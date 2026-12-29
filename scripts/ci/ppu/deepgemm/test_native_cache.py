@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Portable native JIT directories, publication boundaries and relocation."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import operator_cache as cache
+import operator_snapshot as snap
+import publish_operator_snapshot as writer
+import snapshot_pod as pod
+
+NATIVE = (snap.Triton, snap.FlashInfer, snap.TileLang)
+ALL = "deepgemm,rtc,triton,flashinfer,tilelang"
+BOARD = "ZW-M890P"
+SDK = "2.2.2-abcdef"
+
+
+def build(op):
+    return SDK + "\n" + (f"1.0+{op.name}\n" if op.package else "")
+
+
+def fixture(root, op, i, payload=b"data"):
+    if op is snap.Triton:
+        key = chr(ord("A") + i) * 52
+    elif op is snap.FlashInfer:
+        key = f".cache/flashinfer/0.6.18/89/cached_ops/group_{i}"
+    else:
+        key = f"0.1.12_ppu/linux-x86_64/kernels/{i:064x}"
+    folder = root / "cache" / key
+    folder.mkdir(parents=True)
+    if op is snap.Triton:
+        (folder / "a.hgbin").write_bytes(payload)
+        (folder / "a.cubin").symlink_to("a.hgbin")
+        (folder / "a.json").write_text(json.dumps({"cache_dir": str(folder)}))
+        children = {name: str(folder / name) for name in ("a.hgbin", "a.json")}
+        (folder / "__grp__a.json").write_text(json.dumps({"child_paths": children}))
+    elif op is snap.FlashInfer:
+        (folder / "build.ninja").write_text(f"build {folder}/a.so: link a.o\n")
+        (folder / "a.so").write_bytes(payload)
+    else:
+        (folder / "executable.so").write_bytes(payload)
+        (folder / "params.pkl").write_bytes(b"never deserialize")
+    return key
+
+
+class NativeCacheTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "operators"
+        for mock in (
+            patch.object(cache, "runtime_build", side_effect=build),
+            patch.dict(os.environ, PPU_CI_BOARD=BOARD),
+        ):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def store(self, op):
+        return cache.store_for(self.root / op.name, build(op), BOARD, op)
+
+    def prepare(self, parent, op):
+        with patch.object(os, "access", side_effect=lambda path, mode: mode != os.W_OK):
+            cache.seed_shared(self.root / op.name, parent, parent / "baseline", op)
+
+    def test_cold_delta_relocation_incremental_publication_and_rollback(self):
+        self.root.mkdir()
+        for op in NATIVE:
+            with self.subTest(op=op.name):
+                root = self.base / op.name
+                store = self.store(op)
+                cold = root / "cold"
+                self.prepare(cold, op)
+                key = fixture(cold, op, 1)
+                export = root / "export"
+                cache.export_delta(cold, export, cold / "baseline", op)
+                cache.publish_shared(export, self.root / op.name, BOARD, op)
+                initial = snap.current(store)
+                self.assertEqual(
+                    store.relative_to(self.root).parts,
+                    (op.name, "v1", SDK, "1.0+" + op.name, BOARD),
+                )
+                warm = root / "warm"
+                self.prepare(warm, op)
+                group = warm / "cache" / key
+                if op is snap.Triton:
+                    self.assertEqual(os.readlink(group / "a.cubin"), "a.hgbin")
+                    self.assertEqual(
+                        json.loads((group / "a.json").read_bytes())["cache_dir"],
+                        str(group),
+                    )
+                    paths = json.loads((group / "__grp__a.json").read_bytes())[
+                        "child_paths"
+                    ]
+                    self.assertEqual(paths["a.hgbin"], str(group / "a.hgbin"))
+                    self.assertEqual(
+                        json.loads((store / "current/links.json").read_bytes()),
+                        {key + "/a.cubin": "a.hgbin"},
+                    )
+                elif op is snap.FlashInfer:
+                    self.assertIn(str(group), (group / "build.ninja").read_text())
+                else:
+                    self.assertEqual(
+                        (group / "params.pkl").read_bytes(), b"never deserialize"
+                    )
+                delta = root / "delta"
+                cache.export_delta(warm, delta, warm / "baseline", op)
+                self.assertFalse(delta.exists())
+                new = fixture(warm, op, 2)
+                cache.export_delta(warm, delta, warm / "baseline", op)
+                self.assertEqual(set(writer.inspect_input(delta, op)), {new})
+                second = writer.publish(store, delta, op)
+                self.assertEqual(writer.publish(store, delta, op), second)
+                old, entries = snap.manifest(store, initial, op)
+                latest, updated = snap.manifest(store, second, op)
+                self.assertEqual(set(updated), {key, new})
+                name = next(n for n in entries[key] if not n.endswith(".cubin"))
+                self.assertTrue((old / key / name).samefile(latest / key / name))
+                self.assertEqual(snap.restore(store, root / "later", op), 2)
+                writer.rollback(store, initial, op)
+                self.assertEqual(snap.restore(store, root / "rolled", op), 1)
+                self.assertFalse((root / "rolled/cache" / new).exists())
+                self.assertFalse(
+                    cache.store_for(
+                        self.root / op.name, build(op), "OAM-810E", op
+                    ).exists()
+                )
+
+    def test_concurrent_overlap_conflicts_and_retention(self):
+        for op in NATIVE:
+            with self.subTest(op=op.name):
+                store = self.store(op)
+                base = self.base / op.name
+                shared = fixture(base / "initial", op, 0)
+                writer.publish(store, base / "initial", op)
+                old = snap.manifest(store, snap.current(store), op)[1][shared]
+                jobs = []
+                for n in range(1, 5):
+                    job = base / str(n)
+                    fixture(job, op, 0, b"keep original")
+                    fixture(job, op, n)
+                    jobs.append(job)
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    revisions = list(
+                        pool.map(lambda job: writer.publish(store, job, op), jobs)
+                    )
+                self.assertEqual(len(set(revisions)), 4)
+                self.assertEqual(len(writer.revisions(store / "snapshots")), 3)
+                self.assertEqual(snap.restore(store, base / "restored", op), 5)
+                self.assertEqual(
+                    snap.manifest(store, snap.current(store), op)[1][shared], old
+                )
+
+    def test_read_offline_layout_with_launcher_autotune_locks_and_generated_sources(
+        self,
+    ):
+        src = self.base / "warmup"
+        for i, name in enumerate(("launcher.so", "group.autotune.json")):
+            d = src / "cache" / (chr(65 + i) * 52)
+            d.mkdir(parents=True)
+            (d / name).write_text("{}")
+        writer.publish(self.store(snap.Triton), src, snap.Triton)
+        self.assertEqual(
+            snap.restore(self.store(snap.Triton), self.base / "tr", snap.Triton), 2
+        )
+        op = snap.FlashInfer
+        src = self.base / "warmup-fi"
+        key = fixture(src, op, 1)
+        version = (src / "cache" / key).parents[1]
+        for name in (
+            "cached_ops/tmp/a.lock",
+            "flashinfer_jit.log",
+            "generated/group_1/a.cu",
+        ):
+            path = version / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"source" if name.endswith(".cu") else b"")
+        writer.publish(self.store(op), src, op)
+        self.assertEqual(snap.restore(self.store(op), self.base / "fi", op), 4)
+
+    def test_reject_path_escape_redirected_links_and_bad_index(self):
+        for op in NATIVE:
+            for key in ("../bad", "/absolute", "a/../../b"):
+                with self.assertRaises(ValueError):
+                    op.validate(key, {"a.so"})
+        op = snap.Triton
+        src = self.base / "input"
+        key = fixture(src, op, 0)
+        alias = src / "cache" / key / "a.cubin"
+        alias.unlink()
+        alias.symlink_to("../../bad")
+        with self.assertRaises(ValueError):
+            writer.publish(self.store(op), src, op)
+        alias.unlink()
+        alias.symlink_to("a.hgbin")
+        writer.publish(self.store(op), src, op)
+        (self.store(op) / "current/links.json").write_text("{}")
+        with self.assertRaises(ValueError):
+            snap.restore(self.store(op), self.base / "private", op)
+        self.assertFalse((self.base / "private/cache").exists())
+
+    def test_nested_parent_links_and_corruption_disable_restore(self):
+        for op in (snap.TileLang, snap.FlashInfer):
+            root = self.base / op.name
+            k = fixture(root, op, 1)
+            store = self.store(op)
+            rev = writer.publish(store, root, op)
+            group = store / "current/cache" / k
+            nested = group.parent
+            other = root / "outside"
+            nested.rename(other)
+            nested.symlink_to(other)
+            with self.assertRaises(ValueError):
+                snap.restore(store, root / "private", op)
+            nested.unlink()
+            other.rename(nested)
+            binary = next(group.glob("*.so"))
+            binary.unlink()
+            binary.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                writer.rollback(store, rev, op)
+            with self.assertRaises(ValueError):
+                snap.restore(store, root / "private", op)
+            self.assertFalse((root / "private/cache").exists())
+
+    def test_five_mounts_and_private_worker_overrides_before_import(self):
+        plan = dict(root=str(self.root / "deepgemm"), operators=ALL)
+        self.assertEqual(
+            set(pod.stores(plan).values()), {self.root / n for n in ALL.split(",")}
+        )
+        source = self.base / ".ppu-deepgemm-seed"
+        source.mkdir()
+        (source / "ROOT").write_text(plan["root"])
+        (source / "OPERATORS").write_text(ALL)
+        env = {
+            **os.environ,
+            "TMPDIR": str(self.base),
+            "PPU_CI_DEEPGEMM_SEED_MODE": "shared",
+            "TRITON_CACHE_DIR": "/old",
+            "FLASHINFER_WORKSPACE_BASE": "/old",
+            "TILELANG_CACHE_DIR": "/old",
+        }
+        # Missing runtime libraries or an inaccessible store must still isolate every case.
+        script = """
+source_dir=$PWD
+artifact_dir=$PWD/out
+cleanup_dirs=()
+source "$1/worker.sh"
+deepgemm_worker_prepare
+test "$TRITON_CACHE_DIR" = "$operator_work/triton/cache"
+test "$TILELANG_CACHE_DIR" = "$operator_work/tilelang/cache"
+test "$FLASHINFER_WORKSPACE_BASE" = "$operator_work/flashinfer/cache"
+test -d "$TILELANG_TMP_DIR"
+first=$operator_work
+deepgemm_worker_prepare
+test "$first" != "$operator_work"
+test ! -e "$artifact_dir"
+"""
+        subprocess.run(
+            ["bash", "-euc", script, "test", Path(__file__).resolve().parent],
+            cwd=self.base,
+            env=env,
+            check=True,
+        )
+
+    def test_maintenance_combines_only_approved_exports_by_namespace(self):
+        plan = dict(
+            root=str(self.root / "deepgemm"),
+            operators=ALL,
+            tier="light_perf",
+            run="12-1",
+            eligible=True,
+            cases=[[BOARD, "model", 0, "prefill"], [BOARD, "model", 0, "decode"]],
+        )
+        base = Path(plan["root"]) / ".ci-runs/12-1/light_perf"
+        exports = base / BOARD / "model/exports/rank-0"
+        writable = {root / "v1" for root in pod.stores(plan).values()}
+        for i, case in enumerate(("prefill", "decode", "unapproved")):
+            for op in NATIVE:
+                delta = exports / case / op.name
+                fixture(delta, op, i)
+                (delta / "BUILD").write_text(build(op))
+        with patch.object(os, "access", side_effect=lambda p, m: Path(p) in writable):
+            pod.publish(plan)
+        for op in NATIVE:
+            store = self.store(op)
+            self.assertEqual(writer.revisions(store / "snapshots"), ["v000000000001"])
+            self.assertEqual(snap.restore(store, self.base / "result" / op.name, op), 2)
+        pod.clean(plan, self.root / "deepgemm/.ci-runs")
+        self.assertFalse(base.exists())
+
+    def test_unknown_group_child_cannot_poison_an_active_revision(self):
+        op = snap.Triton
+        root = self.base / "input"
+        key = fixture(root, op, 1)
+        store = self.store(op)
+        rev = writer.publish(store, root, op)
+        group = root / "cache" / key / "__grp__a.json"
+        group.write_text(
+            json.dumps({"child_paths": {"../outside": "/old/cache/outside"}})
+        )
+        with self.assertRaises(ValueError):
+            writer.publish(store, root, op)
+        self.assertEqual(snap.current(store), rev)
+        self.assertEqual(snap.restore(store, self.base / "copy", op), 1)

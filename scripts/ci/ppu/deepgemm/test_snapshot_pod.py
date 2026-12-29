@@ -169,11 +169,12 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
 
         with (
             patch.object(os, "access", side_effect=access),
-            patch.object(publisher, "publish", wraps=publisher.publish) as writer,
+            patch.object(
+                publisher, "inspect_input", wraps=publisher.inspect_input
+            ) as inspected,
         ):
             pod.publish(self.plan)
-            self.assertEqual(writer.call_count, 1)
-            self.assertEqual(writer.call_args.args[1], export)
+            inspected.assert_called_once_with(export, dg.DeepGEMM)
         store = dg.namespace(self.root, "sdk", "lib+1", BOARD)
         rev = dg.current(store)
         retained = base.parent / "fast_sanity"

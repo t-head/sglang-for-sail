@@ -29,6 +29,18 @@ deepgemm_worker_prepare() {
             if [[ -f "$operator_work/rtc/config/acompute.cfg" ]]; then
                 export ALIPPU_CONFIG_PATH="$operator_work/rtc/config"
             fi
+            if [[ -d "$operator_work/triton/cache" ]]; then
+                export TRITON_CACHE_DIR="$operator_work/triton/cache"
+            fi
+            if [[ -d "$operator_work/flashinfer/cache" ]]; then
+                # FlashInfer appends .cache/flashinfer to the workspace base.
+                export FLASHINFER_WORKSPACE_BASE="$operator_work/flashinfer/cache"
+            fi
+            if [[ -d "$operator_work/tilelang/cache" ]]; then
+                export TILELANG_CACHE_DIR="$operator_work/tilelang/cache"
+                export TILELANG_TMP_DIR="$operator_work/tilelang/tmp"
+                mkdir -p -- "$TILELANG_TMP_DIR"
+            fi
             export SGLANG_DG_CACHE_DIR="$candidate_cache"
             export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
             return 0

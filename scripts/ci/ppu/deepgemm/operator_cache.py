@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -106,7 +105,7 @@ def configure_rtc(private: Path):
 def seed_shared(root, target, baseline, op):
     build = runtime_build(op)
     store = store_for(root, build, os.environ["PPU_CI_BOARD"], op)
-    # A sibling RTC root may not exist until the first DirectoryOrCreate
+    # A sibling operator root may not exist until the first DirectoryOrCreate
     # publisher mount. Require its parent to be mounted read-only in that case.
     mount = root if os.path.lexists(root) or op is snapshot.DeepGEMM else root.parent
     snapshot.directory(mount)
@@ -120,8 +119,8 @@ def seed_shared(root, target, baseline, op):
         count = 0
         entries = []
     else:
-        count = snapshot.restore(store, target, op)
-        entries = sorted(key for key, _ in op.scan(target / "cache", strict=True))
+        entries = sorted(snapshot.restore_entries(store, target, op))
+        count = len(entries)
     # Retention can collect the revision before this worker finishes.
     baseline.mkdir(mode=0o700, parents=True)
     (baseline / "CURRENT").write_text("\n".join(entries))
@@ -157,20 +156,24 @@ def export_delta(source, target, baseline, op):
             dest = pending / "cache" / folder
             dest.mkdir(parents=True, exist_ok=True)
             for name in files:
-                shutil.copyfile(snapshot.regular(cache / folder / name), dest / name)
+                snapshot.copy_artifact(cache / folder / name, dest / name, files, op)
         pending.rename(target)
+
+
+def export_store(source, root, board, op):
+    if source.resolve() != source:
+        raise ValueError("invalid export path")
+    build = snapshot.regular(snapshot.directory(source) / "BUILD")
+    if build.stat().st_size > 512:
+        raise ValueError("oversize build metadata")
+    return store_for(root, build.read_text(), board, op)
 
 
 def publish_shared(source, root, board, op):
     # Imported only on the trusted side. Never ship the writer to a worker.
     import publish_operator_snapshot as writer
 
-    if source.resolve() != source:
-        raise ValueError("invalid export path")
-    build = snapshot.regular(snapshot.directory(source) / "BUILD")
-    if build.stat().st_size > 512:
-        raise ValueError("oversize build metadata")
-    store = store_for(root, build.read_text(), board, op)
+    store = export_store(source, root, board, op)
     revision = writer.publish(store, source, op)
     print(f"{op.label} publisher verified {revision}", flush=True)
 
@@ -209,6 +212,8 @@ def main():
                     # Even a cold or failed restore must use private storage.
                     if op is snapshot.RTC:
                         configure_rtc(target)
+                    elif issubclass(op, snapshot.DirectoryCache):
+                        (target / "cache").mkdir(mode=0o700, exist_ok=True)
             else:
                 if (
                     op is snapshot.RTC

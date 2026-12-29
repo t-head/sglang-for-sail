@@ -10,8 +10,13 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_cache import DirectoryCache, FlashInfer, TileLang, Triton
 
 REVISION = re.compile(r"v[0-9]{12}")
 KEY = re.compile(r"kernel\.[a-zA-Z0-9_.-]+\.[0-9a-f]{32}")
@@ -106,7 +111,7 @@ class RTC:
                 yield key, {item.name}
 
 
-OPERATORS = {op.name: op for op in (DeepGEMM, RTC)}
+OPERATORS = {op.name: op for op in (DeepGEMM, RTC, Triton, FlashInfer, TileLang)}
 
 
 def namespace(
@@ -128,19 +133,69 @@ def directory(path: Path) -> Path:
     return path
 
 
-def regular(path: Path) -> Path:
+def regular(path: Path, *, allow_empty=False) -> Path:
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+    if not stat.S_ISREG(info.st_mode) or (not allow_empty and not info.st_size):
         raise ValueError("invalid snapshot file")
     return path
 
 
-def digest(path: Path) -> str:
+def digest(path: Path, *, allow_empty=False) -> str:
     result = hashlib.sha256()
-    with regular(path).open("rb") as stream:
+    with regular(path, allow_empty=allow_empty).open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             result.update(block)
     return result.hexdigest()
+
+
+def entry_dir(cache, op, key):
+    # Nested native keys must not traverse a symlink at any level.
+    path = cache
+    for part in op.folder(key).split("/"):
+        path = directory(path / part)
+    return path
+
+
+def allow_empty(op, name):
+    return op is FlashInfer and name.endswith((".log", ".lock"))
+
+
+def artifact(path, files, op):
+    """Return the regular payload. Only a validated Triton alias can redirect."""
+    if op is Triton and path.suffix == ".cubin" and path.is_symlink():
+        return regular(path.parent / Triton.link(path, files))
+    return regular(path, allow_empty=allow_empty(op, path.name))
+
+
+def artifact_digest(path, files, op):
+    if op is Triton and path.suffix == ".cubin" and path.is_symlink():
+        path = path.parent / Triton.link(path, files)
+    return digest(path, allow_empty=allow_empty(op, path.name))
+
+
+def copy_artifact(src, dst, files, op, *, hardlink=False):
+    payload = artifact(src, files, op)
+    if payload != src:
+        dst.symlink_to(payload.name)
+    elif hardlink:
+        os.link(src, dst)
+    else:
+        shutil.copyfile(src, dst)
+
+
+def triton_links(cache, entries):
+    links = {}
+    for key, files in entries.items():
+        for name in files:
+            if not name.endswith(".cubin"):
+                continue
+            path = directory(cache / key) / name
+            if path.is_symlink():
+                target = Triton.link(path, files)
+                if files[name] != files[target]:
+                    raise ValueError("Triton link digest mismatch")
+                links[f"{key}/{name}"] = target
+    return links
 
 
 def current(store: Path) -> str:
@@ -166,10 +221,19 @@ def manifest(store: Path, revision: str, op=DeepGEMM) -> tuple[Path, dict]:
         op.validate(key, files)
     if op is RTC:
         RTC.check_sdk(store, entries)
-    return directory(path / "cache"), entries
+    cache = directory(path / "cache")
+    if op is Triton:
+        links = json.loads(regular(path / "links.json").read_bytes())
+        if links != triton_links(cache, entries):
+            raise ValueError("Triton link manifest mismatch")
+    return cache, entries
 
 
 def restore(store: Path, private: Path, op=DeepGEMM) -> int:
+    return len(restore_entries(store, private, op))
+
+
+def restore_entries(store: Path, private: Path, op=DeepGEMM) -> dict:
     """Never write to the mount. Retry if retention overtakes a slow copy."""
     private.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory(private)
@@ -181,16 +245,41 @@ def restore(store: Path, private: Path, op=DeepGEMM) -> int:
             source, entries = manifest(store, revision, op)
             with tempfile.TemporaryDirectory(dir=private) as tmp:
                 staged = Path(tmp) / "cache"
-                for key, files in entries.items():
-                    origin = directory(source / op.folder(key))
+
+                def unpack(key):
+                    files = entries[key]
+                    origin = entry_dir(source, op, key)
                     dest = staged / op.folder(key)
                     dest.mkdir(parents=True, exist_ok=True)
                     for name, expected in files.items():
-                        shutil.copyfile(regular(origin / name), dest / name)
-                        if digest(dest / name) != expected:
+                        src = origin / name
+                        payload = artifact(src, files, op)
+                        if payload != src:
+                            # links.json already binds this alias to the verified
+                            # sibling and the same digest. Never follow it to copy.
+                            (dest / name).symlink_to(payload.name)
+                            continue
+                        checksum = hashlib.sha256()
+                        with payload.open("rb") as inp, (dest / name).open("xb") as out:
+                            for chunk in iter(lambda: inp.read(1024 * 1024), b""):
+                                checksum.update(chunk)
+                                out.write(chunk)
+                        if checksum.hexdigest() != expected:
                             raise ValueError("operator checksum mismatch")
+                    if issubclass(op, DirectoryCache):
+                        op.relocate(dest, private / "cache" / key, files)
+
+                # Each kernel directory is independent. Bound concurrency on NAS
+                # and finish every copy before exposing the staging directory.
+                if len(entries) >= 128 and op is not RTC:
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        for _ in pool.map(unpack, entries):
+                            pass
+                else:
+                    for key in entries:
+                        unpack(key)
                 staged.rename(private / "cache")
-            return len(entries)
+            return entries
         except OSError:
             if attempt:
                 raise
@@ -202,7 +291,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--root", type=Path, required=True)
     cli.add_argument("--sdk", required=True)
     cli.add_argument("--operator", choices=OPERATORS, default="deepgemm")
-    cli.add_argument("--version", help="Exact library build (required for DeepGEMM)")
+    cli.add_argument("--version", help="Exact library build (omit only for RTC)")
     cli.add_argument("--board", required=True)
     return cli
 

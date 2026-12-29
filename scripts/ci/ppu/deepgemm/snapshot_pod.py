@@ -143,6 +143,8 @@ def approved(plan, matrix, evidence):
 
 
 def publish(plan):
+    import publish_operator_snapshot as writer
+
     base = run_path(plan["root"], plan["run"], plan["tier"])
     require(
         plan["eligible"] and not os.access(base, os.W_OK),
@@ -156,6 +158,9 @@ def publish(plan):
             and os.access(root / "v1", os.W_OK),
             "incorrect publisher permissions",
         )
+    # Rebuild a large snapshot once per operator, SDK, library and board.
+    # Keep the approved case order for overlapping keys within this attempt.
+    batches = {}
     failed = 0
     for board, model, rank, name in plan["cases"]:
         require(
@@ -171,12 +176,27 @@ def publish(plan):
                 continue
             try:
                 require(not os.access(delta, os.W_OK), "unsafe export mount")
-                cache.publish_shared(delta, root, board, op)
+                store = cache.export_store(delta, root, board, op)
+                if store not in batches:
+                    batches[store] = writer.Batch(store, op)
+                batches[store].add(delta)
             except (OSError, ValueError, RuntimeError) as exc:
                 print(
                     f"{op.label} publication skipped ({type(exc).__name__})", flush=True
                 )
                 failed += 1
+    for batch in batches.values():
+        if not batch.entries:
+            continue
+        try:
+            revision = writer.commit(batch)
+            print(f"{batch.op.label} publisher verified {revision}", flush=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(
+                f"{batch.op.label} publication failed ({type(exc).__name__})",
+                flush=True,
+            )
+            failed += 1
     require(not failed, "incomplete publication")
 
 
