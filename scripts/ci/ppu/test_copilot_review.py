@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import io
 import os
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from copilot_policy import COPILOT
 def review(n, sha, **extra):
     return {
         "id": n,
+        "node_id": f"PRR_{n}",
         "user": {"type": "Bot", "id": COPILOT},
         "commit_id": sha,
         "state": "COMMENTED",
@@ -22,15 +24,16 @@ def review(n, sha, **extra):
     }
 
 
-def thread(n, body="Fix this", resolved=False):
+def thread(n, body="Fix this", resolved=False, *, severity="MEDIUM", comment_id=None):
     return {
         "isResolved": resolved,
         "comments": {
             "nodes": [
                 {
-                    "pullRequestReview": {"databaseId": n},
+                    "pullRequestReview": {"id": f"PRR_{n}"},
+                    "copilotCodeReviewSeverity": severity,
                     "body": body,
-                    "url": f"https://github.com/org/repo/pull/42#discussion_r{n}",
+                    "url": f"https://github.com/org/repo/pull/42#discussion_r{comment_id or n}",
                 }
             ]
         },
@@ -104,6 +107,8 @@ class TestCopilotReview(unittest.TestCase):
         for responses, expected in (
             ([[[]], [page("a")], [[]]], 0),
             ([reviews, [page("a", thread(1))]], 3),
+            ([reviews, [page("a", thread(1, severity="HIGH"))]], 3),
+            ([reviews, [page("a", thread(1, severity="LOW"))], reviews], 0),
             ([reviews, [page("a", thread(1, resolved=True))], reviews], 0),
             ([reviews, [page("a")], reviews], 0),
         ):
@@ -219,7 +224,85 @@ class TestCopilotReview(unittest.TestCase):
         ]
         rounds, active = gate.blocking_reviews(reversed(reviews))
         self.assertEqual(rounds, {"d": 1, "e": 2, "f": 3, "g": 4})
-        self.assertEqual(active, {5: 2, 6: 3, 8: 2})
+        self.assertEqual(active, {"PRR_5": 2, "PRR_6": 3, "PRR_8": 2})
+
+    def test_node_id_matches_large_reviews_even_with_a_null_database_id(self):
+        self.assertIn("pullRequestReview { id }", gate.THREADS)
+        self.assertNotIn("databaseId", gate.THREADS)
+        self.assertIn("copilotCodeReviewSeverity", gate.THREADS)
+        reviews = [[review(1, "a", id=6541142511, node_id="PRR_opaque")]]
+        finding = thread(1)
+        root = finding["comments"]["nodes"][0]
+        root["pullRequestReview"] = {"id": "PRR_opaque", "databaseId": None}
+        with (
+            patch.object(gate, "pages", side_effect=[reviews, [page("a", finding)]]),
+            self.assertRaises(gate.ReviewPending),
+        ):
+            gate.check("org/repo", 42, "a", 0)
+        # Matching numeric IDs do not make an unrelated review a blocker.
+        root["pullRequestReview"] = {"id": "PRR_other", "databaseId": 6541142511}
+        with patch.object(
+            gate, "pages", side_effect=[reviews, [page("a", finding)], reviews]
+        ):
+            self.assertTrue(gate.check("org/repo", 42, "a", 0))
+
+    def test_invalid_review_node_ids_fail_closed_on_both_apis(self):
+        for invalid in (None, "", "   ", 123):
+            with self.assertRaisesRegex(RuntimeError, "Node ID"):
+                gate.blocking_reviews([review(1, "a", node_id=invalid)])
+            finding = thread(1)
+            finding["comments"]["nodes"][0]["pullRequestReview"]["id"] = invalid
+            with (
+                patch.object(
+                    gate,
+                    "pages",
+                    side_effect=[[[review(1, "a")]], [page("a", finding)]],
+                ),
+                self.assertRaisesRegex(RuntimeError, "Node ID"),
+            ):
+                gate.check("org/repo", 42, "a", 0, allow_missing=True)
+
+    def test_polling_releases_mixed_threads_after_medium_is_resolved(self):
+        reviews = [[review(1, "a")]]
+        low = thread(1, severity="LOW", comment_id=2)
+        responses = [
+            reviews,
+            [page("a", low, thread(1, severity="MEDIUM"))],
+            reviews,
+            [page("a", low, thread(1, resolved=True))],
+            reviews,
+        ]
+        with (
+            patch.object(gate, "pages", side_effect=responses),
+            patch.object(gate.time, "sleep") as sleep,
+            patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+        ):
+            self.assertTrue(gate.check("org/repo", 42, "a", 900))
+        sleep.assert_called_once_with(10)
+        log = output.getvalue()
+        self.assertIn("::notice::Copilot LOW", log)
+        self.assertEqual(log.count("#discussion_r2"), 1)
+        self.assertIn("Round 1: https://github.com/org/repo/pull/42#discussion_r1", log)
+
+    def test_finish_only_exempts_explicit_low_on_a_blocking_root(self):
+        reviews = [[review(1, "a")]]
+        for severity in ("HIGH", "MEDIUM", None, "UNKNOWN", "low", "missing"):
+            finding = thread(1, severity=severity)
+            if severity == "missing":
+                del finding["comments"]["nodes"][0]["copilotCodeReviewSeverity"]
+            with (
+                self.subTest(severity=severity),
+                patch.object(
+                    gate, "pages", side_effect=[reviews, [page("a", finding)]]
+                ),
+                self.assertRaises(gate.ReviewPending),
+            ):
+                gate.check("org/repo", 42, "a", 0, allow_missing=True)
+        low = thread(1, severity="LOW")
+        with patch.object(
+            gate, "pages", side_effect=[reviews, [page("a", low)], reviews]
+        ):
+            self.assertTrue(gate.check("org/repo", 42, "a", 0))
 
     def test_only_standalone_selection_metadata_is_exempt(self):
         marker = 'PPU_SANITY_V1={"skip":"Documentation only"}'
@@ -553,9 +636,9 @@ class TestCopilotReview(unittest.TestCase):
 
     def test_empty_comment_list_does_not_mask_other_blocking_threads(self):
         empty = {"isResolved": False, "comments": {"nodes": []}}
-        self.assertEqual(list(gate.unresolved([empty], {1: 1})), [])
+        self.assertEqual(list(gate.unresolved([empty], {"PRR_1": 1}, set())), [])
         self.assertEqual(
-            list(gate.unresolved([empty, thread(1)], {1: 1})),
+            list(gate.unresolved([empty, thread(1)], {"PRR_1": 1}, set())),
             ["Round 1: https://github.com/org/repo/pull/42#discussion_r1"],
         )
 

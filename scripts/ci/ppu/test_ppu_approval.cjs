@@ -109,7 +109,7 @@ function recoveryFixture(branch = "release/v1.0.0", perf = false) {
     id: 81, run_attempt: 2, status: "completed", conclusion: "failure",
     path: ".github/workflows/pr-test-ppu.yml", event: "pull_request_target",
     created_at: new Date().toISOString(), head_sha: head, head_repository: pr.head.repo,
-    head_branch: pr.head.ref, display_title: perf ? "PPU E2E CI for PR #268" : "PPU CI for PR #268",
+    head_branch: pr.head.ref, display_title: perf ? "PPU Performance for PR #268" : "PPU CI for PR #268",
   };
   const runs = [run, {...run, id: 82, display_title: "PPU CI for PR #269"}];
   const marker = {name: `Copilot timeout / ${branch} / 101 / 2`, conclusion: "success"};

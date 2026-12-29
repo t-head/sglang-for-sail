@@ -963,7 +963,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     self.assertEqual(route["sha"], "a" * 40)
                     self.assertEqual(route["lane"], lane)
                     self.assertEqual(route["finish_lane"], lane)
-                    title = "PPU CI" if lane == "fast_sanity" else "PPU E2E CI"
+                    title = "PPU CI" if lane == "fast_sanity" else "PPU Performance"
                     self.assertEqual(route["run_name"], f"{title} for PR #589")
         self.assertEqual(
             self.workflows["pr"]["concurrency"]["cancel-in-progress"], "true"

@@ -10,6 +10,15 @@ BLOCKING_ROUNDS = 3
 PLAN = "PPU_SANITY_V1="
 
 
+def review_node_id(value):
+    """Match REST node_id to GraphQL id without relying on a numeric database ID."""
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError(
+            "Cannot verify review threads: missing or invalid review Node ID"
+        )
+    return value
+
+
 def blocking_reviews(reviews):
     """Same-SHA retries share a round. Dismissing a review never renumbers later ones."""
     submitted = [
@@ -26,7 +35,7 @@ def blocking_reviews(reviews):
         sha = review["commit_id"]
         number = rounds.setdefault(sha, len(rounds) + 1)
         if number <= BLOCKING_ROUNDS and review["state"] != "DISMISSED":
-            active[review["id"]] = number
+            active[review_node_id(review.get("node_id"))] = number
     return rounds, active
 
 

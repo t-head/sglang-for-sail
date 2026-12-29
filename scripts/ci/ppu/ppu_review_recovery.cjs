@@ -5,7 +5,7 @@ const approval = require("./ppu_approval.cjs");
 
 const lanes = {
   "run-ci-ppu": {title: "PPU CI", finish: "pr-test-ppu-finish"},
-  "run-ci-ppu-e2e-perf": {title: "PPU E2E CI", finish: "pr-test-ppu-e2e-perf-finish"},
+  "run-ci-ppu-e2e-perf": {title: "PPU Performance", finish: "pr-test-ppu-e2e-perf-finish"},
 };
 
 async function acceptNoResponse({github, context, gate}) {

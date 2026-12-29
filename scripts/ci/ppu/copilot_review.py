@@ -8,7 +8,13 @@ import re
 import subprocess
 import time
 
-from copilot_policy import BLOCKING_ROUNDS, PLAN, blocking_reviews, parse_selection
+from copilot_policy import (
+    BLOCKING_ROUNDS,
+    PLAN,
+    blocking_reviews,
+    parse_selection,
+    review_node_id,
+)
 
 SNAPSHOT_BACKOFF = (1, 2)
 POLL_BACKOFF = (10, 20, 30, 60)
@@ -31,7 +37,7 @@ query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
         nodes {
           isResolved
           comments(first: 1) {
-            nodes { body url pullRequestReview { databaseId } }
+            nodes { body url copilotCodeReviewSeverity pullRequestReview { id } }
           }
         }
       }
@@ -64,7 +70,7 @@ def connection_nodes(parent, key):
     return graphql_field(graphql_field(parent, key), "nodes", list)
 
 
-def unresolved(threads, active):
+def unresolved(threads, active, reported_low):
     for thread in threads:
         if graphql_field(thread, "isResolved", bool):
             continue
@@ -77,9 +83,17 @@ def unresolved(threads, active):
         review = graphql_field(root, "pullRequestReview", (dict, type(None)))
         if review is None:
             continue
-        review_id = graphql_field(review, "databaseId", int)
-        if review_id in active and not selection_only(graphql_field(root, "body", str)):
-            yield f"Round {active[review_id]}: {graphql_field(root, 'url', str)}"
+        review_id = review_node_id(review.get("id"))
+        if review_id not in active or selection_only(graphql_field(root, "body", str)):
+            continue
+        url = graphql_field(root, "url", str)
+        # Only an explicit LOW is advisory. Missing or unknown severities still block.
+        if root.get("copilotCodeReviewSeverity") == "LOW":
+            if url not in reported_low:
+                print(f"::notice::Copilot LOW (advisory) {url}", flush=True)
+                reported_low.add(url)
+            continue
+        yield f"Round {active[review_id]}: {url}"
 
 
 def api_retry_delay(error, attempt):
@@ -168,12 +182,13 @@ def check(
     deadline = time.monotonic() + wait_seconds
     retries = 0
     poll = 0
+    reported_low = set()
     while True:
         reviews = pull_items(repo, pr, "reviews")
         rounds, active = blocking_reviews(reviews)
         number = rounds.get(sha, len(rounds) + 1)
         required = number <= BLOCKING_ROUNDS
-        blockers = list(unresolved(review_threads(repo, pr, sha), active))
+        blockers = list(unresolved(review_threads(repo, pr, sha), active, reported_low))
         remaining = deadline - time.monotonic()
         no_response = required and sha not in rounds
         # Missing feedback and open findings have different timeout policies.

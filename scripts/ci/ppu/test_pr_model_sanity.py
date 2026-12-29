@@ -199,6 +199,7 @@ class PRModelSanityTest(unittest.TestCase):
         "user": {"id": 175728472, "type": "Bot"},
         "submitted_at": "2026-01-01T00:00:00Z",
         "id": 1,
+        "node_id": "PRR_1",
         "commit_id": "head",
         "state": "COMMENTED",
         "body": marker,
@@ -373,8 +374,9 @@ class PRModelSanityTest(unittest.TestCase):
             pull_request_review_id=4,
             body=PLAN + '{"fixture-minimax":"coverage"}',
         )
-        reviews = [dict(self.review, id=4)] + [
-            dict(self.review, id=i, commit_id=str(i)) for i in (1, 2, 3)
+        reviews = [dict(self.review, id=4, node_id="PRR_4")] + [
+            dict(self.review, id=i, node_id=f"PRR_{i}", commit_id=str(i))
+            for i in (1, 2, 3)
         ]
         # The head is now the fourth distinct reviewed SHA. File rules still apply.
         rows = select_matrix("head", reviews, [comment], catalog, rules)["include"]
