@@ -836,9 +836,9 @@ PY
         deepgemm_prepare "$mode" "$root"
     fi
 
-    if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
-        # The new backend mounts the NAS roots read-only. Only the existing
-        # per-job evidence directory (not the retention root) needs writes.
+    # The worker can replace its JIT mount with isolated snapshot scratch.
+    # Always give it exactly one writable evidence directory.
+    if [[ ",$INPUT_HOST_VOLUMES," != *",$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw,"* ]]; then
         [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
         INPUT_HOST_VOLUMES+="${INPUT_HOST_VOLUMES:+,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
     fi

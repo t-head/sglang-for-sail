@@ -20,7 +20,10 @@ def workflow(name):
 class NightlyCacheTest(unittest.TestCase):
     def test_snapshot_root_comes_from_the_actions_variable(self):
         nightly = workflow("nightly-test-ppu.yml")
-        self.assertEqual(nightly["env"]["PPU_CI_OPERATOR_CACHES"], "deepgemm,rtc")
+        self.assertEqual(
+            nightly["env"]["PPU_CI_OPERATOR_CACHES"],
+            "deepgemm,rtc,triton,flashinfer,tilelang",
+        )
         self.assertEqual(
             nightly["env"]["PPU_CI_OPERATOR_CACHE_ROOT"],
             "${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}",
@@ -93,8 +96,9 @@ class NightlyCacheTest(unittest.TestCase):
                 ]
                 self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
                 self.assertIn("env.TIER == 'model_sanity'", component["if"])
-                if name == "recipe-sanity-multinode":
-                    self.assertIn("env.TIER == 'e2e_perf'", component["if"])
+                self.assertIn("env.TIER == 'e2e_perf'", component["if"])
+                if name != "recipe-sanity-multinode":
+                    self.assertIn("env.TIER == 'light_perf'", component["if"])
                 prepare = next(s for s in job["steps"] if s.get("id") == "prepare")
                 self.assertIn(
                     'mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"',
@@ -130,6 +134,7 @@ class NightlyCacheTest(unittest.TestCase):
                 next(s["uses"] for s in job["steps"] if s.get("id") == "cluster"),
                 action,
             )
+        maintenance_pin = "497f428746aa63fa29d2035c2f2063a7c64aad6a"
         checkouts = [
             s["with"]
             for s in maintenance["steps"]
@@ -137,7 +142,7 @@ class NightlyCacheTest(unittest.TestCase):
         ]
         self.assertEqual(
             [x["ref"] for x in checkouts],
-            ["${{ job.workflow_sha }}", "refs/heads/sail_ci_cd", BACKEND_SHA],
+            ["${{ job.workflow_sha }}", "refs/heads/sail_ci_cd", maintenance_pin],
         )
         self.assertTrue(all(x["persist-credentials"] == "false" for x in checkouts))
         steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
@@ -148,7 +153,9 @@ class NightlyCacheTest(unittest.TestCase):
             steps["clean"]["if"], "always() && steps.store.outcome == 'success'"
         )
         for role, mount in (("publish", "publish_mount"), ("clean", "cleanup_mount")):
-            self.assertEqual(steps[role]["uses"], action)
+            self.assertEqual(
+                steps[role]["uses"], f"t-head/ci-infra/cluster-run@{maintenance_pin}"
+            )
             spec = steps[role]["with"]
             self.assertEqual(
                 spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"

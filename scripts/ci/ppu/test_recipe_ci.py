@@ -13478,9 +13478,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             root = Path(tmp).resolve()
             staging = root / "staging"
             staging.mkdir()
-            ws, _, fake_bin, output, env, run_id = self._setup_cluster_test_env(
-                root, staging
-            )
+            ws, _, _, output, env, run_id = self._setup_cluster_test_env(root, staging)
             scripts = ws / "scripts/ci/ppu"
             shutil.copytree(source, scripts / "deepgemm")
             (scripts / "recipe_bundle.py").write_text('print("a"*64)\n')
@@ -13489,7 +13487,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 GITHUB_EVENT_NAME="workflow_dispatch",
                 PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(root / "old/deepgemm"),
                 PPU_CI_OPERATOR_CACHE_ROOT=str(store.parent),
-                PPU_CI_OPERATOR_CACHES="deepgemm,rtc",
+                PPU_CI_OPERATOR_CACHES="deepgemm,rtc,triton,flashinfer,tilelang",
                 PPU_CI_DEEPGEMM_PODS="true",
                 PPU_CI_DEEPGEMM_PROTECTED_SHA=env["PPU_CI_SOURCE_SHA"],
             )
@@ -13516,7 +13514,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             self.assertFalse(store.parent.exists())
             self.assertEqual(
                 (ws / ".ppu-deepgemm-seed/OPERATORS").read_text().strip(),
-                "deepgemm,rtc",
+                "deepgemm,rtc,triton,flashinfer,tilelang",
             )
             self.assertEqual(
                 (ws / ".ppu-deepgemm-seed/ROOT").read_text().strip(), str(store)
@@ -13526,7 +13524,9 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 (ws / ".ppu-deepgemm-runtime/publish_operator_snapshot.py").exists()
             )
             self.assertNotIn(str(store / "v1"), fields["host_volumes"])
-            self.assertNotIn(str(store.parent / "rtc"), fields["host_volumes"])
+            self.assertTrue((ws / ".ppu-deepgemm-runtime/native_cache.py").is_file())
+            for name in ("rtc", "triton", "flashinfer", "tilelang"):
+                self.assertNotIn(str(store.parent / name), fields["host_volumes"])
 
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")

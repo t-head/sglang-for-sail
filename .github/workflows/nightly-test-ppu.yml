@@ -126,7 +126,7 @@ env:
   PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
   # The default-branch component resolves the SDK and library inside each worker.
   # Keep the existing DeepGEMM root as a fallback for an incremental rollout.
-  PPU_CI_OPERATOR_CACHES: 'deepgemm,rtc'
+  PPU_CI_OPERATOR_CACHES: 'deepgemm,rtc,triton,flashinfer,tilelang'
   PPU_CI_OPERATOR_CACHE_ROOT: ${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}
   PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}
   GIT_CONFIG_NOSYSTEM: '1'
@@ -196,7 +196,6 @@ jobs:
           persist-credentials: false
       - id: check
         env:
-          PPU_CI_DEEPGEMM_PODS: 'true'
           PPU_CI_MODEL_FILTER: ${{ inputs.model_filter || '' }}
         run: python3 -I -B scripts/ci/ppu/recipe_cluster_config.py --check
 
@@ -855,7 +854,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Fetch operator cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
@@ -1123,7 +1122,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Fetch operator cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity'
+        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
