@@ -57,6 +57,25 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     return min(rows, max_padded_rows)
 
 
+def _bf16_topk_stride(width: int, topk: int) -> int:
+    """Zero keeps the original scorer and selector together."""
+    if not (
+        envs.SGLANG_SAIL_QSA_BF16_TOPK.get()
+        and topk == 512
+        and 0 < width < (1 << 23)
+        and HAS_TILELANG
+        and is_sail_v900p()
+        and not is_batch_invariant_mode_enabled()
+    ):
+        return 0
+    from sglang.srt.hardware_backend.sail.dsv4.deep_select import (
+        aligned_bf16_width,
+        supports_v900_topk,
+    )
+
+    return aligned_bf16_width(width) if supports_v900_topk(topk) else 0
+
+
 class QSAIndexer(MultiPlatformOp):
     """Config-driven fused-QK, weight-free sparse-attention indexer."""
 
@@ -502,7 +521,14 @@ class QSAIndexer(MultiPlatformOp):
             logits_width = (native_capacity + 255) // 256 * 256
         else:
             logits_width = max_row_keys if relative else compressed_keys.shape[0]
-        row_chunk_size = _qsa_prefill_row_chunk_size(rows, logits_width, q.shape[1])
+        bf16_stride = (
+            _bf16_topk_stride(max_row_keys, self.block_topk)
+            if relative and not use_native
+            else 0
+        )
+        row_chunk_size = _qsa_prefill_row_chunk_size(
+            rows, bf16_stride or logits_width, q.shape[1]
+        )
         for row_start in range(0, rows, row_chunk_size):
             row_end = min(row_start + row_chunk_size, rows)
             chunk_slice = slice(row_start, row_end)
@@ -532,6 +558,7 @@ class QSAIndexer(MultiPlatformOp):
                         chunk_starts,
                         chunk_ends,
                         max_row_keys,
+                        bf16_stride=bf16_stride,
                     )
                 else:
                     logits = qsa_mqa_prefill(
@@ -574,9 +601,11 @@ class QSAIndexer(MultiPlatformOp):
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
-        # Score short rows in the same MQA launch. DeepSelect checks FP32
-        # inputs for NaNs even where fast_topk would skip reading the row.
-        use_deep_select = (
+        bf16_stride = (
+            _bf16_topk_stride(max_model_len, self.block_topk) if use_fast_topk else 0
+        )
+        # Only FP32 DeepSelect checks NaNs on rows that fit entirely in K.
+        use_fp32_select = not bf16_stride and (
             use_fast_topk
             and envs.SGLANG_SAIL_QSA_DEEPSELECT_DECODE.get()
             and is_sail_v900p()
@@ -588,10 +617,11 @@ class QSAIndexer(MultiPlatformOp):
             compressed_lengths,
             max_model_len,
             min_scored_len=self.block_topk
-            if use_fast_topk and not use_deep_select
+            if use_fast_topk and not use_fp32_select
             else 0,
+            bf16_stride=bf16_stride,
         )
-        if use_deep_select:
+        if bf16_stride or use_fp32_select:
             block_indices = qsa_relative_prefill_topk(
                 logits, compressed_lengths, self.block_topk
             )

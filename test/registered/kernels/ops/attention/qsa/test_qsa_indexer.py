@@ -408,7 +408,7 @@ def test_select_prefill_tokens_relative_matches_absolute(
     monkeypatch.setattr(
         qsa_indexer_module,
         "qsa_mqa_prefill_relative",
-        lambda *args: relative_calls.append(1) or relative_scoring(*args),
+        lambda *args, **kwargs: relative_calls.append(1) or relative_scoring(*args, **kwargs),
     )
     # Rows sit at the last token of their causal range; sequence lengths follow.
     # An empty row is a token before the request's first complete block.

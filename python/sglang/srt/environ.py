@@ -2380,6 +2380,8 @@ class Envs:
     # Requires V900P DeepSelect with unaligned FP32 index-only K512.
     SGLANG_SAIL_QSA_UNALIGNED_TOPK = EnvBool(False)
     SGLANG_SAIL_QSA_DEEPSELECT_DECODE = EnvBool(False)
+    # V900P: round MQA scores once at store for BF16 index-only DeepSelect.
+    SGLANG_SAIL_QSA_BF16_TOPK = EnvBool(False)
     SGLANG_SAIL_DSA_DEEPSELECT_PAGED = EnvBool(False)
     SGLANG_SAIL_GLM5_MEGA_MHC = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
