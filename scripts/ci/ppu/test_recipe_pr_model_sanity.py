@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,13 +19,30 @@ PR_CALLER = (
 class RequiredDispatchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from recipe_select import select
+        from recipe_test_fixtures import ROOT as fixture_root
+        from recipe_test_fixtures import use_catalog
         from test_recipe_pd_workflow import workflow
+
+        # The plan runs the selector in a child process. Give both selectors
+        # the same three resource pools even when live multi-node jobs are paused.
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.workspace = Path(tmp.name)
+        shutil.copytree(fixture_root / "test/ppu", cls.workspace / "test/ppu")
+        shutil.copytree(
+            REPO_ROOT / "scripts/ci/ppu",
+            cls.workspace / "scripts/ci/ppu",
+            ignore=shutil.ignore_patterns("fixtures", "test_*.py", "__pycache__"),
+        )
+        with use_catalog():
+            cls.catalog = select("model_sanity")["include"]
 
         cls.pr = workflow("pr-test-ppu.yml")["jobs"]
         cls.nightly = workflow("nightly-test-ppu.yml")["jobs"]
-        cls.sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
-        ).strip()
+        cls.git_dir, cls.sha = subprocess.check_output(
+            ["git", "rev-parse", "--absolute-git-dir", "HEAD"], cwd=REPO_ROOT, text=True
+        ).splitlines()
 
     def test_approval_cannot_leak_to_full_nightly_or_manual_runs(self):
         from test_recipe_pd_workflow import caller_context, job_enabled, rendered
@@ -76,6 +94,7 @@ class RequiredDispatchTest(unittest.TestCase):
 
         env = dict(
             os.environ,
+            GIT_DIR=self.git_dir,
             TIER="model_sanity",
             EVENT_NAME="pull_request_target",
             EVENT_ACTION="labeled",
@@ -102,8 +121,9 @@ class RequiredDispatchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder) / "out"
             result = subprocess.run(
-                ["bash", "-c", step(self.nightly["plan"], "plan")["run"]],
-                cwd=REPO_ROOT,
+                ["bash", "-s"],
+                input=step(self.nightly["plan"], "plan")["run"],
+                cwd=self.workspace,
                 env={**env, "GITHUB_OUTPUT": str(output)},
                 capture_output=True,
                 text=True,
@@ -137,12 +157,9 @@ class RequiredDispatchTest(unittest.TestCase):
         )
 
     def test_one_label_reaches_multi_node_worker_but_cannot_start_full_nightly(self):
-        from recipe_select import select
         from test_recipe_pd_workflow import caller_context, job_enabled, rendered
 
-        row = next(
-            r for r in select("model_sanity")["include"] if r.get("nnodes", 1) > 1
-        )
+        row = next(r for r in self.catalog if r.get("nnodes", 1) > 1)
         chosen = json.dumps([{"board": "ZW-M890P", **row}])
         ctx = caller_context("run-ci-ppu", tier="model_sanity", pr_model_matrix=chosen)
         ctx["github"]["workflow_ref"] = PR_CALLER
@@ -197,9 +214,7 @@ class RequiredDispatchTest(unittest.TestCase):
         self.assertIn("run-ci-ppu-multinode approval", result.stderr)
 
     def test_real_selector_and_workflow_preserve_every_case_and_wheel(self):
-        from recipe_select import select
-
-        catalog = select("model_sanity")["include"]
+        catalog = self.catalog
         chosen = json.dumps(
             [{"board": "ZW-M890P", "nnodes": 1, **row} for row in catalog]
         )
@@ -239,9 +254,9 @@ class RequiredDispatchTest(unittest.TestCase):
             [
                 {"model": model, "board": board, "nnodes": nodes, "ppu_count": width}
                 for model, board, nodes, width in (
-                    ("glm-5.3-flash", "ZW-M890P", 1, 2),
-                    ("glm-5.3-flash-810e-w8a8", "OAM-810E", 1, 8),
-                    ("qwen3.8-2.4t-mxfp4", "ZW-M890P", 2, 8),
+                    ("fixture-server", "ZW-M890P", 1, 4),
+                    ("fixture-server-810e-w8a8", "OAM-810E", 1, 4),
+                    ("fixture-multinode", "ZW-M890P", 2, 8),
                 )
             ]
         )
