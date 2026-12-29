@@ -104,7 +104,8 @@ def _dequant_rows(
     if LOAD_SCALE_TILES:
         tiles = tl.reshape(vals, (vals.shape[0], DIM // BLK, BLK))
         return tl.reshape(tiles * scale[:, :, None], (vals.shape[0], DIM))
-    return vals * scale
+    else:
+        return vals * scale
 
 
 def unpack_mxfp4_rows(packed: torch.Tensor) -> torch.Tensor:

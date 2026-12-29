@@ -101,6 +101,7 @@ def rmsnorm_mxfp8(
         BLOCK=block,
         GROUPS=k // 32,
         ORDER_8WARP=num_warps != 8,
+        PPU_PACKED=ppu_packed,
         num_warps=num_warps,
         enable_fp_fusion=False,
     )
