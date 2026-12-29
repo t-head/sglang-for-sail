@@ -20,7 +20,19 @@ for the performance workload and the subsequent full GSM8K run.
 
 ## Online performance references
 
-For standalone Nightly cases, `result_id` is the model-test-results record.
+For standalone Nightly cases, `result_id` identifies a model-test-results
+record by default. For a measurement collected in CI, use the GitHub
+Actions job ID and label its source in the policy.
+
+## Measurements collected in CI
+
+| Policy | Source | Metric | tok/s/PPU |
+| --- | --- | --- | ---: |
+| `qwen3.8-2.4t-mxfp4` | [Nightly #2113](https://github.com/t-head/sglang-for-sail/actions/runs/52438211718/job/162303986150) | Prefill, 16 PPUs | 492.190008 |
+| `qwen3.8-2.4t-a95b-pd-mxfp4-fp8` | [Nightly #2114](https://github.com/t-head/sglang-for-sail/actions/runs/52438222202/job/162223824965) | PD output, 48 PPUs | 18.700343 |
+
+## Matching online measurements
+
 Match the board, checkpoint, precision, parallel layout and speculation
 settings. Use real weights and the recorded request lengths and concurrency.
 Run two independent serving clients with fixed-length random text, no prefix

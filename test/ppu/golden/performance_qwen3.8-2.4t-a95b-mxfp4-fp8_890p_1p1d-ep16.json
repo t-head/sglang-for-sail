@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "model": "qwen3.8-2.4t-a95b-mxfp4-fp8",
+  "chip": "890p",
+  "performance": {
+    "bench-4000-1500-c16": {
+      "workload": {
+        "engine": "sglang_bench",
+        "input": {
+          "input_length": 4000,
+          "output_length": 1500,
+          "range_ratio": 1.0,
+          "prefix_length": 0
+        },
+        "concurrencies": [
+          16
+        ],
+        "request_count": 160,
+        "warmup_count": 160,
+        "seed": 42,
+        "ignore_eos": true,
+        "cache": "disabled"
+      },
+      "metrics": {
+        "output_throughput": {
+          "value": 897.6164839796944,
+          "direction": "higher",
+          "unit": "tok/s",
+          "tolerance_pct": 15
+        },
+        "output_throughput_per_ppu": {
+          "value": 18.700343416243633,
+          "direction": "higher",
+          "unit": "tok/s/PPU",
+          "tolerance_pct": 15
+        },
+        "ttft_mean_ms": {
+          "value": 2043.375303740322,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        },
+        "tpot_mean_ms": {
+          "value": 15.933254329720901,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        }
+      }
+    }
+  }
+}

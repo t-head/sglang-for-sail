@@ -7,7 +7,6 @@ tiers:
     deployment: 1p1d
     golden_profile: 1p1d-ep16
     gsm8k: true
-    baseline_established: false
     stages:
       - id: bench-4000-1500-c16
         kind: bench

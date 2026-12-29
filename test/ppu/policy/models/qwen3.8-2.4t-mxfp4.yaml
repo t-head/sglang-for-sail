@@ -12,4 +12,7 @@ tiers:
     request_count: 10
     warmup_count: 10
     seed: 42
-    performance_baseline_established: false
+    golden_tps_per_ppu: 492.1900076889169
+    tolerance_pct: 15
+    # GitHub Actions job from Nightly #2113
+    result_id: 162303986150
