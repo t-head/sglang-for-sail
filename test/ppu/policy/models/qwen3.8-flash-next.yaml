@@ -1,7 +1,6 @@
 schema_version: ppu-test-policy/v1
-model_id: Qwen/Qwen3.8-Flash-Next
 recipe: test/ppu/recipes/Qwen/Qwen3.8-Flash-Next.yaml
-hardware: zhenwu_m890
+golden_model_key: qwen3.8-flash-next-dp8-ep
 accuracy_gate:
   method: golden_band
   golden_band_abs: 0.02
@@ -19,21 +18,18 @@ tiers:
       top_k: -1
       seed: 42
   model_sanity:
+    ready_timeout_s: 5100
     stages:
       - id: sanity
         kind: sanity
         cache: enabled
-        preset: decode
         probe:
-          prompt: "Compute 6 * 7 and reply with the integer only."
-          expected_substring: "42"
           max_tokens: 128
           temperature: 0.0
           seed: 42
       - id: eval-gsm8k
         kind: evalscope
         cache: enabled
-        preset: decode
         dataset: gsm8k@2026-11
         limit: null
         seed: 42
@@ -49,7 +45,6 @@ tiers:
       - id: bench-micro
         kind: bench
         cache: enabled
-        preset: decode
         cache_mode: sanity_throughput_guard
         engine: sglang_bench
         input:

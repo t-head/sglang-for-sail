@@ -4057,24 +4057,56 @@ def calculate_mla_kv_cache_dim(
     if not is_dsa_model:
         return kv_cache_dim
 
-    # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
-    # only the backend for the local role determines the local pool layout; the
-    # inactive role may legitimately have a different default backend.
+    # TRTLLM, Prims-TS, and PPU SM89 raw-FP8 flashmla_sparse_q8 use the raw MLA
+    # KV layout. In disaggregated serving only the backend for the local role
+    # determines the local pool layout; the inactive role may legitimately have
+    # a different default backend.
     from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 
-    disaggregation_mode = get_disagg().disaggregation_mode
-    if disaggregation_mode == "decode":
+    # Select raw FP8 rows (512 or 576 bytes) for PPU SM89 flashmla_sparse_q8
+    # according to the active role and peer transfer layout:
+    # - Decode-only Q8 always requires raw FP8 regardless of the inactive prefill
+    #   setting (flashmla_sparse_q8 decode rejects packed 656-byte pools).
+    # - Prefill-only Q8 uses raw FP8 except on 512+64 paired with a flashmla_kv
+    #   decode peer, where both workers must share the packed 656-byte layout.
+    # - Standalone or role-switching workers require both phases to use Q8.
+    kernel = get_exec().kernel
+    disagg = get_disagg()
+    disaggregation_mode = disagg.disaggregation_mode
+    role_switch = getattr(disagg, "enable_pd_role_switch", False)
+    ppu_raw_q8_geom = (
+        current_platform.is_sail()
+        and get_platform().device_sm == 89
+        and kv_cache_dtype == torch.float8_e4m3fn
+        and kv_lora_rank == 512
+        and qk_rope_head_dim in (0, 64)
+    )
+    if disaggregation_mode == "decode" and not role_switch:
         uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_decode_backend
+            kernel.dsa_decode_backend
+        ) or (ppu_raw_q8_geom and kernel.dsa_decode_backend == "flashmla_sparse_q8")
+    elif disaggregation_mode == "prefill" and not role_switch:
+        prefill_raw_q8 = (
+            ppu_raw_q8_geom
+            and kernel.dsa_prefill_backend == "flashmla_sparse_q8"
+            and not (
+                qk_rope_head_dim == 64 and kernel.dsa_decode_backend == "flashmla_kv"
+            )
         )
-    elif disaggregation_mode == "prefill":
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
+        uses_raw_fp8_kv_layout = (
+            uses_raw_fp8_dsa_kv_layout(kernel.dsa_prefill_backend) or prefill_raw_q8
         )
     else:
-        uses_raw_fp8_kv_layout = uses_raw_fp8_dsa_kv_layout(
-            get_exec().kernel.dsa_prefill_backend
-        ) or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
+        uses_raw_fp8_kv_layout = (
+            uses_raw_fp8_dsa_kv_layout(kernel.dsa_prefill_backend)
+            or uses_raw_fp8_dsa_kv_layout(kernel.dsa_decode_backend)
+            or (
+                ppu_raw_q8_geom
+                and kernel.dsa_prefill_backend
+                == kernel.dsa_decode_backend
+                == "flashmla_sparse_q8"
+            )
+        )
 
     if uses_raw_fp8_kv_layout:
         return kv_cache_dim

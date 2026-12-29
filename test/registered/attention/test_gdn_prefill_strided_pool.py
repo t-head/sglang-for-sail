@@ -168,6 +168,9 @@ def _unified_slot_ids():
 
 def _backend(caches, slot_of_request, prefill_backend, state_ids):
     backend = GDNAttnBackend.__new__(GDNAttnBackend)
+    backend.fuse_prefill_conv_gates = False
+    backend.fuse_prefill_kkt_wu = False
+    backend.fuse_prefill_chunk_output_norm = False
     backend.state_pool = None
     backend.req_to_token_pool = SimpleNamespace(
         get_mamba_indices=lambda req_pool_indices: slot_of_request[req_pool_indices]

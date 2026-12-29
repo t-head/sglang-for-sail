@@ -25,7 +25,10 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
-from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
+from sglang.kernels.ops.embeddings.engram_gate import (
+    fused_engram_gate,
+    fused_engram_post_gate,
+)
 from sglang.kernels.ops.embeddings.engram_gather import (
     engram_gather,
     engram_rows_to_token_major,
@@ -68,6 +71,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import try_ppu_engram_wkv_bf16
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1407,6 +1411,41 @@ class EngramEmbedding(nn.Module):
             return self.weight.data_ptr(), self.scale.data_ptr()
         return self._host_table_ptrs
 
+    def initialize_dummy_parameters(
+        self, *, low: float, high: float, seed: int
+    ) -> tuple[nn.Parameter, ...]:
+        """Initialize local host rows and return the parameters handled here."""
+        if self.host_table is None:
+            return ()
+
+        # Like checkpoint loading, each rank owns only its rows of the shared
+        # mapping. Other host layouts already hold just this rank's shard.
+        rows = (
+            slice(self.row_start, self.row_start + self.rows)
+            if self._shared
+            else slice(None)
+        )
+        if not self.mxfp4:
+            # FP8 has no uniform_ kernel. Reuse at most 8 MiB of FP16 scratch
+            # and cast directly into the destination, even for a 90+ GiB table.
+            weight = self.weight[rows].view(-1)
+            generator = torch.Generator(device="cpu").manual_seed(seed)
+            chunk_size = 4 * 1024 * 1024
+            scratch = torch.empty(
+                min(weight.numel(), chunk_size), dtype=torch.float16, device="cpu"
+            )
+            for start in range(0, weight.numel(), chunk_size):
+                dst = weight[start : start + chunk_size]
+                values = scratch[: dst.numel()].uniform_(low, high, generator=generator)
+                dst.copy_(values)
+
+        # E8M0 byte 127 encodes a neutral block scale of 1.
+        self.scale[rows].view(torch.uint8).fill_(127)
+        if self._shared:
+            # DummyModelLoader does not run the checkpoint finish_load barrier.
+            self.host_table.group.barrier()
+        return self.weight, self.scale
+
     def _load_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         rows = slice(self.row_start, self.row_start + self.rows)
         dst = param.data[rows] if self._shared else param.data
@@ -1795,6 +1834,24 @@ def engram_gate(
     return out
 
 
+def _engram_wkv_fast_path_blocked(layer: nn.Module) -> bool:
+    """Whether the WKV projection must run through ``layer(...)``.
+
+    Hooks and profiler/NVTX instrumentation observe the module call; bypassing
+    it would drop forward/pre-forward hooks and GEMM ranges.
+    """
+    if (
+        getattr(layer, "_forward_hooks", None)
+        or getattr(layer, "_forward_pre_hooks", None)
+        or torch.autograd._profiler_enabled()
+        or envs.SGLANG_PROFILE_NVTX.get()
+    ):
+        return True
+    from sglang.srt.layers import linear as linear_layers
+
+    return bool(getattr(linear_layers, "SGLANG_PROFILE_NVTX", False))
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -1838,9 +1895,11 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        post_fusion: Optional[tuple] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer. With ``post_fusion``, x is the pre-post residual and the carried
+        mHC update (y, shared, post_mix, comb) folds into the gate on SAIL."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
@@ -1858,8 +1917,33 @@ class Engram(nn.Module):
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
             # empty M.
             return x
-        kv, _ = self.wkv(emb.flatten(-2))
+        wkv_input = emb.flatten(-2)
+        kv = None
+        if (
+            envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.get()
+            and not torch.compiler.is_compiling()
+            and not _engram_wkv_fast_path_blocked(self.wkv)
+        ):
+            kv = try_ppu_engram_wkv_bf16(self.wkv, wkv_input)
+        if kv is None:
+            kv, _ = self.wkv(wkv_input)
         image_ids = input_ids if self.image_token_id is not None else None
+        if post_fusion is not None:
+            y, shared, post_mix, comb = post_fusion
+            return fused_engram_post_gate(
+                x,
+                y,
+                shared,
+                post_mix,
+                comb,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                self.eps,
+                self.clamp_value,
+                image_ids,
+                self.image_token_id,
+            )
         return engram_gate(
             x,
             kv,

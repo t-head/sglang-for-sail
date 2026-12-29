@@ -792,5 +792,4 @@ if __name__ == "__main__":
     parser.add_argument("--disable-shared-experts-fusion", action="store_true")
     args = parser.parse_args()
 
-    os.environ["USE_ACEXT_CUDA"] = "0"
     main(args)

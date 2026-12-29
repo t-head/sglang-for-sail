@@ -29,7 +29,6 @@ from sglang.srt.layers.quantization.gptq import (
 )
 from sglang.srt.layers.quantization.humming import HummingConfig
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4Config
-from sglang.srt.layers.quantization.mixed_precision_w4 import MixedPrecisionW4Config
 from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -85,7 +84,6 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
     "compressed-tensors": CompressedTensorsConfig,
     "w4afp8": W4AFp8Config,
     "w4a8_int8": W4A8Int8Config,
-    "mixed_precision_w4": MixedPrecisionW4Config,
     "petit_nvfp4": PetitNvFp4Config,
     "quark": QuarkConfig,
     "quark_mxfp4": QuarkConfig,
@@ -173,7 +171,19 @@ CPU_QUANTIZATION_METHODS = {
 QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
 
 
+def validate_removed_quantization(quantization: str) -> None:
+    """Explain retired quantization methods before the generic registry lookup."""
+    if quantization.lower() == "mixed_precision_w4":
+        raise ValueError(
+            "The acext-based mixed_precision_w4 quantization method has been "
+            "removed. Migrate to a checkpoint exported in the DeepGEMM-based "
+            "w4a8_int8 format; switching --quantization alone does not convert "
+            "an existing mixed_precision_w4 checkpoint."
+        )
+
+
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
+    validate_removed_quantization(quantization)
     if quantization not in QUANTIZATION_METHODS:
         raise ValueError(
             f"Invalid quantization method: {quantization}. "

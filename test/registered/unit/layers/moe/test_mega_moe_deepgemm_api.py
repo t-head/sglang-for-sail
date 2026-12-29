@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import ExpertDistributionRecorder
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -1078,8 +1079,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
 
     def test_eplb_load_row_asks_the_recorder_for_this_ranks_slice(self):
         row = torch.zeros(2, dtype=torch.int32)
-        recorder = MagicMock()
-        recorder.get_current_pass_local_count_buffer.return_value = row
+        recorder = ExpertDistributionRecorder()
         group = SimpleNamespace(size=lambda: 4, rank=lambda: 2)
         parallel = SimpleNamespace(moe_ep_group=SimpleNamespace(device_group=group))
         moe = SimpleNamespace(
@@ -1091,22 +1091,39 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 "get_global_expert_distribution_recorder",
                 return_value=recorder,
             ),
+            patch.object(
+                recorder, "get_current_pass_local_count_buffer", return_value=row
+            ) as get_row,
+            patch.object(recorder, "disable_this_region") as disable,
             patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             patch.object(mega_moe, "_device_sm", 100),
             patch.object(mega_moe, "_mega_moe_mma_type", return_value="fp8xfp4"),
         ):
-            self.assertIs(mega_moe._local_eplb_load_row(moe), row)
-            recorder.get_current_pass_local_count_buffer.assert_called_once_with(
-                num_experts=8, ep_rank=2, ep_size=4
-            )
+            with mega_moe._record_mega_moe_recv_counts(moe) as counts:
+                self.assertIs(counts, row)
+                disable.return_value.__enter__.assert_called_once_with()
+                disable.return_value.__exit__.assert_not_called()
+            disable.return_value.__exit__.assert_called_once_with(None, None, None)
+            get_row.assert_called_once_with(num_experts=8, ep_rank=2, ep_size=4)
+
+            get_row.return_value = None
+            with mega_moe._record_mega_moe_recv_counts(moe) as counts:
+                self.assertIsNone(counts)
+            get_row.reset_mock()
             for name, value in (
                 ("_device_sm", 90),
                 ("_mega_moe_mma_type", lambda experts: "mxf4xmxf4"),
             ):
-                with patch.object(mega_moe, name, value):
-                    self.assertIsNone(mega_moe._local_eplb_load_row(moe))
+                with (
+                    patch.object(mega_moe, name, value),
+                    mega_moe._record_mega_moe_recv_counts(moe) as counts,
+                ):
+                    self.assertIsNone(counts)
             shared = SimpleNamespace(experts=moe.experts, num_fused_shared_experts=1)
-            self.assertIsNone(mega_moe._local_eplb_load_row(shared))
+            with mega_moe._record_mega_moe_recv_counts(shared) as counts:
+                self.assertIsNone(counts)
+            get_row.assert_not_called()
+            disable.assert_called_once_with()
 
     def test_v41_megamoe_selects_image_bias_on_local_rows(self):
         """Image rows must retain their router bias after attention-TP sharding.

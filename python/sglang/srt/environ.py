@@ -374,6 +374,8 @@ class Envs:
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
+    # Warm up each distinct one_batch shape before taking measurements.
+    SGLANG_BENCHMARK_WARMUP_PER_SHAPE = EnvBool(False)
     # Largest M the startup bf16 GEMM warmup covers (the prefill chunk; about
     # 13 s of startup on K3.1); 0 disables it. Unset: 16384 on Kimi-K3.1, else 0.
     SGLANG_WARMUP_BF16_GEMM_MAX_M = EnvInt(None)
@@ -386,6 +388,8 @@ class Envs:
     # ===================================================================
     # --admin-api-key when the flag is not given; the bundled clients send it as well.
     SGLANG_ADMIN_API_KEY = EnvStr(None, secret=True)
+    # Seconds for a benchmark to wait for its own local server to start.
+    SGLANG_BENCHMARK_SERVER_STARTUP_TIMEOUT = EnvPositiveInt(600)
     # Decompress request bodies tagged with `x-body-compressed`.
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.
@@ -829,7 +833,9 @@ class Envs:
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
-    SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
+    SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(
+        lambda: _default_sail() and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
+    )
     # Order the last PP stage's next-slot schedule-stream work after the prior
     # forward launch. This is opt-in until the ordering change is generalized.
     SGLANG_PP_LAST_STAGE_STREAM_ORDERING = EnvBool(False)
@@ -2244,6 +2250,12 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Opt-in SAIL DeepGEMM route for eligible Engram BF16 WKV projections.
+    # Disabled by default; set to 1 to enable.
+    SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM = EnvBool(False)
+    # Fuse the pending mHC post (including a deferred shared-expert add) with the
+    # Engram gate on SAIL. Enabled by default on SAIL; set to 0 to opt out.
+    SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2324,6 +2336,10 @@ class Envs:
     # DSv4.1 on SAIL SM89 with MegaAttention, attention TP=1 and DeepGEMM v41f_wv_o_proj.
     # Enabled by default on SAIL; set to 0 to opt out.
     SGLANG_OPT_V41F_WV_O = EnvBool(_default_sail)
+    # DSv4.1 indexer weights_proj on SAIL SM89+: DeepGEMM BF16 dense route.
+    # Enabled by default on SAIL; set to 0 to isolate this projection for
+    # accuracy comparisons or rollback.
+    SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM = EnvBool(_default_sail)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
@@ -2346,6 +2362,11 @@ class Envs:
     SGLANG_OPT_DSV41_TARGET_METADATA_EARLY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # SAIL SM89+: fuse the tiny PyTorch elementwise/index metadata ops into
+    # single-launch Triton helpers: the target-verify uniform layout, the
+    # paged-indexer row prep shared by prefill/decode/verify, and the
+    # token_req_indices request-index repetition.
+    SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE = EnvBool(_default_sail)
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
     SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(
@@ -2796,8 +2817,6 @@ class Envs:
     # SAIL
     SGLANG_SAIL_FUSEDMOE_OPT = EnvBool(False)
     SGLANG_SAIL_FUSEDMOE_MAX_TOKENS = EnvInt(32768)
-    SGLANG_SAIL_USE_ACEXT_CUDA = EnvBool(False)
-    SGLANG_SAIL_ACEXT_MOE_DEBUG = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
     # Route unquantized (BF16) dense GEMM to PPU DeepGEMM. DEFAULT OFF on
     # purpose: on 810E the DeepGEMM path is slower than the acblas/vendor GEMM
@@ -2826,6 +2845,10 @@ class Envs:
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA = EnvBool(False)
     # Opt-in SAIL SM89+ MXFP4 weights with per-token FP8 activations.
     SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8 = EnvBool(False)
+    # SAIL SM89+: route the DSpark draft attention's BF16 wo_a batched einsum
+    # (o [T,G,D] @ wo_a [G,R,D] -> [T,G,R]) to one token-major Triton GEMM
+    # instead of torch.einsum's acBLAS bmm + split-k reduction + permute copy.
+    SGLANG_OPT_SAIL_DSPARK_WO_A_BMM = EnvBool(_default_sail)
     # Manual W4A8 validation/benchmark controls (no effect on serving).
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     SGLANG_TEST_PPU_W4A8_REAL_SHAPE = EnvBool(False)
@@ -2847,6 +2870,13 @@ class Envs:
     # or FP8 KV. Requires a flash_attn_interface build with QSA support;
     # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    # QSA (Qwen sparse attention) TileLang multi-query sparse-attention compute:
+    # route eligible prefill (interleave CP and non-CP extend) and decode /
+    # speculative-paged (DECODE, TARGET_VERIFY, DRAFT_EXTEND_V2) attention
+    # through the PPU TileLang multi-query kernel (prepare_indices plus
+    # sparse_qsa_attention) instead of FA3 / Triton / packed-FA2.
+    # Checked before SGLANG_SAIL_QSA_FA3_SPARSE_ATTN when enabled.
+    SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN = EnvBool(False)
     # Opt in to full causal attention for Qwen4 QSA models on SAIL. Requires
     # FA3 for both prefill and decode; this changes the model's sparse mask.
     SGLANG_SAIL_QSA_FA3_DENSE_ATTN = EnvBool(False)
@@ -2867,6 +2897,11 @@ class Envs:
     SGLANG_SAIL_PLA_CUDA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
+    # Independent SAIL Triton GDN prefill fusion flags. Output normalization
+    # fusion supports only Eager execution and BCG callbacks.
+    SGLANG_ENABLE_GDN_PREFILL_CONV_GATES_FUSION = EnvBool(False)
+    SGLANG_ENABLE_GDN_PREFILL_KKT_WU_FUSION = EnvBool(False)
+    SGLANG_ENABLE_GDN_PREFILL_CHUNK_OUTPUT_NORM_FUSION = EnvBool(False)
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
@@ -2951,7 +2986,14 @@ class _DeprecatedEnv:
 # ad-hoc warnings. For a rename where the old name must keep working through a
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
-_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {}
+_DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    "SGLANG_SAIL_USE_ACEXT_CUDA": _DeprecatedEnv(
+        note="The ACEXT backend has been removed; PPU INT8/INT4 paths use DeepGEMM or Triton.",
+    ),
+    "SGLANG_SAIL_ACEXT_MOE_DEBUG": _DeprecatedEnv(
+        note="The ACEXT backend has been removed; this debug flag has no effect.",
+    ),
+}
 
 
 def _handle_deprecated_envs():

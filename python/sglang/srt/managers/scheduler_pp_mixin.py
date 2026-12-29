@@ -42,7 +42,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_npu, is_sail
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -59,6 +59,10 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
+
+
+def _pp_uses_sail_ipc() -> bool:
+    return is_sail() and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()
 
 
 def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
@@ -1094,15 +1098,19 @@ class SchedulerPPMixin:
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
                     tensor_dict=tensor_dict,
-                    # Send last-stage outputs in full to stage 0 to avoid an
-                    # AllGather on the model group during graph replay.
-                    # The forward direction stays sharded for proxy messages.
+                    # SAIL IPC needs the model TP group free during forward.
+                    # Send outputs in full on every hop, including relays.
                     all_gather_group=(
                         None
-                        if _is_npu
-                        and get_parallel().pp_size == 2
-                        and self.pp_group.is_last_rank
-                        and msg_type == "output"
+                        if msg_type == "output"
+                        and (
+                            _pp_uses_sail_ipc()
+                            or (
+                                _is_npu
+                                and get_parallel().pp_size == 2
+                                and self.pp_group.is_last_rank
+                            )
+                        )
                         else self.attn_tp_group
                     ),
                     async_send=async_send,
@@ -1138,6 +1146,13 @@ class SchedulerPPMixin:
             if inbox_queue:
                 return inbox_queue.popleft()
 
+        # A relay can arrive while we expect a proxy or vice versa. Match
+        # the sender's sharding using the wire tag before posting the irecv.
+        if _pp_uses_sail_ipc() and not self.pp_group.is_first_rank:
+            all_gather_group = {
+                "output": None,
+                "default": self.attn_tp_group,
+            }
         while True:
             with self.pp_comm_stream_ctx:
                 tensor_dict = self.pp_group.recv_tensor_dict(
@@ -1177,9 +1192,12 @@ class SchedulerPPMixin:
             expected_kind="output",
             all_gather_group=(
                 None
-                if _is_npu
-                and get_parallel().pp_size == 2
-                and self.pp_group.is_first_rank
+                if _pp_uses_sail_ipc()
+                or (
+                    _is_npu
+                    and get_parallel().pp_size == 2
+                    and self.pp_group.is_first_rank
+                )
                 else self.attn_tp_group
             ),
         )
@@ -1777,14 +1795,17 @@ class SchedulerPPMixin:
                 )
                 return
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
-                # An early recv spins on an SM and can stall or hang kernels that need every SM
-                # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
+                # Early irecv polling can starve SAIL IPC or other forward
+                # kernels of SMs. Leave sends and downstream receives free.
+                recv_after_forward = envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD
                 if (
-                    envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.get()
+                    recv_after_forward.get()
                     and get_parallel().pp_async_batch_depth == 0
                     and self.pp_group.is_first_rank
                     and not self._pp_spec_relay
                     and self.launch_event is not None
+                    # TP1 has no IPC collective to protect. Honor explicit opt-in.
+                    and (recv_after_forward.is_set() or get_parallel().tp_size > 1)
                 ):
                     with self.pp_comm_stream_ctx:
                         self.device_module.current_stream().wait_event(

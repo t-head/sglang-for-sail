@@ -29,6 +29,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.layernorm.mhc_mega import (
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
@@ -640,9 +641,17 @@ def _combine(
         and (0 < x.shape[0] <= 96 or 4096 <= x.shape[0] <= 65536)
         and not is_batch_invariant_mode_enabled()
     )
+    sail_fused = (
+        get_platform().is_sail
+        and get_platform().device_sm >= 89
+        and not quantize
+        and x.shape[0] > 0
+        and not is_batch_invariant_mode_enabled()
+        and get_fused_op_backend() is None
+    )
     if (
         x.is_cuda
-        and (get_platform().is_blackwell or hopper_fused)
+        and (get_platform().is_blackwell or hopper_fused or sail_fused)
         and x.dtype == torch.bfloat16
         and apply_pre.stride(1) == 1
         and cfg.mult == 4
@@ -752,6 +761,28 @@ def post(
         ).type_as(x)
 
     return post_torch_impl(x, residual, post_mix, comb)
+
+
+def post_uses_sum_first_torch(cfg: HcConfig, x: torch.Tensor) -> bool:
+    """Whether post() would fall through to the pure-torch implementation that
+    sums the residual streams before adding post*x. The SAIL fused post+gate
+    kernel adds post*x first, so it is only a drop-in replacement when the
+    regular post does not use this sum-first order; mirrors post()'s dispatch."""
+    if x.shape[0] == 0 or _is_npu or _is_xpu or _is_hip:
+        return False
+    if (
+        get_platform().is_blackwell
+        and cfg.pre_from_prev
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and x.shape[0] <= 384
+    ):
+        return False
+    if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
+        return False
+    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------

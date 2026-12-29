@@ -39,6 +39,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
 )
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
+    SAIL_WO_A_BMM_CONFIG,
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
@@ -548,6 +549,53 @@ def _wo_a_bf16_bmm_token_major(o: torch.Tensor, wo_a: torch.Tensor) -> torch.Ten
     return result
 
 
+_wo_a_sail_bmm_disabled = False
+
+
+def _sail_wo_a_bf16_bmm(o: torch.Tensor, wo_a: torch.Tensor) -> Optional[torch.Tensor]:
+    global _wo_a_sail_bmm_disabled
+    if (
+        _wo_a_sail_bmm_disabled
+        or not get_platform().is_sail
+        or get_platform().device_sm < 89
+        or not envs.SGLANG_OPT_SAIL_DSPARK_WO_A_BMM.get()
+    ):
+        return None
+    if not (
+        o.ndim == 3
+        and wo_a.ndim == 3
+        and o.dtype == wo_a.dtype == torch.bfloat16
+        # Single M-tile gate (T <= BM): one M-tile streams the weight once; past
+        # BM a second M-tile re-reads the whole [G, R, D] weight and loses to the
+        # acBLAS einsum path. Small T below 48 is launch/weight-bound, and
+        # shapes with fewer output tiles than SMs underfill the device.
+        and 48 <= o.shape[0] <= SAIL_WO_A_BMM_CONFIG["BM"]
+        and o.shape[1] == wo_a.shape[0]
+        and o.shape[2] == wo_a.shape[2]
+        and o.is_cuda
+        and wo_a.is_cuda
+        and o.shape[2] % SAIL_WO_A_BMM_CONFIG["BK"] == 0
+        and wo_a.shape[1] % SAIL_WO_A_BMM_CONFIG["BN"] == 0
+        and wo_a.shape[0] * (wo_a.shape[1] // SAIL_WO_A_BMM_CONFIG["BN"])
+        >= _cuda_sm_count()
+        and o.stride(2) == 1
+        and wo_a.is_contiguous()
+    ):
+        return None
+    try:
+        from sglang.kernels.ops.gemm.dsv4_wo_a import wo_a_bf16_bmm_bf16_sail
+
+        return wo_a_bf16_bmm_bf16_sail(o, wo_a)
+    except Exception as err:
+        _wo_a_sail_bmm_disabled = True
+        logger.warning(
+            "SAIL wo_a batched BF16 GEMM failed; disabling it and falling back "
+            "to einsum for the rest of this process: %s",
+            err,
+        )
+        return None
+
+
 def _apply_wo_a_bf16_matmul(
     o: torch.Tensor,
     wo_a: torch.Tensor,
@@ -558,6 +606,7 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    sail_draft_bmm: bool = False,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
@@ -626,6 +675,12 @@ def _apply_wo_a_bf16_matmul(
         and wo_a.is_contiguous()
     ):
         return _wo_a_bf16_bmm_token_major(o, wo_a)
+    # Dedicated DSpark-draft eligibility keeps this SAIL Triton path off
+    # target-model projections, whose numerics are validated on the other paths.
+    if fast_path and sail_draft_bmm and _is_cuda:
+        sail_out = _sail_wo_a_bf16_bmm(o, wo_a)
+        if sail_out is not None:
+            return sail_out
     # the 16-row decode kernels also serve V4.1's target-verify rows
     if (is_decode or is_target_verify) and hip_fast_path:
         y = _hip.wo_a_fp8_grid_matmul(o, wo_a, fp8_grid, emit_fp8=emit_fp8)
@@ -2102,7 +2157,10 @@ class MQALayer(MqaAttentionBase):
                     self, q, y, y_sf, attn_sink
                 )
                 return deepgemm_mxfp8_linear_input(y, y_sf)
-            o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
+            if self._v41f_tail_output_enabled(rows):
+                o = q.new_empty((rows, 5120), dtype=torch.bfloat16)
+            else:
+                o = q.new_empty((rows, self.n_local_groups, self.o_lora_rank))
             bcg_deepseek_v4_mega_attention_with_output(self, q, o, attn_sink)
             return o
         return self._mega_core(
@@ -2111,6 +2169,20 @@ class MQALayer(MqaAttentionBase):
 
     def _mega_mxfp8_output(self, rows: int) -> bool:
         return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
+
+    def _v41f_tail_output_enabled(self, rows: int) -> bool:
+        # SM89-only by construction: _v41f_o_weight is prepared only on SM89
+        # because DeepGEMM's experimental.v41f_wv_o_proj kernel currently
+        # targets AC_PPU0015 (SM89) only; SM90 (ZW-V900) support is out of
+        # scope here. The separate swa_first index layout is enabled on all
+        # SAIL architectures and has not been individually measured on SM90.
+        return (
+            get_platform().is_sail
+            and self._v41f_o_weight is not None
+            and self.attn_tp_size == 1
+            and in_replay_tail_graph()
+            and 0 < rows <= 262143
+        )
 
     def _mega_core(
         self,
@@ -2146,11 +2218,17 @@ class MQALayer(MqaAttentionBase):
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
         # The attention kernel returns inverse-rotated, quantized context.
+        v41f_direct_out = (
+            isinstance(out, torch.Tensor)
+            and out.ndim == 2
+            and out.shape == (rows, 5120)
+            and out.dtype == torch.bfloat16
+            and out.is_contiguous()
+        )
         if (
             self._v41f_o_weight is not None
             and self.attn_tp_size == 1
-            and out is None
-            and allow_mxfp8_output
+            and ((out is None and allow_mxfp8_output) or v41f_direct_out)
             and 0 < rows <= 262143
             and o_fp8.shape == (rows, 8, 4096)
             and o_fp8.dtype == torch.float8_e4m3fn
@@ -2161,7 +2239,7 @@ class MQALayer(MqaAttentionBase):
         ):
             import deep_gemm
 
-            y = q.new_empty((rows, 5120))
+            y = out if v41f_direct_out else q.new_empty((rows, 5120))
             deep_gemm.experimental.v41f_wv_o_proj(
                 (o_fp8, o_s.view(rows, 8, 1)),
                 self.mega_wo_a,
@@ -2170,6 +2248,15 @@ class MQALayer(MqaAttentionBase):
             )
             self._log_v41f_projection("v41f_wv_o_proj", forward_batch)
             return y
+        if v41f_direct_out:
+            wo_a = _fp8_wo_a_einsum(
+                o_fp8, o_s, *self.mega_wo_a, recipe=self.mega_wo_a_recipe
+            )
+            out.copy_(self._project_wo_b(wo_a, False))
+            self._log_v41f_projection(
+                "v41f_wv_o_proj", forward_batch, fallback="tail output contract"
+            )
+            return out
         if isinstance(out, tuple):
             y, y_sf = out
             _fp8_wo_a_einsum(
@@ -4972,9 +5059,23 @@ class DeepseekV4Model(nn.Module):
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
         for i in range(self.start_layer, self.end_layer):
+            engram_fused = False
             if _is_cuda:
                 layer = self.layers[i]
-                if (
+                # The sole caller gates on hc_pre_from_prev_sublayer already.
+                if layer.engram is not None:
+                    fused_state = hc_boundary.materialize_engram(
+                        hidden_states,
+                        forward_batch,
+                        engram=layer.engram,
+                        hash_ids=hash_ids[:, layer.engram.layer_hash_index],
+                        input_ids=local_input_ids,
+                        cp_all_tokens=cp_extend,
+                    )
+                    if fused_state is not None:
+                        hidden_states = state = fused_state
+                        engram_fused = True
+                if not engram_fused and (
                     (
                         (tail is not None or use_tail_graph)
                         and i == self.late_layer_start
@@ -5108,7 +5209,7 @@ class DeepseekV4Model(nn.Module):
                         else None
                     )
             engram = self.layers[i].engram
-            if engram is not None:
+            if engram is not None and not engram_fused:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 hidden_states = engram(
@@ -5121,6 +5222,8 @@ class DeepseekV4Model(nn.Module):
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
+            elif engram_fused:
+                hidden_states = residual_batch.set_written(state, forward_batch)
             if capture_dspark and i in self.dspark_layers_to_capture:
                 from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 
@@ -6287,10 +6390,6 @@ class DeepseekV4ForCausalLM(
                 "w8a8_int8",
                 "w8a8_fp8",
                 "w4a8_int8",
-                # mixed_precision_w4 assumes channelwise scales here. This
-                # rename also affects blockwise weight_scale_inv, so blockwise
-                # quantization is currently unsupported by this mapping.
-                "mixed_precision_w4",
             ):
                 name = name.replace(".weight_scale_inv", ".weight_scale")
 

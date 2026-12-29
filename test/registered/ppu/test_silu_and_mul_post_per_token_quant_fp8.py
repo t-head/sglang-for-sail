@@ -39,7 +39,18 @@ def _oai_swiglu_ref(
 
 @pytest.mark.parametrize(
     "M,N",
-    [(1, 8), (8, 64), (33, 512), (128, 1024), (256, 4096)],
+    [
+        (1, 8),
+        (8, 64),
+        (33, 512),
+        (384, 768),
+        (385, 1032),
+        (384, 1024),
+        (384, 2048),
+        (385, 2056),
+        (512, 4096),
+        (385, 4104),
+    ],
 )
 @pytest.mark.parametrize("swiglu_limit", [None, 7.0])
 def test_correctness(M: int, N: int, swiglu_limit: float | None) -> None:
@@ -49,6 +60,9 @@ def test_correctness(M: int, N: int, swiglu_limit: float | None) -> None:
 
     torch.manual_seed(M * 100 + N)
     gateup = torch.randn((M, 2 * N), dtype=torch.bfloat16, device="cuda")
+    spike = N - 8 if N >= 512 else 0
+    gateup[0, spike] = 6.0
+    gateup[0, N + spike] = 6.0
 
     out_fp8, out_scale = silu_and_mul_post_per_token_quant_fp8(
         gateup, swiglu_limit=swiglu_limit
@@ -77,23 +91,53 @@ def test_empty() -> None:
     assert out_fp8.shape == (0, 32)
     assert out_scale.shape == (0, 1)
 
+    # Direct launcher call with M > 0 and N == 0 must stay on the generic
+    # empty-row path and not touch memory beyond the zero-length tensors.
+    from sglang.kernels.ops.activation.silu_mul_quant import _jit_fp8_module
+
+    empty = torch.empty(0, dtype=torch.bfloat16, device="cuda")
+    input_ = torch.as_strided(empty, (2, 0), (0, 1))
+    output = torch.as_strided(empty, (2, 0), (0, 1))
+    output_scale = torch.empty((2, 1), dtype=torch.float32, device="cuda")
+    _jit_fp8_module(False, False).run(
+        input_, output, output_scale, 0.0, 0.0, 0.0, 1e-10
+    )
+    torch.testing.assert_close(
+        output_scale,
+        torch.full_like(output_scale, 1e-10 / 448.0),
+        rtol=1e-6,
+        atol=0,
+    )
+
 
 def test_determinism() -> None:
     from sglang.kernels.ops.activation.silu_mul_quant import (
         silu_and_mul_post_per_token_quant_fp8,
     )
 
-    torch.manual_seed(42)
-    gateup = torch.randn((64, 1024), dtype=torch.bfloat16, device="cuda")
-    a_q, a_s = silu_and_mul_post_per_token_quant_fp8(gateup, swiglu_limit=8.0)
-    b_q, b_s = silu_and_mul_post_per_token_quant_fp8(gateup, swiglu_limit=8.0)
-    assert torch.equal(a_q.view(torch.uint8), b_q.view(torch.uint8))
-    torch.testing.assert_close(a_s, b_s, atol=0, rtol=0)
+    for M in (64, 384):
+        torch.manual_seed(42 + M)
+        gateup = torch.randn((M, 1024), dtype=torch.bfloat16, device="cuda")
+        a_q, a_s = silu_and_mul_post_per_token_quant_fp8(gateup, swiglu_limit=8.0)
+        b_q, b_s = silu_and_mul_post_per_token_quant_fp8(gateup, swiglu_limit=8.0)
+        assert torch.equal(a_q.view(torch.uint8), b_q.view(torch.uint8))
+        torch.testing.assert_close(a_s, b_s, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
     "M,N",
-    [(1, 8), (8, 64), (33, 512), (128, 1024), (256, 4096)],
+    [
+        (1, 8),
+        (8, 64),
+        (33, 512),
+        (384, 768),
+        (385, 1032),
+        (384, 1024),
+        (384, 2048),
+        (385, 2056),
+        (512, 4096),
+        (385, 4104),
+    ],
 )
 @pytest.mark.parametrize("alpha,clamp", [(1.702, 7.0), (1.0, 8.0), (0.5, 15.0)])
 def test_oai_swiglu_correctness(M: int, N: int, alpha: float, clamp: float) -> None:
@@ -104,6 +148,9 @@ def test_oai_swiglu_correctness(M: int, N: int, alpha: float, clamp: float) -> N
     torch.manual_seed(M * 1000 + N + int(alpha * 10))
     # Scale so a fraction of the values actually hits the clamp limits.
     gateup = torch.randn((M, 2 * N), dtype=torch.bfloat16, device="cuda") * 4.0
+    spike = N - 8 if N >= 512 else 0
+    gateup[0, spike] = 6.0
+    gateup[0, N + spike] = 6.0
 
     out_fp8, out_scale = silu_and_mul_post_per_token_quant_fp8(
         gateup, gemm1_alpha=alpha, gemm1_clamp_limit=clamp

@@ -142,6 +142,8 @@ class TestReceivedOutputRetirement(CustomTestCase):
         stage.copy_stream = copy_stream
         stage.copy_stream_ctx = stage.device_module.stream(copy_stream)
         stage.schedule_stream = _Stream("schedule")
+        stage.pp_group = SimpleNamespace(is_first_rank=True)
+        stage.launch_event = None
         stage._pp_send_output_to_next_stage = lambda *args: []
         stage._pp_recv_dict_from_prev_stage = lambda: ({}, None)
         stage._pp_prep_batch_result = lambda batch, meta, outputs: SimpleNamespace(
@@ -154,7 +156,9 @@ class TestReceivedOutputRetirement(CustomTestCase):
             mock.patch.object(
                 scheduler_pp_mixin,
                 "get_parallel",
-                return_value=SimpleNamespace(pp_rank=0, pp_size=2),
+                return_value=SimpleNamespace(
+                    pp_rank=0, pp_size=2, pp_async_batch_depth=0
+                ),
             ),
             mock.patch.object(scheduler_pp_mixin, "_is_npu", False),
             mock.patch.object(

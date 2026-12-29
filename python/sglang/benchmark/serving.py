@@ -128,6 +128,8 @@ class RequestFuncOutput:
     spec_cap_length: float = 0.0
     spec_block_accept_length: float = 0.0
     spec_cap_lens_histogram: List[int] = field(default_factory=list)
+    stream_done: bool = False
+    stream_usage: Optional[dict] = None
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
@@ -550,14 +552,21 @@ async def async_request_openai_chat_completions(
                             chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
                             latency = time.perf_counter() - st
                             if chunk == "[DONE]":
-                                pass
+                                output.stream_done = True
                             else:
                                 data = json.loads(chunk)
+                                if (error := data.get("error")) is not None:
+                                    raise RuntimeError(
+                                        f"OpenAI Chat stream error: {error}"
+                                    )
                                 # Check for usage info in final chunks. OpenAI-compatible
                                 # servers may emit usage-only chunks with choices=[].
-                                output_len = (data.get("usage") or {}).get(
-                                    "completion_tokens", output_len
-                                )
+                                usage = data.get("usage")
+                                if usage is not None:
+                                    output.stream_usage = usage
+                                    output_len = usage.get(
+                                        "completion_tokens", output_len
+                                    )
                                 _record_server_prompt_len(data, output)
 
                                 if getattr(args, "cache_report", False):

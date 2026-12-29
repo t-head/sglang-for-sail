@@ -120,6 +120,131 @@ __device__ __forceinline__ float block_reduce_max(float val, float* smem_warp_ma
   return smem_warp_max[0];
 }
 
+#if defined(SGL_SAIL) && defined(SGL_CUDA_ARCH) && (SGL_CUDA_ARCH >= 890)
+#define SGL_SILU_FP8_REG_PATH 1
+#else
+#define SGL_SILU_FP8_REG_PATH 0
+#endif
+
+#if SGL_SILU_FP8_REG_PATH
+
+// Streaming read on PPU (bypasses L1 for the large BF16 activation tensors).
+__device__ __forceinline__ uint4 load_u4_stream(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  return __ldbl(ptr);
+#else
+  return *ptr;
+#endif
+}
+
+// Block max with a single barrier: every thread reduces the nwarps partials
+// from shared memory, so no second __syncthreads() is needed.
+template <int kBlockThreads>
+__device__ __forceinline__ float block_reduce_max_one_sync(float val, float* smem_warp_max) {
+  static_assert(kBlockThreads % kWarpThreads == 0, "kBlockThreads must be a multiple of warp size");
+  constexpr int kWarpsPerBlock = kBlockThreads / kWarpThreads;
+#pragma unroll
+  for (int offset = kWarpThreads / 2; offset > 0; offset >>= 1) {
+    val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, offset));
+  }
+  if constexpr (kWarpsPerBlock == 1) {
+    return val;
+  } else {
+    const int lane_id = threadIdx.x & (kWarpThreads - 1);
+    const int warp_id = threadIdx.x / kWarpThreads;
+    if (lane_id == 0) smem_warp_max[warp_id] = val;
+    __syncthreads();
+    float row_max = smem_warp_max[0];
+#pragma unroll
+    for (int w = 1; w < kWarpsPerBlock; ++w) {
+      row_max = fmaxf(row_max, smem_warp_max[w]);
+    }
+    return row_max;
+  }
+}
+
+template <int kBlockThreads, int kRegIters, bool kExact, bool kApplySwigluLimit, bool kApplyGemm1Alpha>
+__global__ __launch_bounds__(kBlockThreads, 2) void silu_and_mul_post_per_token_quant_fp8_reg_kernel(
+    const SiluMulFp8Params __grid_constant__ params) {
+  constexpr int kPairsPerThread = kElemPerThread / 2;  // 4
+  constexpr int kWarpsPerBlock = kBlockThreads / kWarpThreads;
+  static_assert(!(kApplySwigluLimit && kApplyGemm1Alpha), "swiglu_limit and gemm1_alpha are mutually exclusive");
+  static_assert(kRegIters >= 1 && kRegIters <= 4, "register path supports 1..4 vectors per thread");
+
+  const int token_id = blockIdx.x;
+  const int tid = threadIdx.x;
+  const __nv_bfloat16* in_row = params.input + static_cast<size_t>(token_id) * 2 * params.N;
+  __nv_fp8_e4m3* out_row = params.output + static_cast<size_t>(token_id) * params.N;
+  const int n_vec = params.N / kElemPerThread;
+
+  __shared__ float smem_warp_max[kWarpsPerBlock];
+
+  uint4 reg_prod[kRegIters];
+  float local_absmax = 0.0f;
+
+  // Pass 1: activation + per-token absmax, cached in registers.
+#pragma unroll
+  for (int it = 0; it < kRegIters; ++it) {
+    const int v = tid + it * kBlockThreads;
+    if (kExact || v < n_vec) {
+      const int elem_off = v * kElemPerThread;
+      const uint4 gate_pack = load_u4_stream(reinterpret_cast<const uint4*>(in_row + elem_off));
+      const uint4 up_pack = load_u4_stream(reinterpret_cast<const uint4*>(in_row + params.N + elem_off));
+      auto* gate_pairs = reinterpret_cast<__nv_bfloat162*>(const_cast<uint4*>(&gate_pack));
+      auto* up_pairs = reinterpret_cast<__nv_bfloat162*>(const_cast<uint4*>(&up_pack));
+
+      uint4 packed;
+      auto* prod_pairs = reinterpret_cast<__nv_bfloat162*>(&packed);
+      __nv_bfloat162 absmax_v2 = __float2bfloat162_rn(0.0f);
+
+#pragma unroll
+      for (int i = 0; i < kPairsPerThread; ++i) {
+        __nv_bfloat162 p;
+        if constexpr (kApplyGemm1Alpha) {
+          p = oai_swiglu(gate_pairs[i], up_pairs[i], params.gemm1_alpha, params.gemm1_clamp_limit);
+        } else {
+          p = silu_and_mul<kApplySwigluLimit>(gate_pairs[i], up_pairs[i], params.swiglu_limit);
+        }
+        prod_pairs[i] = p;
+        absmax_v2 = __hmax2(absmax_v2, __habs2(p));
+      }
+      reg_prod[it] = packed;
+
+      const __nv_bfloat16 m_bf16 = __hmax(__low2bfloat16(absmax_v2), __high2bfloat16(absmax_v2));
+      local_absmax = fmaxf(local_absmax, __bfloat162float(m_bf16));
+    }
+  }
+
+  const float row_absmax = block_reduce_max_one_sync<kBlockThreads>(local_absmax, smem_warp_max);
+
+  const float scale = fmaxf(row_absmax, params.eps) / kFp8E4M3Max;
+  const float inv_scale = 1.0f / scale;
+  if (tid == 0) params.output_scale[token_id] = scale;
+
+  // Pass 2: rescale the register-cached products and store packed e4m3.
+#pragma unroll
+  for (int it = 0; it < kRegIters; ++it) {
+    const int v = tid + it * kBlockThreads;
+    if (kExact || v < n_vec) {
+      const int elem_off = v * kElemPerThread;
+      const uint4 packed = reg_prod[it];
+      const auto* prod_pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+
+      uint2 fp8_pack;
+      uint16_t* fp8_arr = reinterpret_cast<uint16_t*>(&fp8_pack);
+#pragma unroll
+      for (int i = 0; i < kPairsPerThread; ++i) {
+        const float f_lo = __bfloat162float(__low2bfloat16(prod_pairs[i])) * inv_scale;
+        const float f_hi = __bfloat162float(__high2bfloat16(prod_pairs[i])) * inv_scale;
+        fp8_arr[i] = cvt_fp32x2_to_e4m3x2(f_lo, f_hi);
+      }
+      *reinterpret_cast<uint2*>(out_row + elem_off) = fp8_pack;
+    }
+  }
+}
+
+#endif  // SGL_SILU_FP8_REG_PATH
+
 template <int kBlockThreads, bool kApplySwigluLimit, bool kApplyGemm1Alpha, bool kCacheInSmem>
 __global__ __launch_bounds__(kBlockThreads, 2) void silu_and_mul_post_per_token_quant_fp8_kernel(
     const SiluMulFp8Params __grid_constant__ params) {
@@ -271,6 +396,115 @@ struct SiluMulFp8TP {
 
     auto device = input.device();
     dim3 grid(M);
+
+#if SGL_SILU_FP8_REG_PATH
+    // N == 0 has n_vec == 0: keep the generic empty-row path instead of
+    // entering a register specialization that would touch beyond the tensors.
+    if (N > 0) {
+      const int n_vec = N / kElemPerThread;
+      int reg_block = 0;
+      int reg_iters = 0;
+      bool reg_exact = false;
+      if (n_vec % 96 == 0 && n_vec / 96 <= 4) {
+        reg_block = 96;
+        reg_iters = n_vec / 96;
+        reg_exact = true;
+      } else if (n_vec <= 32 * 4) {
+        reg_block = 32;
+        reg_iters = (n_vec + 31) / 32;
+        reg_exact = (n_vec % 32) == 0;
+      } else if (n_vec <= 64 * 4) {
+        reg_block = 64;
+        reg_iters = (n_vec + 63) / 64;
+        reg_exact = (n_vec % 64) == 0;
+      } else if (n_vec <= 128 * 4) {
+        reg_block = 128;
+        reg_iters = (n_vec + 127) / 128;
+        reg_exact = (n_vec % 128) == 0;
+      }
+      // The register path uses smaller blocks than the generic 256-thread
+      // kernel, so it only wins once the grid outgrows one full residency
+      // round of the generic kernel. Keep the generic kernel's higher warp
+      // occupancy for smaller grids.
+      if (reg_block != 0) {
+        // 64 is the maximum resident warps per SM; the 256-thread generic
+        // kernel therefore holds 8 blocks per SM in one full residency round.
+        constexpr uint32_t kGenericBlocksPerSm = 64 / (kBlockThreads / kWarpThreads);
+        const uint32_t sm_count = runtime::get_sm_count(static_cast<int>(device.device_id));
+        if (static_cast<uint32_t>(M) <= sm_count * kGenericBlocksPerSm) {
+          reg_block = 0;
+        }
+      }
+      if (reg_block != 0) {
+#define LAUNCH_REG(B, I, E)         \
+  LaunchKernel(grid, B, device, 0)( \
+      silu_and_mul_post_per_token_quant_fp8_reg_kernel<B, I, E, kApplySwigluLimit, kApplyGemm1Alpha>, params)
+        if (reg_block == 96) {
+          if (reg_iters == 1) {
+            LAUNCH_REG(96, 1, true);
+          } else if (reg_iters == 2) {
+            LAUNCH_REG(96, 2, true);
+          } else if (reg_iters == 3) {
+            LAUNCH_REG(96, 3, true);
+          } else {
+            LAUNCH_REG(96, 4, true);
+          }
+        } else if (reg_block == 32) {
+          if (reg_exact) {
+            if (reg_iters == 1) {
+              LAUNCH_REG(32, 1, true);
+            } else if (reg_iters == 2) {
+              LAUNCH_REG(32, 2, true);
+            } else if (reg_iters == 3) {
+              LAUNCH_REG(32, 3, true);
+            } else {
+              LAUNCH_REG(32, 4, true);
+            }
+          } else {
+            if (reg_iters == 1) {
+              LAUNCH_REG(32, 1, false);
+            } else if (reg_iters == 2) {
+              LAUNCH_REG(32, 2, false);
+            } else if (reg_iters == 3) {
+              LAUNCH_REG(32, 3, false);
+            } else {
+              LAUNCH_REG(32, 4, false);
+            }
+          }
+        } else if (reg_block == 64) {
+          if (reg_exact) {
+            if (reg_iters == 3) {
+              LAUNCH_REG(64, 3, true);
+            } else {
+              LAUNCH_REG(64, 4, true);
+            }
+          } else {
+            if (reg_iters == 3) {
+              LAUNCH_REG(64, 3, false);
+            } else {
+              LAUNCH_REG(64, 4, false);
+            }
+          }
+        } else {
+          if (reg_exact) {
+            if (reg_iters == 3) {
+              LAUNCH_REG(128, 3, true);
+            } else {
+              LAUNCH_REG(128, 4, true);
+            }
+          } else {
+            if (reg_iters == 3) {
+              LAUNCH_REG(128, 3, false);
+            } else {
+              LAUNCH_REG(128, 4, false);
+            }
+          }
+        }
+#undef LAUNCH_REG
+        return;
+      }
+    }
+#endif  // SGL_SILU_FP8_REG_PATH
 
     if (need_ext_smem) {
 #define SET_EXT_SMEM(CACHE)                                                                                         \

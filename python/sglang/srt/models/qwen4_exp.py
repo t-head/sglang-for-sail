@@ -74,6 +74,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
@@ -2369,6 +2370,25 @@ ALL_DECODER_LAYER_TYPES = {
 }
 
 
+def _hc_mega_enabled() -> bool:
+    mode = get_disagg().disaggregation_mode
+    if mode == "prefill":
+        return False
+
+    flag = envs.SGLANG_SAIL_GATED_HC_MEGA
+    if mode == "null" and not flag.is_set():
+        # Packed decode/verify weights stay resident during colocated prefill.
+        # Leave room for prefill graphs unless the user explicitly opts in.
+        graph = get_exec().graph.cuda_graph_config
+        if (
+            graph is not None
+            and graph.prefill.backend != Backend.DISABLED
+            and graph.prefill.bs
+        ):
+            return False
+    return flag.get()
+
+
 def _hc_mega_devices_supported() -> bool:
     from sglang.kernels.ops.gemm.hc_gated_mega import gated_hc_device_supported
 
@@ -2412,8 +2432,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             _is_sail
             and not is_nextn
             and get_exec().moe.elastic_ep_backend is None
-            and envs.SGLANG_SAIL_GATED_HC_MEGA.get()
-            and get_disagg().disaggregation_mode != "prefill"
+            and _hc_mega_enabled()
             and not get_exec().deterministic.enable_deterministic_inference
             and not get_exec().features.enable_memory_saver
             and get_parallel().attn_tp_size == 1

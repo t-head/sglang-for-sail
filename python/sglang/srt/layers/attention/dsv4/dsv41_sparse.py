@@ -20,10 +20,18 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import (
+    _ppu_bf16_dense_linear,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils import is_gfx95_supported, is_sail
 
@@ -76,12 +84,10 @@ class RMSNorm(nn.Module):
 
 
 def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
-    req = forward_batch.req_pool_indices.to(torch.int64)
-    if forward_batch.forward_mode.is_decode():
-        return req
     if forward_batch.forward_mode.is_target_verify():
         layout = forward_batch.ragged_verify_layout
         if layout is not None:
+            req = forward_batch.req_pool_indices.to(torch.int64)
             # Tokens past qo_indptr[-1] take pool slot 0, like the padded rows of
             # a dense verify graph.
             rows = ragged_verify_token_rows(
@@ -89,9 +95,29 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
                 forward_batch.positions.shape[0] if num_tokens is None else num_tokens,
             )
             return torch.cat([req, req.new_zeros(1)])[rows]
-        return torch.repeat_interleave(
-            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens
-        )
+        repeats = int(forward_batch.spec_info.draft_token_num)
+        if (
+            get_platform().is_sail
+            and get_platform().device_sm >= 89
+            and envs.SGLANG_OPT_SAIL_DSV4_VERIFY_META_FUSE.get()
+            and forward_batch.req_pool_indices.is_cuda
+            and (
+                num_tokens is None
+                or num_tokens == forward_batch.req_pool_indices.numel() * repeats
+            )
+        ):
+            from sglang.kernels.ops.attention.dsv4.sail_verify_meta import (
+                sail_repeat_indices,
+            )
+
+            return sail_repeat_indices(
+                forward_batch.req_pool_indices, repeats, num_tokens
+            )
+        req = forward_batch.req_pool_indices.to(torch.int64)
+        return torch.repeat_interleave(req, repeats, output_size=num_tokens)
+    req = forward_batch.req_pool_indices.to(torch.int64)
+    if forward_batch.forward_mode.is_decode():
+        return req
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
@@ -189,6 +215,77 @@ class DeepseekV41Compressor(nn.Module):
         return (kv2 * score2.softmax(dim=1)).sum(dim=1)
 
 
+def _indexer_weights_deepgemm_eligible() -> bool:
+    # Platform and dedicated flag come first: non-SAIL devices and explicit
+    # opt-outs must not pay for hook-registry/profiler inspection or the
+    # remaining per-call guards on the eager path.
+    return (
+        is_sail()
+        and envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.get()
+        and get_platform().device_sm >= 89
+    )
+
+
+def _sail_deepgemm_bf16_linear(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    if not (
+        _indexer_weights_deepgemm_eligible()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.dim() == 2
+        and weight.dim() == 2
+        and x.shape[0] > 0
+        and weight.shape[0] > 0
+        and x.shape[1] > 0
+        and x.shape[1] == weight.shape[1]
+        and weight.shape[1] % 16 == 0
+        and weight.shape[0] % 2 == 0
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    ):
+        return None
+    # Default-on route: bounded warmup keeps cold-cache startup cheap, and
+    # log_hits=False keeps the success marker quiet during ordinary serving.
+    return _ppu_bf16_dense_linear(x, weight, indexer_weights=True, log_hits=False)
+
+
+def _weights_proj_observed(proj: nn.Module) -> bool:
+    """Hooks, profiler/NVTX instrumentation, and kernel-API debug wrappers
+    observe the module call; the raw-weight fast path must not bypass them
+    (same guard as Engram WKV)."""
+    from torch.nn.modules import module as torch_module
+
+    # Kernel API logging wraps quant_method.apply on the instance; keep the
+    # module call so its logs and crash dumps still see this projection
+    # (the wrapped apply keeps the same indexer DeepGEMM route).
+    quant_apply = getattr(getattr(proj, "quant_method", None), "apply", None)
+    if (
+        getattr(proj, "_forward_hooks", None)
+        or getattr(proj, "_forward_pre_hooks", None)
+        or torch_module._global_forward_hooks
+        or torch_module._global_forward_pre_hooks
+        or torch_module._global_forward_hooks_with_kwargs
+        or torch_module._global_forward_hooks_always_called
+        or torch.autograd._profiler_enabled()
+        or envs.SGLANG_PROFILE_NVTX.get()
+        or getattr(quant_apply, "_debug_kernel_wrapped", False)
+    ):
+        return True
+    from sglang.srt.layers import linear as linear_layers
+
+    return bool(getattr(linear_layers, "SGLANG_PROFILE_NVTX", False))
+
+
 # Decode batches up to 32 rows take the tiny GEMM for the two shapes it was measured
 # on: weights_proj (32 heads x 5120) and wk (128 x 512).
 _TINY_GEMM_SHAPES = ((32, 5120), (128, 512))
@@ -251,6 +348,10 @@ class DeepseekV41Indexer(nn.Module):
             quant_config=None,
             prefix=add_prefix("weights_proj", prefix),
         )
+        # Marks the projection for UnquantizedLinearMethod.apply so its
+        # dedicated opt-out also holds when SGLANG_SAIL_DEEPGEMM_DENSE_BF16
+        # routes generic dense layers through DeepGEMM.
+        self.weights_proj._dsv41_indexer_weights_proj = True
         # -1 off gfx950 or for shapes the split-K GEMV lacks
         self.weights_proj_hip_max_tokens = rocm_gemv_split_k_max_tokens(
             n=self.n_heads, k=config.hidden_size, weight_dtype=torch.bfloat16
@@ -305,6 +406,24 @@ class DeepseekV41Indexer(nn.Module):
         """`weights_proj(x)` before the scale, [tokens, n_heads] bf16."""
         if 0 < x.shape[0] <= self.weights_proj_small_max_m and x.is_cuda:
             return tiny_gemm_bf16(x, self.weights_proj.weight)
+        # A LoRA wrapper's `.weight` is only the base matrix (its forward adds
+        # the adapter delta), and hooks/profiler instrumentation observe the
+        # module call, so the raw-weight fast path must not bypass either.
+        # The module call keeps the same DeepGEMM GEMM through
+        # UnquantizedLinearMethod.apply, so profiling measures the same
+        # projection implementation.
+        # Compiling forwards skip the guard entirely: _profiler_enabled()
+        # graph-breaks under Dynamo, so compilation keeps the module call.
+        proj = self.weights_proj
+        if (
+            type(proj) is ReplicatedLinear
+            and not torch.compiler.is_compiling()
+            and _indexer_weights_deepgemm_eligible()
+            and not _weights_proj_observed(proj)
+        ):
+            w = _sail_deepgemm_bf16_linear(x, proj.weight)
+            if w is not None:
+                return w
         w, _ = self.weights_proj(x)
         return w
 

@@ -11,6 +11,7 @@ send is waiting for, and both GPUs hang. Model the worst case, where every send
 must rendezvous with the peer's recv at the head of its stream.
 """
 
+import os
 import unittest
 from collections import deque
 from contextlib import nullcontext
@@ -34,26 +35,43 @@ from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
-def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
-    """Device p2p ops one PP2 rank posts for one output exchange, in stream order.
+def _posted_output_ops(
+    pp_rank,
+    spec_relay,
+    send_msg,
+    recv_msg,
+    *,
+    overlap=False,
+    pp_size=2,
+    tp_size=1,
+    **server_args,
+):
+    """Device p2p ops one PP rank posts for one output exchange, in stream order.
 
-    Fences on this rank's own forward show up as ("wait", "own-forward").
+    Distinguish a wait on the schedule stream from one on the PP comm stream.
     """
     ops = []
     scheduler = SchedulerPPMixin()
-    scheduler._pp_spec_relay = spec_relay
     scheduler.pp_group = SimpleNamespace(is_first_rank=pp_rank == 0)
-    scheduler.launch_event = "own-forward"
-    scheduler.pp_comm_stream_ctx = nullcontext()
-    scheduler.schedule_stream = None
+    scheduler.schedule_stream = SimpleNamespace(
+        wait_event=lambda event: ops.append(("wait", event))
+    )
+    scheduler.forward_stream = object()
+    scheduler.device = "cuda"
+    scheduler.token_to_kv_pool_allocator = None
+    scheduler.spec_algorithm = SimpleNamespace(is_none=lambda: not spec_relay)
+    comm_stream = SimpleNamespace(
+        wait_event=lambda event: ops.append(("comm-wait", event))
+    )
     scheduler.copy_stream = SimpleNamespace(
         wait_stream=lambda stream: None, wait_event=lambda event: None
     )
     scheduler.copy_stream_ctx = nullcontext()
     scheduler.device_module = SimpleNamespace(
         Event=lambda: SimpleNamespace(record=lambda stream: None),
-        current_stream=lambda: SimpleNamespace(
-            wait_event=lambda event: ops.append(("wait", event))
+        current_stream=lambda: scheduler.schedule_stream,
+        stream=lambda stream: mock.patch.object(
+            scheduler.device_module, "current_stream", return_value=stream
         ),
     )
     scheduler._pp_prep_batch_result = lambda *args: SimpleNamespace(logits_output=None)
@@ -74,9 +92,21 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
         contains_last_prefill_chunk=True,
         return_logprob=True,
     )
-    with published_topology(
-        role="scheduler", ranks={"world_rank": pp_rank}, pp_size=2, **server_args
+    with (
+        published_topology(
+            role="scheduler",
+            ranks={"world_rank": pp_rank * tp_size},
+            pp_size=pp_size,
+            tp_size=tp_size,
+            **server_args,
+        ),
+        envs.SGLANG_PP_COMM_OVERLAP.override(overlap),
+        envs.SGLANG_ENABLE_PP_SPEC.override(True),
+        mock.patch.object(pp_mod.torch.cuda, "is_available", return_value=True),
+        mock.patch.object(pp_mod, "allocate_distinct_stream", return_value=comm_stream),
     ):
+        scheduler.init_pp_loop_state()
+        scheduler.launch_event = "own-forward"
         scheduler._pp_send_recv_and_preprocess_output_tensors(
             0, 1, [None, target], [None, None], deque(), None
         )
@@ -86,7 +116,10 @@ def _posted_output_ops(pp_rank, spec_relay, send_msg, recv_msg, **server_args):
 class TestPPOutputExchangeOrder(CustomTestCase):
     def test_two_in_flight_output_exchange_does_not_cross_deadlock(self):
         for spec_relay in (False, True):
-            with self.subTest(spec_relay=spec_relay):
+            with (
+                self.subTest(spec_relay=spec_relay),
+                envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(False),
+            ):
                 # Rank 1 (last) returns output A to rank 0 while rank 0 relays
                 # output B (received last iteration) on to rank 1.
                 streams = [
@@ -105,13 +138,56 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     streams[0].popleft()
                     streams[1].popleft()
 
+    def test_sail_ipc_defaults_to_waiting_only_before_the_first_stage_recv(self):
+        flag = envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD
+        send, recv = ("send", "relay"), ("recv", "output")
+        for sail, ipc in ((True, True), (True, False), (False, True)):
+            with (
+                self.subTest(sail=sail, ipc=ipc),
+                mock.patch.dict(os.environ),
+                mock.patch("sglang.srt.environ._default_sail", return_value=sail),
+                envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.override(ipc),
+            ):
+                flag.clear()
+                self.assertEqual(
+                    _posted_output_ops(0, False, "relay", "output", tp_size=1),
+                    [send, recv],
+                )
+                for size in (2, 4):
+                    topology = dict(pp_size=size, tp_size=2)
+                    ops = _posted_output_ops(0, False, "relay", "output", **topology)
+                    expected = (
+                        [send, ("wait", "own-forward"), recv]
+                        if sail and ipc
+                        else [send, recv]
+                    )
+                    self.assertEqual(ops, expected)
+                    self.assertEqual(
+                        _posted_output_ops(1, False, "relay", "output", **topology),
+                        [recv, send],
+                    )
+                with flag.override(False):
+                    self.assertEqual(
+                        _posted_output_ops(0, False, "relay", "output", tp_size=2),
+                        [send, recv],
+                    )
+
+    def test_overlap_waits_on_the_communication_stream_before_recv(self):
+        with envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(True):
+            ops = _posted_output_ops(
+                0, False, "relay", "output", overlap=True, tp_size=2
+            )
+        self.assertEqual(
+            ops, [("send", "relay"), ("comm-wait", "own-forward"), ("recv", "output")]
+        )
+
     def test_only_first_rank_fences_output_recv_on_its_forward(self):
         """With the fence on, rank 0 must not post its output recv before its own
         forward finishes: an early recv holds an SM through the forward and hangs
         flashinfer MLA."""
         with envs.SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD.override(True):
             self.assertEqual(
-                _posted_output_ops(0, False, "relay", "output"),
+                _posted_output_ops(0, False, "relay", "output", tp_size=1),
                 [("send", "relay"), ("wait", "own-forward"), ("recv", "output")],
             )
             # Later ranks receive relays that already exist, the spec relay

@@ -363,6 +363,69 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
   });
 });
 
+test("manual E2E performance pins full SHAs from protected release history only", async t => {
+  const f = fixture("run-ci-ppu-e2e-perf");
+  const branch = "release/v1.0.0";
+  const sha = "d".repeat(40);
+  const bot = "trusted-app[bot]";
+  const denied = {approved: false, sha: ""};
+  const invalid = /full commit SHA from protected release/;
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  const request = (ref = sha, overrides = {}, collection = "e2e_perf") => ({
+    ...f, ref, allowedDispatchBots: bot,
+    context: {
+      ...f.context, eventName: "workflow_dispatch", actor: "maintainer",
+      ref: `refs/heads/${branch}`, sha: head,
+      payload: {inputs: {collection, target_ref: ref}}, ...overrides,
+    },
+  });
+  let comparison = {status: "behind", merge_base_commit: {sha}};
+  f.github.rest.repos.compareCommitsWithBasehead = async args => {
+    assert.deepEqual(args, {...f.context.repo, basehead: `${head}...${sha}`, per_page: 1});
+    if (comparison instanceof Error) throw comparison;
+    return {data: comparison};
+  };
+  assert.deepEqual(await approved.resolve(request()), {approved: true, sha});
+  for (const ref of [head, ""]) {
+    assert.deepEqual(await approved.resolve(request(ref)), {approved: true, sha: head});
+  }
+  for (const status of ["diverged", "ahead"]) {
+    comparison = {status, merge_base_commit: {sha: head}};
+    await assert.rejects(approved.resolve(request()), invalid);
+  }
+  comparison = {status: "behind", merge_base_commit: {sha: other}};
+  await assert.rejects(approved.resolve(request()), invalid);
+  comparison = Object.assign(new Error("Not found"), {status: 404});
+  await assert.rejects(approved.resolve(request()), invalid);
+  for (const ref of [sha.slice(0, 8), branch, "1.0.0+v0.1.0"]) {
+    await assert.rejects(approved.resolve(request(ref)), invalid);
+  }
+  for (const candidate of [
+    {...request(), ref: head},
+    {...request(), label: "run-ci-ppu-multinode"},
+    request(sha, {actor: "contributor"}),
+    request(sha, {actor: bot}),
+    request(sha, {ref: `refs/heads/${base}`}),
+    request(sha, {ref: "refs/heads/feature/perf"}),
+    request(sha, {eventName: "schedule"}),
+    request(sha, {}, "ptg"),
+  ]) {
+    assert.deepEqual(await approved.resolve(candidate), denied);
+  }
+  for (const actor of ["contributor", bot]) {
+    process.env.GITHUB_TRIGGERING_ACTOR = actor;
+    assert.deepEqual(await approved.resolve(request()), denied);
+  }
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  f.github.rest.repos.getBranch = async () => ({data: {name: branch, protected: false, commit: {sha: head}}});
+  await assert.rejects(approved.resolve(request(head)), invalid);
+});
+
 test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
   const f = fixture();
   const original = process.env.GITHUB_TRIGGERING_ACTOR;
@@ -536,6 +599,22 @@ test("multinode host-access approval requires dedicated run-ci-ppu-multinode lab
   // Dedicated fresh run-ci-ppu-multinode label from a maintainer approves the PR SHA.
   const multi = fixture("run-ci-ppu-multinode");
   assert.deepEqual(await approved.resolve(multi), {approved: true, sha: head, targetBranch: base});
+});
+
+test("multi-node dispatch rejects approval withdrawn or replaced during the permission check", async () => {
+  for (const reapply of [false, true]) {
+    const f = fixture("run-ci-ppu-multinode");
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+    f.timeline[0].id = 1;
+    f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+    f.github.rest.repos.getCollaboratorPermissionLevel = async () => {
+      f.timeline.push({...f.timeline[0], id: 2, event: "unlabeled"});
+      if (reapply) f.timeline.push({...f.timeline[0], id: 3});
+      else f.pr.labels = [];
+      return {data: {permission: "maintain"}};
+    };
+    assert.equal(await approved(f), false);
+  }
 });
 
 test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {

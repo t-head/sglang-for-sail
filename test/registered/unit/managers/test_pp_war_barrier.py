@@ -103,10 +103,10 @@ class _PPStage:
         self.scheduler = s
         self.done = {}
 
-    def run(self):
+    def run(self, *, async_depth=0):
         # Communication is mocked: no dedicated communication stream.
         with (
-            get_parallel().override(pp_size=2, pp_async_batch_depth=0),
+            get_parallel().override(pp_size=2, pp_async_batch_depth=async_depth),
             envs.SGLANG_PP_COMM_OVERLAP.override(False),
         ):
             try:
@@ -135,6 +135,7 @@ class _PPStage:
         return SimpleNamespace(), None
 
     def _take_output(self, next_first_rank_mb_id, next_mb_id):
+        self.log.append(("pp", "exchange", next_mb_id))
         batch = self.scheduler.mbs[next_mb_id]
         if batch is None:
             return None, None, None
@@ -162,7 +163,7 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
         enter_scope(self, published_topology(role="scheduler", pp_size=2))
         enter_scope(self, envs.SGLANG_FORCE_COARSE_WAR_BARRIER.override(False))
 
-    def _run(self, reads_end_early):
+    def _run(self, reads_end_early, *, async_depth=0):
         log = []
         stage = _PPStage(
             schedule_stream=_LoggingStream("schedule", log),
@@ -175,8 +176,15 @@ class TestPPLoopBarrierPlacement(CustomTestCase):
             reads_end_early=reads_end_early,
             log=log,
         )
-        stage.run()
+        stage.run(async_depth=async_depth)
         return log
+
+    def test_async_depth_one_exchanges_outputs_before_each_forward(self):
+        log = self._run(reads_end_early=False, async_depth=1)
+        self.assertEqual(
+            [op for _, op, _ in log if op in ("exchange", "launch")],
+            ["exchange", "launch", "exchange", "launch"],
+        )
 
     def test_row_reuse_waits_for_the_running_chunk(self):
         for reads_end_early, waited in (

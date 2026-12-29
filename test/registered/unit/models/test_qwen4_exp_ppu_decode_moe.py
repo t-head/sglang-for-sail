@@ -6,6 +6,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.runtime_context import get_context, get_disagg, get_exec
 from sglang.test.ci.ci_register import register_cpu_ci, register_ppu_ci
 
@@ -123,6 +129,46 @@ def test_qwen4_mega_hc_declares_startup_weight_update_guard(
     device_supported,
     expected,
 ):
+    with (
+        envs.SGLANG_SAIL_GATED_HC_MEGA.override(enabled),
+        get_disagg().override(disaggregation_mode=role),
+        get_exec().features.override(enable_memory_saver=memory_saver),
+    ):
+        _assert_hc_mega_startup(
+            monkeypatch, expected, ppu, attn_tp, attn_cp, device_supported
+        )
+
+
+@pytest.mark.parametrize(
+    "role,backend,bs,enabled,expected",
+    [
+        # An empty EnvBool value exercises the unset default.
+        ("null", Backend.BREAKABLE, [1024], "", False),
+        ("null", Backend.FULL, [1024], "", False),
+        ("null", Backend.DISABLED, [1024], "", True),
+        ("null", Backend.BREAKABLE, [], "", True),
+        ("decode", Backend.BREAKABLE, [1024], "", True),
+        ("prefill", Backend.BREAKABLE, [1024], "", False),
+        ("null", Backend.BREAKABLE, [1024], "1", True),
+        ("null", Backend.DISABLED, [1024], "0", False),
+    ],
+)
+def test_hc_mega_prefill_graph_default(
+    monkeypatch, role, backend, bs, enabled, expected
+):
+    """Colocated prefill graphs need memory otherwise held by packed HC weights."""
+    graph = CudaGraphConfig(prefill=PhaseConfig(backend=backend, bs=bs))
+    with (
+        envs.SGLANG_SAIL_GATED_HC_MEGA.override(enabled),
+        get_disagg().override(disaggregation_mode=role),
+        get_exec().graph.override(cuda_graph_config=graph),
+    ):
+        _assert_hc_mega_startup(monkeypatch, expected)
+
+
+def _assert_hc_mega_startup(
+    monkeypatch, expected, ppu=True, attn_tp=1, attn_cp=1, device_supported=True
+):
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
         _unsupported_derived_weight_cache_error,
     )
@@ -140,13 +186,8 @@ def test_qwen4_mega_hc_declares_startup_weight_update_guard(
     monkeypatch.setattr(
         qwen, "get_parallel", lambda: NS(attn_tp_size=attn_tp, attn_cp_size=attn_cp)
     )
-    monkeypatch.setenv("SGLANG_SAIL_GATED_HC_MEGA", str(int(enabled)))
     config = NS(hc_count=4, hidden_size=2560, hc_lowrank=320, rms_norm_eps=1e-6)
-    with (
-        get_disagg().override(disaggregation_mode=role),
-        get_exec().features.override(enable_memory_saver=memory_saver),
-    ):
-        model = qwen.Qwen4ExpModel(config)
+    model = qwen.Qwen4ExpModel(config)
     reason = _unsupported_derived_weight_cache_error(model)
     assert model._use_hc_mega is expected
     assert bool(reason and "SAIL Gated HC Mega" in reason) is expected
