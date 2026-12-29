@@ -216,7 +216,10 @@ def test_paged_speculative_capture_query_rows_graph_replay(
 
 @pytest.mark.parametrize("mode", ["TARGET_VERIFY", "DRAFT_EXTEND_V2"])
 @pytest.mark.parametrize("chunk_rows", [2, 12])
-def test_sail_kpool_speculative_capture_paged_graph_replay(mode, chunk_rows):
+@pytest.mark.parametrize("use_topk_v2", [False, True])
+def test_sail_kpool_speculative_capture_paged_graph_replay(
+    mode, chunk_rows, use_topk_v2
+):
     from sglang.kernels.ops.quantization.act_quant_triton import act_quant
     from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
         SailDSAIndexerMetadata,
@@ -327,6 +330,7 @@ def test_sail_kpool_speculative_capture_paged_graph_replay(mode, chunk_rows):
 
     with (
         envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        envs.SGLANG_OPT_USE_TOPK_V2.override(use_topk_v2),
         patch(
             "sglang.srt.hardware_backend.sail.attention.dsa_indexer.get_spec",
             return_value=SimpleNamespace(speculative_num_draft_tokens=draft_tokens),

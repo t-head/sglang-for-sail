@@ -854,8 +854,8 @@ def topk_from_pooled_history_logits(
     )
     if v2_result is not None:
         return v2_result
-    if _is_cuda:
-        # CUDA has no legacy k-pool top-k: the v2 kernel takes every supported layout.
+    if _is_cuda and not _is_sail:
+        # SAIL still provides the fused KPool kernel when v2 is disabled.
         raise RuntimeError(
             "index_kpool top-k v2 rejects this layout: "
             f"{logits.dtype=} {logits.stride()=} {logits.data_ptr() % 16=} {kpool=}"
