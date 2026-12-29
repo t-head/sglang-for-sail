@@ -18,6 +18,30 @@ async function unedited(github, comment) {
   return node?.lastEditedAt === null && node.body === comment.body;
 }
 
+function routeCommand(body) {
+  const command = firstLine(body);
+  if (command === "/rerun-failed-ci") return "both";
+  if (["/rerun-failed-ci ppu", "/approve-ci", "/tag-and-rerun-ci ppu"].includes(command)) return "ppu";
+  return "generic";
+}
+
+// GITHUB_TOKEN retries identify only the bot. Bind the accepted retry to
+// the unedited command on this PR before checking the commenter's access.
+async function retryCommenter(github, repo, number, run) {
+  if (run.run_attempt === 1) return;
+  const comments = await github.paginate(github.rest.issues.listComments, {
+    ...repo, issue_number: number, per_page: 100,
+  });
+  for (const receipt of comments.reverse()) {
+    if (receipt.user?.login !== "github-actions[bot]") continue;
+    const match = /^<!-- ppu-rerun (\d+) (\d+) (\d+) -->$/.exec(receipt.body?.split("\n").at(-1));
+    if (!match || Number(match[1]) !== run.id || Number(match[2]) !== run.run_attempt) continue;
+    const command = comments.find(item => String(item.id) === match[3]);
+    if (!command || routeCommand(command.body) === "generic") continue;
+    if (await unedited(github, receipt) && await unedited(github, command)) return command.user?.login;
+  }
+}
+
 async function hasSlashApproval(github, repo, pr, label, timeline, lastLabel, pushedAt, canWrite) {
   if (label !== "run-ci-ppu" || !supportsModelSanity(pr.stack != null ? pr.stack.base?.ref : pr.base.ref)) return false;
   const removed = timeline.findLast(item => item.event === "unlabeled" && item.label?.name === label);
@@ -68,4 +92,4 @@ async function stillCurrent(github, repo, pr, label, lastLabel, change) {
     push.id === change.id && push.timestamp === change.timestamp;
 }
 
-module.exports = {firstLine, unedited, hasSlashApproval, stillCurrent};
+module.exports = {firstLine, unedited, routeCommand, retryCommenter, hasSlashApproval, stillCurrent};

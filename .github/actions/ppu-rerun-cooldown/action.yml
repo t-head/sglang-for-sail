@@ -1,0 +1,26 @@
+name: PPU PR rerun cooldown
+description: Check the current attempt before running any PR code or allocating PPU resources
+inputs:
+  approval-label:
+    description: Workload approval required for this PR job
+    required: true
+  require-multinode:
+    description: Also verify the separate multi-node approval
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@v8
+      env:
+        COOLDOWN_ACTION_PATH: ${{ github.action_path }}
+        APPROVAL_LABEL: ${{ inputs.approval-label }}
+        REQUIRE_MULTINODE: ${{ inputs.require-multinode }}
+      with:
+        retries: 3
+        script: |
+          const {guardAttempt} = require(process.env.COOLDOWN_ACTION_PATH + '/cooldown.cjs');
+          const message = await guardAttempt({
+            github, context, attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+            label: process.env.APPROVAL_LABEL, requireMultinode: process.env.REQUIRE_MULTINODE === 'true',
+          });
+          if (message) core.setFailed(message);
