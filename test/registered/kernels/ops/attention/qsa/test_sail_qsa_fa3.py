@@ -103,9 +103,10 @@ class TestSailQSAKernel(CustomTestCase):
             token_slot_table=self.table[:2],
             indexer_metadata=None,
         )
-        self.backend.forward_metadata = metadata
+        self.backend.req_to_token_pool = SimpleNamespace(req_to_token=self.table)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=torch.arange(2, device="cuda"),
             extend_seq_lens=torch.tensor([2, 1], device="cuda", dtype=torch.int32),
             extend_seq_lens_cpu=[2, 1],
             seq_lens_cpu=[4, 1],
@@ -115,17 +116,25 @@ class TestSailQSAKernel(CustomTestCase):
         idx[0, :2] = torch.tensor([0, 2], device="cuda")
         idx[1, :3] = torch.tensor([0, 1, 3], device="cuda")
         idx[2, 0] = 0
-        out = self.backend.forward_extend(
-            q,
-            torch.randn_like(self.k[:3]),
-            torch.randn_like(self.v[:3]),
-            self.layer,
-            batch,
-            topk_indices=idx,
-        )
-        self._check(
-            out, q, [self.table[0, [0, 2]], self.table[0, [0, 1, 3]], self.table[1, :1]]
-        )
+        k, v = torch.randn_like(self.k[:3]), torch.randn_like(self.v[:3])
+        # Without prepared metadata the shared paged fallback must read the
+        # same physical slots without trying to initialize the indexer.
+        for prepared in (metadata, None):
+            with self.subTest(has_metadata=prepared is not None):
+                self.backend.forward_metadata = prepared
+                out = self.backend.forward_extend(
+                    q, k, v, self.layer, batch, topk_indices=idx
+                )
+                self.assertIs(self.backend.forward_metadata, prepared)
+                self._check(
+                    out,
+                    q,
+                    [
+                        self.table[0, [0, 2]],
+                        self.table[0, [0, 1, 3]],
+                        self.table[1, :1],
+                    ],
+                )
 
     def test_verify_and_decode_graph(self):
         q = torch.randn(3, 6, 256, device="cuda", dtype=self.k.dtype)
@@ -133,21 +142,24 @@ class TestSailQSAKernel(CustomTestCase):
         idx[:, 0] = 0
         lengths = torch.arange(1, 4, device="cuda", dtype=torch.int32)
         req = torch.zeros(3, device="cuda", dtype=torch.int32)
+        counts = torch.full((4,), -1, device="cuda", dtype=torch.int32)
         self.backend.forward_metadata = QwenSparseAttnMetadata(
             sequence_lengths=lengths,
-            token_to_batch_idx=torch.arange(3, device="cuda"),
+            token_to_batch_idx=torch.arange(4, device="cuda"),
             token_slot_table=torch.zeros(3, 1, device="cuda", dtype=torch.int32),
             indexer_metadata=None,
             req_to_token=self.table,
             row_req_pool_indices=req,
             is_cuda_graph=True,
-            fa2_cu_seqlens_q=torch.arange(4, device="cuda", dtype=torch.int32),
+            topk_valid_counts=counts,
+            fa2_cu_seqlens_q=torch.arange(5, device="cuda", dtype=torch.int32),
         )
         batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
         out = self.backend.forward_extend(
             q, None, None, self.layer, batch, save_kv_cache=False, topk_indices=idx
         )
         self._check(out, q, [self.table[0, :1]] * 3)
+        self.assertEqual(counts.tolist(), [1, 1, 1, -1])
 
         def decode():
             return self.backend.forward_decode(
@@ -170,7 +182,9 @@ class TestSailQSAKernel(CustomTestCase):
             lengths.copy_(torch.tensor([8, 3, 1], device="cuda"))
             idx[0, 1] = 7
             idx[1, 1] = 2
+            counts.fill_(-1)
             graph.replay()
+            self.assertEqual(counts.tolist(), [2, 2, 1, -1])
             self._check(
                 output,
                 q,

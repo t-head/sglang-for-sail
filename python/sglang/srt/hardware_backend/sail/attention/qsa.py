@@ -43,6 +43,20 @@ class SailFA3QSA:
     def __init__(self):
         self._fa3 = _resolve_fa3_qsa()
 
+    @staticmethod
+    def has_graph_capacity(metadata, rows):
+        # Decode and verify graph metadata have one entry per query row.
+        # Eager prefill can map many rows to a single request.
+        return (
+            metadata.row_req_pool_indices is not None
+            and metadata.row_req_pool_indices.numel() >= rows
+            and metadata.sequence_lengths.numel() >= rows
+            and metadata.fa2_cu_seqlens_q is not None
+            and metadata.fa2_cu_seqlens_q.numel() >= rows + 1
+            and metadata.topk_valid_counts is not None
+            and metadata.topk_valid_counts.numel() >= rows
+        )
+
     def __call__(
         self,
         q,
@@ -52,6 +66,7 @@ class SailFA3QSA:
         metadata,
         topk_indices,
         *,
+        get_page_table=None,
         prefill=False,
     ):
         if self._fa3 is None:
@@ -76,28 +91,43 @@ class SailFA3QSA:
                 "1-32 query heads per KV head. Using the QSA fallback."
             )
             return None
-        if rows == 0 or topk_indices.shape[1] == 0:
+        # Triton launches one program per top-k row and writes one count per
+        # program. Only the metadata buffers may have spare capacity.
+        if topk_indices.ndim != 2 or topk_indices.shape[0] != rows:
+            return None
+        topk = topk_indices.shape[1]
+        if rows == 0 or topk == 0:
             return q.new_zeros((rows, heads * dim))
+        if metadata.token_to_batch_idx.numel() < rows:
+            return None
 
         # FA3 masks columns by length. A -1 inside that bound can still
         # contribute to softmax. Compact the causal selections and represent
         # each query as a separate one-token sequence, including in prefill.
-        row_ids = metadata.token_to_batch_idx.long()
+        row_ids = metadata.token_to_batch_idx[:rows].long()
         if metadata.is_cuda_graph:
             # The captured slot table is a placeholder. Replay updates request
             # IDs and the request pool in place.
             table = metadata.req_to_token
-            requests = metadata.row_req_pool_indices
-            cu_seqlens_q = metadata.fa2_cu_seqlens_q
-            if table is None or requests is None or cu_seqlens_q is None:
-                raise RuntimeError("QSA CUDA graph FA3 metadata is incomplete")
-            requests = requests.index_select(0, row_ids)
+            if (
+                table is None
+                or get_page_table is None
+                or not self.has_graph_capacity(metadata, rows)
+            ):
+                return None
+            requests = metadata.row_req_pool_indices.index_select(0, row_ids)
+            cu_seqlens_q = metadata.fa2_cu_seqlens_q[: rows + 1]
+            counts = metadata.topk_valid_counts[:rows]
+            # The backend caches 64-aligned storage. Keep the original packed
+            # top-k layout for FA3 without a copy or a per-layer allocation.
+            scratch = get_page_table(rows, topk, q.device)
+            slots = scratch.view(-1)[: rows * topk].view(rows, topk)
         else:
             table = metadata.token_slot_table
             requests = row_ids
             cu_seqlens_q = torch.arange(rows + 1, dtype=torch.int32, device=q.device)
-        slots = torch.empty_like(topk_indices, dtype=torch.int32)
-        counts = torch.empty(rows, dtype=torch.int32, device=q.device)
+            slots = torch.empty_like(topk_indices, dtype=torch.int32)
+            counts = torch.empty(rows, dtype=torch.int32, device=q.device)
         qwen_sparse_fa3_page_table_triton(
             req_to_token=table,
             req_indices=requests,

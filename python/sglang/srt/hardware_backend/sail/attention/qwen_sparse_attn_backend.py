@@ -20,6 +20,9 @@ class SailQwenSparseAttnBackend(QwenSparseAttnBackend):
         self, q, k, v, layer, forward_batch, save_kv_cache, topk_indices, fp4_kv
     ):
         # FA3 reads the current chunk and any cached prefix from the same pool.
+        # The indexer normally prepares the mapping. Without it, let the shared
+        # prefill path read request slots directly, avoiding metadata construction
+        # (and a possible device-to-host sync) in the attention layer.
         if (
             self._sail_qsa is not None
             and save_kv_cache
@@ -34,6 +37,7 @@ class SailQwenSparseAttnBackend(QwenSparseAttnBackend):
                 layer.scaling,
                 self.forward_metadata,
                 topk_indices,
+                get_page_table=self._get_fa3_page_table,
                 prefill=True,
             )
             if output is not None:
@@ -56,10 +60,27 @@ class SailQwenSparseAttnBackend(QwenSparseAttnBackend):
     ):
         if self._sail_qsa is not None and kv_scales is None:
             output = self._sail_qsa(
-                q, k_buffer, v_buffer, layer.scaling, metadata, topk_indices
+                q,
+                k_buffer,
+                v_buffer,
+                layer.scaling,
+                metadata,
+                topk_indices,
+                get_page_table=self._get_fa3_page_table,
             )
             if output is not None:
                 return output
+            # The packed fallback also launches one program per top-k row
+            # and writes into the graph's counts and cumulative lengths.
+            rows = q.shape[0]
+            if topk_indices.ndim != 2 or topk_indices.shape[0] != rows:
+                raise ValueError("QSA top-k rows do not match query rows")
+            if metadata.is_cuda_graph and (
+                not self._sail_qsa.has_graph_capacity(metadata, rows)
+                or metadata.fa2_cu_seqlens_k is None
+                or metadata.fa2_cu_seqlens_k.numel() < rows + 1
+            ):
+                raise RuntimeError("Insufficient QSA graph buffers for packed decode")
         return super()._forward_sparse_decode(
             q,
             k_buffer,
