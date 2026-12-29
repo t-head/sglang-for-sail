@@ -394,6 +394,19 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
   });
 });
 
+async function checkCallerProtection(request, sha) {
+  const original = process.env.GITHUB_REF_PROTECTED;
+  try {
+    process.env.GITHUB_REF_PROTECTED = "false";
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha});
+    process.env.GITHUB_REF_PROTECTED = "true";
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha, protectedTarget: true});
+  } finally {
+    if (original === undefined) delete process.env.GITHUB_REF_PROTECTED;
+    else process.env.GITHUB_REF_PROTECTED = original;
+  }
+}
+
 test("manual E2E performance pins full SHAs from protected release history only", async t => {
   const f = fixture("run-ci-ppu-e2e-perf");
   const branch = "release/v1.0.0";
@@ -421,10 +434,10 @@ test("manual E2E performance pins full SHAs from protected release history only"
     if (comparison instanceof Error) throw comparison;
     return {data: comparison};
   };
+  // A historical release can run, but only a protected head can publish.
   assert.deepEqual(await approved.resolve(request()), {approved: true, sha});
-  for (const ref of [head, ""]) {
-    assert.deepEqual(await approved.resolve(request(ref)), {approved: true, sha: head});
-  }
+  assert.deepEqual(await approved.resolve(request(head)), {approved: true, sha: head, protectedTarget: true});
+  await checkCallerProtection(request(""), head);
   for (const status of ["diverged", "ahead"]) {
     comparison = {status, merge_base_commit: {sha: head}};
     await assert.rejects(approved.resolve(request()), invalid);
@@ -473,10 +486,7 @@ test("manual unit tests and light perf can pin an approved release from a workfl
   assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
   for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
     const request = {...f, label, allowReleaseTarget: true};
-    const local = await approved.resolve(request);
-    assert.equal(local.approved, true);
-    assert.equal(local.sha, other);
-    assert.equal(local.protectedTarget === true, process.env.GITHUB_REF_PROTECTED === "true");
+    await checkCallerProtection(request, other);
     for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
       const result = await approved.resolve({...request, ref});
       assert.equal(result.approved, true);

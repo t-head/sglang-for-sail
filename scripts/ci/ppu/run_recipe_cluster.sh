@@ -825,10 +825,6 @@ PY
     fi
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
     export PPU_CI_WORKER_ARTIFACT_DIR
-    # Cluster Run mounts NAS roots read-only. Share just this job's writable
-    # output directory across ranks, using the worker's view of the same path.
-    [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
-    INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
 
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
@@ -836,12 +832,10 @@ PY
         deepgemm_prepare "$mode" "$root"
     fi
 
-    # The worker can replace its JIT mount with isolated snapshot scratch.
-    # Always give it exactly one writable evidence directory.
-    if [[ ",$INPUT_HOST_VOLUMES," != *",$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw,"* ]]; then
-        [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
-        INPUT_HOST_VOLUMES+="${INPUT_HOST_VOLUMES:+,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
-    fi
+    # Cluster Run mounts NAS roots read-only. Share just this job's writable
+    # output directory across ranks, using the worker's view of the same path.
+    [[ "$raw" != *[:,$'\r\n']* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[:,$'\r\n']* ]] || exit 2
+    INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
