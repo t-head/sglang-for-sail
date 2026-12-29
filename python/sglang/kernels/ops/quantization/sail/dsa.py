@@ -30,13 +30,13 @@ def per_token_quant_fp8_module(dtype):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N"])
 def _mxfp4_quant(
     x,
     packed,
     scales,
     loc,
-    N: tl.constexpr,
+    N,
     FLOOR_AMAX: tl.constexpr,
     BLOCK_M: tl.constexpr,
     PAGE_SIZE: tl.constexpr = 0,
@@ -44,7 +44,8 @@ def _mxfp4_quant(
     DCP_SIZE: tl.constexpr = 1,
     DCP_RANK: tl.constexpr = 0,
 ):
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    # Widen before multiplying when the row count exceeds int32.
+    rows = tl.program_id(0).to(N.dtype) * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.arange(0, 128)
     values = tl.load(
         x + rows[:, None].to(tl.int64) * 128 + columns[None, :], rows[:, None] < N, 0

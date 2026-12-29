@@ -15,27 +15,31 @@ from sglang.kernels.jit.utils import (
 from sglang.srt.environ import envs
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["SCORE_ROW_STRIDE", "SCORE_COL_STRIDE", "PACKED_ROW_STRIDE"]
+)
 def _pack_ragged_scores(
     scores,
     lengths,
     row_starts,
     packed,
-    SCORE_ROW_STRIDE: tl.constexpr,
-    SCORE_COL_STRIDE: tl.constexpr,
-    PACKED_ROW_STRIDE: tl.constexpr,
+    SCORE_ROW_STRIDE,
+    SCORE_COL_STRIDE,
+    PACKED_ROW_STRIDE,
     HAS_STARTS: tl.constexpr,
     TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     length = tl.load(lengths + row)
     # Indices-only DeepSelect generates indices for short rows without reading uninitialized scores.
     if length > TOPK:
         start = tl.load(row_starts + row) if HAS_STARTS else 0
         cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         values = tl.load(
-            scores + row * SCORE_ROW_STRIDE + (start + cols) * SCORE_COL_STRIDE,
+            scores
+            + row * SCORE_ROW_STRIDE
+            + (start + cols.to(tl.int64)) * SCORE_COL_STRIDE,
             mask=cols < length,
             other=0,
         )
@@ -192,7 +196,15 @@ def dcp_all_visible(global_lens, page_table, topk, page_size, dcp_size):
 MAX_TOPK = 4096
 
 
-@triton.jit(do_not_specialize=["TABLE_WIDTH", "REQ_COUNT"])
+@triton.jit(
+    do_not_specialize=[
+        "TABLE_WIDTH",
+        "REQ_COUNT",
+        "IDX_ROW_STRIDE",
+        "TABLE_ROW_STRIDE",
+        "OUT_ROW_STRIDE",
+    ]
+)
 def _gather_slots_from_requests(
     cols,
     page_table,
@@ -201,9 +213,9 @@ def _gather_slots_from_requests(
     K: tl.constexpr,
     TABLE_WIDTH,
     REQ_COUNT,
-    IDX_ROW_STRIDE: tl.constexpr,
-    TABLE_ROW_STRIDE: tl.constexpr,
-    OUT_ROW_STRIDE: tl.constexpr,
+    IDX_ROW_STRIDE,
+    TABLE_ROW_STRIDE,
+    OUT_ROW_STRIDE,
     BLOCK: tl.constexpr,
 ):
     """slot[row, i] = page_table[req_idx[row], cols[row, i]], -1 padded.
@@ -213,13 +225,14 @@ def _gather_slots_from_requests(
     whole page table that the dsv4 path materializes is never built. Owners
     past REQ_COUNT are masked: a short cu_seqlens tail must not turn into an
     out-of-range table read."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = c < K
     col = tl.load(cols + row * IDX_ROW_STRIDE + c, mask=mask, other=-1)
     req = tl.load(req_idx + row)
-    valid = mask & (col >= 0) & (col < TABLE_WIDTH) & (req >= 0) & (req < REQ_COUNT)
-    req = tl.where(valid, req, 0)
+    valid_req = (req >= 0) & (req < REQ_COUNT)
+    valid = mask & (col >= 0) & (col < TABLE_WIDTH) & valid_req
+    req = tl.where(valid_req, req, 0).to(tl.int64)
     slot = tl.load(page_table + req * TABLE_ROW_STRIDE + col, mask=valid, other=-1)
     tl.store(out + row * OUT_ROW_STRIDE + c, tl.where(valid, slot, -1), mask=mask)
 
