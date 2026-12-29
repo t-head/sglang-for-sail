@@ -189,6 +189,7 @@ class TestKPoolStreamScheduling(unittest.TestCase):
         indexer._can_overlap_prefill = MethodType(
             IndexerKPool._can_overlap_prefill, indexer
         )
+        indexer._quantize_query = MethodType(IndexerKPool._quantize_query, indexer)
 
         def compress(**kwargs):
             streams.record("compress")
@@ -390,6 +391,9 @@ def _chunk_backend(*, topk, index_topk=4, index_kpool=4):
         _topk_from_kpool_logits=topk,
         _get_index_k_read_buffer=lambda pool, layer_id: None,
         _fp8_mqa_logits=IndexerKPool._fp8_mqa_logits,
+        _mqa_logits_row_chunks=lambda **kwargs: indexer_module._mqa_logits_row_chunks(
+            **kwargs
+        ),
     )
     backend._kpool_topk_by_row_chunks = MethodType(
         IndexerKPool._kpool_topk_by_row_chunks, backend

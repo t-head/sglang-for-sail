@@ -8,7 +8,7 @@ import torch
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -193,8 +193,8 @@ class DSATopKBackend(Enum):
                 row_to_batch=row_to_batch,
             )
 
-        if self.is_sgl_kernel() and is_cuda():
-            # CUDA has no legacy fallback: every DSA top-k shape takes a v2 entry point.
+        if self.is_sgl_kernel() and is_cuda() and not is_sail():
+            # The CUDA-compatible SAIL runtime still provides fused AOT transforms.
             raise RuntimeError(
                 f"No top-k v2 entry point takes this {topk_transform_method.name} "
                 f"call: {logits.dtype=} {tuple(logits.shape)=} {logits.stride()=} "
