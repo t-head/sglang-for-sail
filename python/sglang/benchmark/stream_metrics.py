@@ -95,6 +95,7 @@ class BatchStreamRecorder:
 
     def __init__(self, batch_size: int):
         self.curves = [TokenCurve() for _ in range(batch_size)]
+        self._spec_counts: dict[int, tuple[int, int, int]] = {}
 
     def record_chunk(
         self,
@@ -103,10 +104,28 @@ class BatchStreamRecorder:
         completion_tokens: int,
         finish_type: Optional[str],
         now: float,
+        meta_info: Optional[dict] = None,
     ) -> None:
+        if (
+            finish_type is not None
+            and self.curves[index].finish_type is None
+            and meta_info is not None
+        ):
+            verify = meta_info.get("spec_verify_ct")
+            correct = meta_info.get("spec_num_correct_drafts")
+            proposed = meta_info.get("spec_num_proposed_drafts")
+            if verify and proposed and correct is not None:
+                self._spec_counts[index] = (verify, correct, proposed)
         self.curves[index].record(
             now=now, completion_tokens=completion_tokens, finish_type=finish_type
         )
+
+    def speculative_acceptance(self) -> Optional[tuple[float, float]]:
+        """Aggregate terminal counts only when every request reported them."""
+        if not self._spec_counts or len(self._spec_counts) != len(self.curves):
+            return None
+        verify, correct, proposed = map(sum, zip(*self._spec_counts.values()))
+        return self.total_output_tokens / verify, correct / proposed
 
     def missing_indices(self) -> List[int]:
         return [
