@@ -68,8 +68,12 @@ _SANITY_CHECK = envs.SGLANG_DEEPGEMM_SANITY_CHECK.get()
 _is_sail = is_sail()
 _device_sm = get_device_sm()  # cached: queried on the per-layer MoE hot path
 
-if _is_sail and ENABLE_JIT_DEEPGEMM:
+
+def _int8_tuner_config(*args, **kwargs):
+    # FP8 builds of DeepGemm may omit the optional INT8 tuner.
     from sglang.srt.layers import deep_gemm_tuner as tuner
+
+    return tuner.get_deep_gemm_config(*args, **kwargs)
 
 
 def try_deepgemm_bf16_linear(
@@ -909,7 +913,7 @@ def grouped_gemm_nt_i8i4bf16_nopad(
     best_config = (
         configs
         if configs is not None
-        else tuner.get_deep_gemm_config(
+        else _int8_tuner_config(
             m, n, k, num_groups=num_groups, nopad=True, dtype="int8"
         )
     )
@@ -939,7 +943,7 @@ def grouped_gemm_nt_i8i4bf16_masked(
     best_config = (
         configs
         if configs is not None
-        else tuner.get_deep_gemm_config(
+        else _int8_tuner_config(
             expected_m, n, k, num_groups=num_groups, dtype="int8"
         )
     )

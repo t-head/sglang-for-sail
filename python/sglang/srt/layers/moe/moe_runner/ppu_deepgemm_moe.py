@@ -702,7 +702,7 @@ def deep_moe_impl_fused(
     w1_inv_scale: float = 1.0,
     w2_inv_scale: float = 1.0,
     silu_clamp_mode: Optional[str] = None,
-):
+) -> None:
     block_align = 1
 
     if routed_scaling_factor is None:
@@ -1177,7 +1177,6 @@ if _is_sail_sm90:
     )
 
 
-@register_fused_func("none", "deep_gemm")
 def fused_experts_none_to_deep_gemm(
     dispatch_output: StandardDispatchOutput,
     quant_info: DeepGemmMoeQuantInfo,
