@@ -5,7 +5,7 @@ ppu:
   assets: {model: qwen3.8-2.4t-a95b-mxfp4-fp8, tokenizer: qwen3.8-2.4t-a95b-mxfp4-fp8}
   hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
   topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
-  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
+  external_env: [HGGC_EMBEDDED_COPY_THRESHOLD, HGGC_DEVICE_GRAPH]
 model:
   model_id: Qwen/Qwen3.8-2.4T-A95B
   base_args: []
@@ -323,6 +323,7 @@ variants:
       SGLANG_SAIL_PLA_CUDA: "1"
       SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
+      HGGC_DEVICE_GRAPH: "0"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_LOG_FORWARD_ITERS: "1"
   # SGLang 1.0.0 best practice 2.1.1: TP16 NEXTN on two M890 nodes.
