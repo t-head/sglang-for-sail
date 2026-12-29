@@ -13,6 +13,9 @@ on:
         type: boolean
         default: false
     outputs:
+      approval-label:
+        description: Workload label used for live checks on partial reruns
+        value: ${{ jobs.approval.outputs.approval-label }}
       cooldown-attempt:
         description: Run attempt for which the PR cooldown was checked
         value: ${{ jobs.approval.outputs.cooldown-attempt }}
@@ -35,6 +38,7 @@ jobs:
         ${{ steps.policy.outputs.result == 'true' &&
             (github.event_name != 'pull_request_target' || inputs.label == 'run-ci-ppu-multinode' ||
              steps.cooldown.outcome == 'success') && 'true' || 'false' }}
+      approval-label: ${{ inputs.label }}
       cooldown-attempt: ${{ steps.cooldown.outcome == 'success' && github.run_attempt || '' }}
       sha: ${{ steps.policy.outputs.sha }}
       target_branch: ${{ steps.policy.outputs.target_branch }}
@@ -72,3 +76,5 @@ jobs:
         id: cooldown
         if: github.event_name == 'pull_request_target' && inputs.label != 'run-ci-ppu-multinode' && steps.policy.outputs.result == 'true'
         uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ inputs.label }}

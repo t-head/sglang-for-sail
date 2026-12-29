@@ -347,6 +347,14 @@ class TestPPUCIWorkflow(unittest.TestCase):
         approval = yaml.safe_load((root / "ppu-approval.yml").read_text())
         gate = approval["jobs"]["approval"]
         self.assertEqual(gate["steps"][-1]["uses"], action)
+        self.assertEqual(gate["outputs"]["approval-label"], "${{ inputs.label }}")
+        self.assertEqual(
+            gate["steps"][-1]["with"]["approval-label"], "${{ inputs.label }}"
+        )
+        self.assertEqual(
+            approval[True]["workflow_call"]["outputs"]["approval-label"]["value"],
+            "${{ jobs.approval.outputs.approval-label }}",
+        )
         self.assertIn(
             "steps.cooldown.outcome == 'success'", gate["outputs"]["approved"]
         )
@@ -373,6 +381,12 @@ class TestPPUCIWorkflow(unittest.TestCase):
             workflow = yaml.safe_load((root / f"{name}.yml").read_text())
             jobs = workflow["jobs"]
             if parent in ("check-changes", "plan"):
+                expected = "needs.pr-gate.outputs.approval-label"
+                if parent == "check-changes":
+                    expected += " || needs.pr-gate-perf.outputs.approval-label"
+                self.assertEqual(
+                    jobs[parent]["outputs"]["approval-label"], "${{ " + expected + " }}"
+                )
                 self.assertIn(
                     "needs.pr-gate.outputs.cooldown-attempt",
                     jobs[parent]["outputs"]["cooldown-attempt"],
@@ -382,6 +396,22 @@ class TestPPUCIWorkflow(unittest.TestCase):
                     job = jobs[job_id]
                     step = job["steps"][0]
                     self.assertEqual(step["uses"], action)
+                    self.assertEqual(
+                        step["with"]["approval-label"],
+                        "${{ needs." + parent + ".outputs.approval-label }}",
+                    )
+                    if job_id == "recipe-sanity-multinode":
+                        self.assertEqual(
+                            step["with"]["require-multinode"],
+                            "${{ needs.plan.outputs.tier != 'e2e_perf' && "
+                            "needs.pr-gate-multinode.outputs.approval-label != 'run-ci-ppu' }}",
+                        )
+                    elif job_id == "plan":
+                        self.assertEqual(
+                            step["with"]["require-multinode"],
+                            "${{ github.event.action == 'labeled' && "
+                            "github.event.label.name == 'run-ci-ppu-multinode' }}",
+                        )
                     self.assertEqual(
                         step["if"],
                         "github.event_name == 'pull_request_target' && "

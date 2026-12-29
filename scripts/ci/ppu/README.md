@@ -6,7 +6,9 @@ The default interval is **120 minutes per user across PPU PRs and commits**. Set
 
 The interval starts when the most recent qualifying run was created or a retry started. The check looks at the 100 most recent PR runs per PPU workflow and follows earlier attempts within the interval. A rerun keeps its run ID, so only the current combination of run ID and attempt number is excluded. Successful and failed builds and tests count. Skipped work, missing approvals and blocked requests do not start a new interval. A push does not clear the user's history and still needs approval. Scheduled runs and standalone dispatches are unaffected.
 
-The comment handler reports the earliest retry time in UTC without starting a blocked attempt. The workflow also checks full and partial reruns before builds or tests. It uses the triggering user for manual reruns and verifies the original command for bot-mediated retries. If GitHub identifies only the Actions bot, the PR author is used for the rate limit.
+The comment handler reports the earliest retry time in UTC without starting a blocked attempt. It checks the current approval and revision again after reading the retry history. Partial reruns recheck the original workload's approval before builds or tests, even for users exempt from the wait.
+
+For manual reruns the workflow uses the triggering user. For bot-mediated reruns it verifies the original command and the bot's receipt. If either is missing or edited, completed work counts toward the PR author's interval. Deleting a comment cannot reset the cooldown.
 
 The release branch owns the SGLang serving recipes, test policies and chip-specific accuracy references (`accuracy_<key>_<chip>.json`) in `test/ppu`. Native SAIL wheels and their Recipe bundle carry the same source revision. The runner verifies the wheel inventory, archive and recipe tree before installation and records the release runtime's manifest digest.
 
