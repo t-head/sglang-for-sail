@@ -83,13 +83,14 @@ def dequantize_k_cache_paged_dsv4(
         quant_k_cache: (num_pages, bytes_per_page_padded) uint8.
         page_table_1_flattened: (num_tokens,) int — token IDs into the cache.
         page_size: number of tokens per page.
-        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 destination.
+        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) BF16 destination.
+            Uniform FP8 also supports an E4M3 destination.
             May be a slice of a larger workspace; the kernel uses out.stride(0)
             so contiguous-along-dim-0 slices work.
         layout: the cache's :class:`KVLayout`.
 
     Returns:
-        (num_tokens, 1, DIM_NOPE + DIM_ROPE) bfloat16.
+        (num_tokens, 1, DIM_NOPE + DIM_ROPE) with the destination dtype.
     """
     layout = KVLayout.parse(layout)
     if layout is not KVLayout.V4:
@@ -181,6 +182,36 @@ def dequantize_k_cache_paged_v41(
     Bit-exact with the pure-torch dequantizer of these formats.
     """
     layout = KVLayout.parse(layout)
+    if layout is KVLayout.UNIFORM_FP8:
+        # SWA and compressed KV are both unit-scale 512-byte E4M3 rows.
+        ids = page_table_1_flattened
+        assert (
+            quant_k_cache.is_contiguous() and quant_k_cache.shape[1] == page_size * 512
+        )
+        assert ids.dtype in (torch.int32, torch.int64)
+        if ids.ndim != 1:
+            raise ValueError("E4M3 token IDs must be a 1-D tensor")
+        n = ids.numel()
+        if out is None:
+            out = torch.empty(
+                (n, 1, 512), dtype=torch.bfloat16, device=quant_k_cache.device
+            )
+        assert out.shape == (n, 1, 512) and out.dtype in (
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+        )
+        if out.stride(2) != 1:
+            raise ValueError("E4M3 workspace rows must be contiguous")
+        if n > 1 and out.stride(0) < 512:
+            raise ValueError("E4M3 rows must not overlap")
+        if n:
+            _gather_uniform_fp8[(n,)](
+                quant_k_cache.view(torch.float8_e4m3fn),
+                ids.contiguous(),
+                out,
+                out.stride(0),
+            )
+        return out
     assert layout.encoding in (KVLayout.V41, KVLayout.V41_FP4), layout
     if is_hip_runtime():
         supported = is_gfx95_supported()
@@ -402,6 +433,17 @@ def _dequantize_k_cache_paged_kernel(
         rope_data,
         mask=tmask[:, None],
     )
+
+
+@triton.jit(do_not_specialize=["STRIDE"])
+def _gather_uniform_fp8(CACHE, IDS, OUT, STRIDE):
+    row = tl.program_id(0).to(tl.int64)
+    index = tl.load(IDS + row).to(tl.int64)
+    columns = tl.arange(0, 512)
+    value = tl.load(CACHE + index * 512 + columns)
+    # Match the BF16 fallback's NaN conversion when writing E4M3 directly.
+    rounded = value.to(tl.bfloat16).to(OUT.type.element_ty)
+    tl.store(OUT + row * STRIDE + columns, rounded)
 
 
 @triton.jit

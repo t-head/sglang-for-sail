@@ -231,6 +231,22 @@ def flash_mla_sparse_fwd(
     )
 
 
+def supports_native_fp8_prefill() -> bool:
+    return getattr(_mega, "NATIVE_FP8_PREFILL", False)
+
+
+def supports_native_fp8_rotated_prefill(index_width: int = 0) -> bool:
+    # The short window needs the async Q loader to avoid serializing KV loads.
+    return (
+        supports_native_fp8_prefill()
+        and getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL", False)
+        and (
+            index_width != 128
+            or getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL_128_ASYNC", False)
+        )
+    )
+
+
 def flash_mla_mega_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -244,10 +260,13 @@ def flash_mla_mega_prefill(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    use_fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
-    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    """Return FP8 output, scales, max logits and LSE for BF16 or native FP8 prefill."""
     if _mega_import_error is not None:
         raise _MEGA_IMPORT_ERROR from _mega_import_error
+    if use_fp8_compute:
+        raise NotImplementedError("Native FP8 MegaAttention requires the SAIL hook")
     return _mega.prefill(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -263,6 +282,14 @@ def flash_mla_mega_prefill(
         use_legacy=use_legacy,
         **_MEGA_FIXED_PARAMS,
     )
+
+
+def supports_native_fp8_decode() -> bool:
+    return getattr(_mega, "NATIVE_FP8_CHANNELWISE_OUTPUT", False)
+
+
+def supports_native_fp8_rotated_query() -> bool:
+    return getattr(_mega, "NATIVE_FP8_ROTATED_QUERY", False)
 
 
 def flash_mla_mega_decode(
@@ -282,6 +309,7 @@ def flash_mla_mega_decode(
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
     bf16_output: bool = False,
+    use_fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """MegaAttention decode over a paged cache: (out, out_sf, lse).
 
@@ -298,6 +326,8 @@ def flash_mla_mega_decode(
             "{32, 4096} (FP8 block-scaled output). BF16 MegaAttention decode is "
             "provided by the SAIL replacement only."
         )
+    if use_fp8_compute:
+        raise NotImplementedError("Native FP8 MegaAttention requires the SAIL hook")
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,

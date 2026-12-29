@@ -23,6 +23,7 @@ ADDITIONS = {
     "latex2sympy2-extended": "1.11.0",
     "antlr4-python3-runtime": "4.9.3",
     "editdistance": "0.8.1",
+    "sgl-router": "0.1.0",
     "triton-kernels": "1.0.0",
 }
 WHEELS = {
@@ -33,6 +34,7 @@ WHEELS = {
     "latex2sympy2-extended": "latex2sympy2_extended-1.11.0-py3-none-any.whl",
     "antlr4-python3-runtime": "antlr4_python3_runtime-4.9.3-1-py3-none-any.whl",
     "editdistance": "editdistance-0.8.1-cp312-cp312-linux_x86_64.whl",
+    "sgl-router": "sgl_router-0.1.0-py3-none-manylinux_2_28_x86_64.whl",
     "triton-kernels": "triton_kernels-1.0.0-py3-none-any.whl",
 }
 
@@ -145,7 +147,8 @@ class TestPPUCIDependencies(unittest.TestCase):
             "math-verify==0.9.0\n"
             "latex2sympy2-extended==1.11.0\n"
             "antlr4-python3-runtime==4.9.3\n"
-            "editdistance==0.8.1\n",
+            "editdistance==0.8.1\n"
+            "sgl-router==0.1.0\n",
         )
         self.assertEqual(result.stderr, "")
 
@@ -170,7 +173,12 @@ class TestPPUCIDependencies(unittest.TestCase):
     def test_missing_wheels_cli_skips_preinstalled_distributions(self):
         for installed in (
             {"Sailify": "vendor-version", "blake3": "1.0.8", "SGL.Eval": "0.1.2"},
-            {**ADDITIONS, "sailify": "vendor-version", "blake3": "1.0.8"},
+            {
+                **ADDITIONS,
+                "sailify": "vendor-version",
+                "blake3": "1.0.8",
+                "sgl-router": "0.2.0",
+            },
         ):
             with self.subTest(installed=installed):
                 missing = list(WHEELS.values())[3:] if "SGL.Eval" in installed else []
@@ -185,7 +193,7 @@ class TestPPUCIDependencies(unittest.TestCase):
 
     def test_cli_rejects_preinstalled_evaluator_pin_conflicts(self):
         for name, version in ADDITIONS.items():
-            if name in {"sailify", "blake3"}:
+            if name in {"sailify", "blake3", "sgl-router"}:
                 continue
             with self.subTest(name=name):
                 result, _ = self.run_isolated_cli(

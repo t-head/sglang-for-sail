@@ -16,7 +16,7 @@ from importlib import metadata
 from pathlib import Path
 
 BUILD_TARGETS = {"sglang", "sgl-kernel", "sglang-kernel"}
-COMPAT_ADDITIONS = {"sailify", "blake3"}
+COMPAT_ADDITIONS = {"sailify", "blake3", "sgl-router"}
 PINNED_ADDITIONS = {
     "sailify": "1.0.0",
     "blake3": "1.0.0",
@@ -25,6 +25,7 @@ PINNED_ADDITIONS = {
     "latex2sympy2-extended": "1.11.0",
     "antlr4-python3-runtime": "4.9.3",
     "editdistance": "0.8.1",
+    "sgl-router": "0.1.0",
     # Built from a pinned triton-lang/triton revision in build_and_test.sh;
     # PyPI publishes a different project under this name.
     "triton-kernels": "1.0.0",

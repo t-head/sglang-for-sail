@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
@@ -8,13 +9,24 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
+from sglang.srt.layers.attention.deepseek_v4_backend import (
+    SWA_WINDOW,
+    DeepseekV4AttnBackend,
+    DSV4AttnMetadata,
+)
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_disagg, get_exec, max_prefill_buffer_tokens
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_platform,
+    max_prefill_buffer_tokens,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+logger = logging.getLogger(__name__)
 
 HEAD_DIM = 512
 
@@ -126,13 +138,35 @@ def quantize_wo_a(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
     mega_attn: bool = True
 
+    def _init_native_fp8(self) -> None:
+        self.native_fp8 = (
+            envs.SGLANG_OPT_DSV41_MEGA_FP8.get() and not self.is_dspark_draft
+        )
+        self._native_prefill = False
+        if self.native_fp8:
+            from sglang.kernels.ops.attention import flash_mla_interface
+
+            if not flash_mla_interface.supports_native_fp8_decode():
+                raise RuntimeError(
+                    "Native FP8 decode requires a compatible SAIL FlashMLA wheel"
+                )
+            platform = get_platform()
+            self._native_prefill = (
+                self.is_dsv41
+                and platform.is_sail
+                and platform.device_sm == 89
+                and flash_mla_interface.supports_native_fp8_prefill()
+            )
+
     def __init__(self, model_runner: ModelRunner, **kwargs):
         super().__init__(model_runner, **kwargs)
+        self._init_native_fp8()
         self.max_packed_query_rows = max_packed_query_rows(
             max_running_requests=model_runner.max_running_requests,
             rows_per_request=self.speculative_num_draft_tokens or 1,
         )
         self._packed_query: Optional[torch.Tensor] = None
+        self._native_fp8_prefill_logged = False
 
     def packed_query_buffer(
         self, rows: int, padded_heads: int, dtype: torch.dtype
@@ -162,6 +196,8 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         compress_ratio: int,
         num_heads: int,
     ) -> bool:
+        if self.token_to_kv_pool.uniform_fp8:
+            return False
         if (
             num_heads != 64
             or compress_ratio not in (1, 2)
@@ -173,6 +209,75 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             return False
         gather_tokens = int(forward_batch.seq_lens_cpu.sum()) // compress_ratio
         return gather_tokens >= max(32768, 192 * num_qo_tokens)
+
+    def native_q_projection_positions(self, batch, layer_id, ratio, rows):
+        if (
+            batch is None
+            or rows == 0
+            or self.trtllm_attn
+            or self.is_dspark_draft
+            or ratio not in (0, 1, 2)
+        ):
+            return None
+        prefill = batch.forward_mode.is_extend_without_speculative()
+        if not prefill and not (
+            batch.forward_mode.is_target_verify() and rows == 1024 and self.native_fp8
+        ):
+            return None
+
+        from sglang.kernels.ops.attention import flash_mla_interface
+
+        core = self.forward_metadata.core_attn_metadata
+        if not isinstance(core, DSV4AttnMetadata) or core.positions is None:
+            return None
+        # Use the same rows as the consumer, including any graph padding.
+        pos = core.positions[:rows] if prefill else core.positions
+        if pos.shape != (rows,) or pos.dtype != torch.int32 or not pos.is_contiguous():
+            return None
+        if prefill:
+            from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
+                combined_topk_width,
+            )
+
+            # Mirror the gather's padded SWA + raw top-k width before Q_B.
+            # A BF16 fallback after projection would apply Q RoPE twice.
+            topk = 0
+            if ratio:
+                raw = core.sparse_raw_indices(ratio)
+                if raw is None:
+                    return None
+                topk = raw.shape[-1]
+            width = combined_topk_width(topk, SWA_WINDOW)
+            if (
+                self._can_use_native_fp8_prefill(64, width)
+                and flash_mla_interface.supports_native_fp8_rotated_prefill(width)
+                and self._use_sparse_prefill(batch, num_qo_tokens=rows)
+            ):
+                return pos
+            return None
+
+        if not flash_mla_interface.supports_native_fp8_rotated_query():
+            return None
+        pool = self.token_to_kv_pool
+        main = pool.get_swa_key_buffer_radix(layer_id)
+        if pool.get_swa_key_bytes_per_token() != HEAD_DIM or main.stride() != (
+            pool.get_swa_key_page_size() * HEAD_DIM,
+            1,
+        ):
+            return None
+        width = (core.swa_page_indices.shape[-1] + 63) // 64
+        if ratio:
+            extra = pool.get_extra_key_buffer(layer_id)
+            ids = core.sparse_page_indices(ratio)
+            if (
+                ids is None
+                or pool.get_extra_key_bytes_per_token(layer_id) != HEAD_DIM
+                or extra.stride()
+                != (pool.get_extra_key_page_size(layer_id) * HEAD_DIM, 1)
+            ):
+                return None
+            width += (ids.shape[-1] + 63) // 64
+        return pos if width <= 12 else None
 
     def _forward_mega_decode(
         self,
@@ -188,8 +293,21 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         extra_indices: Optional[torch.Tensor],
         extra_topk_lengths: Optional[torch.Tensor],
         bf16_output: bool = False,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         from sglang.kernels.ops.attention import flash_mla_interface
+
+        native_fp8 = self.native_fp8
+        if (
+            native_fp8
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            # Eligible Prefill must gather the 512-byte KV first. A paged
+            # Prefill fallback cannot pass this layout to the BF16 kernel.
+            raise NotImplementedError(
+                "512-byte MegaAttention KV requires sparse Prefill for this batch"
+            )
 
         data, scale, _ = flash_mla_interface.flash_mla_mega_decode(
             q,
@@ -205,10 +323,21 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             extra_topk_length=extra_topk_lengths,
             use_legacy=not self._swa_interleaved,
             bf16_output=bf16_output,
+            use_fp8_compute=native_fp8,
         )
         if bf16_output:
             return data
+        if native_fp8 and not getattr(self, "_native_fp8_decode_logged", False):
+            logger.info(
+                "DSV41_NATIVE_FP8_MEGA_DECODE_HIT q=%s kv_row_bytes=%d scale=1",
+                tuple(q.shape),
+                swa_k_cache.shape[-1],
+            )
+            self._native_fp8_decode_logged = True
         return data, scale
+
+    def _can_use_native_fp8_prefill(self, num_heads: int, index_width: int) -> bool:
+        return self._native_prefill and num_heads in (64, 128) and index_width <= 2176
 
     def _forward_mega_prefill(
         self,
@@ -220,6 +349,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         cos_sin_cache: torch.Tensor,
         attn_sink: torch.Tensor,
         topk_length: torch.Tensor,
+        native_fp8: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
@@ -233,5 +363,13 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             attn_sink=attn_sink,
             topk_length=topk_length,
             use_legacy=not self._swa_interleaved,
+            use_fp8_compute=native_fp8,
         )
+        if native_fp8 and not self._native_fp8_prefill_logged:
+            logger.info(
+                "DSV41_NATIVE_FP8_MEGA_PREFILL_HIT q=%s kv_rows=%d scale=1",
+                tuple(q.shape),
+                kv.shape[0],
+            )
+            self._native_fp8_prefill_logged = True
         return data, scale
