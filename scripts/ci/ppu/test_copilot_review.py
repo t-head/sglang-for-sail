@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import copilot_review as gate
 
@@ -37,7 +37,11 @@ def thread(n, body="Fix this", resolved=False):
 
 
 def page(sha, *threads, state="OPEN"):
-    pull = {"headRefOid": sha, "state": state, "reviewThreads": {"nodes": threads}}
+    pull = {
+        "headRefOid": sha,
+        "state": state,
+        "reviewThreads": {"nodes": list(threads)},
+    }
     return {"data": {"repository": {"pullRequest": pull}}}
 
 
@@ -142,15 +146,19 @@ class TestCopilotReview(unittest.TestCase):
             self.assertEqual(
                 output.read_text(), "no_response=true\ncopilot_advice=true\n"
             )
-        # A review landing during the final read cannot be recorded as silence.
+        # A clean review landing on the final read counts as a real review.
+        clean = [[review(1, "a")]]
         with (
-            patch.object(gate.time, "monotonic", side_effect=[0, 900]),
+            patch.object(gate.time, "monotonic", side_effect=[0, 900, 901]),
+            patch.object(gate.time, "sleep") as sleep,
             patch.object(
-                gate, "pages", side_effect=[empty, [page("a")], [[review(1, "a")]]]
+                gate,
+                "pages",
+                side_effect=[empty, [page("a")], clean, clean, [page("a")], clean],
             ),
-            self.assertRaises(gate.ReviewPending),
         ):
-            gate.check("org/repo", 42, "a", 900)
+            self.assertIs(gate.check("org/repo", 42, "a", 900), True)
+            sleep.assert_called_once_with(1)
 
     def test_service_timeout_never_waives_prior_or_late_findings(self):
         for reviewed in ("older", "a"):
@@ -270,14 +278,88 @@ class TestCopilotReview(unittest.TestCase):
             self.assertTrue(gate.check("org/repo", 42, "a", 900))
             self.assertEqual(sleep.call_count, 2)
 
+    def test_clean_late_review_and_same_sha_retry_pass_a_zero_wait_recheck(self):
+        first = [[review(1, "a")]]
+        retry = [[review(1, "a"), review(2, "a")]]
+        for initial, latest, waived in (([[]], first, True), (first, retry, False)):
+            with (
+                self.subTest(waived=waived),
+                patch.object(gate.time, "sleep") as sleep,
+                patch.object(
+                    gate,
+                    "pages",
+                    side_effect=[
+                        initial,
+                        [page("a")],
+                        latest,
+                        latest,
+                        [page("a")],
+                        latest,
+                    ],
+                ),
+            ):
+                self.assertIs(
+                    gate.check("org/repo", 42, "a", 0, allow_missing=waived), True
+                )
+                sleep.assert_called_once_with(1)
+
+    def test_probe_retries_only_while_the_blocking_review_set_changes(self):
+        first = [[review(1, "a")]]
+        retry = [[review(1, "a"), review(2, "a")]]
+        env = dict(GITHUB_REPOSITORY="org/repo", PR="42", PR_HEAD="a")
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["gate", "--probe"]),
+            patch.object(gate.time, "sleep") as sleep,
+            patch.object(
+                gate,
+                "pages",
+                side_effect=[
+                    first,
+                    [page("a")],
+                    retry,
+                    retry,
+                    [page("a")],
+                    retry,
+                ],
+            ),
+        ):
+            gate.main()
+            sleep.assert_called_once_with(1)
+
+    def test_persistent_review_churn_fails_closed_after_two_retries(self):
+        responses = []
+        for n in range(1, 4):
+            responses.extend([[[review(n, "a")]], [page("a")], [[review(n + 1, "a")]]])
+        with (
+            patch.object(gate.time, "sleep") as sleep,
+            patch.object(gate, "pages", side_effect=responses) as reads,
+            self.assertRaisesRegex(gate.ReviewPending, "changing"),
+        ):
+            gate.check("org/repo", 42, "a", 0, allow_missing=True)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+        self.assertEqual(reads.call_count, 9)
+
     def test_same_sha_retry_cannot_hide_a_new_blocking_finding(self):
         first = [[review(1, "a")]]
         retry = [[review(1, "a"), review(2, "a")]]
-        with patch.object(
-            gate, "pages", side_effect=[first, [page("a", thread(2))], retry]
+        with (
+            patch.object(gate.time, "sleep") as sleep,
+            patch.object(
+                gate,
+                "pages",
+                side_effect=[
+                    first,
+                    [page("a", thread(2))],
+                    retry,
+                    retry,
+                    [page("a", thread(2))],
+                ],
+            ),
         ):
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(gate.ReviewPending):
                 gate.check("org/repo", 42, "a", 0)
+            sleep.assert_called_once_with(1)
         # A new advisory review does not invalidate a clean snapshot.
         three = [[review(1, "a"), review(2, "b"), review(3, "c")]]
         four = [three[0] + [review(4, "d")]]
@@ -324,13 +406,26 @@ class TestCopilotReview(unittest.TestCase):
                     gate.check("org/repo", 42, "a", 0, advice_catalog={"model-a"})
                 )
         retry = [[review(1, "a"), review(2, "a")]]
-        with patch.object(
-            gate,
-            "pages",
-            side_effect=[reviews, [page("a")], [[suggestion(2, marker)]], retry],
+        with (
+            patch.object(gate.time, "sleep") as sleep,
+            patch.object(
+                gate,
+                "pages",
+                side_effect=[
+                    reviews,
+                    [page("a")],
+                    [[suggestion(2, marker)]],
+                    retry,
+                    retry,
+                    [page("a", thread(2, marker))],
+                    [[suggestion(2, marker)]],
+                    retry,
+                ],
+            ),
         ):
-            with self.assertRaises(SystemExit):
+            with self.assertRaisesRegex(SystemExit, "model-a.*Re-run all jobs"):
                 gate.check("org/repo", 42, "a", 0, advice_catalog={"model-a"})
+            sleep.assert_called_once_with(1)
 
     def test_finish_skips_advice_for_recipe_only_and_advisory_rounds(self):
         first = [review(1, "a")]
@@ -364,12 +459,27 @@ class TestCopilotReview(unittest.TestCase):
                 gate.pages("reviews")
             self.assertEqual(call.call_count, 3)
 
+    def test_empty_comment_list_does_not_mask_other_blocking_threads(self):
+        empty = {"isResolved": False, "comments": {"nodes": []}}
+        self.assertEqual(list(gate.unresolved([empty], {1: 1})), [])
+        self.assertEqual(
+            list(gate.unresolved([empty, thread(1)], {1: 1})),
+            ["Round 1: https://github.com/org/repo/pull/42#discussion_r1"],
+        )
+
     def test_fail_closed_on_stale_head_closed_pr_or_incomplete_read(self):
         for result in (
             [],
             [page("b")],
             [page("a", state="CLOSED")],
             [page("a"), dict(page("a"), errors=[{"message": "incomplete"}])],
+            [{"errors": [{"message": "unavailable"}]}],
+            [{"errors": [{"message": "unavailable"}], "data": None}],
+            [{"data": None}],
+            [{"data": {"repository": None}}],
+            [{"data": {"repository": {"pullRequest": None}}}],
+            [page("a", {"isResolved": False, "comments": {"nodes": None}})],
+            [page("a", {"isResolved": False, "comments": {"nodes": [None]}})],
         ):
             with patch.object(gate, "pages", side_effect=[[[review(1, "a")]], result]):
                 with self.assertRaises(RuntimeError):

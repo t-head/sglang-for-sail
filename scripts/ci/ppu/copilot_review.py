@@ -9,6 +9,7 @@ import time
 
 COPILOT = 175728472
 BLOCKING_ROUNDS = 3
+SNAPSHOT_BACKOFF = (1, 2)
 PLAN = "PPU_SANITY_V1="
 
 THREADS = """
@@ -69,20 +70,36 @@ def selection_only(body):
     )
 
 
+def graphql_field(parent, key, expected=dict):
+    if (
+        not isinstance(parent, dict)
+        or key not in parent
+        or not isinstance(parent[key], expected)
+    ):
+        raise RuntimeError(f"Cannot verify review threads: missing or invalid {key}")
+    return parent[key]
+
+
+def connection_nodes(parent, key):
+    return graphql_field(graphql_field(parent, key), "nodes", list)
+
+
 def unresolved(threads, active):
     for thread in threads:
-        if thread["isResolved"]:
+        if graphql_field(thread, "isResolved", bool):
+            continue
+        nodes = connection_nodes(thread, "comments")
+        if not nodes:
             continue
         # Only the root review owns a thread. Replies and later pushes (even
         # if the line becomes outdated) cannot move it into a different round.
-        root = thread["comments"]["nodes"][0]
-        review = root["pullRequestReview"]
-        if (
-            review
-            and review["databaseId"] in active
-            and not selection_only(root["body"])
-        ):
-            yield f"Round {active[review['databaseId']]}: {root['url']}"
+        root = nodes[0]
+        review = graphql_field(root, "pullRequestReview", (dict, type(None)))
+        if review is None:
+            continue
+        review_id = graphql_field(review, "databaseId", int)
+        if review_id in active and not selection_only(graphql_field(root, "body", str)):
+            yield f"Round {active[review_id]}: {graphql_field(root, 'url', str)}"
 
 
 def pages(*args):
@@ -116,10 +133,14 @@ def review_threads(repo, pr, sha):
     if not results:
         raise RuntimeError("No review thread response from GitHub")
     for page in results:
-        pull = page["data"]["repository"]["pullRequest"]
-        if page.get("errors") or pull["state"] != "OPEN" or pull["headRefOid"] != sha:
+        if not isinstance(page, dict) or page.get("errors"):
+            raise RuntimeError("GitHub returned errors while reading review threads")
+        data = graphql_field(page, "data")
+        repository = graphql_field(data, "repository")
+        pull = graphql_field(repository, "pullRequest")
+        if pull.get("state") != "OPEN" or pull.get("headRefOid") != sha:
             raise RuntimeError("Cannot verify review threads for the approved open PR")
-        yield from pull["reviewThreads"]["nodes"]
+        yield from connection_nodes(pull, "reviewThreads")
 
 
 def pull_items(repo, pr, endpoint):
@@ -138,6 +159,7 @@ def check(
 ):
     """Return True/False for blocking/advisory, or None for a verified no-response."""
     deadline = time.monotonic() + wait_seconds
+    retries = 0
     while True:
         reviews = pull_items(repo, pr, "reviews")
         rounds, active = blocking_reviews(reviews)
@@ -172,6 +194,20 @@ def check(
                 active != live
                 or list(rounds)[:BLOCKING_ROUNDS] != list(latest)[:BLOCKING_ROUNDS]
             ):
+                # Finish and recovery have no polling window. Give a concurrent
+                # review time to settle, then reread threads and advice together.
+                if retries < len(SNAPSHOT_BACKOFF):
+                    delay = SNAPSHOT_BACKOFF[retries]
+                    retries += 1
+                    print(
+                        f"Blocking reviews changed. Rechecking in {delay}s.", flush=True
+                    )
+                    time.sleep(delay)
+                    continue
+                if remaining <= 0:
+                    raise ReviewPending(
+                        "::error::Blocking reviews kept changing. Retry the review check."
+                    )
                 blockers.append(
                     "Blocking reviews changed while reading threads. Recheck required."
                 )
@@ -192,6 +228,7 @@ def check(
                 "::error::Request a missing Copilot review or resolve the linked "
                 "threads. Approved PPU runs are checked for automatic recovery."
             )
+        retries = 0
         time.sleep(min(30, remaining))
 
 
