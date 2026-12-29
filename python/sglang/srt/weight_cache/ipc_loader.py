@@ -234,6 +234,12 @@ class WeightCacheModelLoader(BaseModelLoader):
         # meta storage. We must recreate them from the now-valid tensors.
         self._rebuild_stale_views(model)
 
+        from sglang.srt.layers.quantization.unquant import (
+            finalize_sail_12bit_model_weights,
+        )
+
+        finalize_sail_12bit_model_weights(model)
+
         # With torch_ipc the model points into the daemon's GPU memory via CUDA
         # IPC. If the daemon dies, those pointers dangle, so watch it and fail
         # loud. vmm_fd mappings keep the memory alive, so a dead daemon is
