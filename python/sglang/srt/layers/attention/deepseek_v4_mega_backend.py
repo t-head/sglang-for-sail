@@ -279,6 +279,86 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             width += (ids.shape[-1] + 63) // 64
         return pos if width <= 12 else None
 
+    def _native_verify_sparse_rows(
+        self,
+        q,
+        layer_id,
+        forward_batch,
+        compress_ratio,
+        swa_cache,
+        extra_cache,
+        swa_indices,
+        extra_indices,
+        swa_lengths,
+        extra_lengths,
+    ):
+        from sglang.kernels.ops.attention import flash_mla_interface
+
+        if (
+            forward_batch is None
+            or not forward_batch.forward_mode.is_target_verify()
+            or compress_ratio not in (1, 2)
+            or not self.native_fp8
+            # A snapshot forces the prepared-row kernel. Keep FlashMLA's
+            # ordinary dispatch for BF16 Q, including unfused Verify.
+            or q.dtype != torch.float8_e4m3fn
+            or q.shape[0] <= 16
+            or q.shape[1:] != (64, HEAD_DIM)
+            or extra_cache is None
+            or extra_indices is None
+            or (swa_indices.shape[1] + 63) // 64 + (extra_indices.shape[1] + 63) // 64
+            > 12
+            or swa_cache.stride(0) != swa_cache.shape[1] * HEAD_DIM
+            or extra_cache.stride(0) != extra_cache.shape[1] * HEAD_DIM
+            or q.data_ptr() % 16
+            or q.stride(0) % 8
+        ):
+            return None
+        capture_id, snapshot_type = flash_mla_interface.native_fp8_row_capture(q)
+        if not capture_id:
+            return None
+        sources = getattr(
+            self.model_runner.model_config.hf_text_config, "index_source_layer_ids", ()
+        )
+        if not sources:
+            return None
+
+        # A fresh graph segment may start between two indexer layers. Prepare
+        # from the actual input lists on the first use in *each* segment.
+        # Its preparation is recorded and executes again on every replay.
+        stream = torch.cuda.current_stream(q.device).cuda_stream
+        table_pointers = tuple(
+            x.data_ptr() if x is not None else 0
+            for x in (swa_indices, extra_indices, swa_lengths, extra_lengths)
+        )
+        key = (
+            capture_id,
+            stream,
+            id(forward_batch),
+            id(self.forward_metadata),
+            compress_ratio,
+            q.shape[0],
+            swa_cache.shape[:2],
+            extra_cache.shape[:2],
+            swa_indices.shape[1],
+            extra_indices.shape[1],
+            table_pointers,
+            swa_indices.stride(0),
+            extra_indices.stride(0),
+        )
+        previous = getattr(self, "_native_verify_rows", None)
+        if (
+            previous
+            and previous[0] == key
+            and previous[1] + 1 == layer_id
+            and layer_id not in sources
+        ):
+            rows = previous[2]
+        else:
+            rows = snapshot_type()
+        self._native_verify_rows = (key, layer_id, rows)
+        return rows
+
     def _forward_mega_decode(
         self,
         *,
@@ -294,6 +374,8 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         extra_topk_lengths: Optional[torch.Tensor],
         bf16_output: bool = False,
         forward_batch: Optional[ForwardBatch] = None,
+        layer_id: Optional[int] = None,
+        compress_ratio: Optional[int] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
@@ -309,6 +391,18 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
                 "512-byte MegaAttention KV requires sparse Prefill for this batch"
             )
 
+        sparse_rows = self._native_verify_sparse_rows(
+            q,
+            layer_id,
+            forward_batch,
+            compress_ratio,
+            swa_k_cache,
+            extra_k_cache,
+            swa_page_indices,
+            extra_indices,
+            swa_topk_lengths,
+            extra_topk_lengths,
+        )
         data, scale, _ = flash_mla_interface.flash_mla_mega_decode(
             q,
             swa_k_cache,
@@ -324,6 +418,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             use_legacy=not self._swa_interleaved,
             bf16_output=bf16_output,
             use_fp8_compute=native_fp8,
+            sparse_rows=sparse_rows,
         )
         if bf16_output:
             return data

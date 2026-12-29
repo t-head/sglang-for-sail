@@ -419,6 +419,103 @@ class TestMegaAttentionPpu(CustomTestCase):
                 self.assertGreater(_cos(actual, ref), MIN_COS)
                 self.assertLess(_rel(actual, ref), MAX_REL_TWO_FP8)
 
+    def test_verify_snapshot_refreshes_tables_on_replay(self):
+        from flash_mla import fused_norm_rope_attn_rope_cast as mla
+
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            DeepseekV4MegaAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        if not getattr(mla, "NATIVE_FP8_PREPARED_ROWS", False):
+            self.skipTest("FlashMLA lacks prepared sparse rows")
+        torch.manual_seed(17)
+        backend = object.__new__(DeepseekV4MegaAttnBackend)
+        backend.native_fp8 = backend._swa_interleaved = True
+        backend.softmax_scale = self.scale
+        cfg = SimpleNamespace(index_source_layer_ids=[0, 2])
+        backend.model_runner = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=cfg)
+        )
+        backend.forward_metadata = SimpleNamespace()
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        n = 1024
+        fp8 = torch.float8_e4m3fn
+        q = (torch.randn(n, HEADS, HEAD_DIM, device="cuda") / 4).to(fp8)
+        sink = torch.randn(HEADS, device="cuda") / 10
+        positions = torch.arange(n, device="cuda", dtype=torch.int32)
+        caches = [
+            (torch.randn(8, 256, 1, HEAD_DIM, device="cuda") / 4).to(fp8)
+            for _ in range(4)
+        ]
+        swa, extra = [
+            torch.randint(2048, (n, w), device="cuda", dtype=torch.int32)
+            for w in (SWA_WINDOW, INDEX_TOPK)
+        ]
+        main_lens, extra_lens = [
+            torch.full_like(positions, w) for w in (SWA_WINDOW, INDEX_TOPK)
+        ]
+        for table in (swa, extra, main_lens, extra_lens):
+            table[-7:] = -1 if table.ndim == 2 else 0
+
+        def forward():
+            return [
+                backend._forward_mega_decode(
+                    q=q,
+                    swa_k_cache=caches[2 * layer],
+                    swa_page_indices=swa,
+                    positions=positions,
+                    cos_sin_cache=self.cos_sin,
+                    attn_sink=sink,
+                    swa_topk_lengths=main_lens,
+                    extra_k_cache=caches[2 * layer + 1],
+                    extra_indices=extra,
+                    extra_topk_lengths=extra_lens,
+                    forward_batch=batch,
+                    layer_id=layer,
+                    compress_ratio=2,
+                )
+                for layer in range(2)
+            ]
+
+        def check_replay():
+            graph.replay()
+            for captured, fresh in zip(outputs, forward()):
+                for a, b in zip(captured, fresh):
+                    self.assertTrue(
+                        torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+                    )
+
+        observe = backend._native_verify_sparse_rows
+        snapshots = []
+
+        def record(*args):
+            rows = observe(*args)
+            snapshots.append((rows, rows is not None and rows.tensor is not None))
+            return rows
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                forward()
+            graph = torch.cuda.CUDAGraph()
+            with patch.object(backend, "_native_verify_sparse_rows", record):
+                with torch.cuda.graph(graph, stream=stream):
+                    outputs = forward()
+            self.assertEqual([prepared for _, prepared in snapshots], [False, True])
+            self.assertIs(snapshots[0][0], snapshots[1][0])
+            check_replay()
+            before = outputs[1][0].view(torch.uint8).clone()
+            # Change active entries and unpad one row without replacing the tables.
+            extra[:-7].add_(91).remainder_(2048)
+            swa[-7].copy_(positions[:SWA_WINDOW])
+            extra[-7].copy_(positions[:INDEX_TOPK])
+            main_lens[-7], extra_lens[-7] = SWA_WINDOW, INDEX_TOPK
+            check_replay()
+            self.assertFalse(torch.equal(before, outputs[1][0].view(torch.uint8)))
+        torch.cuda.current_stream().wait_stream(stream)
+
     def test_interleave_cp_sparse_prefill_matches_paged_attention(self):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.layers.attention import deepseek_v4_backend as backend

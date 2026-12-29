@@ -292,6 +292,15 @@ def supports_native_fp8_rotated_query() -> bool:
     return getattr(_mega, "NATIVE_FP8_ROTATED_QUERY", False)
 
 
+def native_fp8_row_capture(q: torch.Tensor):
+    """Identify graphs whose installed FlashMLA supports sparse row snapshots."""
+    if supports_native_fp8_decode() and getattr(
+        _mega, "NATIVE_FP8_PREPARED_ROWS", False
+    ):
+        return _mega.native_fp8_capture_id(q), _mega.NativeFP8SparseRows
+    return 0, None
+
+
 def flash_mla_mega_decode(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -310,6 +319,7 @@ def flash_mla_mega_decode(
     use_legacy: bool = True,
     bf16_output: bool = False,
     use_fp8_compute: bool = False,
+    sparse_rows=None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """MegaAttention decode over a paged cache: (out, out_sf, lse).
 
@@ -326,7 +336,7 @@ def flash_mla_mega_decode(
             "{32, 4096} (FP8 block-scaled output). BF16 MegaAttention decode is "
             "provided by the SAIL replacement only."
         )
-    if use_fp8_compute:
+    if use_fp8_compute or sparse_rows is not None:
         raise NotImplementedError("Native FP8 MegaAttention requires the SAIL hook")
     return _mega.decode(
         token_positions=positions,

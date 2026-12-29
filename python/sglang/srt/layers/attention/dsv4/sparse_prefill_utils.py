@@ -39,6 +39,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_buffer
 from sglang.srt.utils.device import async_h2d
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
@@ -51,6 +52,7 @@ from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
     build_swa_token_ids,
     combine_topk_swa_indices,
     combined_topk_width,
+    compact_paged_swa_indices,
 )
 
 
@@ -141,6 +143,13 @@ class CompressedGather:
     dequantized_source: Optional[tuple[int, int]] = None
 
 
+def _cached_zeros(device: torch.device) -> torch.Tensor:
+    return get_buffer(
+        f"dsv4.sparse_prefill.swa_zero_offsets.{device}",
+        lambda: torch.zeros(2, dtype=torch.int32, device=device),
+    )
+
+
 @dataclass
 class SparsePrefillChunkCache:
     """Cache prefill-chunk metadata shared across layers.
@@ -217,6 +226,7 @@ class SparsePrefillChunkCache:
         seq_lens_cpu: Optional[list[int]] = None,
         query_lens_cpu: Optional[list[int]] = None,
         swa_first: bool = False,
+        compact_paged_swa: bool = False,
     ) -> "SparsePrefillChunkCache":
         """``query_lens`` / ``query_pos``: the rows this forward runs (the extend, or
         a CP rank's interleaved share of it); the SWA gather spans the whole extend."""
@@ -233,21 +243,52 @@ class SparsePrefillChunkCache:
             assert swa_lengths.shape == (num_qo_tokens,)
             # Keep physical slots in newest-first order. Masked positions read
             # dummy row 0 and are excluded from the attention indices below.
-            columns = torch.arange(swa_window_size, dtype=torch.int32, device=device)
-            valid = (slots >= 0) & (columns < swa_lengths[:, None])
-            safe_slots = torch.where(valid, slots, 0)
-            # Bound the workspace for large tails. Short tails need no host sync.
-            if safe_slots.numel() <= 65_536:
-                swa_token_ids = safe_slots.reshape(-1)
-                inverse = torch.arange(
-                    swa_token_ids.numel(), device=device, dtype=torch.int32
-                ).view_as(slots)
+            # Avoid a synchronizing unique even for batches crossing 512 rows.
+            # Limit the per-program scan and only compact for at least 2x savings.
+            size = 0
+            if (
+                compact_paged_swa
+                and 0 < num_reqs <= 64
+                and query_lens_cpu is not None
+                and len(query_lens_cpu) == num_reqs
+                and sum(query_lens_cpu) == num_qo_tokens > 0
+                and slots.dtype == torch.int32
+                and slots.stride(1) == 1
+                and swa_lengths.is_contiguous()
+            ):
+                size = num_qo_tokens + (num_reqs - query_lens_cpu.count(0)) * (
+                    swa_window_size - 1
+                )
+            if 0 < 2 * size <= slots.numel():
+                swa_token_ids = torch.zeros(size, dtype=torch.int32, device=device)
+                swa_indices = torch.empty_like(
+                    slots, memory_format=torch.contiguous_format
+                )
+                compact_paged_swa_indices(
+                    query_start_loc, slots, swa_lengths, swa_token_ids, swa_indices
+                )
             else:
-                swa_token_ids, inverse = torch.unique(safe_slots, return_inverse=True)
-            swa_indices = inverse.to(torch.int32).masked_fill_(~valid, -1)
-            swa_first_pos = torch.zeros_like(seq_lens)
-            swa_gather_lens = torch.zeros_like(seq_lens)
-            swa_offsets = torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
+                columns = torch.arange(
+                    swa_window_size, dtype=torch.int32, device=device
+                )
+                valid = (slots >= 0) & (columns < swa_lengths[:, None])
+                safe_slots = torch.where(valid, slots, 0)
+                if safe_slots.numel() <= 65_536:
+                    swa_token_ids = safe_slots.reshape(-1)
+                    inverse = torch.arange(
+                        swa_token_ids.numel(), device=device, dtype=torch.int32
+                    ).view_as(slots)
+                else:
+                    swa_token_ids, inverse = torch.unique(
+                        safe_slots, return_inverse=True
+                    )
+                swa_indices = inverse.to(torch.int32).masked_fill_(~valid, -1)
+            swa_offsets = (
+                _cached_zeros(device)
+                if num_reqs == 1
+                else torch.zeros(num_reqs + 1, dtype=torch.int32, device=device)
+            )
+            swa_first_pos = swa_gather_lens = swa_offsets[:-1]
         elif request_window_layout is None:
             swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets = (
                 build_swa_token_ids(

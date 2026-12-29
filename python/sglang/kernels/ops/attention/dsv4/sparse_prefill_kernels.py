@@ -16,6 +16,64 @@ from sglang.srt.utils import ceil_align
 SPARSE_PREFILL_TOPK_ALIGNMENT = 128
 
 
+@triton.jit(do_not_specialize=["N_REQ"])
+def _compact_paged_swa_kernel(
+    starts_ptr,
+    N_REQ,
+    BLOCK_REQ: tl.constexpr,
+    slots_ptr,
+    lens_ptr,
+    compact_ptr,
+    out_idx_ptr,
+    slots_stride,
+    W: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+):
+    r = tl.program_id(0)
+    c = tl.arange(0, BLOCK_W)
+    in_w = c < W
+    slot = tl.load(slots_ptr + r * slots_stride + c, mask=in_w, other=-1)
+    swalen = tl.load(lens_ptr + r)
+    valid = in_w & (slot >= 0) & (c < swalen)
+    # Consecutive queries of a request share physical slots. Leave space for
+    # W-1 history rows per non-empty request, independent of the slot values.
+    if BLOCK_REQ == 1:
+        inv = (W - 1 + r) - c
+    else:
+        req = tl.arange(0, BLOCK_REQ)
+        start = tl.load(starts_ptr + req, mask=req < N_REQ, other=0)
+        end = tl.load(starts_ptr + req + 1, mask=req < N_REQ, other=0)
+        rank = tl.sum(((start <= r) & (end > start)).to(tl.int32), axis=0)
+        inv = r + rank * (W - 1) - c
+    tl.store(out_idx_ptr + r * W + c, tl.where(valid, inv, -1), mask=in_w)
+    tl.atomic_max(compact_ptr + inv, slot, mask=valid)
+
+
+def compact_paged_swa_indices(
+    starts: torch.Tensor,
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    compact: torch.Tensor,
+    indices: torch.Tensor,
+) -> None:
+    """Fill the zeroed compact slot table and the newest-first index map."""
+    rows, window = slots.shape
+    num_reqs = starts.numel() - 1
+    _compact_paged_swa_kernel[(rows,)](
+        starts,
+        num_reqs,
+        triton.next_power_of_2(num_reqs),
+        slots,
+        lengths,
+        compact,
+        indices,
+        slots.stride(0),
+        W=window,
+        BLOCK_W=triton.next_power_of_2(window),
+        num_warps=4,
+    )
+
+
 @triton.jit
 def _build_swa_token_ids_kernel(
     out_ptr,
