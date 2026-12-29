@@ -47,6 +47,53 @@ class _ProjectionModel(torch.nn.Module):
 
 
 class TestDeepseekV41DeepGemmProjections(CustomTestCase):
+    def test_fused_wv_o_output_is_bf16_for_bf16_and_fp8_q(self):
+        for rows in (256, 1024):
+            context = torch.empty(
+                (rows, 8, 4096), dtype=torch.float8_e4m3fn, device="meta"
+            )
+            scale = torch.empty((rows, 8), dtype=torch.float32, device="meta")
+            layer = SimpleNamespace(
+                attn_mqa=None,
+                compress_ratio=0,
+                mega_cos_sin_cache=None,
+                n_local_groups=8,
+                attn_tp_size=1,
+                mega_wo_a=object(),
+                _v41f_o_weight=object(),
+                _mega_mxfp8_output=lambda _: False,
+                _log_v41f_projection=mock.Mock(),
+            )
+            backend = SimpleNamespace(forward=mock.Mock(return_value=(context, scale)))
+            for q_dtype in (torch.bfloat16, torch.float8_e4m3fn):
+                with self.subTest(rows=rows, q_dtype=q_dtype):
+                    q = torch.empty((rows, 64, 512), dtype=q_dtype, device="meta")
+                    project = mock.Mock()
+                    deep_gemm = SimpleNamespace(
+                        experimental=SimpleNamespace(v41f_wv_o_proj=project),
+                    )
+                    with (
+                        mock.patch.dict(sys.modules, deep_gemm=deep_gemm),
+                        mock.patch.object(
+                            deepseek_v4.mhc, "run_deferred_attn_stats_fork"
+                        ),
+                    ):
+                        output = MQALayer._mega_core(
+                            layer, q, None, None, backend, allow_mxfp8_output=True
+                        )
+                        project.assert_called_once()
+                        self.assertIs(project.call_args.args[-1], output)
+                        direct = MQALayer._mega_core(
+                            layer, q, None, None, backend, out=output
+                        )
+                        self.assertIs(direct, output)
+                        self.assertIs(project.call_args.args[-1], output)
+                        self.assertEqual(project.call_count, 2)
+                    self.assertEqual(output.shape, (rows, 5120))
+                    self.assertEqual(output.dtype, torch.bfloat16)
+                    self.assertEqual(output.device, q.device)
+                    self.assertTrue(output.is_contiguous())
+
     def test_projection_flags_default_on_sail(self):
         for name in ("SGLANG_OPT_V41F_QKV_LORA", "SGLANG_OPT_V41F_WV_O"):
             flag = getattr(deepseek_v4.envs, name)
@@ -157,6 +204,14 @@ class TestDeepseekV41DeepGemmProjections(CustomTestCase):
                     backend = _SlotBackend()
                     backend.is_dsv41 = True
                     self.assertEqual(backend._v41f_qkv_slots_enabled, expected[0])
+                    with deepseek_v4.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True):
+                        self.assertEqual(
+                            deepseek_v4._v41f_enabled_projections(),
+                            (False, expected[1]),
+                        )
+                        backend = object.__new__(type(backend))
+                        backend.is_dsv41 = True
+                        self.assertFalse(backend._v41f_qkv_slots_enabled)
                 self.assertEqual(
                     (
                         layer._v41f_qkv_weights is not None,
@@ -284,6 +339,10 @@ class TestDeepseekV41DeepGemmProjections(CustomTestCase):
                         self.assertIn("does not refresh", error)
                     else:
                         self.assertIsNone(error)
+                    with deepseek_v4.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True):
+                        self.assertIn(
+                            "does not refresh", _direct_weight_update_error(model)
+                        )
 
     def test_decode_tp_uses_native_qkv_until_attention_tp_is_restored(self):
         layer = _ProjectionLayer()

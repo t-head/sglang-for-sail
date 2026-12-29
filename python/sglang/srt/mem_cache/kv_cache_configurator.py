@@ -2483,7 +2483,9 @@ class KVCacheConfigurator:
                 )
         else:
             pool_cls = DeepSeekV4TokenToKVPool
-            kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
+            kv_layout, compressed_kv_layout = select_dsv4_kv_layout(
+                is_dspark_draft=self.is_draft_worker and self.spec_algorithm.is_dspark()
+            )
             kv_layout_kwargs = dict(
                 kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
             )

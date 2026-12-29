@@ -354,14 +354,36 @@ def flash_mla_mega_prefill(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
+    use_fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, ...]:
-    """MegaAttention prefill over a bf16 ``kv``: (out_fp8, out_sf, max_logits, lse)."""
+    """Return FP8 output, scales, max logits and LSE for BF16 or native FP8 prefill."""
     _mega = _load_mega()
+    native_params = {}
+    if use_fp8_compute:
+        if not getattr(_mega, "NATIVE_FP8_PREFILL", False):
+            raise RuntimeError(
+                "Native FP8 prefill requires a compatible FlashMLA wheel"
+            )
+        # Direct E4M3 gathers can reuse their workspace without a copy.
+        if kv.dtype != torch.float8_e4m3fn:
+            kv = kv.to(torch.float8_e4m3fn)
+        native_params["use_fp8_compute"] = True
+    groups = q.shape[1] // 8
+    if q.dtype == torch.float8_e4m3fn:
+        if (
+            not use_fp8_compute
+            or not getattr(_mega, "NATIVE_FP8_ROTATED_PREFILL", False)
+            or q.shape[1:] != (64, 512)
+            or enable_q_norm
+        ):
+            raise ValueError("Rotated Q requires native H64 FP8 prefill without Q norm")
+        # Q_B already wrote [tile, head, lane]. Only the 4-D API skips Q RoPE.
+        q = q.view(q.shape[0], 32, 64, 16)
     # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
     return _mega.prefill(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
-        n_wv_group=q.shape[1] // 8,
+        n_wv_group=groups,
         q=q,
         kv=kv,
         indices=indices,
@@ -370,6 +392,7 @@ def flash_mla_mega_prefill(
         topk_length=topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
+        **native_params,
         **_SAIL_MEGA_FIXED_PARAMS,
     )
 
@@ -391,6 +414,7 @@ def flash_mla_mega_decode(
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
     bf16_output: bool = False,
+    use_fp8_compute: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """MegaAttention decode over a paged cache: (out, out_sf, lse)."""
     _mega = _load_mega()
@@ -398,10 +422,19 @@ def flash_mla_mega_decode(
     if bf16_output:
         fixed["num_per_channels"] = 0
     # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
+    if use_fp8_compute:
+        if not getattr(_mega, "NATIVE_FP8_CHANNELWISE_OUTPUT", False):
+            raise RuntimeError(
+                "Native FP8 MegaAttention requires a compatible SAIL wheel"
+            )
+        fixed["use_fp8_compute"] = True
+    n_wv_group = q.shape[1] // 8
+    if use_fp8_compute and q.dtype == torch.float8_e4m3fn:
+        q = q.view(q.shape[0], 32, 64, 16)
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
-        n_wv_group=q.shape[1] // 8,
+        n_wv_group=n_wv_group,
         q=q,
         k_cache=kv,
         indices_in_kvcache=indices,
