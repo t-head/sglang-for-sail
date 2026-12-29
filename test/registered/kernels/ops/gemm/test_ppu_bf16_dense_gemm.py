@@ -22,7 +22,7 @@ from sglang.srt.utils import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_ppu_ci(est_time={"sm89": 21, "sm80": 99.5}, suite="extra-test-1-gpu-ppu")
+register_ppu_ci(est_time={"sm89": 40, "sm80": 99.5}, suite="extra-test-1-gpu-ppu")
 
 # (M, N, K): decode-sized, prefill-sized and the lm-head-like wide N.
 _SHAPES = ((16, 8192, 4096), (2048, 8192, 4096), (256, 32768, 4096))
@@ -38,7 +38,7 @@ class TestPpuBf16DenseGemmNumerics(CustomTestCase):
     def setUp(self):
         torch.manual_seed(0)
         self._saved_stats = dict(unquant._ppu_bf16_dense_stats())
-        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        unquant._ppu_bf16_dense_stats().update(hit=0, logged_hit=0, fallback=0, error=0)
         # `_maybe_compile_deep_gemm_one_type_all` starts a full precompile for
         # the first call of every (kernel_type, N, K, num_groups) key, sweeping
         # all 16384 Ms of `_BUILTIN_M_LIST`. compile_utils snapshots the env at
@@ -85,6 +85,37 @@ class TestPpuBf16DenseGemmNumerics(CustomTestCase):
 
         self.assertEqual(actual.shape, (3, m, n))
         torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-2, atol=2e-1)
+
+    def test_indexer_weights_proj_shape_hits_deepgemm(self):
+        # The indexer's narrow-N (32, 5120) projection must reach DeepGEMM
+        # through the real SAIL route on device, not just mocked CPU gates:
+        # a failed narrow-N kernel must not pass silently as an acblas fallback.
+        import sglang.srt.layers.attention.dsv4.dsv41_sparse as dsv41_sparse
+        from sglang.srt.utils import get_device_sm
+
+        if not (
+            is_sail()
+            and get_device_sm() >= 89
+            and unquant.get_bf16_gemm_backend().is_auto()
+            and not dsv41_sparse.is_batch_invariant_mode_enabled()
+            and dsv41_sparse.envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.get()
+        ):
+            self.skipTest("the indexer DeepGEMM route is not active on this config")
+        weight = torch.randn((32, 5120), device="cuda", dtype=torch.bfloat16)
+        # Decode-sized and prefill-sized row counts through the default-on route.
+        for m in (1, 32, 4096):
+            with self.subTest(m=m):
+                x = torch.randn((m, 5120), device="cuda", dtype=torch.bfloat16)
+                before = unquant._ppu_bf16_dense_stats()["hit"]
+                actual = dsv41_sparse._sail_deepgemm_bf16_linear(x, weight)
+                self.assertIsNotNone(actual, "indexer route declined the shape")
+                torch.testing.assert_close(
+                    actual, F.linear(x, weight), rtol=2e-2, atol=2e-1
+                )
+                stats = unquant._ppu_bf16_dense_stats()
+                self.assertEqual(stats["hit"], before + 1)
+                self.assertEqual(stats["fallback"], 0)
+                self.assertEqual(stats["error"], 0)
 
 
 if __name__ == "__main__":
