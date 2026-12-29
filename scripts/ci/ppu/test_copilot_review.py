@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -67,13 +68,15 @@ class TestCopilotReview(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "missing Copilot review"):
                     gate.check("org/repo", 42, sha, 0)
             reviews.append(review(n, sha))
-            with patch.object(gate, "pages", side_effect=[[reviews], [page(sha)]]):
+            with patch.object(
+                gate, "pages", side_effect=[[reviews], [page(sha)], [reviews]]
+            ):
                 self.assertTrue(gate.check("org/repo", 42, sha, 0))
 
     def test_late_reviews_cannot_add_blockers_or_clear_old_ones(self):
         reviews = [[review(1, "a"), review(2, "b")], [review(3, "c")]]
         # The fourth head can dispatch even when no review has been requested.
-        with patch.object(gate, "pages", side_effect=[reviews, [page("d")]]):
+        with patch.object(gate, "pages", side_effect=[reviews, [page("d")], reviews]):
             self.assertFalse(gate.check("org/repo", 42, "d", 0))
         reviews[1].append(review(4, "d"))
         first = page("d", thread(1, resolved=True), thread(4), thread(999))
@@ -85,7 +88,7 @@ class TestCopilotReview(unittest.TestCase):
                 gate.check("org/repo", 42, "d", 0)
         old["isResolved"] = True
         with patch.object(
-            gate, "pages", side_effect=[reviews, [first, page("d", old)]]
+            gate, "pages", side_effect=[reviews, [first, page("d", old)], reviews]
         ):
             self.assertFalse(gate.check("org/repo", 42, "d", 0))
 
@@ -99,6 +102,7 @@ class TestCopilotReview(unittest.TestCase):
             [page("a", thread(1), marker)],
             reviews,
             [page("a", thread(1, resolved=True), marker)],
+            reviews,
         ]
         with (
             patch.object(gate, "pages", side_effect=responses),
@@ -106,6 +110,39 @@ class TestCopilotReview(unittest.TestCase):
         ):
             self.assertTrue(gate.check("org/repo", 42, "a", 900))
             self.assertEqual(sleep.call_count, 2)
+
+    def test_same_sha_retry_cannot_hide_a_new_blocking_finding(self):
+        first = [[review(1, "a")]]
+        retry = [[review(1, "a"), review(2, "a")]]
+        with patch.object(
+            gate, "pages", side_effect=[first, [page("a", thread(2))], retry]
+        ):
+            with self.assertRaises(SystemExit):
+                gate.check("org/repo", 42, "a", 0)
+        # A new advisory review does not invalidate a clean snapshot.
+        three = [[review(1, "a"), review(2, "b"), review(3, "c")]]
+        four = [three[0] + [review(4, "d")]]
+        with patch.object(
+            gate, "pages", side_effect=[three, [page("d", thread(4))], four]
+        ):
+            self.assertFalse(gate.check("org/repo", 42, "d", 0))
+
+    def test_retry_transient_api_errors_but_fail_closed_after_three_attempts(self):
+        failure = subprocess.CalledProcessError(1, "gh")
+        with (
+            patch.object(gate.time, "sleep"),
+            patch.object(
+                gate.subprocess, "check_output", side_effect=[failure, b"[[]]"]
+            ),
+        ):
+            self.assertEqual(gate.pages("reviews"), [[]])
+        with (
+            patch.object(gate.time, "sleep"),
+            patch.object(gate.subprocess, "check_output", side_effect=failure) as call,
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.pages("reviews")
+            self.assertEqual(call.call_count, 3)
 
     def test_fail_closed_on_stale_head_closed_pr_or_incomplete_read(self):
         for result in (

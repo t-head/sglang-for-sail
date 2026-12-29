@@ -2,7 +2,8 @@ name: PR Test (PPU)
 run-name: >-
   ${{ github.event_name == 'pull_request_target' &&
       (github.event.action == 'converted_to_draft' && format('PPU cleanup for PR #{0}', github.event.pull_request.number) ||
-       ((github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
+       ((github.event.action != 'edited' || github.event.changes.base != null) &&
+        (github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
          github.event.label.name == 'run-ci-ppu') &&
         format('PPU CI for PR #{0}', github.event.pull_request.number))) || 'PR Test (PPU)' }}
 
@@ -10,8 +11,9 @@ run-name: >-
 on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
-    branches: ['release/v1.0.0', 'sail/v1.0.1', 'release/v0.5.23']
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
+    # Review every release and sail branch. Only explicitly wired targets can run PPU jobs.
+    branches: ['release/**', 'sail/**']
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       preflight_only:
@@ -68,6 +70,8 @@ concurrency:
        (github.event.action == 'converted_to_draft' && format('lifecycle-{0}', github.run_id) ||
         (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
          github.event.label.name == 'run-ci-ppu-e2e-perf' && 'e2e-perf' || 'fast_sanity')) || 'recipe'))) }}-${{
+      (github.event.action == 'edited' && github.event.changes.base == null &&
+       format('ignored-edit-{0}', github.run_id)) ||
       (github.event_name == 'pull_request_target' &&
        contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
        !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
@@ -84,6 +88,8 @@ jobs:
   cancel-stale-ppu-runs:
     if: >-
       github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      contains(fromJSON('["release/v0.5.23","release/v1.0.0","sail/v1.0.1"]'),
+        github.event.pull_request.stack.base.ref || github.event.pull_request.base.ref) &&
       (contains(fromJSON('["synchronize","converted_to_draft"]'), github.event.action) ||
        (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name == 'run-ci-ppu'))
     runs-on: ubuntu-latest
@@ -144,6 +150,9 @@ jobs:
           'ignored-label-pr-gate' || 'pr-gate' }}
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      contains(fromJSON('["release/v0.5.23","release/v1.0.0","sail/v1.0.1"]'),
+        github.event.pull_request.stack.base.ref || github.event.pull_request.base.ref) &&
+      (github.event.action != 'edited' || github.event.changes.base != null) &&
       github.event.action != 'converted_to_draft' &&
       (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
        contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
@@ -160,9 +169,7 @@ jobs:
     needs: pr-gate
     if: >-
       github.event_name == 'pull_request_target' && needs.pr-gate.outputs.approved == 'true' &&
-      github.event.pull_request.head.repo.full_name != github.repository &&
-      (needs.pr-gate.outputs.target_branch == 'release/v1.0.0' ||
-       needs.pr-gate.outputs.target_branch == 'sail/v1.0.1')
+      needs.pr-gate.result == 'success' && github.event.pull_request.head.repo.full_name != github.repository
     permissions:
       contents: read
       pull-requests: write
@@ -171,11 +178,21 @@ jobs:
       approved_fork_sha: ${{ needs.pr-gate.outputs.sha }}
 
   copilot-review-gate:
-    needs: pr-gate
+    # This check must exist even when the base branch has no PPU executor.
+    # Give skipped events a different name so they cannot satisfy a required review.
+    name: >-
+      ${{ (github.event_name != 'pull_request_target' || inputs.legacy_call ||
+           github.event.pull_request.draft || github.event.action == 'converted_to_draft' ||
+           (github.event.action == 'edited' && github.event.changes.base == null) ||
+           (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+            !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))) &&
+          'ignored-copilot-review' || 'copilot-review-gate' }}
     if: >-
-      github.event_name == 'pull_request_target' && needs.pr-gate.outputs.approved == 'true' &&
-      (needs.pr-gate.outputs.target_branch == 'release/v1.0.0' ||
-       needs.pr-gate.outputs.target_branch == 'sail/v1.0.1')
+      github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      !github.event.pull_request.draft && github.event.action != 'converted_to_draft' &&
+      (github.event.action != 'edited' || github.event.changes.base != null) &&
+      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
+       contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
     runs-on: ubuntu-latest
     timeout-minutes: 17
     permissions:
@@ -194,7 +211,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
-          PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 -B scripts/ci/ppu/copilot_review.py --wait-seconds 900
 
   plan-model-sanity:
@@ -449,9 +466,10 @@ jobs:
           PY
 
   release-v0523:
-    needs: pr-gate
+    needs: [pr-gate, copilot-review-gate]
     if: >-
       !cancelled() && needs.pr-gate.result == 'success' &&
+      needs.copilot-review-gate.result == 'success' &&
       github.event_name == 'pull_request_target' &&
       !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
         github.event.label.name == 'run-ci-ppu-e2e-perf') &&
@@ -599,10 +617,7 @@ jobs:
           echo '::notice::SKIP — Only documentation changed and no PPU run was requested.'
       - name: Require Copilot clearance before accepting PPU results
         if: >-
-          needs.pr-gate.outputs.approved == 'true' &&
-          (needs.pr-gate.outputs.target_branch == 'release/v1.0.0' ||
-           needs.pr-gate.outputs.target_branch == 'sail/v1.0.1') &&
-          needs.copilot-review-gate.result != 'success'
+          needs.pr-gate.outputs.approved == 'true' && needs.copilot-review-gate.result != 'success'
         run: |
           echo '::error::See copilot-review-gate for pending reviews or unresolved threads. Retry the approved head after addressing them.'
           exit 1
@@ -629,10 +644,7 @@ jobs:
               await core.summary.addRaw(`### SKIP — ${message}`, true).write();
             }
       - name: Recheck blocking threads before reporting success
-        if: >-
-          steps.docs.outputs.result != 'true' &&
-          (needs.pr-gate.outputs.target_branch == 'release/v1.0.0' ||
-           needs.pr-gate.outputs.target_branch == 'sail/v1.0.1')
+        if: steps.docs.outputs.result != 'true'
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}

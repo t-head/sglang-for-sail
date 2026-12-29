@@ -86,9 +86,18 @@ def unresolved(threads, active):
 
 
 def pages(*args):
-    return json.loads(
-        subprocess.check_output(["gh", "api", "--paginate", "--slurp", *args])
-    )
+    # A transient API or connection failure should not discard an expensive run.
+    for attempt in range(3):
+        try:
+            return json.loads(
+                subprocess.check_output(
+                    ["gh", "api", "--paginate", "--slurp", *args], timeout=30
+                )
+            )
+        except (subprocess.SubprocessError, json.JSONDecodeError):
+            if attempt == 2:
+                raise
+            time.sleep(2**attempt)
 
 
 def review_threads(repo, pr, sha):
@@ -113,16 +122,31 @@ def review_threads(repo, pr, sha):
         yield from pull["reviewThreads"]["nodes"]
 
 
+def review_snapshot(repo, pr):
+    reviews = pages(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    return blocking_reviews(r for page in reviews for r in page)
+
+
 def check(repo, pr, sha, wait_seconds):
     deadline = time.monotonic() + wait_seconds
     while True:
-        reviews = pages(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
-        rounds, active = blocking_reviews(r for page in reviews for r in page)
+        rounds, active = review_snapshot(repo, pr)
         number = rounds.get(sha, len(rounds) + 1)
         required = number <= BLOCKING_ROUNDS
         blockers = list(unresolved(review_threads(repo, pr, sha), active))
         if required and sha not in rounds:
             blockers.append(f"Waiting for Copilot review of {sha} (round {number}).")
+        if not blockers:
+            # A same-SHA review can add a thread between the REST and GraphQL
+            # reads. Only changes to blocking rounds invalidate a clean snapshot.
+            latest, live = review_snapshot(repo, pr)
+            if (
+                active != live
+                or list(rounds)[:BLOCKING_ROUNDS] != list(latest)[:BLOCKING_ROUNDS]
+            ):
+                blockers.append(
+                    "Blocking reviews changed while reading threads. Recheck required."
+                )
         if not blockers:
             policy = "blocking" if required else "advisory"
             print(
@@ -134,8 +158,7 @@ def check(repo, pr, sha, wait_seconds):
         if remaining <= 0:
             raise SystemExit(
                 "::error::Request a missing Copilot review or resolve the linked "
-                "threads. Retry with /approve-ci for routine CI or reapply the "
-                "performance label for E2E Performance."
+                "threads, then rerun the check on the latest PR head."
             )
         time.sleep(min(30, remaining))
 

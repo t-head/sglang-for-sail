@@ -70,13 +70,15 @@ class TestWorkflowTriggers(unittest.TestCase):
         for unused in ("push", "pull_request"):
             self.assertNotIn(unused, pr)
             self.assertNotIn(unused, nightly)
-        for workflow in (pr, nightly):
-            self.assertCountEqual(
-                workflow["pull_request_target"]["branches"], BRANCHES.values()
-            )
+        self.assertCountEqual(
+            pr["pull_request_target"]["branches"], ["release/**", "sail/**"]
+        )
+        self.assertCountEqual(
+            nightly["pull_request_target"]["branches"], BRANCHES.values()
+        )
         self.assertCountEqual(
             pr["pull_request_target"]["types"],
-            "opened synchronize reopened labeled unlabeled ready_for_review converted_to_draft".split(),
+            "opened synchronize reopened edited labeled unlabeled ready_for_review converted_to_draft".split(),
         )
         self.assertCountEqual(
             nightly["pull_request_target"]["types"],
@@ -542,6 +544,9 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         selection_push="101",
         review="success",
         fork=False,
+        draft=False,
+        stacked=False,
+        retarget=False,
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -552,6 +557,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             "cancel": jobs["cancel-stale-ppu-runs"]["if"],
             "gate": jobs["pr-gate"]["if"],
             "review": jobs["copilot-review-gate"]["if"],
+            "review_name": jobs["copilot-review-gate"]["name"],
             "fork_request": jobs["request-fork-review"]["if"],
             "label": jobs["pr-gate"]["with"]["label"],
             "plan": jobs["plan-performance"]["if"],
@@ -587,9 +593,13 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 "ref": "refs/heads/sail_ci_cd",
                 "event": {
                     "action": action,
+                    "changes": {"base": {"ref": {"from": "main"}}} if retarget else {},
                     "label": {"name": label},
                     "pull_request": {
                         "number": 589,
+                        "draft": draft,
+                        "base": {"ref": "topic" if stacked else branch},
+                        "stack": {"base": {"ref": branch if stacked else ""}},
                         "head": {
                             "repo": {"full_name": "fork/repo" if fork else "org/repo"}
                         },
@@ -1284,7 +1294,71 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             self.assertFalse(result["selection"], change)
             self.assertEqual(result["matrix"], "", change)
 
-    def test_review_gate_blocks_both_executors_and_keeps_fork_requests_isolated(self):
+    def test_review_scope_is_independent_of_ppu_executor_support(self):
+        selection = yaml.load(
+            (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
+            Loader=WorkflowLoader,
+        )
+        target = selection["on"]["pull_request_target"]
+        self.assertCountEqual(target["branches"], ["release/**", "sail/**"])
+        self.assertCountEqual(
+            target["types"],
+            ["opened", "synchronize", "reopened", "ready_for_review", "edited"],
+        )
+        gate = self.workflows["pr"]["jobs"]["copilot-review-gate"]
+        self.assertNotIn("needs", gate)
+        self.assertEqual(
+            gate["steps"][-1]["env"]["PR_HEAD"],
+            "${{ github.event.pull_request.head.sha }}",
+        )
+        for branch in (
+            "release/v0.5.21",
+            "release/v0.5.22",
+            "release/future",
+            "sail/future",
+            "sail/next/test",
+        ):
+            for stacked in (False, True):
+                route = self.routing(
+                    action="synchronize", branch=branch, stacked=stacked, fork=True
+                )
+                self.assertTrue(route["review"], branch)
+                self.assertEqual(route["review_name"], "copilot-review-gate")
+                for job in (
+                    "gate",
+                    "fork_request",
+                    "cancel",
+                    "selection",
+                    "v0523",
+                    "v100",
+                    "v101",
+                    "finish_if",
+                ):
+                    self.assertFalse(route[job], (branch, job))
+        for branch in BRANCHES.values():
+            self.assertTrue(self.routing(branch=branch, stacked=True)["gate"])
+
+    def test_only_real_review_events_publish_the_gate_name(self):
+        for change in (
+            {"action": "edited"},
+            {"action": "opened", "draft": True},
+            {"action": "converted_to_draft"},
+            {"action": "labeled", "label": "documentation"},
+            {"event": "workflow_dispatch"},
+            {"event": "workflow_call", "legacy_call": True},
+        ):
+            result = self.routing(**change)
+            self.assertFalse(result["review"], change)
+            self.assertEqual(result["review_name"], "ignored-copilot-review")
+        edit = self.routing(action="edited")
+        self.assertIn("ignored-edit", edit["group"])
+        self.assertFalse(edit["gate"])
+        self.assertEqual(edit["run_name"], "PR Test (PPU)")
+        retarget = self.routing(action="edited", retarget=True)
+        self.assertTrue(retarget["review"])
+        self.assertTrue(retarget["gate"])
+
+    def test_review_gate_blocks_all_executors_and_keeps_fork_requests_isolated(self):
         jobs = self.workflows["pr"]["jobs"]
         gate = jobs["copilot-review-gate"]
         self.assertEqual(
@@ -1298,21 +1372,21 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertIn(
             "copilot_review.py", jobs["pr-test-ppu-finish"]["steps"][-1]["run"]
         )
-        for branch, target in (("release/v1.0.0", "v100"), ("sail/v1.0.1", "v101")):
+        for branch, target in (
+            ("release/v0.5.23", "v0523"),
+            ("release/v1.0.0", "v100"),
+            ("sail/v1.0.1", "v101"),
+        ):
             self.assertFalse(self.routing(branch=branch)["fork_request"])
             self.assertTrue(self.routing(branch=branch, fork=True)["fork_request"])
             denied = self.routing(branch=branch, fork=True, approved="false")
-            self.assertFalse(denied["review"])
+            self.assertTrue(denied["review"])
             self.assertFalse(denied["fork_request"])
             for review in ("skipped", "failure", "cancelled"):
                 for label in ("run-ci-ppu", "run-ci-ppu-e2e-perf"):
                     result = self.routing(label, branch=branch, review=review)
                     self.assertFalse(result[target])
                     self.assertFalse(result["selection"])
-        legacy = self.routing(branch="release/v0.5.23", review="skipped", fork=True)
-        self.assertTrue(legacy["v0523"])
-        self.assertFalse(legacy["review"])
-        self.assertFalse(legacy["fork_request"])
 
     def test_request_requires_approved_fork_sha_and_advice_requires_blocking_round(
         self,

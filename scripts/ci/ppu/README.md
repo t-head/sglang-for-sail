@@ -45,16 +45,22 @@ Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` for
 the model mapping and tie breaks. The report labels each case **Rules**,
 **Copilot** or **Rules + Copilot**.
 
-### Copilot review before PPU dispatch
+## Copilot review for release and sail branches
 
-For `release/v1.0.0` and `sail/v1.0.1`, the first three distinct commits
-reviewed by Copilot on this PR can block Fast Sanity, Model Sanity and E2E
-Performance. A clean first review is enough to proceed. A push without a
+Every ready PR targeting `release/**` or `sail/**` gets a read-only
+`copilot-review-gate` check, including stacked PRs, nested branch names
+and future releases. The check runs independently of PPU approval. Branches
+without a trusted PPU executor receive the review check alone. The dispatcher
+can only call the explicitly configured executors on `release/v0.5.23`,
+`release/v1.0.0` and `sail/v1.0.1`, and each requires a passing review gate.
+
+The first three distinct commits reviewed by Copilot on this PR can block
+the check. A clean first review is enough to proceed. A push without a
 submitted review consumes no round. Multiple reviews of the same SHA share
 the original round, including after a force-push. Dismissing a review removes
 its findings without renumbering the rounds.
 
-| Approved head | What must clear before the PPU executor starts |
+| PR head | What must clear for the review check to pass |
 | --- | --- |
 | Rounds 1–3 | A submitted Copilot review for this SHA and all open Copilot findings from these rounds |
 | Round 4 onward | Only unresolved findings from rounds 1–3. No wait for a new review |
@@ -66,29 +72,33 @@ that also contains a code finding still counts. Human approvals and the
 existing per-push PPU authorization are independent of this check.
 
 The isolated request job reads PR metadata without checking out code. For
-same-repository PRs it runs on open and push. For forks the dispatcher can
-request a missing review only after a maintainer approves that head. The
+same-repository PRs it runs on open, push, reopen, retarget and ready for review.
+For forks the dispatcher can request a missing review only after a maintainer
+approves that head for PPU CI. On a fork without a PPU executor, use native
+auto-review or request Copilot in the PR's **Reviewers** menu. The
 job stops requesting reviews after three reviewed SHAs. Manual reviews and
 GitHub auto-review settings remain available.
 
 The read-only gate polls on a GitHub-hosted runner for up to 15 minutes.
 Resolving the last thread during that window lets the run continue without
 another push. If the review is missing, request it in **Reviewers → Copilot**.
-On timeout or API failure the executor stays idle. After clearing the issue,
-ask a maintainer to run `/approve-ci` for routine CI or reapply the performance
-label for E2E Performance. The finish job checks threads again before reporting
+On timeout or persistent API failure the executor stays idle. After clearing
+the issue, rerun the review check. For a full PPU retry, use `/approve-ci`
+where supported or reapply the relevant label for the current head.
+The PPU finish job checks threads again before reporting
 success. Changes to discussions after completion require another run to refresh
 the result.
 
-To enforce the result at merge time, require `pr-test-ppu-finish` on each
-target branch. GitHub's separate rule requiring every conversation to be
+To enforce the result at merge time across both branch families, require
+`copilot-review-gate` in the matching rulesets. Keep `pr-test-ppu-finish`
+where PPU results are required. GitHub's separate rule requiring every conversation to be
 resolved would also block advisory threads. The dispatcher does not edit
-branch protection. Documentation-only exemptions, `release/v0.5.23`, Nightly
-and manual dispatch keep their existing behavior.
+branch protection. Documentation-only changes still qualify for the PPU test
+exemption. Nightly and manual dispatch keep their existing behavior.
 
-### Copilot suggestions
+### Copilot suggestions for Model Sanity
 
-The release branch documents the inline comment format for Copilot in
+On `release/v1.0.0` and `sail/v1.0.1`, the target branch documents the inline comment format in
 `.github/copilot-instructions.md`. The dispatcher owns validation and selection.
 For rounds 1–3, the planner accepts a single
 standalone `PPU_SANITY_V1=` JSON object in a new top-level line comment from

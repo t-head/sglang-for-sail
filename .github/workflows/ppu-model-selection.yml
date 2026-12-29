@@ -8,8 +8,8 @@ on:
         required: true
         type: string
   pull_request_target:
-    branches: ['release/v1.0.0', 'sail/v1.0.1']
-    types: [opened, synchronize]
+    branches: ['release/**', 'sail/**']
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   pull_request:
     branches: [sail_ci_cd]
     paths:
@@ -31,8 +31,9 @@ jobs:
     name: Request Copilot review for the latest PR head
     if: >-
       github.event_name == 'pull_request_target' && github.repository == 't-head/sglang-for-sail' &&
+      !github.event.pull_request.draft &&
       ((github.event.pull_request.head.repo.full_name == github.repository &&
-        (github.event.action == 'opened' || github.event.action == 'synchronize') && github.run_attempt == 1) ||
+        (github.event.action != 'edited' || github.event.changes.base != null) && github.run_attempt == 1) ||
        (github.event.pull_request.head.repo.full_name != github.repository &&
         inputs.approved_fork_sha != '' && inputs.approved_fork_sha == github.event.pull_request.head.sha))
     # Never check out or run PR code in the job that can request a review.
