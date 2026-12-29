@@ -254,6 +254,7 @@ if HAS_TILELANG:
         threads: int = 512,
         key_splits: int = 1,
         dtype: str = "bfloat16",
+        bf16_topk: bool = False,
     ):
         """The packed prefill kernel with request-relative columns: row r's score
         for key ``Starts[r] + j`` lands in ``Logits[r, j]``, so the workspace is
@@ -268,9 +269,10 @@ if HAS_TILELANG:
         def kernel(
             Q: T.Tensor([rows * heads, head_dim], dtype),  # type: ignore
             K: T.Tensor([keys, head_dim], dtype),  # type: ignore
-            Logits: T.Tensor([rows, width], T.float32),  # type: ignore
+            Logits: T.Tensor([rows, width], "bfloat16" if bf16_topk else "float32"),  # type: ignore
             Starts: T.Tensor([rows], T.int32),  # type: ignore
             Ends: T.Tensor([rows], T.int32),  # type: ignore
+            Scale: T.float32,
         ):
             with T.Kernel(T.ceildiv(rows, block_q), key_splits, threads=threads) as (
                 bx,
@@ -284,12 +286,17 @@ if HAS_TILELANG:
                 row_base = bx * block_q
                 start_min = T.alloc_var(T.int32)
                 end_max = T.alloc_var(T.int32)
-                start_min = 2147483647
-                end_max = -2147483648
+                start_min = keys
+                end_max = 0
                 for qi in T.serial(block_q):
-                    start_min = T.min(start_min, T.min(Starts[row_base + qi], keys))
-                    end_max = T.max(end_max, T.min(Ends[row_base + qi], keys))
-                num_tiles = T.ceildiv(end_max - start_min, block_n)
+                    start = Starts[row_base + qi]
+                    end = Ends[row_base + qi]
+                    # Exclude short requests from the tile span. A mixed tile
+                    # still shares its GEMM across all queries in the block.
+                    if not bf16_topk or end - start > 512:
+                        start_min = T.min(start_min, start)
+                        end_max = T.max(end_max, T.min(end, keys))
+                num_tiles = T.ceildiv(T.max(end_max - start_min, 0), block_n)
                 tiles_per_split = T.ceildiv(num_tiles, key_splits)
                 tile_begin = by * tiles_per_split
                 tile_count = T.max(T.min(num_tiles - tile_begin, tiles_per_split), 0)
@@ -315,7 +322,12 @@ if HAS_TILELANG:
                         # its own window.
                         if column >= 0:
                             if column < width:
-                                Logits[row_base + qi, column] = reduced[n, qi]
+                                if bf16_topk:
+                                    Logits[row_base + qi, column] = T.cast(
+                                        reduced[n, qi] / Scale, T.bfloat16
+                                    )
+                                else:
+                                    Logits[row_base + qi, column] = reduced[n, qi]
 
         return kernel
 
@@ -352,6 +364,7 @@ if HAS_TILELANG:
         page_size: int = 64,
         ctas_per_row: int = 1,
         min_scored_len: int = 0,
+        logits_dtype: str = "float32",
         threads: int = 128,
         dtype: str = "bfloat16",
     ):
@@ -371,7 +384,7 @@ if HAS_TILELANG:
             KCache: T.Tensor([pages, page_size, 1, head_dim], dtype),  # type: ignore
             PageTable: T.Tensor([batch, max_pages], T.int32),  # type: ignore
             ContextLens: T.Tensor([batch], T.int32),  # type: ignore
-            Logits: T.Tensor([batch, max_model_len], T.float32),  # type: ignore
+            Logits: T.Tensor([batch, max_model_len], logits_dtype),  # type: ignore
             Scale: T.float32,
         ):
             # A fixed number of CTAs per row strides over that row's groups, so the
@@ -421,7 +434,9 @@ if HAS_TILELANG:
                             for token in T.Parallel(GROUP):
                                 position = group * GROUP + token
                                 if position < context_len:
-                                    Logits[bx, position] = reduced[token] / Scale
+                                    Logits[bx, position] = T.cast(
+                                        reduced[token] / Scale, logits_dtype
+                                    )
 
         return kernel
 
@@ -619,10 +634,14 @@ def tilelang_qsa_mqa_prefill_relative(
     row_ends: torch.Tensor,
     width: int,
     score_scale: Optional[float] = None,
+    *,
+    bf16_stride: int = 0,
 ) -> torch.Tensor:
     """Packed prefill scoring into request-relative columns.
 
-    Returns fp32 [rows, width] where ``[r, :row_ends[r] - row_starts[r]]`` holds
+    With bf16_stride, store scaled BF16 directly into aligned rows and
+    leave rows of length <= 512 undefined for index-only DeepSelect.
+    Otherwise returns fp32 [rows, width] where ``[r, :row_ends[r] - row_starts[r]]`` holds
     the same values ``tilelang_qsa_mqa_prefill`` puts at
     ``[r, row_starts[r]:row_ends[r]]``. Columns past a row's length are left
     undefined: callers must read only each row's own section (the fast top-k
@@ -635,6 +654,8 @@ def tilelang_qsa_mqa_prefill_relative(
     _validate_k(k)
     rows, keys = q.shape[0], k.shape[0]
     width = max(int(width), 1)
+    if bf16_stride and bf16_stride < width:
+        raise ValueError("BF16 QSA stride must cover the longest row")
     if not rows or not keys:
         return torch.full(
             (rows, width), -float("inf"), dtype=torch.float32, device=q.device
@@ -645,7 +666,11 @@ def tilelang_qsa_mqa_prefill_relative(
     padding = (-rows) % block_q
     padded_rows = rows + padding
     scoring_dtype = _tilelang_scoring_dtype(q, k)
-    logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
+    logits = torch.empty(
+        (padded_rows, bf16_stride or width),
+        dtype=torch.bfloat16 if bf16_stride else torch.float32,
+        device=q.device,
+    )
     q_padded = q.to(scoring_dtype).contiguous()
     starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
     ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
@@ -666,13 +691,17 @@ def tilelang_qsa_mqa_prefill_relative(
             block_q, heads, block_n, head_dim, scoring_dtype
         ),
         dtype=_TILELANG_DTYPES[scoring_dtype],
+        bf16_topk=bool(bf16_stride),
     )(
         q_padded.reshape(-1, head_dim),
         k[:, 0].to(scoring_dtype).contiguous(),
         logits,
         starts,
         ends,
+        float(score_scale or math.sqrt(head_dim)),
     )
+    if bf16_stride:
+        return logits[:rows, :width]
     logits = logits[:rows]
     logits.div_(score_scale or math.sqrt(head_dim))
     return logits
@@ -706,6 +735,7 @@ def tilelang_qsa_mqa_decode(
     *,
     min_scored_len: int = 0,
     verify_query_group_size: int = 1,
+    bf16_stride: int = 0,
 ) -> torch.Tensor:
     """Validated TileLang paged decode kernel with weights removed.
 
@@ -738,6 +768,10 @@ def tilelang_qsa_mqa_decode(
             "TileLang QSA decode requires a compressed page size of "
             f"8/16/32/64 (64-row GEMM sub-page packing), got {page_size}"
         )
+    if bf16_stride and (
+        bf16_stride < max_model_len or min_scored_len != 512 or verify_query_group_size != 1
+    ):
+        raise ValueError("BF16 QSA requires a full-width stride and Top-512")
     if not q.shape[0] or not max_model_len:
         return torch.empty(
             (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
@@ -780,7 +814,9 @@ def tilelang_qsa_mqa_decode(
 
     if min_scored_len > 0:
         logits = torch.empty(
-            (q.shape[0], max_model_len), dtype=torch.float32, device=q.device
+            (q.shape[0], bf16_stride or max_model_len),
+            dtype=torch.bfloat16 if bf16_stride else torch.float32,
+            device=q.device,
         )
     else:
         logits = torch.full(
@@ -851,6 +887,7 @@ def tilelang_qsa_mqa_decode(
         page_size=page_size,
         ctas_per_row=_decode_ctas_per_row(q.shape[0], q.device),
         min_scored_len=min_scored_len,
+        logits_dtype="bfloat16" if bf16_stride else "float32",
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_kernel.unsqueeze(1).contiguous(),
@@ -860,7 +897,7 @@ def tilelang_qsa_mqa_decode(
         logits,
         float(score_scale or math.sqrt(head_dim)),
     )
-    return logits
+    return logits[:, :max_model_len] if bf16_stride else logits
 
 
 def qsa_mqa_prefill(
@@ -892,11 +929,13 @@ def qsa_mqa_prefill_relative(
     row_ends: torch.Tensor,
     width: int,
     score_scale: Optional[float] = None,
+    *,
+    bf16_stride: int = 0,
 ) -> torch.Tensor:
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
-            q, k, row_starts, row_ends, width, score_scale
+            q, k, row_starts, row_ends, width, score_scale, bf16_stride=bf16_stride
         )
     return torch_qsa_mqa_prefill_relative(
         q, k, row_starts, row_ends, width, score_scale
@@ -913,6 +952,7 @@ def qsa_mqa_decode(
     *,
     min_scored_len: int = 0,
     verify_query_group_size: int = 1,
+    bf16_stride: int = 0,
 ) -> torch.Tensor:
     if _is_npu:
         if score_scale is not None:
@@ -930,6 +970,7 @@ def qsa_mqa_decode(
             score_scale,
             min_scored_len=min_scored_len,
             verify_query_group_size=verify_query_group_size,
+            bf16_stride=bf16_stride,
         )
     return torch_qsa_mqa_decode(
         q, k_cache, page_table, context_lens, max_model_len, score_scale

@@ -60,9 +60,10 @@ def test_qsa_decode_topk_repeatability(monkeypatch: pytest.MonkeyPatch) -> None:
     logits = torch.randn(16, 2048, device="cuda").round()
 
     def mock_mqa_decode(
-        *args: object, min_scored_len: int, verify_query_group_size: int = 1
+        *args: object, min_scored_len: int, bf16_stride: int, verify_query_group_size: int = 1
     ) -> torch.Tensor:
         assert verify_query_group_size == 1
+        assert bf16_stride == 0
         assert min_scored_len == 0
         return logits
 

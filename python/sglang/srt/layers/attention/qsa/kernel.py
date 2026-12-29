@@ -36,14 +36,15 @@ def qsa_relative_prefill_topk(
 ) -> torch.Tensor:
     """Rank initialized request-relative rows without allocating zero starts.
 
-    Decode callers must score short rows too: FP32 checks valid NaNs.
+    BF16 index-only selection does not read rows with length <= K. FP32
+    callers must score those rows too, since DeepSelect checks valid NaNs.
     """
     global _unaligned_rejected_by
     fast_k512 = topk == 512 and not is_batch_invariant_mode_enabled()
     if (
         fast_k512
         and is_sail()
-        and logits.dtype == torch.float32
+        and logits.dtype in (torch.float32, torch.bfloat16)
         and get_device_sm() == 90
     ):
         import deep_select
@@ -60,7 +61,8 @@ def qsa_relative_prefill_topk(
             and (
                 aligned
                 or (
-                    envs.SGLANG_SAIL_QSA_UNALIGNED_TOPK.get()
+                    logits.dtype == torch.float32
+                    and envs.SGLANG_SAIL_QSA_UNALIGNED_TOPK.get()
                     and _unaligned_rejected_by is not deep_select.topk
                     and 513 <= width <= 131072
                     and logits.stride(0) >= width
@@ -80,6 +82,9 @@ def qsa_relative_prefill_topk(
                 if aligned or not str(exc).startswith("input.stride(0) (currently "):
                     raise
                 _unaligned_rejected_by = deep_select.topk
+    if logits.dtype == torch.bfloat16:
+        # Short rows may be uninitialized. Never send them to a generic selector.
+        raise ValueError("BF16 QSA requires aligned V900P DeepSelect Top-512")
     if fast_k512 and logits.is_cuda:
         from sglang.kernels.ops.attention.fast_topk import fast_topk
 

@@ -157,7 +157,8 @@ def test_selector_reuses_host_bound_and_keeps_relative_fallback(
         calls.append(("native", max_seqlen_k))
         return torch.zeros(query.shape[0], max_seqlen_k)
 
-    def relative(query, keys, ks, ke, max_row_keys):
+    def relative(query, keys, ks, ke, max_row_keys, *, bf16_stride=0):
+        assert bf16_stride == 0
         calls.append(("relative", max_row_keys))
         return torch.zeros(query.shape[0], max_row_keys)
 
@@ -349,6 +350,52 @@ def test_native_compressed_logits_and_poisoned_padding(
     print(metrics)
     assert not numerical_errors, "QUANTIZED_FP64_POINTWISE_MISMATCH: " + "\n".join(
         numerical_errors
+    )
+
+
+@pytest.mark.parametrize("phase", ["decode", "prefill"])
+def test_v900p_bf16_topk_short_rows(phase):
+    """Short rows are intentionally unscored. Never feed them to FP32 TopK."""
+    if not is_sail() or get_device_sm() != 90 or not mqa.HAS_TILELANG:
+        pytest.skip("requires V900P TileLang and DeepSelect")
+    from sglang.srt.environ import envs
+
+    torch.manual_seed(42)
+    width = 1025
+    lengths = torch.tensor(
+        [0, 1, 511, 512, 513, 788, width], device="cuda", dtype=torch.int32
+    )
+    rows = lengths.numel()
+    q = torch.randn(rows, 8, 128, device="cuda", dtype=torch.bfloat16)
+    keys = torch.randn(80, 16, 1, 128, device="cuda", dtype=torch.bfloat16)
+    with envs.SGLANG_SAIL_QSA_BF16_TOPK.override(True):
+        stride = indexer_module._bf16_topk_stride(width, 512)
+        assert stride >= width
+        if phase == "decode":
+            table = torch.arange(80, dtype=torch.int32, device="cuda").repeat(rows, 1)
+            args = (q, keys, table, lengths, width)
+            logits = mqa.qsa_mqa_decode(*args, min_scored_len=512, bf16_stride=stride)
+            ref = mqa.torch_qsa_mqa_decode(*args)
+        else:
+            starts = torch.arange(rows, device="cuda", dtype=torch.int32) * 8
+            args = (q, keys.flatten(0, 1), starts, starts + lengths, width)
+            logits = mqa.qsa_mqa_prefill_relative(*args, bf16_stride=stride)
+            ref = mqa.torch_qsa_mqa_prefill_relative(*args)
+        assert logits.dtype == torch.bfloat16 and logits.stride() == (stride, 1)
+        logits[:4].fill_(float("nan"))
+        ids = (
+            indexer_module.qsa_relative_prefill_topk(logits, lengths, 512).cpu().long()
+        )
+    mask = torch.arange(512)[None, :] < lengths.cpu()[:, None]
+    assert (ids[~mask] == -1).all() and (ids[mask] >= 0).all()
+    assert (ids < lengths.cpu()[:, None]).all()
+    ordered = ids.sort().values
+    assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any()
+    # Tied BF16 scores may select different indices at the cutoff.
+    scores = ref.cpu().bfloat16()
+    selected = scores.gather(1, ids.clamp_min(0)).masked_fill(~mask, -torch.inf)
+    torch.testing.assert_close(
+        selected.sort(descending=True).values, scores.topk(512).values, rtol=0, atol=0
     )
 
 

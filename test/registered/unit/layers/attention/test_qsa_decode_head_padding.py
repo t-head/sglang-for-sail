@@ -88,6 +88,7 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
             page_size=8,
             ctas_per_row=1,
             min_scored_len=0,
+            logits_dtype="float32",
             dtype="bfloat16",
         )
         reference = mqa.torch_qsa_mqa_decode(
