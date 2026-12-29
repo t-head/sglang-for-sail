@@ -1,4 +1,5 @@
 schema_version: ppu-test-policy/v1
+scope: pr
 recipe: test/ppu/recipes/MiniMaxAI/MiniMax-M3.1-Flash.yaml
 golden_model_key: minimax-m3.1-flash-fp8
 tiers:

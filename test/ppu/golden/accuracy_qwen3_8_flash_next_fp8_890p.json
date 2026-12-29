@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "model": "qwen3_8_flash_next_fp8",
+  "chip": "890p",
+  "precision": "fp8",
+  "checkpoint": "T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken",
+  "checkpoint_tail": "T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken",
+  "benchmark": "gsm8k",
+  "evalscope_version": null,
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": [
+      "main"
+    ],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 8,
+    "tensor_parallel_size": 8,
+    "data_parallel_size": 8,
+    "enable_expert_parallel": false,
+    "gpu_memory_utilization": 0.9,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "n": 1,
+    "min_p": 0.0,
+    "top_k": 20,
+    "top_p": 0.95,
+    "max_tokens": 32768,
+    "temperature": 1.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "score": 0.9757,
+  "score_num": 1287,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": null,
+  "baseline_origin": "GSM8K from model-test-results #613606 (2026-12-28, SGLang 1.0.0, ZW-M890P, fp8-channel, TP8). The dataset and serving fields describe the target CI configuration. The correct count is inferred from the reported score and 1,319 questions."
+}

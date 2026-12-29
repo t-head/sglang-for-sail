@@ -218,6 +218,8 @@ jobs:
       hardware: ${{ steps.plan.outputs.hardware }}
       multinode-models: ${{ steps.plan.outputs.multinode_models }}
       has-multi-node: ${{ steps.plan.outputs.has_multi_node }}
+      online-model-sanity: ${{ steps.plan.outputs.online_model_sanity }}
+      has-pd-gsm8k: ${{ steps.plan.outputs.has_pd_gsm8k }}
       input-artifact-id: ${{ steps.plan.outputs.artifact }}
       input-run-id: ${{ steps.plan.outputs.run_id }}
       skip-wheel-install: ${{ steps.plan.outputs.skip_wheel_install }}
@@ -376,6 +378,22 @@ jobs:
             fi
             validate_image_inputs
           fi
+          # The PR workflow reuses this executor, including the optional
+          # approved Model Sanity and E2E lanes. Keep their catalog separate.
+          case "$TIER" in
+            fast_sanity|light_perf) export PPU_CI_SELECT_SCOPE=pr ;;
+            model_sanity|e2e_perf)
+              if [[ -n "${PR_MODEL_MATRIX:-}" || "${WORKFLOW_REF:-}" == */pr-test-ppu*.yml@* ||
+                    ( "$EVENT_NAME" == pull_request_target && "$TRIGGER_LABEL" != run-ci-ppu-nightly && "$TRIGGER_LABEL" != run-ci-ppu-multinode ) ]]; then
+                export PPU_CI_SELECT_SCOPE=pr
+              else
+                export PPU_CI_SELECT_SCOPE=nightly
+              fi
+              ;;
+          esac
+          if [[ "$TIER" == model_sanity && "$PPU_CI_SELECT_SCOPE" == nightly ]]; then
+            echo "online_model_sanity=true" >> "$GITHUB_OUTPUT"
+          fi
           select_args=("$TIER" --model-filter "$MODEL_FILTER")
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
             select_args+=(--hardware "$EFFECTIVE_HARDWARE")
@@ -519,6 +537,21 @@ jobs:
             echo "::error::No models selected for tier $TIER" >&2
             exit 1
           fi
+          # Compute dependencies from the approved matrix. Older selectors
+          # omit gsm8k when the PD workload only measures performance.
+          has_pd_gsm8k=false
+          if [[ "$TIER" == e2e_perf ]]; then
+            jq -e 'all(.include[] | select(.validation_error != true);
+              ((has("gsm8k") | not) or (.gsm8k | type) == "boolean") and
+              (((.board // "ZW-M890P") == "ZW-M890P" and .ppu_count == 8) or
+               (.board == "OAM-810E" and .ppu_count == 16 and (.nnodes // 1) > 1))
+            )' <<< "$all_models" >/dev/null || {
+              echo "::error::PD requires a boolean GSM8K flag if present and a whole-host reservation (8 M890P or 16 810E per node, multi-node only on 810E)." >&2
+              exit 1
+            }
+            has_pd_gsm8k=$(jq -r 'any(.include[]; .gsm8k == true)' <<< "$all_models")
+          fi
+          echo "has_pd_gsm8k=$has_pd_gsm8k" >> "$GITHUB_OUTPUT"
           SKIP_WHEEL_INSTALL=false
           if [[ "$deduped_noop" == true ]]; then
             SKIP_WHEEL_INSTALL=true
@@ -534,8 +567,8 @@ jobs:
                     max_by(.id).id')
             else
               if [[ "$TIER" == e2e_perf ]] &&
-                 ! jq -e 'all(.include[]; .generate_only == true and .validation_error != true)' <<< "$all_models" >/dev/null; then
-                echo "::error::Image-only e2e_perf requires confirmed Generate-only stages. Build the target wheel or supply its wheel artifact for Chat or older selectors." >&2
+                 ! jq -e 'all(.include[]; .generate_only == true and .gsm8k != true and .validation_error != true)' <<< "$all_models" >/dev/null; then
+                echo "::error::Image-only e2e_perf requires confirmed Generate-only stages. Build the target wheel or supply its wheel artifact for Chat, GSM8K, or older selectors." >&2
                 exit 1
               fi
               if [[ -n "$INPUT_TARGET_REF" && ( "$TIER" == light_perf || "$TIER" == unit_test ) ]]; then
@@ -672,7 +705,9 @@ jobs:
 
   evalscope-wheels:
     needs: plan
-    if: needs.plan.outputs.deduped-noop != 'true' && needs.plan.outputs.tier == 'model_sanity'
+    if: >-
+      needs.plan.outputs.deduped-noop != 'true' &&
+      (needs.plan.outputs.tier == 'model_sanity' || needs.plan.outputs.has-pd-gsm8k == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -714,7 +749,8 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-single-node == 'true' &&
-      (needs.plan.outputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e_perf' ||
+      (needs.plan.outputs.tier == 'fast_sanity' ||
+       (needs.plan.outputs.tier == 'e2e_perf' && needs.plan.outputs.has-pd-gsm8k != 'true') ||
        needs.plan.outputs.tier == 'light_perf' || needs.plan.outputs.tier == 'unit_test' ||
        needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
@@ -730,6 +766,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_ONLINE_MODEL_SANITY: ${{ needs.plan.outputs.online-model-sanity || 'false' }}
+      PPU_CI_PD_GSM8K: ${{ needs.plan.outputs.tier == 'e2e_perf' && matrix.gsm8k == true && 'true' || 'false' }}
       PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
       PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
@@ -756,12 +794,12 @@ jobs:
           merge-multiple: true
           path: wheels
       - name: Clean stale evaluator wheelhouse target
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         shell: bash
         run: rm -rf -- evalscope-wheels
       - name: Fetch the isolated evaluator wheelhouse
         id: fetch-evalscope-wheels
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -770,7 +808,7 @@ jobs:
           path: evalscope-wheels
       - name: Verify evaluator wheelhouse download
         id: verify-evalscope-wheels
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         shell: bash
         run: |
           if [[ "${{ steps.fetch-evalscope-wheels.outcome }}" == "success" && -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
@@ -790,7 +828,7 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Retry fetching the isolated evaluator wheelhouse
-        if: env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'
+        if: (env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true') && steps.verify-evalscope-wheels.outputs.ok != 'true'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -975,7 +1013,8 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-810e == 'true' &&
-      (needs.plan.outputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e_perf' ||
+      (needs.plan.outputs.tier == 'fast_sanity' ||
+       (needs.plan.outputs.tier == 'e2e_perf' && needs.plan.outputs.has-pd-gsm8k != 'true') ||
        needs.plan.outputs.tier == 'light_perf' || needs.plan.outputs.tier == 'unit_test' ||
        needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
@@ -991,6 +1030,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_ONLINE_MODEL_SANITY: ${{ needs.plan.outputs.online-model-sanity || 'false' }}
+      PPU_CI_PD_GSM8K: ${{ needs.plan.outputs.tier == 'e2e_perf' && matrix.gsm8k == true && 'true' || 'false' }}
       PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
       PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
@@ -1017,12 +1058,12 @@ jobs:
           merge-multiple: true
           path: wheels
       - name: Clean stale evaluator wheelhouse target
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         shell: bash
         run: rm -rf -- evalscope-wheels
       - name: Fetch the isolated evaluator wheelhouse
         id: fetch-evalscope-wheels
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -1031,7 +1072,7 @@ jobs:
           path: evalscope-wheels
       - name: Verify evaluator wheelhouse download
         id: verify-evalscope-wheels
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         shell: bash
         run: |
           if [[ "${{ steps.fetch-evalscope-wheels.outcome }}" == "success" && -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
@@ -1051,7 +1092,7 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Retry fetching the isolated evaluator wheelhouse
-        if: env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'
+        if: (env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true') && steps.verify-evalscope-wheels.outputs.ok != 'true'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -1238,7 +1279,8 @@ jobs:
        (needs.pr-gate-multinode.outputs.approved == 'true' &&
         needs.pr-gate-multinode.outputs.sha == needs.plan.outputs.source-sha)) &&
       needs.recipe-sanity.result != 'cancelled' &&
-      (needs.plan.outputs.tier == 'fast_sanity' || needs.plan.outputs.tier == 'e2e_perf' ||
+      (needs.plan.outputs.tier == 'fast_sanity' ||
+       (needs.plan.outputs.tier == 'e2e_perf' && needs.plan.outputs.has-pd-gsm8k != 'true') ||
        needs.plan.outputs.tier == 'light_perf' || needs.evalscope-wheels.result == 'success') &&
       (needs.ppu-build.result == 'success' ||
        ((needs.plan.outputs.input-artifact-id != '' || needs.plan.outputs.skip-wheel-install == 'true') &&
@@ -1253,8 +1295,12 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.multinode-models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_ONLINE_MODEL_SANITY: ${{ needs.plan.outputs.online-model-sanity || 'false' }}
+      PPU_CI_PD_GSM8K: ${{ needs.plan.outputs.tier == 'e2e_perf' && matrix.gsm8k == true && 'true' || 'false' }}
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
+      PPU_CI_LIGHT_PERF_CASE_IDS: ${{ matrix.light_perf_case_ids }}
+      PPU_CI_PR_TARGET_BRANCH: ${{ needs.plan.outputs.pr-target-branch }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
       RECIPE_NNODES: ${{ matrix.nnodes }}
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
@@ -1277,12 +1323,12 @@ jobs:
           merge-multiple: true
           path: wheels
       - name: Clean stale evaluator wheelhouse target
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         shell: bash
         run: rm -rf -- evalscope-wheels
       - name: Fetch the isolated evaluator wheelhouse
         id: fetch-evalscope-wheels
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
@@ -1291,7 +1337,7 @@ jobs:
           path: evalscope-wheels
       - name: Verify evaluator wheelhouse download
         id: verify-evalscope-wheels
-        if: env.TIER == 'model_sanity'
+        if: env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true'
         shell: bash
         run: |
           if [[ "${{ steps.fetch-evalscope-wheels.outcome }}" == "success" && -d evalscope-wheels && ! -L evalscope-wheels && -f evalscope-wheels/SHA256SUMS && ! -L evalscope-wheels/SHA256SUMS && -s evalscope-wheels/SHA256SUMS ]] && (
@@ -1311,7 +1357,7 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Retry fetching the isolated evaluator wheelhouse
-        if: env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'
+        if: (env.TIER == 'model_sanity' || env.PPU_CI_PD_GSM8K == 'true') && steps.verify-evalscope-wheels.outputs.ok != 'true'
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.evalscope-wheels.outputs.artifact-id }}
@@ -1465,7 +1511,7 @@ jobs:
   recipe-sanity-finish:
     outputs:
       result: ${{ steps.summary.outputs.result }}
-    needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
+    needs: [plan, evalscope-wheels, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
     if: >-
       always() && inputs.tier != 'cluster_preflight' && needs.plan.result == 'success' &&
       needs.plan.outputs.deduped-noop != 'true' && needs.plan.outputs.no-perf-cases != 'true'
@@ -1474,6 +1520,8 @@ jobs:
     steps:
       - id: summary
         env:
+          NEEDS_EVALSCOPE: ${{ needs.plan.outputs.tier == 'model_sanity' || needs.plan.outputs.has-pd-gsm8k == 'true' }}
+          EVALSCOPE_RESULT: ${{ needs.evalscope-wheels.result }}
           SINGLE_RESULT: ${{ needs.recipe-sanity.result }}
           E810_RESULT: ${{ needs.recipe-sanity-810e.result }}
           MULTI_RESULT: ${{ needs.recipe-sanity-multinode.result }}
@@ -1484,6 +1532,8 @@ jobs:
           result=success
           if [[ "$SINGLE_RESULT" == cancelled || "$E810_RESULT" == cancelled || "$MULTI_RESULT" == cancelled ]]; then
             result=cancelled
+          elif [[ "$NEEDS_EVALSCOPE" == true && "$EVALSCOPE_RESULT" != success ]]; then
+            result=failure
           elif [[ "$SINGLE_RESULT" == failure || "$E810_RESULT" == failure || "$MULTI_RESULT" == failure ]]; then
             result=failure
           elif [[ "$HAS_SINGLE" == true && "$SINGLE_RESULT" != success ]]; then

@@ -1,0 +1,18 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4-Pro.yaml
+variant: mxfp4_prefill
+tiers:
+  model_sanity:
+    benchmark: prefill
+    ready_timeout_s: 6600
+    devices: 16
+    input_length: 4000
+    output_length: 1
+    concurrency: 1
+    request_count: 10
+    warmup_count: 10
+    seed: 42
+    golden_tps_per_ppu: 776.5975
+    tolerance_pct: 15
+    result_id: 611544

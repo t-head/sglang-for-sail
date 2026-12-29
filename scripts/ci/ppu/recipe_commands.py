@@ -78,6 +78,9 @@ def bench_argv(
     """Target the local server or a disaggregated deployment's router."""
     spec = stage["input"]
     shared_prefix = gsp and spec["prefix_length"] > 0
+    # The native random reference sends ShareGPT text, including one client
+    # warmup request on each invocation. GSP sends pre-tokenized inputs.
+    random_text = gsp and not shared_prefix
     endpoint = (
         ["--base-url", base_url]
         if base_url is not None
@@ -113,7 +116,7 @@ def bench_argv(
         "--max-concurrency",
         str(concurrency),
         "--warmup-requests",
-        "0",
+        "1" if random_text else "0",
         "--seed",
         str(stage["seed"]) if gsp else "42",
         "--ready-check-timeout-sec",
@@ -122,15 +125,12 @@ def bench_argv(
         str(output),
     ]
     if gsp:
-        args += [
-            "--tokenize-prompt",
-            "--output-details",
-            "--cache-report",
-        ]
+        args += ["--output-details", "--cache-report"]
     # With no shared prefix, use the documented ShareGPT random benchmark.
     # The worker sets HF_HUB_CACHE to its shared offline dataset cache.
     if shared_prefix:
         args += [
+            "--tokenize-prompt",
             "--gsp-num-groups",
             "1",
             "--gsp-prompts-per-group",

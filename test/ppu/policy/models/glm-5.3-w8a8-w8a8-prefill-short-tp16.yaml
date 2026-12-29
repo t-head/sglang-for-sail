@@ -1,0 +1,18 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/zai-org/GLM-5.3-w8a8.yaml
+variant: w8a8_prefill_short_tp16
+tiers:
+  model_sanity:
+    benchmark: prefill
+    ready_timeout_s: 6600
+    devices: 16
+    input_length: 4000
+    output_length: 1
+    concurrency: 1
+    request_count: 10
+    warmup_count: 10
+    seed: 42
+    golden_tps_per_ppu: 684.506875
+    tolerance_pct: 15
+    result_id: 607854

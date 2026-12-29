@@ -2996,7 +2996,7 @@ class RunEvidenceTest(unittest.TestCase):
             "prefill-0: {devices: 8, rank: 1, 'rank': 0}",
             'prefill-0:\n        rank: 0\n        devices: 4\n        "devices": 8',
             "prefill-0: {rank: false, devices: 8}",
-            "prefill-0: {rank: 0, devices: 4}",
+            "prefill-0: {rank: 0, devices: 9}",
             "prefill-0: {rank: 0, devices: *count}",
             "prefill-0: &alias {rank: 0, devices: 8}",
             "prefill-0: {rank: 0, devices: 8}\n      'prefill-0': {rank: 0, devices: 8}",
@@ -12896,13 +12896,26 @@ const policy = req('./ppu_approval.cjs');
             self.assertIsNotNone(guard, script)
             for board, width, tier, nodes, ok in (
                 ("ZW-M890P", 8, "model_sanity", 2, True),
+                ("ZW-M890P", 8, "light_perf", 2, True),
+                ("ZW-M890P", 8, "light_perf", 3, False),
+                ("ZW-M890P", 8, "light_perf", 4, False),
+                ("ZW-M890P", 4, "light_perf", 2, False),
                 ("ZW-M890P", 8, "e2e_perf", 3, True),
                 ("ZW-M890P", 8, "e2e_perf", 4, True),
+                ("ZW-M890P", 8, "e2e_perf", 6, True),
+                ("ZW-M890P", 8, "e2e_perf", 64, True),
                 ("OAM-810E", 16, "model_sanity", 2, True),
                 ("OAM-810E", 8, "model_sanity", 2, False),
                 ("OAM-810E", 16, "model_sanity", 4, False),
                 ("OAM-810E", 16, "fast_sanity", 2, False),
-                ("OAM-810E", 16, "e2e_perf", 4, False),
+                ("OAM-810E", 16, "light_perf", 2, False),
+                ("OAM-810E", 16, "light_perf", 4, False),
+                ("OAM-810E", 8, "light_perf", 2, False),
+                ("OAM-810E", 16, "e2e_perf", 1, False),
+                ("OAM-810E", 16, "e2e_perf", 2, True),
+                ("OAM-810E", 16, "e2e_perf", 3, False),
+                ("OAM-810E", 16, "e2e_perf", 4, True),
+                ("OAM-810E", 8, "e2e_perf", 2, False),
                 ("ZW-M890P", 16, "model_sanity", 2, False),
             ):
                 with self.subTest(
@@ -16118,6 +16131,8 @@ exit 0
             ),
             Loader=yaml.BaseLoader,
         )
+        from test_recipe_pd_workflow import expression, rendered
+
         checked_jobs = 0
         verify_scripts = set()
         for job_name in (
@@ -16129,13 +16144,10 @@ exit 0
             names = [s.get("name") for s in steps]
             idx = names.index("Fetch the isolated evaluator wheelhouse")
             self.assertEqual(names[idx - 1], "Clean stale evaluator wheelhouse target")
-            self.assertEqual(steps[idx - 1].get("if"), "env.TIER == 'model_sanity'")
             self.assertEqual(steps[idx].get("id"), "fetch-evalscope-wheels")
-            self.assertEqual(steps[idx].get("if"), "env.TIER == 'model_sanity'")
             self.assertIn(steps[idx].get("continue-on-error"), (True, "true"))
             self.assertEqual(names[idx + 1], "Verify evaluator wheelhouse download")
             self.assertEqual(steps[idx + 1].get("id"), "verify-evalscope-wheels")
-            self.assertEqual(steps[idx + 1].get("if"), "env.TIER == 'model_sanity'")
             verify_run = steps[idx + 1].get("run", "")
             self.assertIn("steps.fetch-evalscope-wheels.outcome", verify_run)
             verify_scripts.add(verify_run)
@@ -16143,10 +16155,34 @@ exit 0
                 names[idx + 2], "Retry fetching the isolated evaluator wheelhouse"
             )
             self.assertNotIn(steps[idx + 2].get("continue-on-error"), (True, "true"))
-            self.assertEqual(
-                steps[idx + 2].get("if"),
-                "env.TIER == 'model_sanity' && steps.verify-evalscope-wheels.outputs.ok != 'true'",
-            )
+            pd_flag = wf["jobs"][job_name]["env"]["PPU_CI_PD_GSM8K"]
+            for tier, row, needs_wheels in (
+                ("model_sanity", {}, True),
+                ("e2e_perf", {"gsm8k": True}, True),
+                ("e2e_perf", {}, False),
+                ("e2e_perf", {"gsm8k": False}, False),
+                ("light_perf", {}, False),
+                ("fast_sanity", {}, False),
+                ("unit_test", {}, False),
+            ):
+                with self.subTest(job=job_name, tier=tier, row=row):
+                    context = {
+                        "needs": {"plan": {"outputs": {"tier": tier}}},
+                        "matrix": row,
+                    }
+                    flag = rendered(pd_flag, context)
+                    self.assertEqual(flag, "true" if row.get("gsm8k") else "false")
+                    context["env"] = {"TIER": tier, "PPU_CI_PD_GSM8K": flag}
+                    for item in steps[idx - 1 : idx + 2]:
+                        self.assertEqual(expression(item["if"], context), needs_wheels)
+                    for ok in ("false", "true"):
+                        context["steps"] = {
+                            "verify-evalscope-wheels": {"outputs": {"ok": ok}}
+                        }
+                        self.assertEqual(
+                            expression(steps[idx + 2]["if"], context),
+                            needs_wheels and ok == "false",
+                        )
             checked_jobs += 1
         self.assertEqual(checked_jobs, 3)
         self.assertEqual(len(verify_scripts), 1)

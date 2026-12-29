@@ -4432,6 +4432,7 @@ def validate_paths(
                         recipe,
                         recipe_label=str(recipe_path),
                         policy=doc,
+                        plan_assets=True,
                         policy_label=str(path),
                         tier="light_perf",
                         case_id=case["id"],
@@ -4589,7 +4590,15 @@ def _format_fast_sanity_weights(
 
 
 def _format_model_sanity_stages(policy_doc: dict[str, Any]) -> str:
-    stages = policy_doc.get("tiers", {}).get("model_sanity", {}).get("stages", [])
+    cfg = policy_doc.get("tiers", {}).get("model_sanity", {})
+    if "benchmark" in cfg:
+        shape = (
+            f"{cfg['input_length']} -> {cfg['output_length']}, C={cfg['concurrency']}"
+        )
+        return _md_code(f"{cfg['benchmark']} {shape}") + (
+            " + GSM8K" if cfg["benchmark"] == "decode" else ""
+        )
+    stages = cfg.get("stages", [])
     items: list[str] = []
     for stage in stages:
         stage_id = str(stage["id"])
@@ -4817,7 +4826,7 @@ def render_ci_matrix_markdown(
 
     nightly_keys: list[str] = []
     nightly_rows: list[list[str]] = []
-    for entry in selector.select("model_sanity", "")["include"]:
+    for entry in selector.select("model_sanity", "", scope="nightly")["include"]:
         model_key = entry["model"]
         nightly_keys.append(model_key)
         policy_rel = f"test/ppu/policy/models/{model_key}.yaml"
@@ -4834,6 +4843,19 @@ def render_ci_matrix_markdown(
             resolved["preset"],
         )
         golden, has_golden = _format_golden(resolved, link=link)
+        if online := resolved.get("online_bench"):
+            perf = (
+                "collecting"
+                if "golden_tps_per_ppu" not in online
+                else f"{online['golden_tps_per_ppu']:.3f} tok/s/PPU"
+            )
+            if online["benchmark"] == "prefill":
+                golden, has_golden = perf, "golden_tps_per_ppu" in online
+            else:
+                golden, has_golden = (
+                    f"{perf} / {golden}",
+                    has_golden and "golden_tps_per_ppu" in online,
+                )
         gates = gate_tiers_by_key.setdefault(gate_key, set())
         gates.add("model_sanity")
         if has_golden:
@@ -4853,7 +4875,7 @@ def render_ci_matrix_markdown(
 
     for policy_path in sorted((REPO_ROOT / _POLICY_REL / "models").glob("*.yaml")):
         pol_doc = _load_yaml(policy_path)
-        if "e2e_perf" not in pol_doc.get("tiers", {}):
+        if pol_doc.get("scope") == "pr" or "e2e_perf" not in pol_doc.get("tiers", {}):
             continue
         recipe_rel = Path(pol_doc["recipe"]).as_posix()
         perf = resolve_recipe(
@@ -4972,7 +4994,7 @@ def render_ci_matrix_markdown(
         "- **Resolution order**: `model.base_args` / `model.base_env` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> enabled `features` (`ppu.default_features` overridden by `presets.<preset>.select.features`) -> optional `presets.<preset>` (`remove_args`, `remove_env`, `tp`, `json_args`, `args`, `env`) -> policy switches (`--disable-radix-cache`, `--load-format dummy`, `--json-model-override-args`) -> runner-owned flags (`--enable-metrics`, `--model-path`, `--tokenizer-path`, `--served-model-name`, `--host`, `--port`).",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `prefill`, `decode`, `decode_ep`, `pd_prefill`/`pd_decode`, or `tp8`) are only applied when explicitly selected by a policy tier/stage or `--preset`.",
         "- **Weights & layers in `fast_sanity`**: Policies declare `dummy_weights` and optional `layer_override`; current models start directly with full-layer dummy weights (`--load-format dummy`) unless `layer_override` is set.",
-        "- **Shared server in `model_sanity`**: All stages in `model_sanity` (`sanity`, `evalscope`, `bench`) run against one shared server process with real weights, matching `preset`, and `cache: enabled`. On `OAM-810E`, policies without a checked-in golden run full GSM8K + microbench and report `baseline_established: false` until the golden is landed.",
+        "- **Nightly online benchmarks** use real weights, fixed-length random traffic and a disabled radix cache. Prefill measures total throughput. Decode measures output throughput and runs full GSM8K on the same deployment.",
         "- **`OAM-810E` PR gate** runs the `pr_default: true` core subset. Changes to a recipe, policy or golden also select the affected `OAM-810E` Fast Sanity policies.",
         "- **Preview and verify locally**",
         "  ```bash",
@@ -5213,6 +5235,7 @@ def _collect_resolved_diff_entries(
                             rec_doc,
                             recipe_label=rec_rel,
                             policy=pol_doc,
+                            plan_assets=True,
                             policy_label=pol_rel,
                             tier=tier_name,
                         )

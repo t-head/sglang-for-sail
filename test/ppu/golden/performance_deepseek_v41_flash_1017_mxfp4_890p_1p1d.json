@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "model": "deepseek_v41_flash_1017_mxfp4",
+  "chip": "890p",
+  "performance": {
+    "bench-4000-1500-c24": {
+      "workload": {
+        "engine": "sglang_bench",
+        "input": {
+          "input_length": 4000,
+          "output_length": 1500,
+          "range_ratio": 1.0,
+          "prefix_length": 0
+        },
+        "concurrencies": [
+          24
+        ],
+        "request_count": 240,
+        "warmup_count": 240,
+        "seed": 42,
+        "ignore_eos": true,
+        "cache": "disabled"
+      },
+      "metrics": {
+        "output_throughput": {
+          "value": 4608.42,
+          "direction": "higher",
+          "unit": "tok/s",
+          "tolerance_pct": 15
+        },
+        "output_throughput_per_ppu": {
+          "value": 192.0175,
+          "direction": "higher",
+          "unit": "tok/s/PPU",
+          "tolerance_pct": 15
+        },
+        "ttft_mean_ms": {
+          "value": 325.71,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        },
+        "tpot_mean_ms": {
+          "value": 4.6,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        }
+      }
+    }
+  }
+}

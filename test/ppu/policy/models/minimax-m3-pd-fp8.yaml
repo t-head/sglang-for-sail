@@ -1,0 +1,27 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/MiniMaxAI/MiniMax-M3-pd-fp8.yaml
+golden_model_key: minimax_m3_fp8
+tiers:
+  e2e_perf:
+    deployment: 1p1d
+    golden_profile: 1p1d
+    gsm8k: true
+    stages:
+      - id: bench-4000-1500-c32
+        kind: bench
+        engine: sglang_bench
+        input:
+          input_length: 4000
+          output_length: 1500
+          range_ratio: 1.0
+          prefix_length: 0
+        concurrencies:
+          - 32
+        request_count: 320
+        warmup_count: 320
+        seed: 42
+        ignore_eos: true
+        cache: disabled
+        timeout_s: 1800
+        repeats: 1

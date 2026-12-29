@@ -7,22 +7,28 @@ root_artifact_dir=${PPU_CI_WORKER_ARTIFACT_DIR:?}
     $(stat -c %a -- "$root_artifact_dir") == 700 ]] || exit 2
 
 node_rank=${NODE_RANK:-0}
+[[ "${PPU_CI_PD_GSM8K:-false}" == false ||
+   ( "${TIER:-}" == e2e_perf && "${PPU_CI_PD_GSM8K:-false}" == true ) ]] || exit 2
 if [[ "${TIER:-}" == e2e_perf ]]; then
     nnodes=${RECIPE_NNODES:-}
-    # Validate bounded decimal inputs before arithmetic and rank path construction.
-    [[ "$nnodes" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ &&
-       "$node_rank" =~ ^(0|[1-9][0-9]?)$ ]] || exit 2
-    # Match the trusted host-network pool reservation, not the active role width.
-    [[ "${PPU_CI_BOARD:?}" == ZW-M890P && "${RECIPE_PPU_COUNT:?}" == 8 ]] || exit 2
 else
     nnodes=${RECIPE_NNODES:-1}
-    [[ "$nnodes" =~ ^[1-9][0-9]*$ && "$node_rank" =~ ^[0-9]+$ ]] || exit 2
 fi
+# Validate bounded decimal inputs before arithmetic and rank path construction.
+[[ "$nnodes" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ &&
+   "$node_rank" =~ ^(0|[1-9][0-9]?)$ ]] || exit 2
 (( node_rank < nnodes )) || exit 2
 
 ranks_dir=""
 barrier_dir=""
 if (( nnodes > 1 )) || [[ "${TIER:-}" == e2e_perf ]]; then
+    # Match the trusted launcher's whole-host reservation before creating rank paths.
+    case "${PPU_CI_BOARD:?}:${RECIPE_PPU_COUNT:?}:$TIER:$nnodes" in
+        ZW-M890P:8:fast_sanity:*|ZW-M890P:8:model_sanity:*|OAM-810E:16:model_sanity:2) ;;
+        ZW-M890P:8:light_perf:2) ;;
+        ZW-M890P:8:e2e_perf:*|OAM-810E:16:e2e_perf:[24]) ;;
+        *) exit 2 ;;
+    esac
     ranks_dir="$root_artifact_dir/ranks"
     barrier_dir="$ranks_dir/barrier"
     if [[ "${TIER:-}" == e2e_perf ]]; then
@@ -552,12 +558,6 @@ else
 fi
 [[ -d "${PPU_CI_HF_CACHE_ROOT:?}/hub" && -d /recipe-jit ]]
 if (( nnodes > 1 )) || [[ "$TIER" == e2e_perf ]]; then
-    if [[ "$TIER" != e2e_perf ]]; then
-        case "${PPU_CI_BOARD:?}:${RECIPE_PPU_COUNT:?}:$TIER:$nnodes" in
-            ZW-M890P:8:*:*|OAM-810E:16:model_sanity:2) ;;
-            *) exit 2 ;;
-        esac
-    fi
     printf '%s\n' multinode_network > "$PPU_CI_ARTIFACT_DIR/worker-phase.txt"
     if (( nnodes > 1 )); then
         run_pod_capture PPU_CI_DIST_INIT_ADDR bash scripts/ci/ppu/recipe_multinode_rendezvous.sh "$ranks_dir"
@@ -845,7 +845,8 @@ PY
 else
     [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|2|4|8|16)$ ]]
 fi
-if [[ "$TIER" == model_sanity ]] && (( node_rank == 0 )); then
+unset PPU_CI_EVAL_WHEEL_DIR
+if [[ "$TIER" == model_sanity || "${PPU_CI_PD_GSM8K:-false}" == true ]] && (( node_rank == 0 )); then
     [[ -d "${PPU_CI_GSM8K_PATH:?}" ]]
     export PPU_CI_EVAL_WHEEL_DIR="$PWD/evalscope-wheels"
 fi

@@ -157,7 +157,7 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: "1"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
-  # Zhenwu 810E INT8 TP1 shared Prefill and Decode (no MTP)
+  # Zhenwu 810E INT8 TP1 baseline without MTP
   int8_810e:
     precision: int8
     hardware: zhenwu_810e
@@ -193,6 +193,21 @@ variants:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "0"
 presets:
+  # INT8 Prefill keeps the plain TP1 variant. Only Decode enables MTP.
+  decode:
+    variants: [int8_810e]
+    args:
+      - --speculative-algorithm
+      - NEXTN
+      - --speculative-num-steps
+      - "3"
+      - --speculative-eagle-topk
+      - "1"
+      - --speculative-num-draft-tokens
+      - "4"
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --enable-linear-replayssm-spec
   # M890 TP1 Prefill without speculative decoding
   prefill:
     variants: [default, fp8]

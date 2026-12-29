@@ -24,12 +24,20 @@ class RecipeClusterWidthTest(unittest.TestCase):
                     expected = nodes == 1 and tier in tiers
                     args = f"{board} {width} {tier} {nodes}"
                     cases.append((args, expected))
-        script = [check]
+        script = [check, "unset PPU_CI_ONLINE_MODEL_SANITY"]
         for args, expected in cases:
             command = f"valid_recipe_width {args}"
             if not expected:
                 command = "! " + command
             script.append(f"{command} || {{ echo '{args}'; exit 1; }}")
+        script.extend(
+            [
+                "export PPU_CI_ONLINE_MODEL_SANITY=true",
+                "valid_recipe_width ZW-M890P 1 model_sanity 1 || exit 1",
+                "! valid_recipe_width ZW-M890P 1 model_sanity 2 || exit 1",
+                "! valid_recipe_width ZW-M890P 1 e2e_perf 1 || exit 1",
+            ]
+        )
         result = subprocess.run(
             ["bash"], input="\n".join(script), capture_output=True, text=True
         )

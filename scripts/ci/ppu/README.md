@@ -3,7 +3,9 @@
 The release branch owns the SGLang serving recipes, test policies and chip-specific accuracy references (`accuracy_<key>_<chip>.json`) in `test/ppu`. Native SAIL wheels and their Recipe bundle carry the same source revision. The runner verifies the wheel inventory, archive and recipe tree before installation and records the release runtime's manifest digest.
 
 - **Fast Sanity** runs single-node `fast_sanity` policies (all `ZW-M890P` policies plus the `OAM-810E` core subset on routine PRs, expanding touched `OAM-810E` models on recipe/policy changes). The current models start directly with full-layer dummy weights. The model policy controls prefix caching. Both non-streaming and streaming probes must complete.
-- **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. The runner asks 10 independent questions before GSM8K and requires at least 6 correct final answers. It compares answers case-insensitively after stripping surrounding formatting and any reasoning through the last `</think>`. Only `stop` responses can score. A `length` response scores zero. Missing or unexpected finish reasons fail the probe. The runner stores the score and responses privately in `results/chat-probe-response.json` and checks streaming completion separately. It then runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
+- **PR Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. The runner asks 10 independent questions before GSM8K and requires at least 6 correct final answers. It compares answers case-insensitively after stripping surrounding formatting and any reasoning through the last `</think>`. Only `stop` responses can score. A `length` response scores zero. Missing or unexpected finish reasons fail the probe. The runner stores the score and responses privately in `results/chat-probe-response.json` and checks streaming completion separately. It then runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
+- **Nightly Model Sanity** selects standalone `scope: nightly` policies. It measures real-weight Prefill or Decode with the online serving client. Decode also runs all 1,319 GSM8K questions.
+- **Nightly E2E** measures each selected PD deployment and runs GSM8K through the same router. See the [Golden guide](../../../test/ppu/policy/GOLDENS.md) for collection and scoring.
 - **Legacy single-device sanity** runs EAGLE3 and DFlash on both board types when explicitly requested. Each test reports its original result and the runner retains the raw output privately.
 
 For PRs targeting `release/x.x.x`, review the latest push before approving PPU CI. Replace `x.x.x` with the full release version, including any `v` prefix.
@@ -359,13 +361,12 @@ Use a runner configured for reviewed public PR revisions with public-safe runner
 
 #### Disaggregated serving benchmarks
 
-Select the deployment with a Model filter in Nightly Test (PPU), using the `e2e_perf` collection and `zhenwu_m890` hardware.
-
-| Model filter | Deployment | Workload |
-| --- | --- | --- |
-| `deepseek-v4.1-flash-1017` | `1p1d-chat`: one CP4 prefill and one EP4 decode on a single 8-device host | Streaming Chat with a shared prefix, 100K input and 1K output tokens, at concurrency 64, 128, and 256 |
-
-The three-host `1p1d` deployment remains available in the [1017 recipe](../../../test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml) for manual use and is not selected by `e2e_perf`.
+Select `e2e_perf` in Nightly Test (PPU) and choose the hardware for the deployment.
+Use the policy filename without its extension as the Model filter. For example,
+`deepseek-v4.1-flash-1017-1p1d-chat` selects single-host shared-prefix Chat.
+`deepseek-v4.1-flash-1017-pd-1p1d` selects three-host Generate. Both run GSM8K
+after the performance pass. The optional PR selection keeps the original
+`deepseek-v4.1-flash-1017` policy.
 
 #### PD network preflight
 

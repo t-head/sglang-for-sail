@@ -1,4 +1,5 @@
 schema_version: ppu-test-policy/v1
+scope: pr
 recipe: test/ppu/recipes/Qwen/Qwen3.8-27B.yaml
 golden_model_key: qwen3.8_27b_bf16
 variant: bf16_810e

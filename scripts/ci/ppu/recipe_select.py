@@ -74,7 +74,11 @@ def cluster_allocation(policy_path, tier, *, settings=None):
 
 
 def _allowed_cluster_widths(
-    max_devices: int | None, *, hardware: str | None = None, tier: str | None = None
+    max_devices: int | None,
+    *,
+    hardware: str | None = None,
+    tier: str | None = None,
+    online_bench: bool = False,
 ) -> frozenset[int]:
     if hardware == "zhenwu_810e":
         base = SINGLE_NODE_WIDTHS_BY_HARDWARE["zhenwu_810e"]
@@ -84,7 +88,7 @@ def _allowed_cluster_widths(
             if max_devices is not None
             else SINGLE_NODE_WIDTHS_BY_HARDWARE["zhenwu_m890"]
         )
-        if tier == "model_sanity":
+        if tier == "model_sanity" and not online_bench:
             base = base - {1}
     else:
         base = (
@@ -132,21 +136,24 @@ def cluster_topology(
     nodes = topology["nodes"]
     devices_per_node = topology["devices_per_node"]
     if tier == "e2e_perf":
-        # The current host-network pool reserves whole M890P hosts for isolation.
+        # Host networking requires whole hosts even for narrower PD roles.
         if (
             kind == "pd_disagg"
             and "pd_config" in resolved
-            and hw == "zhenwu_m890"
+            and hw in SINGLE_NODE_MAX_DEVICES_BY_HARDWARE
             and type(nodes) is int
             and 1 <= nodes <= MAX_PD_NODES
             and type(devices_per_node) is int
-            and devices_per_node == 8
+            and devices_per_node == SINGLE_NODE_MAX_DEVICES_BY_HARDWARE[hw]
+            and (hw != "zhenwu_810e" or nodes in (2, 4))
             and total_width == nodes * devices_per_node
             and (max_devices is None or devices_per_node <= max_devices)
         ):
             return (nodes, devices_per_node)
         raise ValueError(f"unsupported e2e_perf topology for policy {policy_path.stem}")
-    allowed_widths = _allowed_cluster_widths(max_devices, hardware=hw, tier=tier)
+    allowed_widths = _allowed_cluster_widths(
+        max_devices, hardware=hw, tier=tier, online_bench="online_bench" in resolved
+    )
     if (
         kind == "single_node"
         and nodes == 1
@@ -197,7 +204,14 @@ def select(
     include_all_810e: bool = False,
     topology: str = "all",
     mark_generate_only: bool = False,
+    scope: str | None = None,
 ) -> dict[str, list[dict[str, int | str]]]:
+    if scope is None:
+        # The trusted PR planner imports select("model_sanity") without
+        # workflow arguments. Never expand that call to the Nightly catalog.
+        scope = "nightly" if tier == "e2e_perf" else "pr"
+    if scope not in {"pr", "nightly"}:
+        raise ValueError("invalid CI scope")
     if topology not in {"all", "single_node", "multi_node"}:
         raise ValueError(f"unsupported topology filter: {topology!r}")
     if hardware in {"", "all"}:
@@ -230,6 +244,8 @@ def select(
                 raise
             if path.stem in requested_keys:
                 models[path.stem], policy_docs[path.stem] = path, {}
+            continue
+        if doc.get("scope", "both") not in {"both", scope}:
             continue
         tiers = doc.get("tiers")
         if (isinstance(tiers, dict) and tier in tiers) or (
@@ -289,7 +305,9 @@ def select(
                 if topology == "multi_node" and nodes < 2:
                     continue
                 entry = _matrix_entry(key, nodes, width, resolved["hardware"])
-                if (
+                if resolved.get("gsm8k"):
+                    entry["gsm8k"] = True
+                elif (
                     mark_generate_only
                     and (stages := resolved["stages"])
                     and all(stage["engine"] == "sglang_bench" for stage in stages)
@@ -434,7 +452,9 @@ def select(
             if max_devices is not None
             else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(res_hw)
         )
-        allowed_widths = _allowed_cluster_widths(eff_max, hardware=res_hw, tier=tier)
+        allowed_widths = _allowed_cluster_widths(
+            eff_max, hardware=res_hw, tier=tier, online_bench="online_bench" in resolved
+        )
         if eff_max is not None and width > eff_max:
             continue
         if topo["devices_per_node"] != width or width not in allowed_widths:
@@ -471,6 +491,11 @@ def main() -> None:
     parser.add_argument(
         "tier", choices=("fast_sanity", "model_sanity", "e2e_perf", "light_perf")
     )
+    parser.add_argument(
+        "--scope",
+        choices=("pr", "nightly"),
+        default=os.environ.get("PPU_CI_SELECT_SCOPE"),
+    )
     parser.add_argument("--model-filter", default="")
     parser.add_argument("--changed-files-file", type=Path, default=None)
     parser.add_argument("--include-all-810e", action="store_true")
@@ -501,6 +526,8 @@ def main() -> None:
                 include_all_810e=args.include_all_810e,
                 topology=args.topology,
                 mark_generate_only=mark_generate_only,
+                scope=args.scope
+                or ("nightly" if args.tier in {"model_sanity", "e2e_perf"} else "pr"),
             ),
             separators=(",", ":"),
         )

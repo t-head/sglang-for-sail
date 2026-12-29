@@ -1,4 +1,5 @@
 schema_version: ppu-test-policy/v1
+scope: pr
 recipe: test/ppu/recipes/zai-org/GLM-5.3-Flash.yaml
 golden_model_key: glm_5_3_flash_mxfp4
 accuracy_gate:

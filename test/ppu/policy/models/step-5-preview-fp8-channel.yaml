@@ -1,0 +1,19 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/step-fun/step-5-preview.yaml
+variant: fp8_channel
+golden_model_key: step_5_preview_fp8_channel
+tiers:
+  model_sanity:
+    benchmark: decode
+    ready_timeout_s: 6600
+    devices: 8
+    input_length: 4000
+    output_length: 1500
+    concurrency: 16
+    request_count: 160
+    warmup_count: 160
+    seed: 42
+    golden_tps_per_ppu: 119.82625
+    tolerance_pct: 15
+    result_id: 610148

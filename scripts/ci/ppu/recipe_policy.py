@@ -34,7 +34,11 @@ from ppu_recipe import (
 )
 from recipe_performance import (
     BENCH_WORKLOAD_FIELDS,
+    ONLINE_REFERENCE,
+    ONLINE_SHAPE,
     load_performance_golden,
+    online_workload,
+    pd_allocation,
     validate_deployment_name,
     validate_performance_golden_metrics,
     validate_performance_workload,
@@ -108,6 +112,8 @@ def _bind_policy(
         light.setdefault("hardware", policy["hardware"])
         light.setdefault("variant", variant)
     sanity = tiers.get("model_sanity")
+    if isinstance(sanity, dict) and "benchmark" in sanity:
+        return policy
     if (
         tier in (None, "model_sanity")
         and isinstance(sanity, dict)
@@ -176,6 +182,14 @@ def _one_batch_kv_budget(shape, flags):
     return ((tokens + 4095) // 4096) * 4096
 
 
+def checkpoint_lookup_id(identity: Mapping[str, Any]) -> str:
+    """Private quantizations can share the public model ID but not its weights."""
+    repo = identity["hf_model_id"]
+    if identity.get("requires_assets_map"):
+        return f"{repo.split('/')[0]}/{identity['assets']['model']}"
+    return repo
+
+
 def resolve_test_from_doc(
     recipe: Mapping[str, Any],
     *,
@@ -196,6 +210,7 @@ def resolve_test_from_doc(
     port: int = 9985,
     served_model_name: str | None = None,
     include_runner_flags: bool = True,
+    plan_assets: bool = False,
 ) -> dict[str, Any]:
     """Apply only CI switches to a serving plan and compute its cache identity."""
     if policy is not None:
@@ -244,6 +259,19 @@ def resolve_test_from_doc(
             if eff_preset is None:
                 eff_preset = tier_cfg.get("preset")
         elif tier == "model_sanity":
+            if "benchmark" in tier_cfg:
+                if (
+                    eff_cache not in (None, "disabled")
+                    or eff_dummy
+                    or eff_layers is not None
+                    or (preset is not None and preset != tier_cfg.get("preset"))
+                    or eff_variant != policy.get("variant", "default")
+                ):
+                    raise ValidationError(
+                        "online benchmarks require the selected full model and disabled cache"
+                    )
+                eff_cache = "disabled"
+                eff_preset = tier_cfg.get("preset")
             stages = tier_cfg.get("stages", [])
             if eff_cache is None and stages:
                 eff_cache = stages[0].get("cache", "enabled")
@@ -289,10 +317,36 @@ def resolve_test_from_doc(
         host=host,
         port=port,
         served_model_name=served_model_name,
-        runtime=include_runner_flags,
+        # Planning a CI job precedes loading the private checkpoint mapping.
+        # Once an assets file is supplied, validate every required entry.
+        runtime=include_runner_flags
+        and (not plan_assets or assets_map_path is not None),
     )
+    if recipe["variants"][eff_variant].get("requires_assets_map"):
+        result["requires_assets_map"] = True
     if policy is not None:
         result["golden_model_key"] = policy["golden_model_key"]
+        if tier == "model_sanity" and "benchmark" in tier_cfg:
+            if (
+                type(tier_cfg.get("devices")) is not int
+                or tier_cfg["devices"] != result["ppu_count"]
+            ):
+                raise ValidationError(
+                    "online performance reference device count does not match the recipe"
+                )
+            result["online_bench"] = tier_cfg
+            result["gsm8k"] = tier_cfg["benchmark"] == "decode"
+        if (
+            tier == "model_sanity"
+            and tier_cfg.get("accuracy_baseline_established") is False
+        ):
+            result["accuracy_baseline_established"] = False
+    if tier == "model_sanity":
+        # Simulated acceptance is a throughput-only setting. Evaluate the
+        # actual draft/verifier pair when scoring the same deployment.
+        for key in tuple(result["server_env"]):
+            if key.startswith("SGLANG_SIMULATE_ACC_"):
+                del result["server_env"][key]
     ordered = serving._parse_flag_entries(result["flags"])
     if eff_cache == "enabled":
         ordered = _remove_flag_entries(ordered, ["--disable-radix-cache"])
@@ -390,6 +444,8 @@ def resolve_test_from_doc(
         "flags": _canonical_flags(ordered),
         "server_env": dict(sorted(result["server_env"].items())),
     }
+    if "online_bench" in result:
+        digest_payload["online_workload"] = online_workload(tier_cfg)
     if eff_assets != recipe["ppu"]["assets"]:
         digest_payload["assets"] = dict(sorted(eff_assets.items()))
     if resolved_tokenizer != resolved_model:
@@ -470,7 +526,7 @@ def resolve_config(
     if tier == "e2e_perf":
         if policy is None:
             raise ValidationError(
-                "e2e_perf requires a policy with a configured performance Golden"
+                "e2e_perf requires a policy with a selected deployment"
             )
         if (
             preset is not None
@@ -495,6 +551,7 @@ def resolve_config(
                 hardware=policy["hardware"],
                 cache=role.get("cache", perf["pd_config"]["cache"]),
                 assets_map_path=assets_map_path,
+                plan_assets=True,
                 cache_revision=cache_revision,
                 host="0.0.0.0",
                 port=role["port"],
@@ -509,8 +566,7 @@ def resolve_config(
                     context=f"{recipe_path}:pd_pair",
                 )
         resolved = copy.deepcopy(roles[0]["resolved"])
-        allocation = perf["pd_config"]["nodes"]
-        nodes, width = len(allocation), next(iter(allocation.values()))["devices"]
+        nodes, width = pd_allocation(perf["pd_config"]["nodes"], policy["hardware"])
         resolved.update(
             perf,
             tier=tier,
@@ -530,6 +586,7 @@ def resolve_config(
         recipe,
         recipe_label=str(recipe_path),
         policy=policy,
+        plan_assets=policy is not None,
         policy_label=str(policy_path) if policy_path is not None else "",
         tier=tier,
         variant=variant,
@@ -556,6 +613,7 @@ def resolve_config(
             variant=resolved["variant"],
             hardware=resolved["hardware"],
             preset=peer_preset,
+            plan_assets=policy is not None,
             cache=cache,
             dummy_weights=dummy_weights,
             layer_override=layer_override,
@@ -636,7 +694,14 @@ def _validate_e2e_perf(
     """Resolve the policy's named deployment and check workloads against the Golden."""
     cfg = _check_keys(
         cfg,
-        allowed={"deployment", "stages", "golden_profile"},
+        allowed={
+            "deployment",
+            "stages",
+            "golden_profile",
+            "baseline_established",
+            "gsm8k",
+            "accuracy_baseline_established",
+        },
         required={"deployment", "stages"},
         context=context,
     )
@@ -654,8 +719,14 @@ def _validate_e2e_perf(
         hardware=hardware,
         context=context,
     )
-    if len({node["devices"] for node in pd["nodes"].values()}) != 1:
-        raise ValidationError(f"{context}: PD runner requires uniform node allocations")
+    if "gsm8k" in cfg and cfg["gsm8k"] is not True:
+        raise ValidationError(f"{context}: set gsm8k to true or omit it")
+    if "accuracy_baseline_established" in cfg and (
+        not cfg.get("gsm8k") or cfg["accuracy_baseline_established"] is not False
+    ):
+        raise ValidationError(f"{context}: accuracy collection requires gsm8k: true")
+    if "baseline_established" in cfg and cfg["baseline_established"] is not False:
+        raise ValidationError(f"{context}: only false enables performance collection")
     profile = cfg.get("golden_profile")
     if "golden_profile" in cfg and profile is None:
         raise ValidationError(f"{context}: invalid performance Golden profile")
@@ -673,7 +744,12 @@ def _validate_e2e_perf(
     ):
         raise ValidationError(f"{context}: unsafe performance Golden path")
     try:
-        golden = load_performance_golden(golden_path, model=golden_model_key, chip=chip)
+        golden = load_performance_golden(
+            golden_path,
+            model=golden_model_key,
+            chip=chip,
+            collect=cfg.get("baseline_established") is False,
+        )
     except (OSError, ValueError) as exc:
         raise ValidationError(f"{context}: invalid performance Golden: {exc}") from exc
     stages = cfg["stages"]
@@ -709,26 +785,27 @@ def _validate_e2e_perf(
         raise ValidationError(
             f"{context}: configured performance samples must not exceed 32"
         )
-    ids = set(workloads)
-    _check_keys(golden["performance"], allowed=ids, required=ids, context=context)
-    for stage_id, baseline in golden["performance"].items():
-        _check_keys(
-            baseline,
-            allowed={"workload", "metrics"},
-            required={"workload", "metrics"},
-            context=context,
-        )
-        _validate_performance_workload(baseline["workload"], context=context)
-        if baseline["workload"] != workloads[stage_id]:
-            raise ValidationError(
-                f"{context}: performance Golden workload mismatch for {stage_id}"
+    if golden is not None:
+        ids = set(workloads)
+        _check_keys(golden["performance"], allowed=ids, required=ids, context=context)
+        for stage_id, baseline in golden["performance"].items():
+            _check_keys(
+                baseline,
+                allowed={"workload", "metrics"},
+                required={"workload", "metrics"},
+                context=context,
             )
-        try:
-            validate_performance_golden_metrics(
-                baseline["metrics"], workloads[stage_id]["engine"]
-            )
-        except ValueError as exc:
-            raise ValidationError(f"{context}: {exc}") from exc
+            _validate_performance_workload(baseline["workload"], context=context)
+            if baseline["workload"] != workloads[stage_id]:
+                raise ValidationError(
+                    f"{context}: performance Golden workload mismatch for {stage_id}"
+                )
+            try:
+                validate_performance_golden_metrics(
+                    baseline["metrics"], workloads[stage_id]["engine"]
+                )
+            except ValueError as exc:
+                raise ValidationError(f"{context}: {exc}") from exc
     result = {
         "deployment": name,
         "pd_config": pd,
@@ -736,6 +813,9 @@ def _validate_e2e_perf(
         "golden": golden,
         "stages": copy.deepcopy(stages),
     }
+    for key in ("baseline_established", "gsm8k", "accuracy_baseline_established"):
+        if key in cfg:
+            result[key] = cfg[key]
     if profile is not None:
         result["golden_profile"] = profile
     return result
@@ -811,7 +891,9 @@ def _validate_light_perf(
                 )
                 for name in (tier["variant"], variant)
             ]
-            if any(
+            if bool(
+                recipe["variants"][tier["variant"]].get("requires_assets_map")
+            ) != bool(recipe["variants"][variant].get("requires_assets_map")) or any(
                 identities[0][key] != identities[1][key]
                 for key in ("assets", "hf_model_id")
             ):
@@ -961,6 +1043,7 @@ def _validate_bound_policy(
             "accuracy_gate",
             "eval_defaults",
             "replaces_legacy_cases",
+            "scope",
             "stages",
             "tiers",
         },
@@ -977,6 +1060,13 @@ def _validate_bound_policy(
             f"{context}.hardware invalid: {policy['hardware']!r}; "
             f"expected one of {sorted(SUPPORTED_HARDWARE)}"
         )
+    if policy.get("scope", "both") not in ("pr", "nightly", "both"):
+        raise ValidationError(f"{context}: invalid policy scope")
+    if (
+        policy.get("scope") == "nightly"
+        and {"fast_sanity", "light_perf"} & policy.get("tiers", {}).keys()
+    ):
+        raise ValidationError(f"{context}: Fast Sanity and Light Perf belong to PR CI")
     if "tiers" not in policy and "stages" not in policy:
         raise ValidationError(f"{context}: policy must define 'tiers' or 'stages'")
     if not isinstance(policy["model_id"], str) or not policy["model_id"].strip():
@@ -1099,14 +1189,68 @@ def _validate_bound_policy(
                     preset=fs.get("preset"),
                     cache=fs.get("cache"),
                     tier="fast_sanity",
+                    plan_assets=True,
                 )
-        if "model_sanity" in tiers:
+        if (
+            "model_sanity" in tiers
+            and isinstance(tiers["model_sanity"], dict)
+            and "benchmark" in tiers["model_sanity"]
+        ):
             ms = _check_keys(
                 tiers["model_sanity"],
-                allowed={"stages", "ready_timeout_s"},
+                allowed={
+                    "benchmark",
+                    "preset",
+                    "ready_timeout_s",
+                    "performance_baseline_established",
+                    "devices",
+                    "accuracy_baseline_established",
+                    *ONLINE_SHAPE,
+                    *ONLINE_REFERENCE,
+                },
+                required={"benchmark", *ONLINE_SHAPE},
+                context=f"{context}.tiers.model_sanity",
+            )
+            if policy.get("scope") != "nightly" or rec_doc is None:
+                raise ValidationError(
+                    f"{context}: online benchmarks require a Nightly recipe policy"
+                )
+            if "accuracy_baseline_established" in ms and (
+                ms["benchmark"] != "decode"
+                or ms["accuracy_baseline_established"] is not False
+            ):
+                raise ValidationError(
+                    f"{context}: accuracy collection requires a decode benchmark"
+                )
+            if "ready_timeout_s" in ms and (
+                type(ms["ready_timeout_s"]) is not int or ms["ready_timeout_s"] <= 0
+            ):
+                raise ValidationError(f"{context}: invalid online serving timeout")
+            try:
+                online_workload(ms)
+            except ValueError as exc:
+                raise ValidationError(f"{context}: {exc}") from exc
+            resolve_test_from_doc(
+                rec_doc,
+                recipe_label=policy["recipe"],
+                policy=policy,
+                tier="model_sanity",
+                plan_assets=True,
+            )
+        elif "model_sanity" in tiers:
+            ms = _check_keys(
+                tiers["model_sanity"],
+                allowed={"stages", "ready_timeout_s", "accuracy_baseline_established"},
                 required={"stages"},
                 context=f"{context}.tiers.model_sanity",
             )
+            if (
+                "accuracy_baseline_established" in ms
+                and ms["accuracy_baseline_established"] is not False
+            ):
+                raise ValidationError(
+                    f"{context}.tiers.model_sanity: only false enables accuracy collection"
+                )
             if "ready_timeout_s" in ms and (
                 type(ms["ready_timeout_s"]) is not int or ms["ready_timeout_s"] <= 0
             ):
@@ -1162,6 +1306,7 @@ def _validate_bound_policy(
                         preset=stage.get("preset"),
                         cache=stage.get("cache"),
                         tier="model_sanity",
+                        plan_assets=True,
                     )
                     flags = resolved["flags"]
                 _validate_stage_cache_rules(

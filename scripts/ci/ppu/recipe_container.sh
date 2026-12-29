@@ -58,7 +58,8 @@ fi
 if [[ "${2:-}" == unit_test ]]; then
     python3 -I -B -m pip install --no-index --find-links unit-test-deps pytest tabulate
 fi
-if [[ "${2:-}" == model_sanity && -n "${PPU_CI_EVAL_WHEEL_DIR:-}" ]]; then
+if [[ -n "${PPU_CI_EVAL_WHEEL_DIR:-}" &&
+      ( "${2:-}" == model_sanity || ( "${2:-}" == e2e_perf && "${PPU_CI_PD_GSM8K:-false}" == true ) ) ]]; then
     phase eval_environment
     (cd "$PPU_CI_EVAL_WHEEL_DIR" && sha256sum -- *.whl | cmp -s SHA256SUMS -)
     eval_dir=$(mktemp -d)

@@ -1,0 +1,19 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/Qwen/Qwen3.8-2.4T-A95B.yaml
+variant: mxfp4_decode
+golden_model_key: qwen3.8-2.4t-a95b-mxfp4-fp8
+tiers:
+  model_sanity:
+    benchmark: decode
+    ready_timeout_s: 6600
+    devices: 32
+    input_length: 4000
+    output_length: 1500
+    concurrency: 16
+    request_count: 160
+    warmup_count: 160
+    seed: 42
+    golden_tps_per_ppu: 23.0134375
+    tolerance_pct: 15
+    result_id: 595939

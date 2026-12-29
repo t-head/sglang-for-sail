@@ -1,4 +1,5 @@
 schema_version: ppu-test-policy/v1
+scope: pr
 recipe: test/ppu/recipes/MiniMaxAI/MiniMax-M3-FP8.yaml
 golden_model_key: minimax_m3_fp8
 accuracy_gate:

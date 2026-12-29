@@ -1,0 +1,16 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml
+variant: int8_810e
+tiers:
+  model_sanity:
+    benchmark: prefill
+    ready_timeout_s: 6600
+    devices: 1
+    input_length: 4000
+    output_length: 1
+    concurrency: 1
+    request_count: 10
+    warmup_count: 10
+    seed: 42
+    performance_baseline_established: false

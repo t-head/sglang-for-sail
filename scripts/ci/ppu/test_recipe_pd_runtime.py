@@ -300,6 +300,7 @@ class PDRuntimeTest(unittest.TestCase):
                 runner._flag_value(args, "--max-concurrency"), str(concurrency)
             )
             self.assertEqual(runner._flag_value(args, "--warmup-requests"), "0")
+            self.assertIn("--tokenize-prompt", args)
             self.assertEqual(
                 runner._flag_value(args, "--seed"), str(self.stage["seed"])
             )
@@ -401,7 +402,7 @@ class PDRuntimeTest(unittest.TestCase):
         cfg = copy.deepcopy(self.config)
         stage = cfg["stages"][0]
         stage.update(
-            cache="disabled", concurrencies=[3], request_count=6, warmup_count=1
+            cache="disabled", concurrencies=[3], request_count=6, warmup_count=3
         )
         stage["input"].update(input_length=256, prefix_length=0)
         workload = cfg["golden"]["performance"][stage["id"]]["workload"]
@@ -411,7 +412,9 @@ class PDRuntimeTest(unittest.TestCase):
         def launch(args, **kwargs):
             self.assertEqual(runner._flag_value(args, "--dataset-name"), "random")
             self.assertFalse(any(flag.startswith("--gsp-") for flag in args))
-            for flag in ("--tokenize-prompt", "--output-details", "--cache-report"):
+            self.assertNotIn("--tokenize-prompt", args)
+            self.assertEqual(runner._flag_value(args, "--warmup-requests"), "1")
+            for flag in ("--output-details", "--cache-report"):
                 self.assertIn(flag, args)
             spec = dict(
                 input_length=int(runner._flag_value(args, "--random-input-len")),
@@ -437,8 +440,9 @@ class PDRuntimeTest(unittest.TestCase):
                 cfg, {"worker": "http://worker"}, "http://router", lambda: None
             )
         flush.assert_not_called()
+        output_length = stage["input"]["output_length"]
         self.assertEqual(
-            calls, [(256, 1, 1, 1), (256, stage["input"]["output_length"], 3, 6)]
+            calls, [(256, output_length, 3, 3), (256, output_length, 3, 6)]
         )
         self.assertTrue(samples[0]["golden_passed"])
         row = measurement(stage["input"], 6, 3)
@@ -446,6 +450,43 @@ class PDRuntimeTest(unittest.TestCase):
         row["cache_report"].update(total_cached_tokens=768, cache_hit_rate_pct=50)
         with self.assertRaisesRegex(ValueError, "inconsistent PD cache report"):
             runner._pd_bench_metrics(row, stage["input"], 3, 6, 24)
+
+    def test_random_text_validates_client_throughput_and_server_cache_separately(self):
+        for output_length in (1, 1500):
+            spec = dict(input_length=4000, output_length=output_length, prefix_length=0)
+            # One reserved special token per prompt, plus independent text
+            # re-tokenization on the server. Throughput uses the client count.
+            row = measurement(spec, 4, 2)
+            row["total_input_tokens"] = 4 * 3999
+            row["input_throughput"] = row["total_input_tokens"] / row["duration"]
+            row["total_throughput"] = row["input_throughput"] + row["output_throughput"]
+            row["input_lens"] = [4000, 4002, 3998, 3999]
+            row["cache_report"]["total_prompt_tokens"] = sum(row["input_lens"])
+            metrics = runner._pd_bench_metrics(row, spec, 2, 4, 8)
+            self.assertEqual(metrics["output_throughput_per_ppu"], 12800 / 8)
+            for invalid in (
+                {"total_input_tokens": 4 * 4000 - 1},
+                {"total_input_tokens": 4 * 3980},
+                {"input_throughput": 4 * 4000 / row["duration"]},
+                {"total_throughput": row["output_throughput"]},
+                {"input_lens": [4000, 4002, 3998]},
+                {"input_lens": [4000, 4002, 3998, True]},
+                {"input_lens": [3500, 4500, 3998, 4001]},
+                {"input_lens": [3950, 4050, 3950, 4049]},
+                {"output_lens": [output_length - 1] * 4},
+                {"total_output_tokens": output_length * 4 - 1},
+                {
+                    "cache_report": {
+                        **row["cache_report"],
+                        "total_prompt_tokens": 4 * 3999,
+                    }
+                },
+            ):
+                with (
+                    self.subTest(output_length=output_length, invalid=invalid),
+                    self.assertRaises(ValueError),
+                ):
+                    runner._pd_bench_metrics({**row, **invalid}, spec, 2, 4, 8)
 
     def test_router_policies_and_explicit_mini_lb_fallback(self):
         pd = self.config["pd_config"]

@@ -1,0 +1,19 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml
+variant: mxfp4_decode
+golden_model_key: deepseek_v41_flash_1017_mxfp4
+tiers:
+  model_sanity:
+    benchmark: decode
+    ready_timeout_s: 6600
+    devices: 16
+    input_length: 4000
+    output_length: 1500
+    concurrency: 16
+    request_count: 160
+    warmup_count: 160
+    seed: 42
+    golden_tps_per_ppu: 105.0775
+    tolerance_pct: 15
+    result_id: 613551

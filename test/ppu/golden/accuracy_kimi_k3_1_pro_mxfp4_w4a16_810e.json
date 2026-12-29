@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "model": "kimi_k3_1_pro_mxfp4_w4a16",
+  "chip": "810e",
+  "precision": "mxfp4_w4a16",
+  "checkpoint": "moonshotai/Kimi-K3.1-Pro",
+  "checkpoint_tail": "moonshotai/Kimi-K3.1-Pro",
+  "benchmark": "gsm8k",
+  "evalscope_version": null,
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": [
+      "main"
+    ],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 32,
+    "tensor_parallel_size": 32,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": true,
+    "gpu_memory_utilization": 0.75,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "n": 1,
+    "top_p": 0.95,
+    "max_tokens": 32768,
+    "temperature": 1.0
+  },
+  "score": 0.9818,
+  "score_num": 1295,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": null,
+  "baseline_origin": "GSM8K from model-test-results #610574 (2026-12-24, SGLang 1.0.0, ZW-810E, mxfp4, TP32). The source ran the native MXFP4 checkpoint with the W4A16 kernel enabled. The dataset and serving fields describe the target CI configuration. The correct count is inferred from the reported score and 1,319 questions."
+}

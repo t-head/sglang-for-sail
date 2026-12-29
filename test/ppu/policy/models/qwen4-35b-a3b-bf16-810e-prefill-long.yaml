@@ -1,0 +1,19 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml
+variant: bf16_810e
+tiers:
+  model_sanity:
+    benchmark: prefill
+    preset: prefill_long
+    ready_timeout_s: 6600
+    devices: 2
+    input_length: 64000
+    output_length: 1
+    concurrency: 1
+    request_count: 10
+    warmup_count: 10
+    seed: 42
+    golden_tps_per_ppu: 7480.515
+    tolerance_pct: 15
+    result_id: 607955

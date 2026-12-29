@@ -234,7 +234,9 @@ valid_recipe_width() {
     case "$board:$width" in
         ZW-M890P:[248]|OAM-810E:[148]|OAM-810E:16) return 0 ;;
         # Additional single-node allocations needed by recipe-backed policies.
-        ZW-M890P:1) [[ "$nodes" == 1 && ( "$tier" == fast_sanity || "$tier" == light_perf ) ]] ;;
+        ZW-M890P:1)
+            [[ "$nodes" == 1 && ( "$tier" == fast_sanity || "$tier" == light_perf ||
+                ( "$tier" == model_sanity && "${PPU_CI_ONLINE_MODEL_SANITY:-false}" == true ) ) ]] ;;
         OAM-810E:2) [[ "$nodes" == 1 && ( "$tier" == fast_sanity || "$tier" == model_sanity || "$tier" == light_perf ) ]] ;;
         *) return 1 ;;
     esac
@@ -641,6 +643,9 @@ PY
     [[ "$(git -C "$infra_root" rev-parse HEAD)" == 497f428746aa63fa29d2035c2f2063a7c64aad6a ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
+    export PPU_CI_PD_GSM8K="${PPU_CI_PD_GSM8K:-false}"
+    [[ "$PPU_CI_PD_GSM8K" == false ||
+       ( "$mode" == e2e_perf && "$PPU_CI_PD_GSM8K" == true ) ]] || exit 2
     if [[ "$mode" == e2e_perf ]]; then
         # Bound the node count before Bash arithmetic or rank directory creation.
         if [[ ! "${RECIPE_NNODES:-}" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]]; then
@@ -649,7 +654,7 @@ PY
         fi
     else
         RECIPE_NNODES=${RECIPE_NNODES:-1}
-        [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
+        [[ "$RECIPE_NNODES" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] || exit 2
     fi
     INPUT_HOST_VOLUMES=""
     case "$mode" in
@@ -673,14 +678,13 @@ PY
                     echo "host access is not authorized for this run" >&2
                     exit 2
                 fi
-                # The host-network pool requires whole-host reservations; PD roles
-                # may use fewer cards. E2E PD has no authorized 810E pool.
+                # Reserve whole hosts even when a PD role uses fewer devices.
                 case "$PPU_CI_BOARD:${RECIPE_PPU_COUNT:?}:$mode:$RECIPE_NNODES" in
-                    ZW-M890P:8:*:*|OAM-810E:16:model_sanity:2) ;;
+                    ZW-M890P:8:fast_sanity:*|ZW-M890P:8:model_sanity:*|OAM-810E:16:model_sanity:2) ;;
+                    ZW-M890P:8:light_perf:2) ;;
+                    ZW-M890P:8:e2e_perf:*|OAM-810E:16:e2e_perf:[24]) ;;
                     *)
-                        if [[ "$mode" == e2e_perf ]]; then
-                            echo "PD host access requires a whole ZW-M890P host (8 cards per node)" >&2
-                        fi
+                        echo "Unsupported whole-host allocation for this board and tier" >&2
                         exit 2
                         ;;
                 esac
@@ -696,6 +700,13 @@ PY
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
+            # Keep the 330-minute budget. Online Nightly runs two full
+            # serving passes and Decode also scores GSM8K on the same worker.
+            model_queue=210 model_exec=120
+            if [[ "${PPU_CI_ONLINE_MODEL_SANITY:-false}" == true ]]; then
+                model_queue=120
+                model_exec=210
+            fi
             if [[ "$needs_host_access" == true ]]; then
                 # Single-host PD uses the normal action, not a one-Pod gang.
                 if (( RECIPE_NNODES > 1 )); then
@@ -711,8 +722,8 @@ PY
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-120}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-60}
                 elif [[ "$mode" == model_sanity ]]; then
-                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
-                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-$model_queue}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-$model_exec}
                 fi
             else
                 [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]] || exit 2
@@ -723,8 +734,8 @@ PY
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-75}
                 elif [[ "$mode" == model_sanity ]]; then
-                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
-                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
+                    QUEUE_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-$model_queue}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-$model_exec}
                 fi
             fi
             if [[ "$mode" == fast_sanity || "$mode" == model_sanity ]]; then
@@ -784,7 +795,7 @@ PY
                 python3 -I -B "$SCRIPT_DIR/recipe_bundle.py" check wheels "$PPU_CI_SOURCE_SHA"
             fi
             export PPU_CI_SKIP_WHEEL_INSTALL="$SKIP_WHEEL_INSTALL"
-            if [[ "$mode" == model_sanity ]]; then
+            if [[ "$mode" == model_sanity || "$PPU_CI_PD_GSM8K" == true ]]; then
                 verify_evalscope_wheels
             fi
             ;;
@@ -870,7 +881,11 @@ else:
         keys += ["PPU_CI_RECIPE_TREE_SHA256"]
     if os.environ.get("PPU_CI_CHECKPOINT_PATH"):
         keys += ["PPU_CI_CHECKPOINT_REPO", "PPU_CI_CHECKPOINT_PATH"]
-    if os.environ["TIER"] == "model_sanity":
+    if os.environ["TIER"] == "e2e_perf":
+        keys.append("PPU_CI_PD_GSM8K")
+    if os.environ["TIER"] == "model_sanity" or (
+        os.environ["TIER"] == "e2e_perf" and os.environ["PPU_CI_PD_GSM8K"] == "true"
+    ):
         keys += ["PPU_CI_GSM8K_PATH"]
     if os.environ["TIER"] == "unit_test":
         keys += [
@@ -905,6 +920,7 @@ for key, value in values.items():
         "PPU_CI_HF_MODEL_REVISION",
         "PPU_CI_HF_MODEL_REVISION_REPO",
         "PPU_CI_CHECKPOINT_REPO",
+        "PPU_CI_PD_GSM8K",
         "PPU_CI_SKIP_WHEEL_INSTALL",
         "PPU_CI_RECIPE_TREE_SHA256",
         "PPU_CI_POD_STOP_GRACE_SECONDS",

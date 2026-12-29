@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "model": "kimi_k3_int4_w4a16",
+  "chip": "810e",
+  "performance": {
+    "bench-4000-1500-c64": {
+      "workload": {
+        "engine": "sglang_bench",
+        "input": {
+          "input_length": 4000,
+          "output_length": 1500,
+          "range_ratio": 1.0,
+          "prefix_length": 0
+        },
+        "concurrencies": [
+          64
+        ],
+        "request_count": 640,
+        "warmup_count": 640,
+        "seed": 42,
+        "ignore_eos": true,
+        "cache": "disabled"
+      },
+      "metrics": {
+        "output_throughput": {
+          "value": 422.14,
+          "direction": "higher",
+          "unit": "tok/s",
+          "tolerance_pct": 15
+        },
+        "output_throughput_per_ppu": {
+          "value": 6.5959375,
+          "direction": "higher",
+          "unit": "tok/s/PPU",
+          "tolerance_pct": 15
+        },
+        "ttft_mean_ms": {
+          "value": 6285.68,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        },
+        "tpot_mean_ms": {
+          "value": 140.06,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        }
+      }
+    }
+  }
+}

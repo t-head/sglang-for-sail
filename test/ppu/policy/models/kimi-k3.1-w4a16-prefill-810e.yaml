@@ -1,0 +1,18 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/moonshotai/Kimi-K3.1.yaml
+variant: w4a16_prefill_810e
+tiers:
+  model_sanity:
+    benchmark: prefill
+    ready_timeout_s: 6600
+    devices: 32
+    input_length: 4000
+    output_length: 1
+    concurrency: 1
+    request_count: 10
+    warmup_count: 10
+    seed: 42
+    golden_tps_per_ppu: 133.2946875
+    tolerance_pct: 15
+    result_id: 607998

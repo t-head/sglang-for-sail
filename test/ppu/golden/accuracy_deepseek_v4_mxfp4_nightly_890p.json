@@ -1,0 +1,48 @@
+{
+  "precision": "mxfp4_fp8",
+  "schema_version": 2,
+  "model": "deepseek_v4_mxfp4_nightly",
+  "chip": "890p",
+  "checkpoint": "T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken",
+  "checkpoint_tail": "T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken",
+  "benchmark": "gsm8k",
+  "evalscope_version": null,
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": [
+      "main"
+    ],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 8,
+    "tensor_parallel_size": 8,
+    "data_parallel_size": 8,
+    "enable_expert_parallel": true,
+    "gpu_memory_utilization": 0.7,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "n": 1,
+    "top_p": 1,
+    "extra_body": {
+      "reasoning_effort": "high",
+      "chat_template_kwargs": {
+        "thinking": true
+      }
+    },
+    "max_tokens": 384000,
+    "temperature": 1
+  },
+  "score": 0.9659,
+  "score_num": 1274,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": null,
+  "baseline_origin": "GSM8K from model-test-results #610518 (2026-12-24, SGLang 1.0.0, ZW-M890P, MXFP4-FP8). Source used 1P1D with TP4/EP4 prefill and TP8/DP8/EP8 DSPARK decode and eval batch 64. Serving fields describe the decode worker. Dataset settings describe the target CI configuration. The correct count is inferred from the reported score and 1,319 questions."
+}

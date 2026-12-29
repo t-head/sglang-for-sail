@@ -52,12 +52,15 @@ from recipe_pd_gid import candidates, gid_plans
 from recipe_performance import (
     BENCH_WORKLOAD_FIELDS,
     CHAT_BENCH_ENGINE,
+    online_result,
+    online_workload,
     performance_meets_golden,
     validate_performance_golden_metrics,
     validate_performance_workload,
 )
 from recipe_policy import (
     STEADY_STATE_METRIC,
+    checkpoint_lookup_id,
     default_checkpoint,
     load_policy,
     resolve_test,
@@ -87,6 +90,7 @@ MODEL_SANITY_QUESTIONS = (
 # Full-model graph capture and cold DeepGEMM compilation can exceed 30 minutes.
 SINGLE_NODE_READY_TIMEOUT = 3600
 DEFAULT_MODEL_SANITY_READY_TIMEOUT = 2400
+PD_GSM8K_TIMEOUT_S = 7200
 
 
 def phase(name):
@@ -1072,21 +1076,39 @@ def read_eval_reviews(directory, expected, score, count):
     return rows, correct
 
 
-def evaluate(stage, config):
+def evaluate(stage, config, base_url=HOST):
     from evalscope import TaskConfig, run_task
 
     phase("gsm8k_eval")
     dataset = _load_yaml(REPO_ROOT / "test/ppu/policy/datasets/gsm8k.yaml")
-    golden_path, chip = golden_path_for(config)
+    golden_path, chip = golden_path_for({**config, "tier": "model_sanity"})
     try:
         golden = json.loads((REPO_ROOT / golden_path).read_text())
     except FileNotFoundError as exc:
-        if chip != "810e":
+        if config.get("accuracy_baseline_established") is not False and (
+            chip != "810e" or config.get("gsm8k")
+        ):
             raise ValueError(f"missing measured GSM8K golden: {golden_path}") from exc
         golden = None
     else:
         if not isinstance(golden, dict):
             raise ValueError(f"invalid GSM8K golden: {golden_path}")
+    if config.get("gsm8k"):
+        # Use the checkpoint generation settings for both Decode and PD.
+        # On the first run use the standard full-dataset generation budget.
+        stage = {
+            "dataset": "gsm8k@2026-11",
+            "limit": None,
+            "seed": 42,
+            "eval_batch_size": 16,
+            "generation": golden["generation"]
+            if golden is not None
+            else {
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "max_tokens": 10240,
+            },
+        }
     expected = dataset["num_expected"]
     dataset_id = f"{dataset['id']}@{dataset['version']}"
     dataset_options = {
@@ -1105,7 +1127,11 @@ def evaluate(stage, config):
         or golden["chip"] != chip
         or golden["model"] != config["golden_model_key"]
         or golden["checkpoint"] != config["hf_model_id"]
-        or golden["serving"]["ppu_count"] != config["ppu_count"]
+        # An exact checkpoint on the same board can reuse an accuracy reference
+        # measured at another TP. Its serving layout is measurement provenance.
+        or type(golden["serving"]["ppu_count"]) is not int
+        or golden["serving"]["ppu_count"] < 1
+        or ("precision" in golden and golden["precision"] != config.get("precision"))
         or golden["generation"] != stage["generation"]
         or golden["dataset"]
         != {**dataset_options, "num_expected": expected, "dataset_id": dataset_id}
@@ -1116,7 +1142,7 @@ def evaluate(stage, config):
     options = eval_task_options(
         stage,
         model=MODEL,
-        api_url=HOST + "/v1",
+        api_url=base_url + "/v1",
         dataset_options=dataset_options,
         filters=dataset["filters"],
         dataset_path=os.environ.get("PPU_CI_GSM8K_PATH", "/assets/gsm8k"),
@@ -1164,6 +1190,24 @@ def bench_module_name():
     )
 
 
+def _offline_random_dataset():
+    """Permit a single local ShareGPT snapshot without a Hub refs/main file."""
+    cache = os.environ.get("HF_HUB_CACHE")
+    if os.environ.get("HF_HUB_OFFLINE") != "1" or not cache:
+        return None
+    root = Path(cache) / "datasets--anon8231489123--ShareGPT_Vicuna_unfiltered"
+    if (root / "refs/main").is_file():
+        return None  # Respect the Hub's explicit revision.
+    name = "ShareGPT_V3_unfiltered_cleaned_split.json"
+    files = [p for p in (root / "snapshots").glob(f"*/{name}") if p.is_file()]
+    if len(files) != 1 or not files[0].resolve().is_relative_to(root.resolve()):
+        raise ValueError(
+            "Offline random benchmark needs ShareGPT_Vicuna_unfiltered "
+            "with refs/main or one unambiguous cached snapshot"
+        )
+    return str(files[0])
+
+
 def bench(
     stage,
     config,
@@ -1191,6 +1235,10 @@ def bench(
         base_url=base_url,
         gsp=gsp,
     )
+    if gsp and stage["input"]["prefix_length"] == 0:
+        dataset = _offline_random_dataset()
+        if dataset is not None:
+            args.extend(["--dataset-path", dataset])
     parsed = _run_bench_command(args, output, timeout, check, preserve_cache=gsp)
     if parsed["completed"] != requests or parsed["max_concurrency"] != concurrency:
         raise ValueError("native benchmark did not complete every request")
@@ -1201,23 +1249,31 @@ def bench(
     return parsed
 
 
-def _run_bench_command(args, output, timeout, check, *, preserve_cache=False):
+def _run_bench_command(
+    args, output, timeout, check, *, preserve_cache=False, stdin=None
+):
+    # The client automatically flushes the server cache in CI. Preserve
+    # the configured warmup semantics in both monitored and local runs.
+    env = {**os.environ, "SGLANG_IS_IN_CI": "0"} if preserve_cache else None
     with output.with_suffix(".log").open("wb") as log:
         if check is None:
             subprocess.run(
-                args, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=True
+                args,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+                check=True,
+                env=env,
             )
         else:
             check()
             process = subprocess.Popen(
                 args,
+                stdin=stdin,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env={
-                    **os.environ,
-                    **({"SGLANG_IS_IN_CI": "0"} if preserve_cache else {}),
-                },
+                env=env,
             )
             try:
                 deadline = time.monotonic() + timeout
@@ -1238,41 +1294,73 @@ def _run_bench_command(args, output, timeout, check, *, preserve_cache=False):
     return json.loads(row)
 
 
-def run_evaluation(stage, config):
+def run_evaluation(stage, config, *, base_url=HOST, check=None):
     eval_site = os.environ.get("PPU_CI_EVAL_SITE")
     if not eval_site:
-        return evaluate(stage, config)
+        return evaluate(stage, config, base_url)
     args = [
         stage,
         {
             key: config[key]
-            for key in ("golden_model_key", "hf_model_id", "ppu_count", "hardware")
+            for key in (
+                "golden_model_key",
+                "hf_model_id",
+                "ppu_count",
+                "hardware",
+                "precision",
+                "gsm8k",
+                "accuracy_baseline_established",
+            )
+            if key in config
         },
+        base_url,
     ]
     launcher = (
         "import runpy, sys; sys.path[:0] = sys.argv[1:3]; del sys.argv[1:3]; "
         "runpy.run_module('recipe_runner', run_name='__main__')"
     )
     phase("gsm8k_eval")
+    cmd = [
+        sys.executable,
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        launcher,
+        eval_site,
+        str(Path(__file__).resolve().parent),
+        "--eval-worker",
+    ]
+    result = RESULTS / "gsm8k-result.json"
+    if check is not None:
+        # While EvalScope runs, keep observing server exits and peer failures.
+        with tempfile.TemporaryFile() as request_data:
+            request_data.write(json.dumps(args).encode())
+            request_data.seek(0)
+            return _run_bench_command(
+                cmd, result, PD_GSM8K_TIMEOUT_S, check, stdin=request_data
+            )
     with (RESULTS / "evalscope.log").open("wb") as log:
         subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-S",
-                "-B",
-                "-c",
-                launcher,
-                eval_site,
-                str(Path(__file__).resolve().parent),
-                "--eval-worker",
-            ],
+            cmd,
             input=json.dumps(args).encode(),
             stdout=log,
             stderr=subprocess.STDOUT,
             check=True,
         )
-    return json.loads((RESULTS / "gsm8k-result.json").read_text())
+    return json.loads(result.read_text())
+
+
+def _checkpoint_target(config):
+    repo = checkpoint_lookup_id(config)
+    revision = _model_revision(config["hf_model_id"])
+    if config.get("requires_assets_map") and (
+        revision is not None
+        or os.environ.get("PPU_CI_CHECKPOINT_REPO") != repo
+        or not os.environ.get("PPU_CI_CHECKPOINT_PATH")
+    ):
+        raise ValueError(f"variant requires local asset mapping for {repo}")
+    return repo, revision
 
 
 def _model_revision(repo_id):
@@ -1661,7 +1749,8 @@ def _pd_role_config(config, role, index, addresses, gid):
             "master_port": role.get("dist_port", role["nccl_port"]),
         },
     )
-    width = pd["nodes"][placement["node"]]["devices"]
+    # The allocator reserves a whole host even for a narrow prefill role.
+    width = config["devices_per_node"]
     visible = [
         device.strip()
         for device in os.environ.get(
@@ -2085,8 +2174,29 @@ def _pd_bench_metrics(
     ):
         if not number(row.get(key)) or row[key] != expected:
             raise ValueError("PD benchmark fixed IO mismatch")
+    # Native random requests are sent as text. The client counts the sampled
+    # IDs (less tokenizer special tokens) for throughput, whereas cache usage
+    # and input_lens count the server's re-tokenized prompts.
+    target = spec["input_length"]
+    text_input = dataset == "random"
+    prompt_lengths = row.get("input_lens")
+    if (
+        not isinstance(prompt_lengths, list)
+        or len(prompt_lengths) != count
+        or any(type(n) is not int or n <= 0 for n in prompt_lengths)
+    ):
+        raise ValueError("PD benchmark request details mismatch")
+    if text_input:
+        # Bound both individual outliers and aggregate drift. Opposite errors
+        # must not cancel each other out in an otherwise plausible total.
+        drift = [abs(n - target) for n in prompt_lengths]
+        if max(drift) > max(8, target // 10) or sum(drift) > count * max(
+            8, target // 100
+        ):
+            raise ValueError("native text prompt lengths differ from workload")
+    elif any(n != target for n in prompt_lengths):
+        raise ValueError("PD benchmark request details mismatch")
     for key, expected in (
-        ("input_lens", spec["input_length"]),
         ("output_lens", spec["output_length"]),
         ("errors", None),
     ):
@@ -2107,13 +2217,15 @@ def _pd_bench_metrics(
     duration = row.get("duration")
     if not number(duration) or duration <= 0:
         raise ValueError("invalid PD benchmark duration")
-    input_total, output_total = (
-        count * spec["input_length"],
-        count * spec["output_length"],
-    )
+    input_total = row.get("total_input_tokens")
+    output_total = count * spec["output_length"]
+    min_input = max(1, target - 8) if text_input else target
     if (
-        row.get("total_input_tokens") != input_total
-        or row.get("total_output_tokens") != output_total
+        type(input_total) is not int
+        or input_total % count
+        or not min_input * count <= input_total <= target * count
+        or type(row.get("total_output_tokens")) is not int
+        or row["total_output_tokens"] != output_total
     ):
         raise ValueError("PD benchmark token totals mismatch")
     for key, total in (
@@ -2136,14 +2248,19 @@ def _pd_bench_metrics(
     if (
         not isinstance(cached, list)
         or len(cached) != count
-        or any(type(v) is not int or not 0 <= v <= spec["input_length"] for v in cached)
+        or any(
+            type(v) is not int or not 0 <= v <= n
+            for v, n in zip(cached, prompt_lengths)
+        )
         or not isinstance(report, dict)
     ):
         raise ValueError("invalid PD cache report")
+    server_total = sum(prompt_lengths)
     if (
-        report.get("total_prompt_tokens") != input_total
+        report.get("total_prompt_tokens") != server_total
         or report.get("total_cached_tokens") != sum(cached)
-        or report.get("cache_hit_rate_pct") != round(sum(cached) / input_total * 100, 2)
+        or report.get("cache_hit_rate_pct")
+        != round(sum(cached) / server_total * 100, 2)
         or (not chat and not spec["prefix_length"] and any(cached))
     ):
         raise ValueError("inconsistent PD cache report")
@@ -2166,7 +2283,11 @@ def _pd_bench_metrics(
 def _pd_performance(config, endpoints, base_url, check):
     phase("micro_e2e")
     golden = config["golden"]
-    if (
+    collecting = config.get("baseline_established") is False
+    if collecting:
+        if golden is not None:
+            raise ValueError("performance collection cannot override a Golden")
+    elif (
         not isinstance(golden, dict)
         or golden.get("model") != config["golden_model_key"]
     ):
@@ -2176,13 +2297,15 @@ def _pd_performance(config, endpoints, base_url, check):
         spec = stage["input"]
         workload = {key: stage[key] for key in sorted(BENCH_WORKLOAD_FIELDS)}
         validate_performance_workload(workload)
-        baseline = golden.get("performance", {}).get(stage["id"], {})
-        if baseline.get("workload") != workload:
-            raise ValueError("performance Golden workload mismatch")
-        rules = baseline.get("metrics")
-        validate_performance_golden_metrics(rules, stage["engine"])
+        if not collecting:
+            baseline = golden.get("performance", {}).get(stage["id"], {})
+            if baseline.get("workload") != workload:
+                raise ValueError("performance Golden workload mismatch")
+            rules = baseline.get("metrics")
+            validate_performance_golden_metrics(rules, stage["engine"])
         chat = stage["engine"] == CHAT_BENCH_ENGINE
-        # Warm the shared prefix for GSP or the full prompt for uncached random.
+        # Shared-prefix workloads prime only the prefix. Native random uses
+        # an independent full-shape pass with the same client concurrency.
         warm_length = spec["prefix_length"] or spec["input_length"]
         if chat:
             prefill_url = next(
@@ -2268,9 +2391,11 @@ def _pd_performance(config, endpoints, base_url, check):
                         gsp=True,
                     )
                     bench(
-                        {**stage, "input": warm_spec},
+                        {**stage, "input": warm_spec}
+                        if spec["prefix_length"]
+                        else stage,
                         config,
-                        1,
+                        1 if spec["prefix_length"] else concurrency,
                         warmups,
                         label + "-warm",
                         **kwargs,
@@ -2286,7 +2411,7 @@ def _pd_performance(config, endpoints, base_url, check):
                 metrics = _pd_bench_metrics(
                     row, spec, concurrency, requests, config["ppu_count"], chat=chat
                 )
-                if not performance_meets_golden(metrics, rules):
+                if not collecting and not performance_meets_golden(metrics, rules):
                     raise ValueError("performance Golden gate failed")
                 check()
                 samples.append(
@@ -2297,7 +2422,11 @@ def _pd_performance(config, endpoints, base_url, check):
                         repeat=repeat,
                         workload=workload,
                         metrics=metrics,
-                        golden_passed=True,
+                        **(
+                            {"baseline_established": False}
+                            if collecting
+                            else {"golden_passed": True}
+                        ),
                     )
                 )
     return samples
@@ -2327,6 +2456,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
     deadline = start + config.get(
         "execution_timeout_s",
         pd["ready_timeout_s"]
+        + (PD_GSM8K_TIMEOUT_S if config.get("gsm8k") else 0)
         + sum(
             s["timeout_s"] * 2 * len(s["concurrencies"]) * s["repeats"]
             for s in config["stages"]
@@ -2568,6 +2698,14 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                 for url in endpoints.values():
                     wait(lambda url=url: _pd_health(url), ready_deadline)
                 result["cold_start_s"] = round(time.monotonic() - start, 3)
+                if config.get("gsm8k"):
+                    # Evaluate through the active PD router, never a role-local URL.
+                    eval_start = time.monotonic()
+                    result.update(
+                        run_evaluation(None, config, base_url=base_url, check=check)
+                    )
+                    result["eval_s"] = round(time.monotonic() - eval_start, 3)
+                    check()
                 measure_start = time.monotonic()
                 result["performance"] = _pd_performance(
                     config, endpoints, base_url, check
@@ -2614,7 +2752,9 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
         else:
             write(f"exit-rank-{rank}.json", exit_code=0, reason="authorized_cleanup")
         check()
-        result["outcome"] = "pass"
+        result["outcome"] = (
+            "pass" if result.get("accuracy_within_band", True) else "fail"
+        )
         return result
     except BaseException as exc:
         write(
@@ -2927,6 +3067,44 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
     }
 
 
+def _run_online_benchmark(config):
+    """Measure a fixed random workload and score Decode via the same server."""
+    cfg = config["online_bench"]
+    workload = online_workload(cfg)
+    start = time.monotonic()
+    for phase_name, count in (
+        ("warmup", cfg["warmup_count"]),
+        ("measure", cfg["request_count"]),
+    ):
+        # The serving client validates each request, the token counts, the
+        # duration and the absence of cached tokens in both passes.
+        row = bench(
+            workload,
+            config,
+            cfg["concurrency"],
+            count,
+            phase_name,
+            timeout=3600,
+            gsp=True,
+        )
+    measurement = online_result(
+        cfg,
+        devices=config["ppu_count"],
+        duration=row["duration"],
+        total_input_tokens=row["total_input_tokens"],
+    )
+    result = {"online": measurement, "bench_s": round(time.monotonic() - start, 3)}
+    if config["gsm8k"]:
+        start = time.monotonic()
+        result.update(run_evaluation(None, config))
+        result["eval_s"] = round(time.monotonic() - start, 3)
+    passed = measurement.get("passed", True) and result.get(
+        "accuracy_within_band", True
+    )
+    result["outcome"] = "pass" if passed else "fail"
+    return result
+
+
 def run(policy_path, tier, queue_s):
     policy = load_policy(policy_path, tier=tier)
     assets = RESULTS.parent / "assets.json"
@@ -2998,8 +3176,11 @@ def run(policy_path, tier, queue_s):
             or eff_launched != list(range(expected_width))
         ):
             raise ValueError("incorrect recipe identity or device width")
-    revision = _model_revision(effective["hf_model_id"])
-    uses_cache_ref = revision is None and "PPU_CI_HF_CACHE_ROOT" in os.environ
+    repo, revision = _checkpoint_target(effective)
+    uses_cache_ref = revision is None and (
+        "PPU_CI_HF_CACHE_ROOT" in os.environ
+        or effective.get("requires_assets_map", False)
+    )
     ready_timeout = (
         policy["tiers"][tier].get("ready_timeout_s", DEFAULT_MODEL_SANITY_READY_TIMEOUT)
         if tier == "model_sanity"
@@ -3014,7 +3195,7 @@ def run(policy_path, tier, queue_s):
     else:
         phase("model_cache_check")
         model_path, snapshot_revision = _resolve_gang_snapshot(
-            effective["hf_model_id"],
+            repo,
             revision,
             nnodes=expected_nnodes,
             node_rank=node_rank,
@@ -3132,6 +3313,11 @@ def run(policy_path, tier, queue_s):
             cold_start_s=round(cold_total + result["cold_start_s"], 3),
             sse_verified=True,
         )
+    elif "online_bench" in config:
+        with server(config, "model_sanity", result, ready_timeout, **server_kwargs):
+            result["cold_start_s"] = round(result["cold_start_s"] + warm_s, 3)
+            result.update(_run_online_benchmark(config))
+        return result
     else:
         stages = {stage["kind"]: stage for stage in policy["tiers"][tier]["stages"]}
         with server(config, "model_sanity", result, ready_timeout, **server_kwargs):

@@ -1,4 +1,5 @@
 schema_version: ppu-test-policy/v1
+scope: pr
 recipe: test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml
 golden_model_key: deepseek_v41_flash_1017_mxfp4
 accuracy_gate:

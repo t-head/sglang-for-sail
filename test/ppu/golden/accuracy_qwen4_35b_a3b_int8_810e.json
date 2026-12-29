@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "model": "qwen4_35b_a3b_int8",
+  "chip": "810e",
+  "precision": "int8",
+  "checkpoint": "Qwen/Qwen4-35B-A3B",
+  "checkpoint_tail": "Qwen/Qwen4-35B-A3B",
+  "benchmark": "gsm8k",
+  "evalscope_version": null,
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": [
+      "main"
+    ],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 1,
+    "tensor_parallel_size": 1,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": false,
+    "gpu_memory_utilization": 0.89,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "n": 1,
+    "min_p": 0.0,
+    "top_k": 20,
+    "top_p": 0.95,
+    "max_tokens": 32768,
+    "temperature": 1.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "score": 0.9727,
+  "score_num": 1283,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": null,
+  "baseline_origin": "GSM8K from model-test-results #605194 (2026-12-16, SGLang 1.0.0, ZW-810E, MoE W8A8 INT8, TP2 with NEXTN). Cross-checked against #605061. Retained the historical accuracy reference after the drop in #611636. Only the GSM8K score is reused for TP1. The dataset and serving fields describe the target CI configuration. The correct count is inferred from the reported score and 1,319 questions."
+}

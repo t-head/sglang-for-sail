@@ -386,6 +386,15 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         job_enabled(jobs["evalscope-wheels"], context, needs),
                         effective == "model_sanity",
                     )
+                    if effective == "e2e_perf":
+                        needs["plan"]["outputs"]["has-pd-gsm8k"] = "true"
+                        self.assertTrue(
+                            job_enabled(jobs["evalscope-wheels"], context, needs)
+                        )
+                        needs["plan"]["outputs"]["deduped-noop"] = "true"
+                        self.assertFalse(
+                            job_enabled(jobs["evalscope-wheels"], context, needs)
+                        )
                     for item in jobs["plan"]["steps"]:
                         if "offline test dependencies" in item.get("name", ""):
                             self.assertEqual(
@@ -835,6 +844,12 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 recipe_select.select("e2e_perf", MODEL, mark_generate_only=True),
                 {"include": [entry]},
             )
+        accurate = {**collocated, "gsm8k": True, "stages": resolved["stages"]}
+        with mock.patch.object(recipe_select, "resolve_test", return_value=accurate):
+            self.assertEqual(
+                recipe_select.select("e2e_perf", MODEL, mark_generate_only=True),
+                {"include": [dict(entry, gsm8k=True)]},
+            )
         for nodes in (2, 4, 64):
             plan = {
                 **resolved,
@@ -950,6 +965,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         line.split("=", 1) for line in out.read_text().splitlines()
                     )
                     self.assertEqual(outputs["tier"], "e2e_perf")
+                    self.assertEqual(outputs["has_pd_gsm8k"], "false")
                     self.assertEqual(outputs["source"], SHA)
                     self.assertEqual(outputs["artifact"], artifact)
                     self.assertEqual(outputs["run_id"], run_id)
@@ -970,6 +986,18 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 result = run_plan(**update)
                 self.assertNotEqual(result.returncode, 0, (update, result.stdout))
 
+            pd_accuracy = dict(multi, board="OAM-810E", ppu_count=16, gsm8k=True)
+            result = run_plan(MATRIX=json.dumps({"include": [single, pd_accuracy]}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("has_pd_gsm8k=true", out.read_text())
+            for entry in (
+                dict(pd_accuracy, ppu_count=8),
+                dict(pd_accuracy, nnodes=1),
+                dict(pd_accuracy, gsm8k="true"),
+            ):
+                with self.subTest(entry=entry):
+                    result = run_plan(MATRIX=json.dumps({"include": [entry]}))
+                    self.assertNotEqual(result.returncode, 0)
             generate = dict(multi, generate_only=True)
             image_only = {
                 "PR_HEAD": "",
@@ -978,7 +1006,13 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "IMAGE_TAG": "test",
                 "EXPECT_MARKER": "true",
             }
-            for entries in ([single], [multi], [generate, single], [generate, invalid]):
+            for entries in (
+                [single],
+                [multi],
+                [generate, single],
+                [generate, invalid],
+                [dict(generate, gsm8k=True)],
+            ):
                 with self.subTest(entries=entries):
                     result = run_plan(
                         **image_only, MATRIX=json.dumps({"include": entries})
@@ -1188,6 +1222,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
             self.assertEqual(rendered(single["timeout-minutes"], context), str(timeout))
 
     def test_trusted_prepare_reserves_entire_pd_host_and_creates_barrier(self):
+        import hashlib
+
         scripts = ROOT / "scripts/ci/ppu"
         with tempfile.TemporaryDirectory() as directory, use_catalog() as source:
             root = Path(directory).resolve()
@@ -1199,6 +1235,29 @@ class PerformanceWorkflowTest(unittest.TestCase):
             for path in (backend, trusted, scratch, workspace / "wheels"):
                 path.mkdir(parents=True)
             (policies / "fixture-810e.yaml").write_text("hardware: zhenwu_810e\n")
+            pd_810e = "pd-fixture-810e"
+            recipe = workspace / "test/ppu/recipes/fixture/PD.yaml"
+            recipe.with_name("PD810E.yaml").write_text(
+                recipe.read_text()
+                .replace("zhenwu_m890", "zhenwu_810e")
+                .replace("mxfp4_fp8", "w8a8_int8")
+            )
+            (policies / f"{pd_810e}.yaml").write_text(
+                (policies / f"{MODEL}.yaml")
+                .read_text()
+                .replace("fixture/PD.yaml", "fixture/PD810E.yaml")
+                .replace(
+                    "  e2e_perf:\n",
+                    "  e2e_perf:\n    baseline_established: false\n"
+                    "    gsm8k: true\n    accuracy_baseline_established: false\n",
+                )
+            )
+            wheels = workspace / "evalscope-wheels"
+            wheels.mkdir()
+            (wheels / "test.whl").write_bytes(b"test")
+            (wheels / "SHA256SUMS").write_text(
+                f"{hashlib.sha256(b'test').hexdigest()}  test.whl\n"
+            )
             for name in (
                 "run_recipe_cluster.sh",
                 "recipe_cluster_config.py",
@@ -1238,7 +1297,11 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 ("e2e_perf", MODEL, "ZW-M890P", 65, 8, True, 2),
                 ("e2e_perf", MODEL, "ZW-M890P", 2**64 + 2, 8, True, 2),
                 ("e2e_perf", SINGLE_MODEL, "ZW-M890P", 1, 4, True, 2),
-                ("e2e_perf", "fixture-810e", "OAM-810E", 2, 16, True, 2),
+                ("e2e_perf", pd_810e, "OAM-810E", 2, 16, True, 1),
+                ("e2e_perf", pd_810e, "OAM-810E", 3, 16, True, 2),
+                ("e2e_perf", pd_810e, "OAM-810E", 4, 8, True, 2),
+                ("e2e_perf", pd_810e, "OAM-810E", 4, 16, False, 2),
+                ("e2e_perf", pd_810e, "OAM-810E", 4, 16, True, 0),
                 ("fast_sanity", MODEL, "ZW-M890P", 1, 8, True, 2),
                 ("fast_sanity", "fixture-810e", "OAM-810E", 1, 16, True, 2),
                 ("fast_sanity", "fixture-810e", "OAM-810E", 1, 16, False, 0),
@@ -1278,6 +1341,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
                             "RECIPE_PPU_COUNT": str(width),
                             "PPU_CI_BOARD": board,
                             "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": str(allow).lower(),
+                            "PPU_CI_PD_GSM8K": str(model == pd_810e).lower(),
+                            "PPU_CI_GSM8K_PATH": str(root / "gsm8k"),
                         },
                         capture_output=True,
                         text=True,
@@ -1305,9 +1370,13 @@ class PerformanceWorkflowTest(unittest.TestCase):
                             elif not allow:
                                 self.assertIn("host access is not authorized", log)
                             else:
-                                self.assertIn("requires a whole ZW-M890P host", log)
+                                self.assertIn("Unsupported whole-host allocation", log)
                         continue
                     output = out.read_text()
+                    self.assertEqual(
+                        f"PPU_CI_GSM8K_PATH={root}/gsm8k" in output, model == pd_810e
+                    )
+                    self.assertEqual("PPU_CI_PD_GSM8K=true" in output, model == pd_810e)
                     self.assertIn("launch_mode=each-node\n", output)
                     worker_dir = root / "worker-view" / raw.name
                     self.assertIn(
@@ -1354,6 +1423,10 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "recipe_container.sh": (
                     'printf "%s/%s\\n" "$PPU_CI_NODE_RANK" "$PPU_CI_NNODES"'
                     ' > "$PPU_CI_ARTIFACT_DIR/invocation"\n'
+                    'if [[ -n "${PPU_CI_EVAL_WHEEL_DIR:-}" ]]; then\n'
+                    '    printf "%s" "$PPU_CI_EVAL_WHEEL_DIR"'
+                    ' > "$PPU_CI_ARTIFACT_DIR/eval-wheels"\n'
+                    "fi\n"
                 ),
             }.items():
                 (scripts / name).write_text(text)
@@ -1374,6 +1447,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 (1, 0, "ZW-M890P", 8, True),
                 (2, 1, "ZW-M890P", 8, True),
                 (4, 3, "ZW-M890P", 8, True),
+                (6, 5, "ZW-M890P", 8, True),
                 (64, 63, "ZW-M890P", 8, True),
                 ("", 0, "ZW-M890P", 8, False),
                 (0, 0, "ZW-M890P", 8, False),
@@ -1382,7 +1456,12 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 (2, 2, "ZW-M890P", 8, False),
                 (2, 2**64, "ZW-M890P", 8, False),
                 (1, 0, "ZW-M890P", 4, False),
-                (2, 1, "OAM-810E", 16, False),
+                (1, 0, "OAM-810E", 16, False),
+                (2, 0, "OAM-810E", 16, True),
+                (2, 1, "OAM-810E", 16, True),
+                (3, 0, "OAM-810E", 16, False),
+                (4, 3, "OAM-810E", 16, True),
+                (4, 3, "OAM-810E", 8, False),
             ):
                 with (
                     self.subTest(nodes=nodes, rank=rank, board=board, width=width),
@@ -1403,6 +1482,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
                             "PPU_CI_SOURCE_SHA": SHA,
                             "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
                             "PPU_CI_RECIPE_IMAGE_KEY": "a" * 64,
+                            "PPU_CI_PD_GSM8K": str(board == "OAM-810E").lower(),
+                            "PPU_CI_GSM8K_PATH": str(root / "cache"),
                         },
                         capture_output=True,
                         text=True,
@@ -1419,6 +1500,13 @@ class PerformanceWorkflowTest(unittest.TestCase):
                     self.assertEqual(
                         (worker / "invocation").read_text(), f"{rank}/{nodes}\n"
                     )
+                    wheels = worker / "eval-wheels"
+                    if rank == 0 and board == "OAM-810E":
+                        self.assertEqual(
+                            wheels.read_text(), str(root / "evalscope-wheels")
+                        )
+                    else:
+                        self.assertFalse(wheels.exists())
 
     def test_existing_multinode_slot_eval_skip_and_checked_public_only(self):
         jobs = self.nightly["jobs"]
@@ -1495,7 +1583,28 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 for s in job["steps"]
                 if s.get("name") == "Fetch the isolated evaluator wheelhouse"
             )
-            self.assertEqual(evaluator["if"], "env.TIER == 'model_sanity'")
+            for tier, gsm8k, enabled in (
+                ("model_sanity", False, True),
+                ("e2e_perf", False, False),
+                ("e2e_perf", True, True),
+                ("fast_sanity", True, False),
+            ):
+                with self.subTest(job=name, tier=tier, gsm8k=gsm8k):
+                    context = {
+                        "needs": {"plan": {"outputs": {"tier": tier}}},
+                        "matrix": {"gsm8k": gsm8k},
+                    }
+                    flag = rendered(job["env"]["PPU_CI_PD_GSM8K"], context)
+                    self.assertEqual(
+                        flag, "true" if tier == "e2e_perf" and gsm8k else "false"
+                    )
+                    self.assertEqual(
+                        expression(
+                            evaluator["if"],
+                            {"env": {"TIER": tier, "PPU_CI_PD_GSM8K": flag}},
+                        ),
+                        enabled,
+                    )
             for stage in ("prepare", "cluster", "finalize", "evidence"):
                 self.assertIn(
                     f"steps.{stage}.outcome == 'success'", job["outputs"]["result"]
@@ -1533,6 +1642,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "SINGLE_RESULT": "skipped",
                 "E810_RESULT": "skipped",
                 "MULTI_RESULT": "success",
+                "NEEDS_EVALSCOPE": "false",
+                "EVALSCOPE_RESULT": "skipped",
                 "HAS_SINGLE": "false",
                 "HAS_810E": "false",
                 "HAS_MULTI": "true",
@@ -1541,6 +1652,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 ({}, 0),
                 ({"SINGLE_RESULT": "failure", "HAS_SINGLE": "true"}, 1),
                 ({"MULTI_RESULT": "skipped"}, 1),
+                ({"NEEDS_EVALSCOPE": "true"}, 1),
+                ({"NEEDS_EVALSCOPE": "true", "EVALSCOPE_RESULT": "success"}, 0),
             ):
                 result = subprocess.run(
                     ["bash", "-c", run],

@@ -1,0 +1,27 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/moonshotai/Kimi-K3-pd-mxfp4.yaml
+golden_model_key: kimi_k3_mxfp4
+tiers:
+  e2e_perf:
+    deployment: 1p1d
+    golden_profile: 1p1d
+    gsm8k: true
+    stages:
+      - id: bench-4000-1500-c48
+        kind: bench
+        engine: sglang_bench
+        input:
+          input_length: 4000
+          output_length: 1500
+          range_ratio: 1.0
+          prefix_length: 0
+        concurrencies:
+          - 48
+        request_count: 480
+        warmup_count: 480
+        seed: 42
+        ignore_eos: true
+        cache: disabled
+        timeout_s: 1800
+        repeats: 1

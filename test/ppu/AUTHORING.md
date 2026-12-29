@@ -26,19 +26,27 @@ baseline. It defaults to the selected variant's model asset name. The recipe
 does not need a baseline or CI policy. Set `tiers.model_sanity.ready_timeout_s`
 to override the default 2400-second server startup timeout for a slow checkpoint.
 
-Set `tiers.model_sanity.preset` once for the shared server. Put the probe, evaluation
+Set `scope: pr` or `scope: nightly` on a policy to separate the two schedules.
+An unscoped policy is shared. A recipe can have several policies. Select the
+serving preset with `tiers.model_sanity.preset` and put workload settings in
+the policy. The PR workflow keeps the existing Light Perf cases.
+
+For staged PR Model Sanity, put the probe, evaluation
 and benchmark settings in `stages`. The runner supplies the Model Sanity questions
 and answer key. Only Fast Sanity needs a prompt in its policy.
 
-For a disaggregated deployment, define the node
-ranks, paired `pd_prefill` and `pd_decode` roles, router, network and timeouts under
-`deployments` in the recipe. Set `tiers.e2e_perf.deployment` in the
+Set `pd_only: true` on a variant that has only PD roles. This prevents the
+catalog from exposing its shared arguments as a standalone server.
+For a disaggregated deployment, define the node ranks, paired `pd_prefill`
+and `pd_decode` roles, router, network and timeouts under `deployments`
+in the recipe. Set `tiers.e2e_perf.deployment` in the
 policy to the name of a recipe deployment. The performance Golden records the
 workload and expected metrics. Recheck the baseline when changing the hardware
 layout or serving parameters that affect performance.
-Only deployments selected through a policy enter the E2E matrix. The three-host
-`1p1d` deployment in the [1017 recipe](recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml)
-is available for manual use without a formal E2E policy.
+Each PD policy selects one deployment. Set `tiers.e2e_perf.gsm8k: true` to
+run full GSM8K through the same router after the performance stages. The
+performance and accuracy checks use separate baselines. See the
+[collection instructions and measurement sources](policy/GOLDENS.md).
 
 Use contiguous node ranks starting at zero and declare the router on rank zero.
 Role placements must match their preset width and cannot overlap on a node.
@@ -56,8 +64,9 @@ Omitting the profile uses `performance_<model>_<chip>.json`.
 Light Perf uses the same serving variants and presets as deployment. Set the
 default variant in `tiers.light_perf.variant`. A case may select a different
 `variant` or `preset` for its workload. Cases in a job must share the checkpoint,
-tokenizer, hardware and device allocation. When only one serving command exists,
-run both shapes against it. Keep the engine, input shape, dummy-weight setting,
+tokenizer, hardware and device allocation. Run the matching shape for a
+dedicated prefill or decode configuration. A shared serving command may
+exercise both shapes. Keep the engine, input shape, dummy-weight setting,
 cache mode and throughput checks in the policy. Do not create a copy of the
 serving arguments for the benchmark.
 
@@ -148,8 +157,7 @@ hardware-specific quantized precisions:
   with `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1`. `int4_w4a16` variants instead use a
   distinct INT4-W4A16 checkpoint (`requires_assets_map: true` when the checkpoint is not
   publicly published) and do not set `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16`. Multi-node
-  810E layouts (`2x16` devices) remain catalog-only until multi-node 810E CI runners
-  are onboarded.
+  810E jobs reserve whole 16-device hosts in the same segment.
 - A variant backed by a local-only quantized checkpoint that is not published yet (for
   example, Kimi-K3 INT4-W4A16) must set `requires_assets_map: true`. Runtime
   `resolve_recipe` then fails with a clear error unless every effective asset name is
@@ -220,15 +228,22 @@ runners. Promotion follows three tiers:
    `OAM-810E` pool has only two machines, general PRs run at most three `pr_default: true`
    representative `zhenwu_810e` `fast_sanity` policies (covering `W8A8 MoE`, `W4A8`, and
    `BF16`), while PRs that modify a model's recipe, policy, or golden automatically expand
-   that model's `zhenwu_810e` `fast_sanity` job (`pr_default: false`). Keep
-   `multi_node_ep` / `pd_disagg` static-only until multi-node / PD K8s CI is onboarded.
-3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
-   Maintain one full-dataset GSM8K + microbench `model_sanity` policy per ready mainline
-   checkpoint (with a reviewed golden under `test/ppu/golden/`; `OAM-810E` policies without
-   a checked-in golden yet run full GSM8K + microbench and report
-   `baseline_established: false` while collecting the initial baseline), ensuring all
-   stages in `tiers.model_sanity.stages` agree on `preset` and `cache: enabled`. Do **not**
-   duplicate Nightly GSM8K runs for serving-parameter tuning presets.
+   that model's `zhenwu_810e` `fast_sanity` job (`pr_default: false`). Multi-node
+   and PD deployments use the Nightly tiers below.
+3. **Tier 3 - Nightly coverage**
+   - Use a separate `scope: nightly` policy per workload. For standalone
+     serving set `tiers.model_sanity.benchmark` to `prefill` or `decode`.
+     Both use full, real weights, uncached random text and the selected
+     recipe. Set the device count and workload to match the source report.
+   - Prefill measures total tokens per second per PPU with one output token.
+     Decode measures generated tokens per second per PPU, then runs the
+     full GSM8K dataset on the same server. If a preset supports both
+     workloads, give each one its own policy.
+   - Use `e2e_perf` with `gsm8k: true` for each PD deployment. Run both
+     measurements through the router. The individual PD role commands
+     do not need separate standalone tests.
+   - Follow the [Golden measurement guide](policy/GOLDENS.md) when a
+     compatible reference is unavailable.
 
 ## 6. Reference Exemplar & Local Verification
 

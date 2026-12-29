@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "model": "kimi_k3_1_pro_mxfp4",
+  "chip": "890p",
+  "performance": {
+    "bench-4000-1500-c48": {
+      "workload": {
+        "engine": "sglang_bench",
+        "input": {
+          "input_length": 4000,
+          "output_length": 1500,
+          "range_ratio": 1.0,
+          "prefix_length": 0
+        },
+        "concurrencies": [
+          48
+        ],
+        "request_count": 480,
+        "warmup_count": 480,
+        "seed": 42,
+        "ignore_eos": true,
+        "cache": "disabled"
+      },
+      "metrics": {
+        "output_throughput": {
+          "value": 3047.14,
+          "direction": "higher",
+          "unit": "tok/s",
+          "tolerance_pct": 15
+        },
+        "output_throughput_per_ppu": {
+          "value": 63.48208333333333,
+          "direction": "higher",
+          "unit": "tok/s/PPU",
+          "tolerance_pct": 15
+        },
+        "ttft_mean_ms": {
+          "value": 2976.94,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        },
+        "tpot_mean_ms": {
+          "value": 12.99,
+          "direction": "lower",
+          "unit": "ms",
+          "tolerance_pct": 15
+        }
+      }
+    }
+  }
+}

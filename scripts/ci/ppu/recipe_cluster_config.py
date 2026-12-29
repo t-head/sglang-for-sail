@@ -83,7 +83,7 @@ def _checkpoint_env(checkpoints, environ):
         _load_yaml,
         _validate_hf_model_id,
     )
-    from recipe_policy import load_policy
+    from recipe_policy import checkpoint_lookup_id, load_policy
 
     for repo, path in checkpoints.items():
         _validate_hf_model_id(repo, context="checkpoint")
@@ -111,9 +111,11 @@ def _checkpoint_env(checkpoints, environ):
     variant = policy.get("variant", "default")
     if tier == "light_perf":
         variant = policy["tiers"][tier]["variant"]
-    repo = _effective_variant_identity(
-        recipe["ppu"], recipe["model"], recipe["variants"][variant]
-    )["hf_model_id"]
+    selected = recipe["variants"][variant]
+    identity = _effective_variant_identity(recipe["ppu"], recipe["model"], selected)
+    repo = checkpoint_lookup_id(
+        {**identity, "requires_assets_map": selected.get("requires_assets_map")}
+    )
     if repo not in checkpoints:
         return {}
     return {"PPU_CI_CHECKPOINT_REPO": repo, "PPU_CI_CHECKPOINT_PATH": checkpoints[repo]}

@@ -1,0 +1,15 @@
+schema_version: ppu-test-policy/v1
+scope: nightly
+recipe: test/ppu/recipes/Qwen/Qwen3.8-2.4T-A95B.yaml
+tiers:
+  model_sanity:
+    benchmark: prefill
+    ready_timeout_s: 6600
+    devices: 16
+    input_length: 4000
+    output_length: 1
+    concurrency: 1
+    request_count: 10
+    warmup_count: 10
+    seed: 42
+    performance_baseline_established: false

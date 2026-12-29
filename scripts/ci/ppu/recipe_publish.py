@@ -16,9 +16,14 @@ if _SCRIPT_DIR not in sys.path:
 
 from recipe_diagnostics import PHASES  # noqa: E402
 from recipe_performance import (  # noqa: E402
+    BENCH_METRICS,
     BENCH_WORKLOAD_FIELDS,
     MAX_PD_NODES,
+    ONLINE_REFERENCE,
+    ONLINE_SHAPE,
     load_performance_golden,
+    online_result,
+    pd_allocation,
     performance_meets_golden,
     validate_deployment_name,
     validate_performance_golden_metrics,
@@ -50,17 +55,19 @@ LEGACY_CASES = {
     "test_basic_sanity_eagle3.py": "eagle3",
 }
 FAST = {"layer_override", "fallback_reason"}
-NIGHTLY = {
+GSM8K = {
     "gsm8k_score",
     "gsm8k_correct",
     "gsm8k_count",
     "golden_score",
     "accuracy_within_band",
     "baseline_established",
+    "eval_s",
+}
+NIGHTLY = GSM8K | {
     "kv_gauge_zero_verified",
     "c1_passed",
     "c16_passed",
-    "eval_s",
     "bench_s",
     "cache_mode",
 }
@@ -507,7 +514,7 @@ class _PerformanceContract(NamedTuple):
     deployment: str
     allocation: tuple[int, int]
     expected: set[tuple[str, int, int, int]]
-    golden: dict
+    golden: dict | None
     workloads: dict
 
 
@@ -519,7 +526,26 @@ def _performance_contract(policy_path) -> _PerformanceContract:
     policy_text = policy_path.read_text(encoding="utf-8")
     tier = _yaml_block(_yaml_block(policy_text, "tiers"), "e2e_perf")
     settings = _performance_yaml_scalars(tier, blocks={"stages"})
-    allowed = {"deployment", "stages", "golden_profile"}
+    allowed = {
+        "deployment",
+        "stages",
+        "golden_profile",
+        "baseline_established",
+        "gsm8k",
+        "accuracy_baseline_established",
+    }
+    if (
+        "baseline_established" in settings
+        and settings["baseline_established"] is not False
+    ):
+        raise ValueError("invalid performance baseline mode")
+    if "gsm8k" in settings and settings["gsm8k"] is not True:
+        raise ValueError("invalid GSM8K selection")
+    if "accuracy_baseline_established" in settings and (
+        not settings.get("gsm8k")
+        or settings["accuracy_baseline_established"] is not False
+    ):
+        raise ValueError("invalid accuracy baseline mode")
     if settings.get("stages") != "" or settings.keys() - allowed:
         raise ValueError("invalid performance policy fields")
     deployment = settings.get("deployment")
@@ -536,18 +562,17 @@ def _performance_contract(policy_path) -> _PerformanceContract:
         / "test/ppu/golden"
         / f"performance_{key}_{contract['chip']}{suffix}.json"
     )
-    golden = load_performance_golden(path, model=key, chip=contract["chip"])
+    golden = load_performance_golden(
+        path,
+        model=key,
+        chip=contract["chip"],
+        collect=settings.get("baseline_established") is False,
+    )
     recipe = _read_recipe(policy_path, _extract_top_scalars(policy_text)["recipe"])
     pd = _yaml_block(_yaml_block(recipe, "deployments"), deployment)
     cache = _extract_top_scalars(pd).get("cache", "enabled")
     nodes = _performance_nodes(_yaml_block(pd, "nodes"))
-    ranks = {node["rank"] for node in nodes.values()}
-    widths = {node["devices"] for node in nodes.values()}
-    if ranks != set(range(len(nodes))) or len(widths) != 1:
-        raise ValueError("invalid performance allocation")
-    width = widths.pop()
-    if not 1 <= width <= (16 if contract["chip"] == "810e" else 8):
-        raise ValueError("invalid performance allocation")
+    allocation = pd_allocation(nodes, contract["hardware"])
     stages = _yaml_block(tier, "stages")
     records = re.split(r"(?m)^- ", stages)
     if records[0]:
@@ -599,20 +624,19 @@ def _performance_contract(policy_path) -> _PerformanceContract:
                 expected.add((stage_id, concurrency, requests, repeat))
     if not expected or len(expected) > 32:
         raise ValueError("invalid performance sample count")
-    if set(golden["performance"]) != set(workloads):
-        raise ValueError("invalid checked-in performance Golden stages")
-    for stage_id, reference in golden["performance"].items():
-        if type(reference) is not dict or set(reference) != {"workload", "metrics"}:
-            raise ValueError("invalid performance golden stage fields")
-        validate_performance_workload(reference["workload"])
-        if reference["workload"] != workloads[stage_id]:
-            raise ValueError("performance Golden workload does not match policy")
-        validate_performance_golden_metrics(
-            reference["metrics"], workloads[stage_id]["engine"]
-        )
-    return _PerformanceContract(
-        deployment, (len(nodes), width), expected, golden, workloads
-    )
+    if golden is not None:
+        if set(golden["performance"]) != set(workloads):
+            raise ValueError("invalid checked-in performance Golden stages")
+        for stage_id, reference in golden["performance"].items():
+            if type(reference) is not dict or set(reference) != {"workload", "metrics"}:
+                raise ValueError("invalid performance golden stage fields")
+            validate_performance_workload(reference["workload"])
+            if reference["workload"] != workloads[stage_id]:
+                raise ValueError("performance Golden workload does not match policy")
+            validate_performance_golden_metrics(
+                reference["metrics"], workloads[stage_id]["engine"]
+            )
+    return _PerformanceContract(deployment, allocation, expected, golden, workloads)
 
 
 def _validate_performance(payload, policy_path):
@@ -635,6 +659,8 @@ def _validate_performance(payload, policy_path):
         raise ValueError("performance allocation does not match policy")
     if payload.get("deployment") != contract.deployment:
         raise ValueError("performance result deployment does not match policy")
+    collecting = contract.golden is None
+    marker = "baseline_established" if collecting else "golden_passed"
     seen = set()
     for sample in samples:
         if type(sample) is not dict or set(sample) != {
@@ -644,7 +670,7 @@ def _validate_performance(payload, policy_path):
             "repeat",
             "workload",
             "metrics",
-            "golden_passed",
+            marker,
         }:
             raise ValueError("invalid performance sample")
         if not isinstance(sample["id"], str) or not re.fullmatch(
@@ -670,20 +696,15 @@ def _validate_performance(payload, policy_path):
             raise ValueError("duplicate or unconfigured performance sample")
         seen.add(identity)
         validate_performance_workload(sample["workload"])
-        reference = contract.golden["performance"][sample["id"]]
-        if (
-            sample["workload"] != contract.workloads[sample["id"]]
-            or sample["workload"] != reference["workload"]
-        ):
+        if sample["workload"] != contract.workloads[sample["id"]]:
             raise ValueError(
                 "performance sample workload does not match policy and Golden"
             )
         metrics = sample["metrics"]
-        rules = reference["metrics"]
         if (
-            type(sample["golden_passed"]) is not bool
+            type(sample[marker]) is not bool
             or type(metrics) is not dict
-            or metrics.keys() != rules.keys()
+            or metrics.keys() != BENCH_METRICS.keys()
             or any(
                 type(value) not in (int, float)
                 or not math.isfinite(value)
@@ -698,13 +719,52 @@ def _validate_performance(payload, policy_path):
             rel_tol=1e-9,
         ):
             raise ValueError("incorrect total PPU normalization")
-        if passing or sample["golden_passed"]:
+        if collecting:
+            if sample[marker] is not False:
+                raise ValueError(
+                    "performance collection cannot claim a golden comparison"
+                )
+        elif passing or sample["golden_passed"]:
+            rules = contract.golden["performance"][sample["id"]]["metrics"]
             if not performance_meets_golden(metrics, rules):
                 raise ValueError("performance golden gate failed")
             if not sample["golden_passed"]:
                 raise ValueError("performance sample did not meet gate")
     if passing and seen != contract.expected:
         raise ValueError("passing performance result lacks configured samples")
+
+
+def _validate_online_evidence(fields, value, *, passing):
+    # Read duration and prompt token count from the completed run. Recompute the gate
+    # and throughput with the reviewed workload and reserved device count.
+    if type(value) is not dict:
+        raise ValueError("missing online benchmark evidence")
+    try:
+        cfg = {"benchmark": fields["benchmark"]}
+        for key in (
+            *ONLINE_SHAPE,
+            "devices",
+            *ONLINE_REFERENCE,
+            "performance_baseline_established",
+        ):
+            if key in fields:
+                cfg[key] = json.loads(fields[key])
+        expected = online_result(
+            cfg,
+            devices=cfg["devices"],
+            duration=value["duration_s"],
+            total_input_tokens=value["total_input_tokens"],
+        )
+    except (KeyError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid online benchmark contract") from exc
+    if (
+        value.keys() != expected.keys()
+        or any(
+            type(value[k]) is not type(v) or value[k] != v for k, v in expected.items()
+        )
+        or (passing and not expected.get("passed", True))
+    ):
+        raise ValueError("online benchmark evidence does not match policy")
 
 
 def validate(payload):
@@ -738,12 +798,42 @@ def validate(payload):
         "unit_test": {"failed_tests"},
     }.get(tier)
     base_fields = BASE - {"sse_verified"} if tier == "e2e_perf" else BASE
-    if tier_fields is None or set(payload) - (meta | base_fields | tier_fields):
-        raise ValueError("unexpected result field")
+    if tier_fields is None or not re.fullmatch(
+        r"[a-z0-9][a-z0-9.-]*", payload["model"]
+    ):
+        raise ValueError("invalid run identity")
     policy_path = _model_policy_root() / f"{payload['model']}.yaml"
+    online = False
+    needs_accuracy = tier == "model_sanity"
+    may_collect = False
+    # Select the expected evidence from the checked-out policy, never the result.
+    if tier in {"model_sanity", "e2e_perf"} and (
+        payload.get("outcome") == "pass"
+        or GSM8K & payload.keys()
+        or "online" in payload
+    ):
+        if policy_path.is_symlink() or not policy_path.is_file():
+            raise ValueError("invalid policy path")
+        config = _yaml_block(
+            _yaml_block(policy_path.read_text(encoding="utf-8"), "tiers"), tier
+        )
+        fields = _extract_top_scalars(config)
+        if tier == "model_sanity" and "benchmark" in fields:
+            online = True
+            needs_accuracy = fields["benchmark"] == "decode"
+            tier_fields = {"online", "bench_s"} | (GSM8K if needs_accuracy else set())
+            base_fields = BASE - {"sse_verified"}
+            _validate_online_evidence(
+                fields, payload.get("online"), passing=payload["outcome"] == "pass"
+            )
+        if tier == "e2e_perf" and fields.get("gsm8k") == "true":
+            needs_accuracy = True
+            tier_fields = tier_fields | GSM8K
+        may_collect = fields.get("accuracy_baseline_established") == "false"
+    if set(payload) - (meta | base_fields | tier_fields):
+        raise ValueError("unexpected result field")
     if (
         payload["schema"] != "ppu-sanity/v1"
-        or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", payload["model"])
         or not (
             re.fullmatch(r"ppu-unit-(?:810e-)?[0-3]", payload["model"])
             if tier == "unit_test"
@@ -755,7 +845,7 @@ def validate(payload):
         or type(payload["private_retention"]) is not bool
     ):
         raise ValueError("invalid run identity")
-    if tier == "model_sanity":
+    if needs_accuracy:
         contract = _policy_contract(policy_path)
         expected_board = contract["expected_board"]
         expected_golden_score = contract["expected_golden_score"]
@@ -876,7 +966,7 @@ def validate(payload):
             )
         ):
             raise ValueError(f"passing {tier} result lacks evidence")
-    if tier == "model_sanity" and expected_golden_score is None:
+    if needs_accuracy and expected_golden_score is None:
         if (
             payload.get("baseline_established") is True
             or "golden_score" in payload
@@ -893,17 +983,20 @@ def validate(payload):
         "e2e_perf",
     }:
         collecting_baseline = (
-            tier == "model_sanity"
+            needs_accuracy
             and expected_golden_score is None
-            and expected_board == "OAM-810E"
+            and (
+                may_collect
+                or (
+                    tier == "model_sanity"
+                    and not online
+                    and expected_board == "OAM-810E"
+                )
+            )
             and payload.get("baseline_established") is False
         )
-        if (
-            tier == "model_sanity"
-            and expected_golden_score is None
-            and not collecting_baseline
-        ):
-            raise ValueError("missing checked-in golden for model_sanity")
+        if needs_accuracy and expected_golden_score is None and not collecting_baseline:
+            raise ValueError(f"missing checked-in golden for {tier}")
         required = (
             (meta - {"failure_phase", "runtime_versions"})
             | base_fields
@@ -921,7 +1014,7 @@ def validate(payload):
                 payload[key]
                 for key in (
                     ("private_retention", "parser_checked")
-                    if tier == "e2e_perf"
+                    if tier == "e2e_perf" or online
                     else ("private_retention", "parser_checked", "sse_verified")
                 )
             )
@@ -938,16 +1031,23 @@ def validate(payload):
             and payload["layer_override"] is not None
         ):
             raise ValueError("fallback result retained a layer override")
-        if tier == "model_sanity" and (
-            not all(
-                payload[key]
-                for key in (
-                    "kv_gauge_zero_verified",
-                    "c1_passed",
-                    "c16_passed",
+        if (
+            tier == "model_sanity"
+            and not online
+            and (
+                not all(
+                    payload[key]
+                    for key in (
+                        "kv_gauge_zero_verified",
+                        "c1_passed",
+                        "c16_passed",
+                    )
                 )
             )
-            or payload["gsm8k_correct"] != round(payload["gsm8k_score"] * 1319)
+        ):
+            raise ValueError("passing nightly result did not meet gate")
+        if needs_accuracy and (
+            payload["gsm8k_correct"] != round(payload["gsm8k_score"] * 1319)
         ):
             raise ValueError("passing nightly result did not meet gate")
         if collecting_baseline:
@@ -955,7 +1055,7 @@ def validate(payload):
                 raise ValueError(
                     "baseline collection must not claim a golden comparison"
                 )
-        elif tier == "model_sanity" and (
+        elif needs_accuracy and (
             not payload["baseline_established"]
             or not payload["accuracy_within_band"]
             or not math.isclose(
@@ -1141,9 +1241,7 @@ def main():
             if contract["expected_board"] != board:
                 raise ValueError("policy hardware mismatches requested board")
             if args.check_pd_allocation is not None and (
-                board != "ZW-M890P"
-                or args.check_pd_allocation[1] != 8
-                or tuple(args.check_pd_allocation)
+                tuple(args.check_pd_allocation)
                 != _performance_contract(policy_path).allocation
             ):
                 raise ValueError("PD allocation mismatches selected deployment")

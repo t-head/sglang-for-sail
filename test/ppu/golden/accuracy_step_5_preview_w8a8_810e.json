@@ -1,0 +1,46 @@
+{
+  "schema_version": 2,
+  "model": "step_5_preview_w8a8",
+  "chip": "810e",
+  "precision": "w8a8_int8",
+  "checkpoint": "T-HEAD/Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+  "checkpoint_tail": "T-HEAD/Step-5-Preview-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+  "benchmark": "gsm8k",
+  "evalscope_version": null,
+  "dataset": {
+    "dataset_id": "gsm8k@2026-11",
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "subset_list": [
+      "main"
+    ],
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 16,
+    "tensor_parallel_size": 16,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": true,
+    "gpu_memory_utilization": 0.93,
+    "max_model_len": null,
+    "seed": null
+  },
+  "generation": {
+    "n": 1,
+    "min_p": 0.0,
+    "top_k": 20,
+    "top_p": 0.95,
+    "max_tokens": 32768,
+    "temperature": 1.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "score": 0.9697,
+  "score_num": 1279,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": null,
+  "baseline_origin": "GSM8K from model-test-results #611938 (2026-12-25, SGLang 1.0.0, ZW-810E, w8a8-int8, TP16). Speculative decoding used EAGLE. The dataset and serving fields describe the target CI configuration. The correct count is inferred from the reported score and 1,319 questions."
+}
