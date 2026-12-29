@@ -33,7 +33,7 @@ async function notifyMultinode({github, context, rows, reasons, pushId}) {
   const body = lines.join("\n");
   if (prior?.body === body) return;
   const current = await approval.resolve({github, context, label: "run-ci-ppu", ref: sha});
-  if (!current.approved || current.sha !== sha || current.targetBranch !== "release/v1.0.0" ||
+  if (!current.approved || current.sha !== sha || !approval.supportsModelSanity(current.targetBranch) ||
       !pushId || current.pushId !== pushId) return;
   if (prior) {
     await github.rest.issues.updateComment({...context.repo, comment_id: prior.id, body});
@@ -50,7 +50,7 @@ function validRow(row) {
 }
 
 // Use the same attempt-aware job list as the existing Fast Sanity gate.
-function requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed}) {
+function requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed, fetched}) {
   const selection = needs["plan-model-sanity"];
   const {source, matrix, count, push_id: pushId, attempt} = selection?.outputs || {};
   if (selection?.result !== "success" || source !== context.payload.pull_request.head.sha) {
@@ -92,7 +92,7 @@ function requireModelSanity({context, needs, target, latestByName, build, passed
   for (const name of expected) {
     const job = latestByName.get(name);
     if (!passed(job) || job.executedIn < plan.executedIn ||
-        !stepPassed(job, "Fetch exact candidate bundle") || !stepPassed(job, "Upload checked public evidence")) {
+        !fetched(job) || !stepPassed(job, "Upload checked public evidence")) {
       throw new Error(`Missing passing Model Sanity evidence for ${name}.`);
     }
   }

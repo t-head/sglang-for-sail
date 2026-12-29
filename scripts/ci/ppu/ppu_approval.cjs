@@ -5,7 +5,7 @@ const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
-const TARGET_BRANCHES = new Set(["release/v0.5.23", "release/v1.0.0"]);
+const {targets, supportsModelSanity} = require("./ppu_targets.cjs");
 const ALLOWED_LABELS = new Set(["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-nightly", "run-ci-ppu-multinode"]);
 
 function deny(reason) {
@@ -31,8 +31,10 @@ function formatDenialMessage(reason, {label = "run-ci-ppu", sha = ""} = {}) {
       return `PPU ${model} approval gate: newer commits were pushed to this PR after this workflow run started (superseded). Check the latest run on the new head commit and ask a maintainer to re-apply \`${safeLabel}\` after pushing.`;
     case "pr_not_open":
       return `PPU ${model} approval gate: this PR is not open.`;
+    case "unprotected_target":
+      return "PPU CI requires a protected workflow branch. Check the target branch protection before retrying.";
     case "unsupported_target_branch":
-      return `PPU ${model} approval gate: this PR does not target a supported PPU release branch (release/v0.5.23 or release/v1.0.0).`;
+      return `PPU ${model} approval gate: this PR does not target a supported PPU release branch (release/v0.5.23, release/v1.0.0 or sail/v1.0.1).`;
     case "missing_label_event":
       return `PPU ${model} approval gate: no active \`${safeLabel}\` label event was found in the PR timeline. Ask a maintainer with write access to remove and re-apply \`${safeLabel}\` for head${shortSha}.`;
     case "head_activity_unavailable":
@@ -55,7 +57,7 @@ function isSha(value) {
 
 function resolveTargetBranch(pr) {
   const effectiveBase = pr?.stack != null ? pr.stack.base?.ref : pr?.base?.ref;
-  return TARGET_BRANCHES.has(effectiveBase) ? effectiveBase : "";
+  return targets.has(effectiveBase) ? effectiveBase : "";
 }
 
 function parseAllowedDispatchBots(raw) {
@@ -140,7 +142,7 @@ async function canSkipPpu({github, context, needs}, git = runGit) {
   const gate = needs["pr-gate"];
   if (gate.result !== "success" || gate.outputs.approved !== "false" ||
       !["missing_label", "missing_label_has_run_ci", "draft_pr"].includes(gate.outputs.reason) ||
-      needs["release-v0523"].result !== "skipped" || needs["release-v100"].result !== "skipped") {
+      [...targets.values()].some(job => needs[job]?.result !== "skipped")) {
     return false;
   }
 
@@ -196,6 +198,13 @@ async function approvedPullRequest(github, context, label, ref) {
       : deny("missing_label");
   }
 
+  // A named reusable workflow can receive privileged secrets. Check the new
+  // executor before planning from its scripts or delegating any PR lane.
+  if (targetBranch === "sail/v1.0.1" &&
+      !(await approvedTargetBranch(github, context.repo, targetBranch)).approved) {
+    return deny("unprotected_target");
+  }
+
   // Approved fork PRs rely on maintainer code review and SHA-pinned labeling
   // until an isolated fork executor lands.
   const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
@@ -234,7 +243,7 @@ async function approvedPullRequest(github, context, label, ref) {
         !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
       return deny("pr_metadata_mismatch");
     }
-    if (label === "run-ci-ppu" && targetBranch === "release/v1.0.0") {
+    if (label === "run-ci-ppu" && supportsModelSanity(targetBranch)) {
       // A force-push can restore a previous SHA. Only this activity identifies
       // the push for which the dispatcher may reuse a plan and build.
       if (!Number.isSafeInteger(change.id) || change.id <= 0) return deny("head_activity_unavailable");
@@ -259,7 +268,7 @@ async function approvedTargetBranch(github, repo, branch) {
 }
 
 function isTrustedReleaseBranchName(branch) {
-  return branch.startsWith("release/");
+  return branch.startsWith("release/") || branch === "sail/v1.0.1";
 }
 
 async function approvedCrossBranchTarget(github, repo, ref) {
@@ -272,7 +281,7 @@ async function approvedCrossBranchTarget(github, repo, ref) {
   const protectedBranches = await github.paginate(github.rest.repos.listBranches, {
     ...repo, protected: true, per_page: 100,
   });
-  return protectedBranches.some(item => item.name.startsWith("release/") && item.commit?.sha === ref)
+  return protectedBranches.some(item => isTrustedReleaseBranchName(item.name) && item.commit?.sha === ref)
     ? {approved: true, sha: ref}
     : DENIED;
 }
@@ -347,6 +356,7 @@ async function ppuApproved(args) {
   return (await resolve(args)).approved;
 }
 
+ppuApproved.supportsModelSanity = supportsModelSanity;
 ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
 ppuApproved.canWrite = canWrite;

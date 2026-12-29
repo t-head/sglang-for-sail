@@ -4,10 +4,7 @@ const {requireModelSanity} = require("./pr_model_sanity.cjs");
 
 const JOBS_PER_PAGE = 50;
 
-const targets = new Map([
-  ["release/v0.5.23", "release-v0523"],
-  ["release/v1.0.0", "release-v100"],
-]);
+const {targets, supportsModelSanity} = require("./ppu_targets.cjs");
 
 const lanes = new Map([
   ["fast_sanity", {label: "run-ci-ppu", workflow: "ppu-fast-sanity", finish: "pr-test-ppu-finish", model: "Fast Sanity"}],
@@ -122,6 +119,13 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
   const latestByName = latestExecutions(jobs, target);
   const passed = job => job?.status === "completed" && job.conclusion === "success" && Number.isInteger(job.executedIn);
   const stepPassed = (job, name) => job.steps?.some(step => step.name === name && step.conclusion === "success");
+  // v1.0.1 retries incomplete artifact transfers once, using the same ID.
+  const fetched = job => {
+    const first = stepPassed(job, "Fetch exact candidate bundle");
+    if (target !== "sail-v101") return first;
+    return stepPassed(job, "Check candidate download") &&
+      (first || stepPassed(job, "Retry fetching the exact candidate bundle"));
+  };
   const sanity = target + " / " + config.workflow;
   const build = latestByName.get(target + " / ppu-build");
   const plan = latestByName.get(sanity + " / plan");
@@ -142,13 +146,13 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
   );
   const ranModel = job => job.name.startsWith(sanity + " / " + config.model + " (") &&
     passed(job) && job.executedIn >= plan.executedIn && job.executedIn <= summary.executedIn &&
-    stepPassed(job, "Fetch exact candidate bundle") && stepPassed(job, "Upload checked public evidence");
+    fetched(job) && stepPassed(job, "Upload checked public evidence");
   if (!models.length || !models.every(ranModel)) {
     throw new Error(`Expected successful PPU execution for every ${config.model} model on this PR head.`);
   }
 
-  if (lane === "fast_sanity" && target === "release-v100") {
-    requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed});
+  if (lane === "fast_sanity" && supportsModelSanity(targetBranch)) {
+    requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed, fetched});
   }
 
   // Both callees upload an immutable wheel bundle named for the checkout SHA
@@ -162,7 +166,7 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
   }
 
   const current = await verifyCurrentApproval({github, context, pr, targetBranch, config});
-  if (lane === "fast_sanity" && target === "release-v100" && current.pushId !== gate.outputs.push_id) {
+  if (lane === "fast_sanity" && supportsModelSanity(targetBranch) && current.pushId !== gate.outputs.push_id) {
     throw new Error("PPU results belong to a previous push. Run CI for the latest approved push.");
   }
 };

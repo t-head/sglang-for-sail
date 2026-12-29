@@ -36,20 +36,52 @@ function extractPlannerScript(stepId = "refs") {
   assert.fail("Missing planner script block in nightly-dispatch-ppu.yml");
 }
 
-test("scheduled dispatch defaults to both versions", async () => {
+test("the trusted caller verifies the protected v1.0.1 head even for an explicit SHA", async () => {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const verify = new AsyncFunction("github", "context", "process", extractPlannerScript("verify"));
+  const repo = {owner: "t-head", repo: "sglang-for-sail"};
+  const branch = "sail/v1.0.1";
+  const sha = "a".repeat(40);
+  async function run(target, overrides = {}, error = null) {
+    const getBranch = async args => {
+      assert.deepEqual(args, {...repo, branch});
+      if (error) throw error;
+      return {data: {name: branch, protected: true, commit: {sha}, ...overrides}};
+    };
+    return verify({rest: {repos: {getBranch}}}, {repo}, {env: {TARGET: target}});
+  }
+  for (const target of [branch, sha]) {
+    assert.equal(await run(target), sha);
+    for (const overrides of [
+      {protected: false}, {protected: undefined}, {protected: "true"},
+      {name: "sail/other"}, {commit: null}, {commit: {sha: "invalid"}},
+    ]) {
+      await assert.rejects(run(target, overrides), /current protected/);
+    }
+    for (const status of [403, 404, 500]) {
+      const error = Object.assign(new Error("Branch lookup failed"), {status});
+      await assert.rejects(run(target, {}, error), error);
+    }
+  }
+  await assert.rejects(run(sha, {commit: {sha: "b".repeat(40)}}), /current protected/);
+  await assert.rejects(run("sail/other"), /current protected/);
+});
+
+test("scheduled dispatch defaults to all three versions", async () => {
   assert.deepEqual(await selectRefs({event: "schedule"}), {
-    v0523: "release/v0.5.23", v100: "release/v1.0.0",
+    v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: "sail/v1.0.1",
   });
   assert.deepEqual(await selectRefs({
     event: "schedule", activeRefs: "release/v0.5.23, release/v1.0.0",
-  }), {v0523: "release/v0.5.23", v100: "release/v1.0.0"});
+  }), {v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: ""});
   assert.deepEqual(await selectRefs({
     event: "schedule", activeRefs: "release/v1.0.0",
-  }), {v0523: "", v100: "release/v1.0.0"});
+  }), {v0523: "", v100: "release/v1.0.0", v101: ""});
 });
 
 test("scheduled dispatch rejects duplicates, retired transition branch and unknown refs", async () => {
   for (const activeRefs of [
+    "sail/other", "sail/v1.0.1,sail/v1.0.1",
     "release/v0.5.23,release/v0.5.23", "yuhe/v1.0.0", "release/v0.5.23,yuhe/v1.0.0", "main",
   ]) {
     await assert.rejects(() => selectRefs({event: "schedule", activeRefs}), /ACTIVE_REFS/);
@@ -61,15 +93,15 @@ test("DevOps dispatch resolves one version independently of the cron configurati
   const sha = "a".repeat(40);
   const getHead = async ref => ref === "release/v0.5.23" ? sha : "b".repeat(40);
   assert.deepEqual(await selectRefs({event, target: ""}), {
-    v0523: "", v100: "release/v1.0.0",
+    v0523: "", v100: "release/v1.0.0", v101: "",
   });
   assert.deepEqual(await selectRefs({event, target: "release/v0.5.23"}), {
-    v0523: "release/v0.5.23", v100: "",
+    v0523: "release/v0.5.23", v100: "", v101: "",
   });
   assert.deepEqual(await selectRefs({event, target: "release/v1.0.0", activeRefs: "main"}), {
-    v0523: "", v100: "release/v1.0.0",
+    v0523: "", v100: "release/v1.0.0", v101: "",
   });
-  assert.deepEqual(await selectRefs({event, target: sha, getHead}), {v0523: sha, v100: ""});
+  assert.deepEqual(await selectRefs({event, target: sha, getHead}), {v0523: sha, v100: "", v101: ""});
   await assert.rejects(() => selectRefs({event, target: "yuhe/v1.0.0", getHead}), /target_ref/);
   await assert.rejects(() => selectRefs({event, target: "main", getHead}), /target_ref/);
 });
@@ -85,7 +117,7 @@ test("missing earlier branch (404/null) does not block later head SHA lookup, wh
   };
   assert.deepEqual(
     await selectRefs({event, target: v1Sha, getHead: getHead404}),
-    {v0523: "", v100: v1Sha},
+    {v0523: "", v100: v1Sha, v101: ""},
   );
   await assert.rejects(
     () => selectRefs({event, target: staleSha, getHead: getHead404}),
@@ -171,10 +203,10 @@ test("repository parts come only from the validated public reference across poli
   }
 });
 
-test("planner splits full images for both release branches and their current head SHAs", async () => {
+test("planner splits full images for all three branches and their current head SHAs", async () => {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const plan = new AsyncFunction("github", "context", "core", "require", "process", extractPlannerScript());
-  const heads = {"release/v0.5.23": "a".repeat(40), "release/v1.0.0": "b".repeat(40)};
+  const heads = {"release/v0.5.23": "a".repeat(40), "release/v1.0.0": "b".repeat(40), "sail/v1.0.1": "c".repeat(40)};
   const github = {rest: {repos: {
     getBranch: async ({branch}) => ({data: {commit: {sha: heads[branch]}}}),
   }}};
@@ -189,7 +221,7 @@ test("planner splits full images for both release branches and their current hea
   const repoParts = ["ghcr.io", "t-head", "sglang-sail-nightly"];
   const tag = "feat-ppu-cudafree-docker-workflow-20261218-hggcrt3-sdk2.2.1-a02120d";
   const digest = "sha256:" + "c".repeat(64);
-  for (const [branch, key] of [["release/v0.5.23", "v0523"], ["release/v1.0.0", "v100"]]) {
+  for (const [branch, key] of [["release/v0.5.23", "v0523"], ["release/v1.0.0", "v100"], ["sail/v1.0.1", "v101"]]) {
     for (const target of [branch, heads[branch]]) {
       const env = {TARGET: target, ALLOWED_REPOS: repo};
       const tagged = await run({...env, IMAGE_REF: `${repo}:${tag}`});
@@ -368,7 +400,7 @@ test("nightly-dispatch-ppu forwards PPU_CI_NOTIFY_TARGETS_JSON on each named rel
     resolve(__dirname, "../../../.github/workflows/nightly-dispatch-ppu.yml"),
     "utf8",
   );
-  for (const jobName of ["release-v0523", "release-v100"]) {
+  for (const jobName of ["release-v0523", "release-v100", "sail-v101"]) {
     const secrets = extractJobSecrets(workflow, jobName);
     assert.equal(
       secrets.PPU_CI_NOTIFY_TARGETS_JSON,
@@ -469,7 +501,7 @@ test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enfo
   assert.doesNotMatch(workflow, /actions:\s*write/);
   assert.doesNotMatch(workflow, /createWorkflowDispatch/);
   const hwForwards = workflow.match(/^\s+hardware_filter:\s+\$\{\{\s*needs\.plan\.outputs\.hardware\s*\}\}\s*$/gm) || [];
-  assert.equal(hwForwards.length, 2, "both release-v0523 and release-v100 must forward needs.plan.outputs.hardware");
+  assert.equal(hwForwards.length, 3, "all three versions must forward needs.plan.outputs.hardware");
 
   const runPlanner = new (Object.getPrototypeOf(async function () {}).constructor)(
     "github", "context", "core", "require", extractPlannerScript("refs"),
@@ -529,8 +561,8 @@ test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enfo
     resetEnv({TARGET: "release/v0.5.23", HARDWARE_FILTER: hw});
     await runPlanner(githubStub, dispatchCtx, core, localRequire);
     assert.deepEqual(
-      {v0523: outputs.v0523, v100: outputs.v100, hardware: outputs.hardware},
-      {v0523: "release/v0.5.23", v100: "", hardware: expectedPool},
+      {v0523: outputs.v0523, v100: outputs.v100, v101: outputs.v101, hardware: outputs.hardware},
+      {v0523: "release/v0.5.23", v100: "", v101: "", hardware: expectedPool},
     );
   }
 
@@ -538,13 +570,13 @@ test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enfo
     resetEnv({SCHEDULE_CRON: cron});
     await runPlanner(githubStub, {...dispatchCtx, eventName: "schedule"}, core, localRequire);
     assert.deepEqual(
-      {v0523: outputs.v0523, v100: outputs.v100, hardware: outputs.hardware},
-      {v0523: "release/v0.5.23", v100: "release/v1.0.0", hardware: expectedPool},
+      {v0523: outputs.v0523, v100: outputs.v100, v101: outputs.v101, hardware: outputs.hardware},
+      {v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: "sail/v1.0.1", hardware: expectedPool},
     );
   }
 
   // Native actors (schedule, allowlisted t-head-pr-security-bot[bot], and write maintainer) pass ppu_approval.resolve().
-  for (const branch of ["release/v0.5.23", "release/v1.0.0"]) {
+  for (const branch of ["release/v0.5.23", "release/v1.0.0", "sail/v1.0.1"]) {
     resetEnv({GITHUB_REF_PROTECTED: "true"});
     const cronRes = await ppuApproved.resolve({
       github: githubStub,

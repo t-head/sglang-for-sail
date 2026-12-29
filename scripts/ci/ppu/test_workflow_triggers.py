@@ -17,7 +17,11 @@ import cleanup_deepgemm_branch as branch_cleanup
 import recipe_deepgemm_dispatch as branch_dispatch
 
 ROOT = Path(__file__).resolve().parents[3]
-BRANCHES = {"release-v0523": "release/v0.5.23", "release-v100": "release/v1.0.0"}
+BRANCHES = {
+    "release-v0523": "release/v0.5.23",
+    "release-v100": "release/v1.0.0",
+    "sail-v101": "sail/v1.0.1",
+}
 
 
 class WorkflowLoader(yaml.BaseLoader):
@@ -236,6 +240,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         scope["vars"].update(
             PPU_NIGHTLY_IMAGE_TAG_V0523="nightly-0523",
             PPU_NIGHTLY_IMAGE_TAG_V100="nightly-100",
+            PPU_NIGHTLY_IMAGE_TAG_V101="nightly-101",
         )
         for event, override, tag, pin, configured, allowed, runtime in (
             ("workflow_dispatch", repo, "nightly", "", "", repo, ""),
@@ -288,6 +293,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 for name, scheduled in (
                     ("release-v0523", "nightly-0523"),
                     ("release-v100", "nightly-100"),
+                    ("sail-v101", "nightly-101"),
                 ):
                     self.assertEqual(values[f"{name}-repo"], override or configured)
                     self.assertEqual(
@@ -447,6 +453,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 "plan-model-sanity",
                 "release-v0523",
                 "release-v100",
+                "sail-v101",
             ],
         )
         for name, workflow in self.workflows.items():
@@ -546,6 +553,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             "selection": jobs["plan-model-sanity"]["if"],
             "matrix": jobs["release-v100"]["with"]["pr_model_matrix"],
             "v100": jobs["release-v100"]["if"],
+            "v101": jobs["sail-v101"]["if"],
             "sha": jobs["release-v100"]["with"]["ref"],
             "lane": jobs["release-v100"]["with"]["ppu_lane"],
             "finish": jobs["pr-test-ppu-finish"]["name"],
@@ -729,10 +737,77 @@ console.log(JSON.stringify(Object.fromEntries(
                 self.assertFalse(values["performance"])
                 self.assertFalse(values["finish"])
 
+    def test_nightly_v101_requires_caller_verification_before_passing_secrets(self):
+        jobs = self.dispatch["jobs"]
+        guard = jobs["verify-sail-v101"]
+        self.assertEqual(guard["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", str(guard))
+        self.assertEqual(guard["needs"], ["plan", "release-v0523", "release-v100"])
+        self.assertEqual(guard["outputs"]["sha"], "${{ steps.verify.outputs.result }}")
+        self.assertEqual(guard["steps"][0]["with"]["result-encoding"], "string")
+        self.assertEqual(jobs["sail-v101"]["needs"], ["plan", "verify-sail-v101"])
+        self.assertEqual(jobs["performance-v101"]["needs"], "verify-sail-v101")
+        expressions = {
+            "verify": guard["if"],
+            "target": guard["steps"][0]["env"]["TARGET"],
+            "sanity": jobs["sail-v101"]["if"],
+            "perf": jobs["performance-v101"]["if"],
+        }
+        for name in ("sail-v101", "performance-v101"):
+            self.assertEqual(
+                jobs[name]["with"]["target_ref"],
+                "${{ needs.verify-sail-v101.outputs.sha }}",
+            )
+        branch, sha = "sail/v1.0.1", "a" * 40
+        for event, cron, selected, perf in (
+            ("workflow_dispatch", "", branch, False),
+            ("workflow_dispatch", "", sha, False),
+            ("schedule", "0 16 * * *", branch, False),
+            ("schedule", "5 16 * * *", branch, False),
+            ("schedule", "0 18 * * *", "", True),
+        ):
+            scope = self.nightly_scope(cron, event=event, target=branch if perf else "")
+            scope["needs"]["plan"] = {
+                "result": "skipped" if perf else "success",
+                "outputs": {"v101": selected},
+            }
+            for status, verified in (
+                ("failure", sha),
+                ("skipped", ""),
+                ("cancelled", ""),
+                ("success", ""),
+                ("success", sha),
+            ):
+                with self.subTest(
+                    event=event, cron=cron, selected=selected, status=status
+                ):
+                    scope["needs"]["verify-sail-v101"] = {
+                        "result": status,
+                        "outputs": {"sha": verified},
+                    }
+                    result = self.evaluate_workflow(expressions, scope)
+                    self.assertTrue(result["verify"])
+                    self.assertEqual(result["target"], selected or branch)
+                    accepted = status == "success" and verified == sha
+                    self.assertEqual(result["sanity"], accepted and not perf)
+                    self.assertEqual(result["perf"], accepted and perf)
+        for options in (
+            {"target": "release/v1.0.0"},
+            {"target": branch, "disabled": "true"},
+            {"target": branch, "repository": "other/fork"},
+            {"target": branch, "branch": "other"},
+            {"target": branch, "event": "workflow_dispatch"},
+        ):
+            scope = self.nightly_scope(**options)
+            scope["needs"]["plan"] = {"result": "skipped", "outputs": {"v101": ""}}
+            self.assertFalse(
+                self.evaluate_workflow({"verify": guard["if"]}, scope)["verify"]
+            )
+
     def test_nightly_performance_requires_target_and_successful_evidence(self):
         jobs = self.dispatch["jobs"]
         finish = jobs["performance-finish"]
-        self.assertEqual(finish["needs"], "performance")
+        self.assertEqual(finish["needs"], ["performance", "performance-v101"])
         step = finish["steps"][0]
         expressions = {
             "performance": jobs["performance"]["if"],
@@ -1089,6 +1164,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 self.assertTrue(perf["plan"])
                 has_cases = status == "success" and cases == "true"
                 self.assertEqual(perf["v100"], branch == "release/v1.0.0" and has_cases)
+                self.assertEqual(perf["v101"], branch == "sail/v1.0.1" and has_cases)
                 self.assertFalse(perf["v0523"])
         sanity = self.routing(branch="release/v0.5.23")
         self.assertFalse(sanity["plan"])
@@ -1096,6 +1172,77 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertNotIn(
             "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
         )
+
+    def test_policy_resolvers_only_check_out_literal_version_branches(self):
+        selection = yaml.load(
+            (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
+            Loader=WorkflowLoader,
+        )["jobs"]["test-selection"]
+        versions = ("release/v1.0.0", "sail/v1.0.1")
+        self.assertCountEqual(selection["strategy"]["matrix"]["branch"], versions)
+        for job, selector in (
+            (
+                self.workflows["pr"]["jobs"]["plan-model-sanity"],
+                "needs.pr-gate.outputs.target_branch",
+            ),
+            (selection, "matrix.branch"),
+        ):
+            with self.subTest(selector=selector):
+                checkouts = [
+                    step
+                    for step in job["steps"]
+                    if step.get("with", {}).get("path") == "release"
+                ]
+                self.assertCountEqual(
+                    [(step["if"], step["with"]["ref"]) for step in checkouts],
+                    [
+                        (f"{selector} == '{branch}'", f"refs/heads/{branch}")
+                        for branch in versions
+                    ],
+                )
+                for step in checkouts:
+                    self.assertTrue(step["uses"].startswith("actions/checkout@"))
+                    self.assertNotIn("repository", step["with"])
+                    self.assertEqual(step["with"]["persist-credentials"], "false")
+
+    def test_sail_dispatch_uses_the_approved_version_and_push(self):
+        jobs = self.workflows["pr"]["jobs"]
+        self.assertEqual(jobs["sail-v101"]["with"], jobs["release-v100"]["with"])
+        for change in (
+            {},
+            {"selection_push": "102"},
+            {"approved": "false"},
+            {"selection": "failure"},
+        ):
+            result = self.routing(branch="sail/v1.0.1", **change)
+            self.assertEqual(result["v101"], not change)
+            self.assertFalse(result["v100"])
+            self.assertFalse(result["v0523"])
+        nightly = self.dispatch["jobs"]
+        self.assertEqual(
+            nightly["performance-v101"]["uses"], nightly["sail-v101"]["uses"]
+        )
+        scope = self.nightly_scope(target="sail/v1.0.1")
+        scope["needs"]["verify-sail-v101"] = {
+            "result": "success",
+            "outputs": {"sha": "a" * 40},
+        }
+        scope["needs"]["performance-v101"] = {
+            "result": "success",
+            "outputs": {"sanity-result": "success"},
+        }
+        result = self.evaluate_workflow(
+            {
+                "v100": nightly["performance"]["if"],
+                "v101": nightly["performance-v101"]["if"],
+                **nightly["performance-finish"]["steps"][0]["env"],
+            },
+            scope,
+        )
+        self.assertFalse(result["v100"])
+        self.assertTrue(result["v101"])
+        self.assertEqual(result["JOB_RESULT"], "success")
+        self.assertEqual(result["PERFORMANCE_RESULT"], "success")
 
     def test_only_approved_v100_routine_prs_forward_a_current_matrix(self):
         for matrix in ("[]", '[{"model":"deepseek-v4-flash-tp8"}]'):

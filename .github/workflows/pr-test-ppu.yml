@@ -10,7 +10,7 @@ run-name: >-
 on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
-    branches: ['release/v1.0.0', 'release/v0.5.23']
+    branches: ['release/v1.0.0', 'sail/v1.0.1', 'release/v0.5.23']
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
@@ -161,7 +161,8 @@ jobs:
       !cancelled() && github.event_name == 'pull_request_target' &&
       !inputs.legacy_call && !inputs.run_legacy_sanity &&
       needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' &&
-      needs.pr-gate.outputs.target_branch == 'release/v1.0.0' &&
+      (needs.pr-gate.outputs.target_branch == 'release/v1.0.0' ||
+       needs.pr-gate.outputs.target_branch == 'sail/v1.0.1') &&
       needs.pr-gate.outputs.push_id != '' &&
       !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
         github.event.label.name == 'run-ci-ppu-e2e-perf')
@@ -188,10 +189,20 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: /scripts/ci/ppu/
           persist-credentials: false
-      - name: Load the target release's trusted policy resolver
+      - name: Load the release/v1.0.0 policy resolver
+        if: needs.pr-gate.outputs.target_branch == 'release/v1.0.0'
         uses: actions/checkout@v4
         with:
           ref: refs/heads/release/v1.0.0
+          path: release
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/
+          persist-credentials: false
+      - name: Load the sail/v1.0.1 policy resolver
+        if: needs.pr-gate.outputs.target_branch == 'sail/v1.0.1'
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/sail/v1.0.1
           path: release
           sparse-checkout-cone-mode: false
           sparse-checkout: /scripts/ci/ppu/
@@ -445,6 +456,35 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  sail-v101:
+    needs: [pr-gate, plan-performance, plan-model-sanity]
+    if: >-
+      !cancelled() && needs.pr-gate.result == 'success' &&
+      github.event_name == 'pull_request_target' && needs.pr-gate.outputs.approved == 'true' &&
+      needs.pr-gate.outputs.target_branch == 'sail/v1.0.1' &&
+      ((contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        github.event.label.name == 'run-ci-ppu-e2e-perf' &&
+        needs.plan-performance.result == 'success' && needs.plan-performance.outputs.has_cases == 'true') ||
+       (needs.plan-model-sanity.result == 'success' &&
+        needs.plan-model-sanity.outputs.source == needs.pr-gate.outputs.sha &&
+        needs.pr-gate.outputs.push_id != '' &&
+        needs.plan-model-sanity.outputs.push_id == needs.pr-gate.outputs.push_id &&
+        needs.plan-model-sanity.outputs.matrix != ''))
+    uses: t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@sail/v1.0.1
+    with:
+      ref: ${{ needs.pr-gate.outputs.sha }}
+      pr_model_matrix: ${{ needs.plan-model-sanity.outputs.matrix || '' }}
+      ppu_lane: >-
+        ${{ (github.event_name == 'pull_request_target' &&
+             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+             github.event.label.name == 'run-ci-ppu-e2e-perf') && 'e2e-perf' || 'fast_sanity' }}
+      run_all_tests: false
+      run_legacy_sanity: false
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   legacy-call:
     # Reusable workflows inherit the event of the caller. Only workflow_call
     # declares this input, so existing callers need no changes.
@@ -473,7 +513,7 @@ jobs:
             echo '::error::Fork PRs require an isolated PPU executor.'
             exit 1
           fi
-          printf '%s\n' '::error::Select release/v0.5.23, release/v1.0.0, or main as the workflow branch (--ref) when dispatching pr-test-ppu.yml.'
+          printf '%s\n' '::error::Select release/v0.5.23, release/v1.0.0, sail/v1.0.1, or main as the workflow branch (--ref) when dispatching pr-test-ppu.yml.'
           exit 1
 
   pr-test-ppu-finish:
@@ -484,7 +524,7 @@ jobs:
             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
             github.event.label.name == 'run-ci-ppu-e2e-perf') &&
            'pr-test-ppu-e2e-perf-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, plan-performance, plan-model-sanity, release-v0523, release-v100]
+    needs: [pr-gate, plan-performance, plan-model-sanity, release-v0523, release-v100, sail-v101]
     if: always() && needs.pr-gate.result != 'skipped'
     runs-on: ubuntu-latest
     env:

@@ -2,7 +2,7 @@ name: PPU Model Sanity selection
 
 on:
   pull_request_target:
-    branches: ['release/v1.0.0']
+    branches: ['release/v1.0.0', 'sail/v1.0.1']
     types: [opened, synchronize]
   pull_request:
     branches: [sail_ci_cd]
@@ -11,6 +11,7 @@ on:
       - '.github/workflows/pr-test-ppu.yml'
       - 'scripts/ci/ppu/*model_sanity*'
       - 'scripts/ci/ppu/ppu_pr_result.cjs'
+      - 'scripts/ci/ppu/ppu_targets.cjs'
       - 'scripts/ci/ppu/test_ppu_approval.cjs'
 
 permissions:
@@ -67,7 +68,10 @@ jobs:
           done
 
   test-selection:
-    name: Test Model Sanity selection and gate
+    name: Test Model Sanity selection and gate (${{ matrix.branch }})
+    strategy:
+      matrix:
+        branch: [release/v1.0.0, sail/v1.0.1]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -82,9 +86,23 @@ jobs:
             /scripts/ci/ppu/
             /.github/scripts/
             /.github/workflows/
-      - uses: actions/checkout@v4
+      - name: Load the release/v1.0.0 policy resolver
+        if: matrix.branch == 'release/v1.0.0'
+        uses: actions/checkout@v4
         with:
           ref: refs/heads/release/v1.0.0
+          path: release
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+            /test/ppu/
+            /python/sglang/srt/environ.py
+      - name: Load the sail/v1.0.1 policy resolver
+        if: matrix.branch == 'sail/v1.0.1'
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/sail/v1.0.1
           path: release
           persist-credentials: false
           sparse-checkout-cone-mode: false
