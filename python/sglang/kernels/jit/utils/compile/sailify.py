@@ -230,7 +230,7 @@ def convert_cuda_sources(
         if base is not None
     ]
     flags = mirrored_include_dirs + [
-        f"-I{outdir / '.ppu_compat'}",
+        f"-I{compat_header.parent}",
         "-include",
         "compatible_wrapper.h",
     ]

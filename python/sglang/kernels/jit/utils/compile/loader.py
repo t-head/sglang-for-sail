@@ -136,8 +136,12 @@ def load_jit(
 
     if is_sail_runtime() and cuda_files:
         resolved_cuda = list(resolve_sources(cuda_files))
-        converted, sailify_flags = convert_cuda_sources(resolved_cuda, includes)
-        cuda_files = converted  # absolute paths pass through resolve_sources below
+        # The PPU CUDA SDK's nvcc accepts CUDA directly. Only the native
+        # compiler needs translated sources and the forced compatibility header.
+        if pathlib.Path(toolchain.device_compiler_path()).name == "nvcc":
+            cuda_files, sailify_flags = resolved_cuda, []
+        else:
+            cuda_files, sailify_flags = convert_cuda_sources(resolved_cuda, includes)
         extra_cuda_cflags = _filter_hgcc_cuda_flags(extra_cuda_cflags) + sailify_flags
 
     module_args = tuple(str(arg) for arg in args)
