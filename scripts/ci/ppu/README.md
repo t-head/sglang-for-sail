@@ -49,7 +49,7 @@ the model mapping and tie breaks. The report labels each case **Rules**,
 
 Every ready PR targeting `release/**` or `sail/**` gets a read-only
 `copilot-review-gate` check, including stacked PRs, nested branch names
-and future releases. The check runs independently of PPU approval. Branches
+and future releases. The check runs even without PPU approval. Branches
 without a trusted PPU executor receive the review check alone. The dispatcher
 can only call the explicitly configured executors on `release/v0.5.23`,
 `release/v1.0.0` and `sail/v1.0.1`, and each requires a passing review gate.
@@ -62,7 +62,7 @@ its findings without renumbering the rounds.
 
 | PR head | What must clear for the review check to pass |
 | --- | --- |
-| Rounds 1–3 | A submitted Copilot review for this SHA and all open Copilot findings from these rounds |
+| Rounds 1–3 | Clear all blocking findings and wait for this SHA's review, subject to the approved service-timeout policy below |
 | Round 4 onward | Only unresolved findings from rounds 1–3. No wait for a new review |
 
 Open **PR Test (PPU) → copilot-review-gate** for links to blocking threads.
@@ -82,12 +82,22 @@ GitHub auto-review settings remain available.
 The read-only gate polls on a GitHub-hosted runner for up to 15 minutes.
 Resolving the last thread during that window lets the run continue without
 another push. If the review is missing, request it in **Reviewers → Copilot**.
-If an approved PPU run times out waiting for review, the PPU executor stays
-idle. **Recover PPU review timeouts** checks every five minutes on the default
-branch. GitHub can delay scheduled runs. Once the current review is present
-when required and all blocking threads are resolved, it restarts the full
-workflow for that push. No second `/approve-ci` is needed. Recovery covers
-Fast Sanity and separately approved E2E Performance runs independently.
+
+After 15 minutes, the gate distinguishes two cases.
+
+- **No review for this HEAD and no blocking threads.** The gate revalidates
+  the original PPU approval for this push. If still valid, it records a
+  Copilot service timeout warning and starts PPU CI immediately. The finish
+  check accepts the same missing review for this SHA. A late review can
+  still add blocking findings or required cases before CI finishes. The
+  timeout consumes no review round. Without a valid approval, the review
+  remains required. Failed or incomplete API reads never qualify.
+- **Unresolved blocking findings.** PPU stays idle, including when a previous
+  revision still has open findings and the latest review is missing.
+  **Recover PPU review timeouts** checks every five minutes on the default
+  branch. GitHub can delay scheduled runs. Once blocking threads are resolved,
+  it restarts the full workflow for that approved push. No second `/approve-ci`
+  is needed. Fast Sanity and E2E Performance have separate approvals.
 
 The scheduler uses the `ppu-review-timeout` artifact name to find candidates.
 It never downloads artifacts or checks out PR code. It verifies the timeout

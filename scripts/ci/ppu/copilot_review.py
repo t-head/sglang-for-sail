@@ -133,7 +133,10 @@ class ReviewPending(SystemExit):
     """A verified open PR still needs a review or thread resolution."""
 
 
-def check(repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=()):
+def check(
+    repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=(), allow_missing=False
+):
+    """Return True/False for blocking/advisory, or None for a verified no-response."""
     deadline = time.monotonic() + wait_seconds
     while True:
         reviews = pull_items(repo, pr, "reviews")
@@ -141,9 +144,13 @@ def check(repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=()):
         number = rounds.get(sha, len(rounds) + 1)
         required = number <= BLOCKING_ROUNDS
         blockers = list(unresolved(review_threads(repo, pr, sha), active))
-        if required and sha not in rounds:
+        remaining = deadline - time.monotonic()
+        no_response = required and sha not in rounds
+        # Missing feedback and open findings have different timeout policies.
+        # Re-read the review IDs before accepting either a clean review or silence.
+        if no_response and not (allow_missing or (wait_seconds > 0 and remaining <= 0)):
             blockers.append(f"Waiting for Copilot review of {sha} (round {number}).")
-        if not blockers and required and advice_catalog:
+        if not blockers and required and not no_response and advice_catalog:
             # Only the finish job has a verified execution matrix. Read inline
             # recommendations inside the same review snapshot as the threads.
             from pr_model_sanity import copilot_advice
@@ -169,13 +176,17 @@ def check(repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=()):
                     "Blocking reviews changed while reading threads. Recheck required."
                 )
         if not blockers:
+            if no_response:
+                print(
+                    f"No submitted Copilot review for {sha}. No open blocking threads."
+                )
+                return None
             policy = "blocking" if required else "advisory"
             print(
                 f"Copilot round {number} ({policy}) for {sha}. No open blocking threads."
             )
             return required
         print("\n".join(blockers), flush=True)
-        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ReviewPending(
                 "::error::Request a missing Copilot review or resolve the linked "
@@ -190,6 +201,7 @@ def main():
     mode.add_argument("--wait-seconds", type=int, default=0)
     mode.add_argument("--probe", action="store_true")
     args = parser.parse_args()
+    sha = os.environ["PR_HEAD"]
     catalog = set()
     executed = set()
     if os.environ.get("MODEL_SANITY_RESULT") == "success":
@@ -201,10 +213,13 @@ def main():
         use_advice = check(
             os.environ["GITHUB_REPOSITORY"],
             os.environ["PR"],
-            os.environ["PR_HEAD"],
+            sha,
             args.wait_seconds,
             advice_catalog=catalog,
             executed=executed,
+            # Only probe runs with a proven previous timeout. Finish may reuse
+            # a service timeout only for the exact head approved at dispatch.
+            allow_missing=args.probe or os.environ.get("COPILOT_TIMEOUT_SHA") == sha,
         )
     except ReviewPending:
         if args.probe:
@@ -216,7 +231,10 @@ def main():
     if args.probe:
         return
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"copilot_advice={str(use_advice).lower()}", file=output)
+        if use_advice is None:
+            print("no_response=true", file=output)
+        # A late review on a blocking revision can still recommend cases.
+        print(f"copilot_advice={str(use_advice is not False).lower()}", file=output)
 
 
 if __name__ == "__main__":

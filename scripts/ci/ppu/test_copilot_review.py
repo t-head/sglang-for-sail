@@ -66,7 +66,11 @@ class TestCopilotReview(unittest.TestCase):
             with (
                 patch.dict(os.environ, env),
                 patch.object(sys, "argv", ["gate", "--wait-seconds", "900"]),
-                patch.object(gate, "pages", side_effect=[[[]], [page("a")]]),
+                patch.object(
+                    gate,
+                    "pages",
+                    side_effect=[[[review(1, "a")]], [page("a", thread(1))]],
+                ),
                 patch.object(gate.time, "monotonic", side_effect=[0, 901]),
                 self.assertRaises(gate.ReviewPending),
             ):
@@ -93,7 +97,7 @@ class TestCopilotReview(unittest.TestCase):
         reviews = [[review(1, "a")]]
         env = dict(GITHUB_REPOSITORY="org/repo", PR="42", PR_HEAD="a")
         for responses, expected in (
-            ([[[]], [page("a")]], 3),
+            ([[[]], [page("a")], [[]]], 0),
             ([reviews, [page("a", thread(1))]], 3),
             ([reviews, [page("a", thread(1, resolved=True))], reviews], 0),
             ([reviews, [page("a")], reviews], 0),
@@ -111,6 +115,87 @@ class TestCopilotReview(unittest.TestCase):
                 else:
                     gate.main()
                 sleep.assert_not_called()
+
+    def test_service_timeout_requires_a_full_wait_and_a_stable_clean_snapshot(self):
+        empty = [[]]
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = dict(
+                GITHUB_OUTPUT=str(output),
+                GITHUB_REPOSITORY="org/repo",
+                PR="42",
+                PR_HEAD="a",
+            )
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(sys, "argv", ["gate", "--wait-seconds", "900"]),
+                patch.object(gate.time, "sleep") as sleep,
+                patch.object(gate.time, "monotonic", side_effect=[0, 899, 900]),
+                patch.object(
+                    gate,
+                    "pages",
+                    side_effect=[empty, [page("a")], empty, [page("a")], empty],
+                ),
+            ):
+                gate.main()
+            sleep.assert_called_once_with(1)
+            self.assertEqual(
+                output.read_text(), "no_response=true\ncopilot_advice=true\n"
+            )
+        # A review landing during the final read cannot be recorded as silence.
+        with (
+            patch.object(gate.time, "monotonic", side_effect=[0, 900]),
+            patch.object(
+                gate, "pages", side_effect=[empty, [page("a")], [[review(1, "a")]]]
+            ),
+            self.assertRaises(gate.ReviewPending),
+        ):
+            gate.check("org/repo", 42, "a", 900)
+
+    def test_service_timeout_never_waives_prior_or_late_findings(self):
+        for reviewed in ("older", "a"):
+            with (
+                patch.object(gate.time, "monotonic", side_effect=[0, 900]),
+                patch.object(
+                    gate,
+                    "pages",
+                    side_effect=[[[review(1, reviewed)]], [page("a", thread(1))]],
+                ),
+                self.assertRaises(gate.ReviewPending),
+            ):
+                gate.check("org/repo", 42, "a", 900)
+        with (
+            patch.object(
+                gate, "pages", side_effect=[[[review(1, "a")]], [page("a", thread(1))]]
+            ),
+            self.assertRaises(gate.ReviewPending),
+        ):
+            gate.check("org/repo", 42, "a", 0, allow_missing=True)
+
+    def test_finish_can_only_carry_the_timeout_for_the_approved_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = dict(
+                GITHUB_OUTPUT=str(output),
+                GITHUB_REPOSITORY="org/repo",
+                PR="42",
+                PR_HEAD="a",
+            )
+            for timeout_sha in ("a", "b", ""):
+                with (
+                    patch.dict(
+                        os.environ,
+                        dict(env, COPILOT_TIMEOUT_SHA=timeout_sha),
+                        clear=True,
+                    ),
+                    patch.object(sys, "argv", ["gate"]),
+                    patch.object(gate, "pages", side_effect=[[[]], [page("a")], [[]]]),
+                ):
+                    if timeout_sha == "a":
+                        gate.main()
+                    else:
+                        with self.assertRaises(gate.ReviewPending):
+                            gate.main()
 
     def test_rounds_use_first_submission_per_sha_and_only_the_copilot_bot(self):
         reviews = [

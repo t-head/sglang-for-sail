@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Only scheduled jobs on the default branch load this module.
+// Used by the trusted PR dispatcher and the default branch's recovery job.
 const {spawnSync} = require("node:child_process");
 const approval = require("./ppu_approval.cjs");
 
@@ -7,6 +7,21 @@ const lanes = {
   "run-ci-ppu": {title: "PPU CI", finish: "pr-test-ppu-finish"},
   "run-ci-ppu-e2e-perf": {title: "PPU E2E CI", finish: "pr-test-ppu-e2e-perf-finish"},
 };
+
+async function acceptNoResponse({github, context, gate}) {
+  const sha = context.payload.pull_request.head.sha;
+  const label = context.payload.label?.name === "run-ci-ppu-e2e-perf" ? "run-ci-ppu-e2e-perf" : "run-ci-ppu";
+  const original = gate.outputs;
+  if (gate.result !== "success" || original?.approved !== "true" || !original.push_id ||
+      original.sha !== sha || (label === "run-ci-ppu-e2e-perf" && !approval.supportsModelSanity(original.target_branch))) {
+    throw new Error("Copilot did not respond. Request a review and rerun this check. Only a valid PPU approval permits a timeout.");
+  }
+  const live = await approval.resolve({github, context, label, ref: sha});
+  if (!live.approved || live.sha !== sha || live.pushId !== original.push_id || live.targetBranch !== original.target_branch) {
+    throw new Error("The PPU approval changed while waiting for Copilot.");
+  }
+  return sha;
+}
 
 function reviewClear(pr) {
   // Reuse the dispatcher's paginated, race-checked review policy. Never wait here.
@@ -105,4 +120,4 @@ async function resume({github, context, candidate}) {
   await github.rest.actions.reRunWorkflow({...repo, run_id: id});
 }
 
-module.exports = {pending, resume};
+module.exports = {acceptNoResponse, pending, resume};

@@ -148,6 +148,39 @@ function recoveryFixture(branch = "release/v1.0.0", perf = false) {
   return {...f, run, runs, marker, jobs, artifact, restarts, core: {warning: assert.fail}};
 }
 
+test("Copilot silence can be accepted only for the original, still approved push", async () => {
+  for (const [branch, perf] of [[base, false], ["release/v1.0.0", false], ["sail/v1.0.1", true]]) {
+    const f = recoveryFixture(branch, perf);
+    f.context.payload.pull_request = structuredClone(f.pr);
+    f.context.payload.label = {name: f.label};
+    const gate = {result: "success", outputs: {approved: "true", sha: head, push_id: "101", target_branch: branch}};
+    assert.equal(await recovery.acceptNoResponse({...f, gate}), head);
+    f.change.id++;
+    await assert.rejects(recovery.acceptNoResponse({...f, gate}), /approval changed/);
+    f.change.id--;
+    f.pr.labels = [];
+    await assert.rejects(recovery.acceptNoResponse({...f, gate}), /approval changed/);
+  }
+});
+
+test("a missing review never waives a denied, stale or unsupported PPU gate", async () => {
+  for (const change of [
+    gate => { gate.result = "skipped"; },
+    gate => { gate.outputs.approved = "false"; },
+    gate => { gate.outputs.sha = other; },
+    gate => { gate.outputs.push_id = ""; },
+    (gate, f) => { f.context.payload.label = {name: "run-ci-ppu-e2e-perf"}; },
+    (gate, f) => { f.timeline[0].actor.login = "unauthorized"; },
+    (gate, f) => { f.pr.draft = true; },
+    (gate, f) => { f.pr.head.sha = other; },
+  ]) {
+    const f = recoveryFixture(base);
+    const gate = {result: "success", outputs: {approved: "true", sha: head, push_id: "101", target_branch: base}};
+    change(gate, f);
+    await assert.rejects(recovery.acceptNoResponse({...f, gate}), /approval/);
+  }
+});
+
 test("an approved timeout resumes the same run once after review clearance on each PPU lane", async () => {
   for (const [branch, perf] of [[base, false], ["release/v1.0.0", false], ["sail/v1.0.1", true]]) {
     const f = recoveryFixture(branch, perf);

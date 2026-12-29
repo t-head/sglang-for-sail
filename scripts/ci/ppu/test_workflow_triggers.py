@@ -1308,10 +1308,25 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             ["opened", "synchronize", "reopened", "ready_for_review", "edited"],
         )
         gate = self.workflows["pr"]["jobs"]["copilot-review-gate"]
-        self.assertNotIn("needs", gate)
+        self.assertEqual(gate["needs"], "pr-gate")
+        self.assertIn("!cancelled()", gate["if"])
+        review = next(s for s in gate["steps"] if s.get("id") == "review")
         self.assertEqual(
-            gate["steps"][-1]["env"]["PR_HEAD"],
+            review["env"]["PR_HEAD"],
             "${{ github.event.pull_request.head.sha }}",
+        )
+        self.assertIn("--wait-seconds 900", review["run"])
+        timeout = next(s for s in gate["steps"] if s.get("id") == "no_response")
+        self.assertEqual(timeout["if"], "steps.review.outputs.no_response == 'true'")
+        self.assertIn("acceptNoResponse", timeout["with"]["script"])
+        self.assertEqual(timeout["env"]["PR_GATE"], "${{ toJSON(needs.pr-gate) }}")
+        self.assertEqual(
+            gate["outputs"]["timeout_sha"], "${{ steps.no_response.outputs.sha }}"
+        )
+        finish = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"][-1]
+        self.assertEqual(
+            finish["env"]["COPILOT_TIMEOUT_SHA"],
+            "${{ needs.copilot-review-gate.outputs.timeout_sha }}",
         )
         for branch in (
             "release/v0.5.21",

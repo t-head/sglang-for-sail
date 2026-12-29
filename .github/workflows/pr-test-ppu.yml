@@ -181,6 +181,7 @@ jobs:
       approved_fork_sha: ${{ needs.pr-gate.outputs.sha }}
 
   copilot-review-gate:
+    needs: pr-gate
     # This check must exist even when the base branch has no PPU executor.
     # Give skipped events a different name so they cannot satisfy a required review.
     name: >-
@@ -191,19 +192,20 @@ jobs:
             !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))) &&
           'ignored-copilot-review' || 'copilot-review-gate' }}
     if: >-
-      github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      !cancelled() && github.event_name == 'pull_request_target' && !inputs.legacy_call &&
       !github.event.pull_request.draft && github.event.action != 'converted_to_draft' &&
       (github.event.action != 'edited' || github.event.changes.base != null) &&
       (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
        contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
     runs-on: ubuntu-latest
-    timeout-minutes: 17
+    timeout-minutes: 22
     permissions:
       contents: read
       pull-requests: read
     outputs:
       copilot_advice: ${{ steps.review.outputs.copilot_advice }}
       timed_out: ${{ steps.review.outputs.timed_out }}
+      timeout_sha: ${{ steps.no_response.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -217,6 +219,21 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 -B scripts/ci/ppu/copilot_review.py --wait-seconds 900
+      - name: Revalidate PPU approval after a Copilot service timeout
+        id: no_response
+        if: steps.review.outputs.no_response == 'true'
+        uses: actions/github-script@v8
+        env:
+          PR_GATE: ${{ toJSON(needs.pr-gate) }}
+        with:
+          retries: 3
+          script: |
+            const {acceptNoResponse} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
+            const sha = await acceptNoResponse({github, context, gate: JSON.parse(process.env.PR_GATE)});
+            const message = 'Copilot service timeout after 15 minutes. No open blocking findings. Continuing PPU CI for the approved push.';
+            core.warning(message);
+            await core.summary.addRaw(message, true).write();
+            core.setOutput('sha', sha);
 
   plan-model-sanity:
     name: Select required Model Sanity cases
@@ -683,6 +700,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
           PYTHONPATH: ${{ runner.temp }}/review-parser
+          COPILOT_TIMEOUT_SHA: ${{ needs.copilot-review-gate.outputs.timeout_sha }}
           MODEL_SANITY_RESULT: ${{ needs.plan-model-sanity.result }}
           MODEL_SANITY_MATRIX: ${{ needs.plan-model-sanity.outputs.matrix }}
           ADVICE_CATALOG: ${{ needs.plan-model-sanity.outputs.advice_catalog }}
