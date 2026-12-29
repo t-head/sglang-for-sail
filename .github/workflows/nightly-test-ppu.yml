@@ -228,7 +228,9 @@ jobs:
       unit-test-deps: ${{ steps.unit-test-deps.outputs.artifact-id }}
     steps:
       - name: Recheck PPU approval and cooldown on partial reruns
-        if: github.event_name == 'pull_request_target' && needs.pr-gate.outputs.cooldown-attempt != github.run_attempt
+        if: >-
+          github.event_name == 'pull_request_target' && (needs.pr-gate.outputs.cooldown-attempt != github.run_attempt ||
+          github.event.label.name == 'run-ci-ppu-multinode')
         uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
         with:
           approval-label: ${{ needs.pr-gate.outputs.approval-label }}
@@ -1289,8 +1291,10 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
-      - name: Recheck PPU approval and cooldown on partial reruns
-        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+      # Retrying the primary gate can refresh plan while reusing the separate
+      # multi-node gate. Its approval must still be valid at execution time.
+      - name: Recheck PPU approval and cooldown before multi-node work
+        if: github.event_name == 'pull_request_target'
         uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
         with:
           approval-label: ${{ needs.plan.outputs.approval-label }}

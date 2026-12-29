@@ -412,11 +412,21 @@ class TestPPUCIWorkflow(unittest.TestCase):
                             "${{ github.event.action == 'labeled' && "
                             "github.event.label.name == 'run-ci-ppu-multinode' }}",
                         )
-                    self.assertEqual(
-                        step["if"],
-                        "github.event_name == 'pull_request_target' && "
-                        f"needs.{parent}.outputs.cooldown-attempt != github.run_attempt",
+                    on_pr = "github.event_name == 'pull_request_target'"
+                    stale = (
+                        f"needs.{parent}.outputs.cooldown-attempt != github.run_attempt"
                     )
+                    if job_id == "recipe-sanity-multinode":
+                        # A fresh primary gate can coexist with cached multi-node approval.
+                        self.assertEqual(step["if"], on_pr)
+                    elif job_id == "plan":
+                        self.assertEqual(
+                            step["if"],
+                            f"{on_pr} && ({stale} || "
+                            "github.event.label.name == 'run-ci-ppu-multinode')",
+                        )
+                    else:
+                        self.assertEqual(step["if"], f"{on_pr} && {stale}")
                     permissions = job.get("permissions", workflow["permissions"])
                     self.assertEqual(permissions["actions"], "read")
                     self.assertEqual(permissions["pull-requests"], "read")
