@@ -78,12 +78,8 @@ def _checkpoint_env(checkpoints, environ):
     if not checkpoints:
         return {}
 
-    from ppu_recipe import (
-        _effective_variant_identity,
-        _load_yaml,
-        _validate_hf_model_id,
-    )
-    from recipe_policy import load_policy
+    from ppu_recipe import _validate_hf_model_id
+    from recipe_publish import _planned_case
 
     for repo, path in checkpoints.items():
         _validate_hf_model_id(repo, context="checkpoint")
@@ -104,16 +100,24 @@ def _checkpoint_env(checkpoints, environ):
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", key):
         raise ValueError("invalid model key")
     root = Path(environ["GITHUB_WORKSPACE"])
-    policy = load_policy(
-        root / "test/ppu/policy/models" / f"{key}.yaml", tier=tier, base_dir=root
-    )
-    recipe = _load_yaml(root / policy["recipe"])
-    variant = policy.get("variant", "default")
-    if tier == "light_perf":
-        variant = policy["tiers"][tier]["variant"]
-    repo = _effective_variant_identity(
-        recipe["ppu"], recipe["model"], recipe["variants"][variant]
-    )["hf_model_id"]
+    path = root / "test/ppu/policy/models" / f"{key}.yaml"
+    planned = _planned_case(path, environ)
+    if planned is not None:
+        repo = planned["checkpoint_repo"]
+        _validate_hf_model_id(repo, context="planned checkpoint")
+    else:
+        # Standalone runs use the local resolver without a workflow contract.
+        from ppu_recipe import _effective_variant_identity, _load_yaml
+        from recipe_policy import load_policy
+
+        policy = load_policy(path, tier=tier, base_dir=root)
+        recipe = _load_yaml(root / policy["recipe"])
+        variant = policy.get("variant", "default")
+        if tier == "light_perf":
+            variant = policy["tiers"][tier]["variant"]
+        repo = _effective_variant_identity(
+            recipe["ppu"], recipe["model"], recipe["variants"][variant]
+        )["hf_model_id"]
     if repo not in checkpoints:
         return {}
     return {"PPU_CI_CHECKPOINT_REPO": repo, "PPU_CI_CHECKPOINT_PATH": checkpoints[repo]}

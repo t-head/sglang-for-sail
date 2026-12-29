@@ -10,9 +10,11 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+import yaml
 from ppu_recipe import (
     DEFAULT_POLICY_ROOT,
     MAX_DEFAULT_810E_FAST_SANITY,
+    POLICY_TIERS,
     REPO_ROOT,
     _load_yaml,
     golden_path_for,
@@ -466,6 +468,76 @@ def select(
     return {"include": include}
 
 
+class _PolicyLoader(yaml.SafeLoader):
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key_node, _ in node.value:
+            if not isinstance(key_node, yaml.ScalarNode):
+                continue
+            # Check explicit keys before YAML merge expansion.
+            tag = key_node.tag
+            if tag == "tag:yaml.org,2002:merge":
+                key = (tag, key_node.value)
+            elif tag == "tag:yaml.org,2002:value":
+                key = key_node.value
+            else:
+                key = self.construct_object(key_node)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    None, None, "duplicate mapping key", key_node.start_mark
+                )
+            seen.add(key)
+        return node
+
+
+def has_cases(
+    tier: str, root: Path = DEFAULT_POLICY_ROOT, *, model_filter: str = ""
+) -> bool:
+    """Discover declarations in the selected policies without allocating devices."""
+    requested = [key.strip() for key in model_filter.split(",")] if model_filter else []
+    if len(requested) != len(set(requested)) or any(
+        not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", key) for key in requested
+    ):
+        raise ValueError("model filter must contain distinct policy model keys")
+    models = root / "models"
+    for directory in (root.parent.parent, root.parent, root, models):
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError("invalid policy directory")
+    found = False
+    for path in sorted(models.glob("*.yaml")):
+        if requested and path.stem not in requested:
+            continue
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", path.stem)
+        ):
+            raise ValueError("invalid policy file")
+        try:
+            doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_PolicyLoader)
+        except yaml.YAMLError:
+            raise ValueError(f"invalid policy YAML: {path.name}") from None
+        if isinstance(doc, dict) and "tiers" not in doc:
+            stages = doc.get("stages")
+            if (
+                isinstance(stages, list)
+                and stages
+                and all(isinstance(s, dict) for s in stages)
+            ):
+                continue
+        tiers = doc.get("tiers") if isinstance(doc, dict) else None
+        if (
+            not isinstance(tiers, dict)
+            or not tiers
+            or tiers.keys() - POLICY_TIERS
+            or any(not isinstance(config, dict) for config in tiers.values())
+        ):
+            raise ValueError(f"invalid tiers: {path.name}")
+        found |= tier in tiers
+    return found
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -484,7 +556,15 @@ def main() -> None:
         choices=("all", *sorted(BOARD_BY_HARDWARE)),
         default="all",
     )
+    parser.add_argument(
+        "--has-cases",
+        action="store_true",
+        help="check tier presence without allocating devices",
+    )
     args = parser.parse_args()
+    if args.has_cases:
+        print(json.dumps(has_cases(args.tier, model_filter=args.model_filter)))
+        return
     changed_files = (
         args.changed_files_file.read_text(encoding="utf-8").splitlines()
         if args.changed_files_file is not None

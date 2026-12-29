@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Sourced by Fast Sanity or executed around one Light Perf benchmark.
+_deepgemm_component=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+deepgemm_worker_prepare() {
+    local cache_work candidate_cache
+    seed_stage="$source_dir/.ppu-deepgemm-seed${1:+/$1}"
+    cache_export="$artifact_dir/deepgemm-cache-export${1:+/$1}"
+    unset PPU_CI_DEEPGEMM_HITS PPU_CI_DEEPGEMM_INCOMPLETE
+    seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
+    if [[ -n "$seed_mode" ]]; then
+        cache_work=$(mktemp -d "${TMPDIR:-/tmp}/sglang-recipe-deepgemm.XXXXXX") || return 1
+        cleanup_dirs+=("$cache_work")
+        candidate_cache="$cache_work/deepgemm"
+        mkdir -m 700 -- "$candidate_cache" || return 1
+        if [[ "$seed_mode" == record || "$seed_mode" == private ]] ||
+            python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \
+                "$seed_stage" "$candidate_cache"; then
+            if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
+                export PPU_CI_DEEPGEMM_HITS="$cache_work/hits.json"
+                export PPU_CI_DEEPGEMM_INCOMPLETE="$cache_work/usage-incomplete"
+            fi
+            export SGLANG_DG_CACHE_DIR="$candidate_cache"
+            export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
+        else
+            # Never export the node-local fallback cache after a failed restore.
+            seed_mode=""
+        fi
+    fi
+}
+
+deepgemm_worker_run() {
+    python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
+    if [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then
+        if [[ -e "$PPU_CI_DEEPGEMM_INCOMPLETE" ]]; then
+            echo 'DeepGEMM case usage incomplete. Skipping cache export.'
+            return 0
+        fi
+        local export_args=(--export --hits "$PPU_CI_DEEPGEMM_HITS")
+        if [[ "$seed_mode" == refresh ]]; then
+            export_args+=(--baseline "$seed_stage")
+        fi
+        mkdir -p -- "${cache_export%/*}" || return 0
+        python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" "${export_args[@]}" \
+            "$DG_JIT_CACHE_DIR" "$cache_export" || true
+    fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -euo pipefail
+    source_dir=${PPU_CI_RECIPE_SOURCE_DIR:-/source}
+    artifact_dir=${PPU_CI_ARTIFACT_DIR:-/artifacts}
+    cleanup_dirs=()
+    trap 'if (( ${#cleanup_dirs[@]} )); then rm -rf -- "${cleanup_dirs[@]}"; fi' EXIT
+    case_id=$1
+    shift
+    [[ "$case_id" =~ ^[a-z0-9][a-z0-9_-]{0,127}$ ]] || exit 2
+    read -r PPU_CI_DEEPGEMM_SEED_MODE < "$source_dir/.ppu-deepgemm-seed/$case_id/MODE" || exec "$@"
+    deepgemm_worker_prepare "$case_id"
+    if [[ -z "$seed_mode" && -n "${DG_JIT_CACHE_DIR:-}" ]]; then
+        mkdir -p -- "$DG_JIT_CACHE_DIR"
+    fi
+    deepgemm_worker_run -- "$@"
+fi
