@@ -6,7 +6,7 @@ queries have neither and use each token's own position.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -98,27 +98,31 @@ def index_q_rope_pack_weights(
     positions: torch.Tensor,
     head_weights: torch.Tensor,
     weight_scale: float,
+    weights_dtype: Optional[torch.dtype] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rotate, quantize twice and pack one indexer query per (token, head), plus
     the indexer's head weights, one launch.
 
-    Head weights match ``head_weights(x).float()``: multiply in fp32,
-    round to nearest-even bf16, then widen to fp32.
+    Head weights match ``head_weights(x)``: multiply in fp32, round to
+    nearest-even bf16, then widen to fp32 for an fp32 output.
 
     :param head_weights: ``[num_tokens, heads]`` bf16, the raw ``weights_proj``
                          output (before the scale).
     :param weight_scale: ``softmax_scale * heads**-0.5``; rounded to fp32 in the
                          kernel exactly as torch rounds a Python scalar for a
                          bf16 tensor multiply.
+    :param weights_dtype: fp32 (default) or bf16; the C++ launcher validates it.
     :return: ``(payload, scale, weights)`` -- ``[num_tokens * heads, index_head_dim // 2]``
              int8, ``[num_tokens * heads]`` int32 (the four ue8m0 block exponents
-             packed little-endian) and ``[num_tokens, heads]`` fp32.
+             packed little-endian) and ``[num_tokens, heads]`` in ``weights_dtype``.
     """
     num_tokens, heads, head_dim = input.shape
     rows = num_tokens * heads
     payload = input.new_empty((rows, head_dim // 2), dtype=torch.int8)
     scale = input.new_empty((rows,), dtype=torch.int32)
-    weights = input.new_empty((num_tokens, heads), dtype=torch.float32)
+    if weights_dtype is None:
+        weights_dtype = torch.float32
+    weights = input.new_empty((num_tokens, heads), dtype=weights_dtype)
 
     _jit_index_q_module(head_dim, freqs_cis.shape[-1]).index_q_weights(
         input,

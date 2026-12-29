@@ -362,6 +362,62 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
                 weights_dtype = load_function(path, "index_weights_dtype", ns)
                 self.assertEqual(weights_dtype(), expected)
 
+    def test_fp4_default_weights_dtype_resolves_on_all_platforms(self):
+        import torch
+
+        captured = {}
+
+        def fake_pack(
+            q, freqs, positions, raw_weights, weight_scale, weights_dtype=None
+        ):
+            captured["weights_dtype"] = weights_dtype
+            rows, heads = q.shape[0], q.shape[1]
+            return (
+                torch.zeros(rows, heads, 64, dtype=torch.int8),
+                torch.zeros(rows, heads, dtype=torch.int32),
+                torch.zeros(rows, heads, dtype=weights_dtype),
+            )
+
+        fn = load_function(
+            LAYERS / "attention/dsv4/v41_indexer/scoring.py",
+            "_index_q_and_weights",
+            {
+                "torch": torch,
+                "index_q_rope_pack_weights": fake_pack,
+                # The default must come from index_weights_dtype() alone, the
+                # same resolver the INT8 branch uses, on every platform.
+                "is_sail": Mock(side_effect=AssertionError("platform gate consulted")),
+            },
+        )
+        indexer = SimpleNamespace(
+            use_int8=False,
+            n_local_heads=2,
+            index_head_dim=128,
+            head_weights_raw=lambda x: torch.zeros(x.shape[0], 2, dtype=torch.bfloat16),
+            head_weight_scale=1.0,
+        )
+        args = dict(
+            indexer=indexer,
+            x=torch.zeros(3, 8),
+            q_lora=None,
+            freqs_cis=torch.polar(torch.ones(4, 32), torch.zeros(4, 32)),
+            positions=torch.zeros(3, dtype=torch.int64),
+            projected_index_q=torch.zeros(3, 256, dtype=torch.bfloat16),
+        )
+        logits_mod = ModuleType("sglang.kernels.ops.attention.dsv4.index_logits")
+        for resolved in (torch.bfloat16, torch.float32):
+            with self.subTest(resolved=resolved):
+                logits_mod.index_weights_dtype = lambda resolved=resolved: resolved
+                with patch.dict(sys.modules, {logits_mod.__name__: logits_mod}):
+                    fn(**args)
+                self.assertEqual(captured["weights_dtype"], resolved)
+        logits_mod.index_weights_dtype = Mock(
+            side_effect=AssertionError("resolver consulted for explicit dtype")
+        )
+        with patch.dict(sys.modules, {logits_mod.__name__: logits_mod}):
+            fn(**args, weights_dtype=torch.float32)
+        self.assertEqual(captured["weights_dtype"], torch.float32)
+
     def test_sparse_logits_int8_dispatches_and_slices_padding(self):
         path = ROOT / "python/sglang/kernels/ops/attention/dsv4/index_logits.py"
         fake_torch = SimpleNamespace(bfloat16="bf16", float32="fp32", int8="int8")

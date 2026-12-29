@@ -283,12 +283,19 @@ def index_q_and_weights(
         q, _ = indexer.wq_b(q_lora)
     else:
         q = projected_index_q
+    if weights_dtype is None:
+        from sglang.kernels.ops.attention.dsv4.index_logits import (
+            index_weights_dtype,
+        )
+
+        weights_dtype = index_weights_dtype()
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
         positions,
         indexer.head_weights_raw(x) if head_weights_raw is None else head_weights_raw,
         indexer.head_weight_scale,
+        weights_dtype=weights_dtype,
     )
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
 
