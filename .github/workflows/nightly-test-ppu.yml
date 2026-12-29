@@ -214,7 +214,8 @@ jobs:
     outputs:
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
-      protected-source-sha: ${{ needs.pr-gate.outputs.protected_sha }}
+      # Only a wheel verified against this run's source can authorize updates.
+      protected-source-sha: ${{ steps.plan.outputs.skip_wheel_install == 'false' && (steps.plan.outputs.artifact == '' || steps.plan.outputs.run_id == github.run_id) && needs.pr-gate.outputs.protected_sha || '' }}
       pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
@@ -745,7 +746,7 @@ jobs:
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_DEEPGEMM_PODS: 'true'
-      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.protected-source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
       - uses: actions/checkout@v4
@@ -1008,7 +1009,7 @@ jobs:
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_DEEPGEMM_PODS: 'true'
-      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.protected-source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
       - uses: actions/checkout@v4
@@ -1270,7 +1271,7 @@ jobs:
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_DEEPGEMM_PODS: 'true'
-      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.input-artifact-id == '' && needs.plan.outputs.protected-source-sha || '' }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.protected-source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
       - uses: actions/checkout@v4
@@ -1507,7 +1508,8 @@ jobs:
       contents: read
       actions: read
     env:
-      PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
+      # A push also needs verified sources. An empty SHA permits cleanup only.
+      PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.skip-wheel-install == 'false' && needs.plan.outputs.source-sha || '' }}
       PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.plan.outputs.protected-source-sha }}
       PPU_CI_EXTERNAL_WHEEL: ${{ needs.plan.outputs.input-run-id != github.run_id && needs.plan.outputs.input-artifact-id || '' }}
     steps:
