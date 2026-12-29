@@ -452,6 +452,9 @@ class Envs:
     SGLANG_TEST_TI2I_INPUT_IMAGE = EnvStr(None)
     # Expand jit_kernel test grids to their full parameter ranges (nightly).
     SGLANG_JIT_KERNEL_RUN_FULL_TESTS = EnvBool(False)
+    # Turn the DSpark MegaAttention BF16 capability skips into failures, for
+    # runners whose FlashMLA wheel is expected to support BF16 decode output.
+    SGLANG_TEST_REQUIRE_FLASHMLA_MEGA_BF16 = EnvBool(False)
     SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK = EnvBool(False)
 
     # ===================================================================
@@ -2266,6 +2269,12 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    # Strict-BF16 SAIL DSpark draft: route pure-SWA draft attention through the
+    # fused MegaAttention BF16 decode path. Enabled by default on SAIL SM89+; set
+    # to 0 to opt out. The flag alone does not select the fused path: it also
+    # needs --dsv4-attn-backend flashmla_mega (auto resolves to flashmla) and
+    # SGLANG_DSV4_KV_LAYOUT=auto or v41_new (the default v4 is not interleaved).
+    SGLANG_SAIL_DSPARK_MEGA_ATTN = EnvBool(_default_sail)
     # Emit per-token FP8 (E4M3 + FP32 row scale) alongside BF16 from MegaMHC on SAIL SM89+.
     SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8 = EnvBool(_default_sail)
     # Fuse the MegaMHC boundary on the actual SAIL interleave CP prefill batch.

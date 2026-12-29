@@ -158,6 +158,174 @@ class DSparkAttention(MqaAttentionBase):
                 torch.ones(self.head_dim),
                 persistent=False,
             )
+        # Strict-BF16 SAIL decode can reuse the fused MegaAttention kernel
+        # (Q RoPE + attention + inverse output RoPE + cast) instead of the
+        # legacy sparse decode + metadata + combine + two RoPE launches.
+        self.mega_decode_enabled = (
+            _is_sail
+            and self.is_dsv41
+            and get_platform().device_sm >= 89
+            and not (
+                get_parallel().enable_cp_decode_attn_tp
+                and get_parallel().attn_cp_size > 1
+            )
+            and not self.q_head_norm
+            and self.attn_tp_size == 1
+            and self.n_local_heads == 64
+            and self.n_local_groups == 8
+            and self.head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and getattr(get_exec().kernel, "dsv4_attn_backend", None) == "flashmla_mega"
+        )
+        if self.mega_decode_enabled:
+            from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+                dspark_mega_gate_enabled,
+            )
+
+            self.mega_decode_enabled = dspark_mega_gate_enabled()
+        # Construction stays config-only: a presharded signature build runs it
+        # under torch.device("meta"), where a decode probe or a RoPE allocation
+        # would touch the real device. setup_mega_attention does both once the
+        # weights are loaded and the layout is known to be eligible.
+        self._mega_cos_sin_cache = None
+        self._mega_wo_a = None
+        self.mega_wq_b = None
+
+    # The presharded loader saves every public tensor attribute as an extra and
+    # restores it onto the device. Both of these are rebuilt from the parameters
+    # on each load, so they live behind private storage: a shard exported with
+    # Mega on must not hand device tensors to a rank that runs with Mega off.
+    @property
+    def mega_wo_a(self) -> Optional[torch.Tensor]:
+        return self._mega_wo_a
+
+    @mega_wo_a.setter
+    def mega_wo_a(self, value: Optional[torch.Tensor]) -> None:
+        self._mega_wo_a = value
+
+    @property
+    def mega_cos_sin_cache(self) -> Optional[torch.Tensor]:
+        return self._mega_cos_sin_cache
+
+    @mega_cos_sin_cache.setter
+    def mega_cos_sin_cache(self, value: Optional[torch.Tensor]) -> None:
+        self._mega_cos_sin_cache = value
+
+    def _clear_mega_derived(self) -> None:
+        self.mega_wo_a = None
+        self.mega_wq_b = None
+        self.mega_cos_sin_cache = None
+
+    def _wq_b_is_ppu_per_channel_fp8(self) -> bool:
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+        rows = self.n_local_heads * self.head_dim
+        weight = self.wq_b.weight
+        scale = getattr(self.wq_b, "weight_scale", None)
+        return (
+            _is_sail
+            and isinstance(
+                getattr(self.wq_b, "quant_method", None), W8A8Fp8LinearMethod
+            )
+            and getattr(self.wq_b, "input_scale", None) is None
+            and weight.dtype == torch.float8_e4m3fn
+            and scale is not None
+            and scale.numel() == rows
+            # Before process_weights_after_loading the weight is (out, in);
+            # after it the method stores its transpose.
+            and tuple(weight.shape)
+            in ((rows, self.q_lora_rank), (self.q_lora_rank, rows))
+        )
+
+    def setup_mega_attention(self) -> None:
+        """Derive the MegaAttention weight layouts, leaving every parameter canonical.
+
+        Idempotent: a weight reload calls this again, and the derived tensors are
+        overwritten in place so captured CUDA graphs keep their addresses.
+        """
+        if not self.mega_decode_enabled:
+            # A shard dumped before the private storage existed can still carry
+            # these as extras; dropping the references keeps a Mega-off rank
+            # from holding device tensors it never reads.
+            self._clear_mega_derived()
+            return
+        from sglang.kernels.ops.attention.dsv4.rope import precompute_cos_sin_table
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_output_columns,
+            interleave_query_rows,
+        )
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            dsv4_swa_layout_interleaved,
+        )
+
+        if not dsv4_swa_layout_interleaved():
+            # forward disables Mega on block-split SWA rows (e.g.
+            # SGLANG_DSV4_KV_LAYOUT=v4), so deriving here would only allocate
+            # weights for a fused path that never runs.
+            self.mega_decode_enabled = False
+            self._clear_mega_derived()
+            return
+        groups, rank = self.n_local_groups, self.o_lora_rank
+        width = self.n_local_heads * self.head_dim // groups
+        wo = self.wo_a.weight.data
+        if wo.dtype != torch.bfloat16 or wo.shape != (groups * rank, width):
+            self.mega_decode_enabled = False
+            self._clear_mega_derived()
+            return
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_mega_supports_bf16_output,
+        )
+
+        # Probed here rather than in __init__: the layout and weight checks above
+        # already disqualify most ranks, and the probe launches a decode.
+        if not flash_mla_mega_supports_bf16_output():
+            self.mega_decode_enabled = False
+            self._clear_mega_derived()
+            return
+        # MegaAttention emits the WV layout [16 tiles][8 heads][32] per group;
+        # permute the BF16 wo_a K columns once so the projection consumes it in
+        # place, avoiding a per-step output copy.
+        wo_a = interleave_output_columns(wo.view(groups, rank, width)).contiguous()
+        if self.mega_wo_a is None:
+            self.mega_wo_a = wo_a
+        else:
+            self.mega_wo_a.copy_(wo_a)
+        # A presharded restore can overwrite this attribute with a table saved
+        # under a different context length or RoPE setting; the shard key does
+        # not cover either. Rebuild from the live kwargs. The module-level cache
+        # returns the same tensor for unchanged kwargs, so captured CUDA graphs
+        # keep their address. The loader calls this outside any device context,
+        # so the table must be built on the weight's device explicitly.
+        with torch.device(wo.device):
+            self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
+        if not self._wq_b_is_ppu_per_channel_fp8():
+            self.mega_wq_b = None
+            return
+        # One scale per output row: permuting rows and scales together lets wq_b
+        # emit the kernel's [32][heads][16] q directly, skipping pack_query's
+        # strided copy. The derived pair is stored in the layout
+        # W8A8Fp8LinearMethod.apply hands to apply_fp8_linear: (in, out) with the
+        # out dimension contiguous.
+        rows = self.n_local_heads * self.head_dim
+        w = self.wq_b.weight.data
+        if w.shape == (self.q_lora_rank, rows):
+            w = w.t().contiguous()
+        mega_w = interleave_query_rows(w, self.n_local_heads).contiguous().t()
+        mega_scale = interleave_query_rows(
+            self.wq_b.weight_scale.data, self.n_local_heads
+        ).contiguous()
+        if self.mega_wq_b is None:
+            self.mega_wq_b = (mega_w, mega_scale)
+        else:
+            self.mega_wq_b[0].copy_(mega_w)
+            self.mega_wq_b[1].copy_(mega_scale)
+
+    def _mega_decode_active(self) -> bool:
+        return (
+            self.mega_decode_enabled
+            and self.mega_wo_a is not None
+            and self.mega_cos_sin_cache is not None
+        )
 
     def kv_proj_only(self, x: torch.Tensor) -> torch.Tensor:
         kv, _ = self.wkv(x)
@@ -201,9 +369,38 @@ class DSparkAttention(MqaAttentionBase):
         x: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
+        *,
+        mega: bool = False,
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
         q = self.q_norm(q)
+        if mega:
+            # The fused MegaAttention decode kernel applies Q RoPE itself and
+            # consumes the kernel's permuted [32][heads][16] query layout.
+            if self.mega_wq_b is not None:
+                from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
+
+                weight, scale = self.mega_wq_b
+                q = apply_fp8_linear(
+                    q,
+                    weight,
+                    scale,
+                    bias=self.wq_b.bias if not self.wq_b.skip_bias_add else None,
+                    cutlass_fp8_supported=self.wq_b.quant_method.cutlass_fp8_supported,
+                )
+            else:
+                from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+                    pack_query,
+                )
+
+                q, _ = self.wq_b(q)
+                q = q.view(-1, self.n_local_heads, self.head_dim)
+                # The Mega gate fixes real heads == padded heads == 64, so the
+                # pack overwrites every element; an uninitialized buffer avoids
+                # a wasted zero-fill launch on each layer and decode step.
+                out = q.new_empty(q.shape[0], self.n_local_heads, self.head_dim)
+                q = pack_query(q, self.n_local_heads, out=out)
+            return q.view(-1, self.n_local_heads, self.head_dim)
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
@@ -274,6 +471,16 @@ class DSparkAttention(MqaAttentionBase):
         attn_backend = get_attn_backend()
         rd = self.rope_head_dim
 
+        use_mega = (
+            self._mega_decode_active()
+            and pool.get_swa_key_layout().is_interleaved
+            and getattr(attn_backend, "mega_attn", False)
+            and (
+                forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_decode()
+            )
+        )
+
         enable_multi_stream = (
             self.alt_streams is not None
             and get_is_capture_mode()
@@ -313,7 +520,7 @@ class DSparkAttention(MqaAttentionBase):
                     attn_backend=attn_backend,
                     pool=pool,
                 )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(hidden_states, positions, q_out=q_out, mega=use_mega)
             current_stream.wait_stream(stream_kv)
         else:
             kv = self.kv_proj_only(hidden_states)
@@ -324,55 +531,76 @@ class DSparkAttention(MqaAttentionBase):
                 attn_backend=attn_backend,
                 pool=pool,
             )
-            q = self._compute_q(hidden_states, positions, q_out=q_out)
+            q = self._compute_q(hidden_states, positions, q_out=q_out, mega=use_mega)
 
         if q_padded is not None:
             q = q_padded
         attn_sink = self.attn_sink if _is_sail else self._local_attn_sink()
 
-        o = attn_backend.forward(
-            q=q,
-            k=kv,
-            v=kv,
-            layer=self.attn,
-            forward_batch=forward_batch,
-            compress_ratio=0,
-            attn_sink=attn_sink,
-            save_kv_cache=False,
-        )
-
-        if o.shape[1] != self.n_local_heads:
-            o = o[:, : self.n_local_heads, :]
-
-        if not _is_npu:
-            fused_rope_inplace(
-                o[..., -rd:], None, self.freqs_cis, positions=positions, inverse=True
+        if use_mega:
+            o = attn_backend.forward(
+                q=q,
+                k=kv,
+                v=kv,
+                layer=self.attn,
+                forward_batch=forward_batch,
+                compress_ratio=0,
+                attn_sink=attn_sink,
+                save_kv_cache=False,
+                cos_sin_cache=self.mega_cos_sin_cache,
+                mega_bf16_output=True,
             )
+            wo_a = self.mega_wo_a
         else:
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
-            cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
-                positions,
-                o.dtype,
-                view_4d=True,
-                inverse=True,
-                allow_build=True,
-                cache_dtype=torch.float32,
-            )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                o,
-                None,
-                cos4,
-                sin4,
-                qk_nope_dim=o.shape[-1] - rd,
+            o = attn_backend.forward(
+                q=q,
+                k=kv,
+                v=kv,
+                layer=self.attn,
+                forward_batch=forward_batch,
+                compress_ratio=0,
+                attn_sink=attn_sink,
+                save_kv_cache=False,
             )
 
-        o = o.view(
-            o.shape[0],
-            self.n_local_groups,
-            o.shape[1] * o.shape[2] // self.n_local_groups,
-        )
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+            if o.shape[1] != self.n_local_heads:
+                o = o[:, : self.n_local_heads, :]
+
+            if not _is_npu:
+                fused_rope_inplace(
+                    o[..., -rd:],
+                    None,
+                    self.freqs_cis,
+                    positions=positions,
+                    inverse=True,
+                )
+            else:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
+                    Dsv4NpuRoPE,
+                )
+
+                cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
+                    positions,
+                    o.dtype,
+                    view_4d=True,
+                    inverse=True,
+                    allow_build=True,
+                    cache_dtype=torch.float32,
+                )
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    o,
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=o.shape[-1] - rd,
+                )
+
+            o = o.view(
+                o.shape[0],
+                self.n_local_groups,
+                o.shape[1] * o.shape[2] // self.n_local_groups,
+            )
+            wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
         if not _is_npu:
             o = _apply_wo_a_bf16_matmul(
                 o,
@@ -1210,7 +1438,47 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
+            stage.self_attn.setup_mega_attention()
             stage.refresh_mhc_norm_weight_cache()
+
+    def post_presharded_load(self) -> None:
+        # A presharded restore loads parameters only; the derived MegaAttention
+        # layouts and the MHC norm cache must be rebuilt before graph capture.
+        self.post_load_weights()
+
+    @property
+    def _direct_weight_update_error(self) -> Optional[str]:
+        # Use deployment configuration, not this rank's derived caches or probe
+        # verdict, so every rank rejects direct updates before any write.
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            dspark_mega_gate_enabled,
+        )
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            dsv4_swa_layout_interleaved,
+        )
+
+        config = self.config
+        parallel = get_parallel()
+        if (
+            _is_sail
+            and getattr(config, "model_type", None) == "deepseek_v41"
+            and not getattr(config, "q_head_norm", True)
+            and parallel.attn_tp_size == 1
+            and not (parallel.enable_cp_decode_attn_tp and parallel.attn_cp_size > 1)
+            and getattr(config, "num_attention_heads", 0) == 64
+            and getattr(config, "o_groups", 0) == 8
+            and getattr(config, "head_dim", 0) == 512
+            and getattr(config, "qk_rope_head_dim", 0) == 64
+            and getattr(get_exec().kernel, "dsv4_attn_backend", None) == "flashmla_mega"
+            and dspark_mega_gate_enabled()
+            and dsv4_swa_layout_interleaved()
+        ):
+            return (
+                "load_format='direct' does not refresh the DSpark MegaAttention "
+                "derived weights; use the default load format or set "
+                "SGLANG_SAIL_DSPARK_MEGA_ATTN=0."
+            )
+        return None
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set
