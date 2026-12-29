@@ -846,7 +846,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
+          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -858,6 +858,8 @@ jobs:
         env:
           # Only trusted preparation for collocated PD can opt into host access here.
           PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'true' || 'false' }}
+          # This includes pulling the release image before the container starts.
+          PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES: '105'
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
@@ -1111,7 +1113,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
+          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1366,7 +1368,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
+          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1537,7 +1539,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
+          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false

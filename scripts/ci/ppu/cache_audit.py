@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import runpy
 import select
 import struct
 import sys
@@ -15,15 +14,15 @@ from pathlib import Path
 from threading import Event, Thread
 
 HERE = Path(__file__).resolve().parent
-SCOPE = "glm-five-ab-1229-7b157a75-a7017a51"
+SCOPE = "glm-five-ab-1229-4b9ab2ab-ninja"
 NAMES = ("deepgemm", "rtc", "triton", "flashinfer", "tilelang")
 COUNTS = set(
     """
 restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
-restore_ms export_ms worker_ms published_total published_bins revision exported
+restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
-fallback_roots jit_groups jit_tp0 complete_groups warmup_s graph_max_cs
+fallback_roots jit_groups jit_tp0 complete_groups warmup_s objects_before objects_after ninja_logs_before ninja_logs_after graph_max_cs
 weights_max_cs bars new_groups log_count measure_error binaries_after
 """.split()
 )
@@ -34,6 +33,12 @@ HASHES = {
     "build_sha",
     "published_sha",
     "export_sha",
+    "ninja_before_sha",
+    "ninja_after_sha",
+    "object_before_sha",
+    "object_after_sha",
+    "mtime_before_sha",
+    "mtime_after_sha",
 }
 
 
@@ -136,6 +141,33 @@ def inventory(snap, work, name):
         if filename:
             files[key] = private / op.folder(key) / filename
     return groups, files
+
+
+def inspect_ninja(snap, work, groups, stage):
+    # Read only build metadata and object files. Never open a restored library
+    # while the access probes are running.
+    base = work / "flashinfer/cache"
+    objects = {}
+    metadata = {}
+    stamps = {}
+    for key, names in groups.items():
+        for name in names:
+            path = base / key / name
+            rel = key + "/" + name
+            if name.endswith(".o"):
+                objects[rel] = snap.digest(path)
+            elif name in ("build.ninja", ".ninja_deps", ".ninja_log"):
+                metadata[rel] = snap.digest(path)
+            else:
+                continue
+            stamps[rel] = path.stat().st_mtime_ns
+    return {
+        f"objects_{stage}": len(objects),
+        f"ninja_logs_{stage}": sum(x.endswith("/.ninja_log") for x in metadata),
+        f"object_{stage}_sha": signature(objects),
+        f"ninja_{stage}_sha": signature(metadata),
+        f"mtime_{stage}_sha": signature(stamps),
+    }
 
 
 def fingerprints(snap, files):
@@ -297,7 +329,45 @@ def sdk_logs(out, private, added):
     )
 
 
-def worker():
+def stage(runtime):
+    # Start watching as soon as the pinned component finishes restoring. The
+    # subsequent platform probe imports the framework and may compile kernels.
+    script = runtime / "worker.sh"
+    original = script.read_text()
+    prepare = '            export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"\n            return 0'
+    command = '    python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?'
+    if original.count(prepare) != 1 or original.count(command) != 1:
+        raise ValueError("Unexpected pinned worker")
+    updated = original.replace(
+        prepare,
+        prepare.replace(
+            "            return 0",
+            """            python3 -IB "$_deepgemm_component/cache_audit.py" observe &
+            audit_pid=$!
+            for ((n=0; n<1200; n++)); do
+                [[ ! -f "$operator_work/audit-ready" ]] || return 0
+                kill -0 "$audit_pid" || return 1
+                sleep 0.1
+            done
+            return 1""",
+        ),
+    )
+    updated = updated.replace(
+        command,
+        """    local worker_rc=0
+    touch "$operator_work/audit-start"
+    python3 -I -B "$_deepgemm_component/worker.py" "$@" || worker_rc=$?
+    touch "$operator_work/audit-finish"
+    wait "$audit_pid" || return 1
+    (( worker_rc == 0 )) || return "$worker_rc" """.rstrip(),
+    )
+    script.write_text(updated)
+    (runtime / "operator_cache.py").rename(runtime / "real_operator_cache.py")
+    for name in ("operator_cache.py", "cache_audit.py"):
+        (runtime / name).write_bytes(Path(__file__).read_bytes())
+
+
+def observe():
     sys.path.insert(0, str(HERE))
     import operator_snapshot as snap
 
@@ -312,6 +382,8 @@ def worker():
             if build.is_file():
                 row["build_sha"] = signature(build.read_text())
             groups, files = inventory(snap, work, name)
+            if name == "flashinfer":
+                row.update(inspect_ninja(snap, work, groups, "before"))
             before = fingerprints(snap, files)
             row.update(
                 groups_before=len(groups),
@@ -323,17 +395,33 @@ def worker():
             row["measure_error"] = 1
     report = out / "cache-ab-worker.json"
     report.write_text(json.dumps(result))
-    start = time.monotonic()
+    parent = os.getppid()
+    ready = work / "audit-ready"
+    start = work / "audit-start"
+    finish = work / "audit-finish"
+    ready.touch()
     try:
-        runpy.run_path(str(HERE / "real_worker.py"), run_name="__main__")
+        while not finish.exists():
+            if os.getppid() != parent or not ready.exists():
+                return
+            time.sleep(0.1)
     finally:
-        service = result["service"] = {"worker_ms": ms(start)}
+        service = result["service"] = {}
+        if start.exists() and finish.exists():
+            service["worker_ms"] = max(
+                0, (finish.stat().st_mtime_ns - start.stat().st_mtime_ns) // 1_000_000
+            )
+            service["preflight_ms"] = max(
+                0, (start.stat().st_mtime_ns - ready.stat().st_mtime_ns) // 1_000_000
+            )
         for _, _, _, observer in states.values():
             observer.close()
         for name, (groups, before, stat_before, observer) in states.items():
             row = result[name]
             try:
                 end_groups, files = inventory(snap, work, name)
+                if name == "flashinfer":
+                    row.update(inspect_ninja(snap, work, end_groups, "after"))
                 after = fingerprints(snap, files)
                 stat_after = stamps(files)
                 added = after.keys() - before.keys()
@@ -484,8 +572,10 @@ def report(logs, job):
 
 
 if __name__ == "__main__":
-    if Path(__file__).name == "worker.py":
-        worker()
+    if sys.argv[1] == "stage":
+        stage(Path(sys.argv[2]))
+    elif sys.argv[1] == "observe":
+        observe()
     elif Path(__file__).name == "operator_cache.py":
         timed_cache()
     elif sys.argv[1] == "isolate":

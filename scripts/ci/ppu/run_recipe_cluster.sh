@@ -835,10 +835,7 @@ PY
             [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared_update &&
                "$PPU_CI_OPERATOR_CACHE_ROOT" == */glm-five-ab-1229-* ]]
             runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
-            for script in worker operator_cache; do
-                mv "$runtime/$script.py" "$runtime/real_$script.py"
-                cp "$SCRIPT_DIR/cache_audit.py" "$runtime/$script.py"
-            done
+            python3 -IB "$SCRIPT_DIR/cache_audit.py" stage "$runtime"
         fi
     fi
 
