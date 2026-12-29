@@ -97,7 +97,12 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
+from sglang.srt.layers.quantization.unquant import (
+    defer_sail_12bit_prepack,
+    finalize_gfx115_weight_padding,
+    finalize_sail_12bit_model_weights,
+    finalize_sail_12bit_tied_lm_head,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     trigger_transferring_weights_request,
@@ -1136,6 +1141,7 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)
+        finalize_sail_12bit_tied_lm_head(model)
 
     @staticmethod
     def restore_weights_before_loading(model, target_device):
@@ -1344,6 +1350,8 @@ class QuantizedRLModelLoader(DefaultModelLoader):
             if quant_method is not None:
                 with device_loading_context(module, target_device):
                     quant_method.process_weights_after_loading(module)
+
+        finalize_sail_12bit_tied_lm_head(model)
 
         model.flash_rl_initial_load_complete = True
         self._initial_load_complete = True
@@ -1576,6 +1584,7 @@ class DummyModelLoader(BaseModelLoader):
                 quant_method = getattr(module, "quant_method", None)
                 if quant_method is not None:
                     quant_method.process_weights_after_loading(module)
+            finalize_sail_12bit_tied_lm_head(model)
 
         return model.eval()
 
@@ -1689,10 +1698,11 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
-                for _, module in model.named_modules():
-                    quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        quant_method.process_weights_after_loading(module)
+                with defer_sail_12bit_prepack():
+                    for _, module in model.named_modules():
+                        quant_method = getattr(module, "quant_method", None)
+                        if quant_method is not None:
+                            quant_method.process_weights_after_loading(module)
             rank = get_parallel().tp_rank
             pattern = os.path.join(
                 local_model_path,
@@ -1732,6 +1742,7 @@ class ShardedStateLoader(BaseModelLoader):
                 raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
             post_load_weights(model)
+            finalize_sail_12bit_model_weights(model)
 
         return model.eval()
 
@@ -2553,11 +2564,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
 
-            for _, module in model.named_modules():
-                quant_method = getattr(module, "quant_method", None)
-                if quant_method is not None:
-                    with device_loading_context(module, target_device):
-                        quant_method.process_weights_after_loading(module)
+            with defer_sail_12bit_prepack():
+                for _, module in model.named_modules():
+                    quant_method = getattr(module, "quant_method", None)
+                    if quant_method is not None:
+                        with device_loading_context(module, target_device):
+                            quant_method.process_weights_after_loading(module)
 
             rank, _ = self._world_rank_and_size()
             with open(os.path.join(presharded_dir, self.CHECKSUM_FILENAME)) as f:
@@ -2615,6 +2627,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            finalize_sail_12bit_model_weights(model)
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
@@ -3093,6 +3106,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 )
 
                 self._load_weights(model_config, model)
+                finalize_sail_12bit_model_weights(model)
 
         return model.eval()
 
@@ -3208,6 +3222,7 @@ class GGUFModelLoader(BaseModelLoader):
                 if quant_method is not None:
                     with device_loading_context(module, target_device):
                         quant_method.process_weights_after_loading(module)
+            finalize_sail_12bit_tied_lm_head(model)
         return model
 
 
@@ -3335,6 +3350,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         else:
             raise ValueError("Invalid remote instance weight loader backend.")
 
+        finalize_sail_12bit_model_weights(model)
         return model.eval()
 
     def load_model_from_remote_instance_by_nccl(
@@ -3502,10 +3518,11 @@ class RemoteModelLoader(BaseModelLoader):
     def _load_model_from_remote_kv(
         self, model: nn.Module, model_config: ModelConfig, client
     ):
-        for _, module in model.named_modules():
-            quant_method = getattr(module, "quant_method", None)
-            if quant_method is not None:
-                quant_method.process_weights_after_loading(module)
+        with defer_sail_12bit_prepack():
+            for _, module in model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+                if quant_method is not None:
+                    quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
         for key, tensor in weights_iterator:
@@ -3530,6 +3547,7 @@ class RemoteModelLoader(BaseModelLoader):
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
 
         post_load_weights(model)
+        finalize_sail_12bit_model_weights(model)
 
     def _load_model_from_remote_fs(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
@@ -3549,6 +3567,7 @@ class RemoteModelLoader(BaseModelLoader):
                     # parameters onto device for processing and back off after.
                     with device_loading_context(module, target_device):
                         quant_method.process_weights_after_loading(module)
+            finalize_sail_12bit_tied_lm_head(model)
 
     def load_model(
         self,
@@ -3615,18 +3634,20 @@ def load_model_with_cpu_quantization(
         if not isinstance(self, DummyModelLoader):
             model.load_weights(self._get_all_weights(model_config, model))
 
-        for _, module in model.named_modules():
-            quant_method = getattr(module, "quant_method", None)
-            if quant_method is not None:
-                # When quant methods need to process weights after loading
-                # (for repacking, quantizing, etc), they expect parameters
-                # to be on the global target device. This scope is for the
-                # case where cpu offloading is used, where we will move the
-                # parameters onto device for processing and back off after.
-                with device_loading_context(module, target_device):
-                    quant_method.process_weights_after_loading(module)
+        with defer_sail_12bit_prepack():
+            for _, module in model.named_modules():
+                quant_method = getattr(module, "quant_method", None)
+                if quant_method is not None:
+                    # When quant methods need to process weights after loading
+                    # (for repacking, quantizing, etc), they expect parameters
+                    # to be on the global target device. This scope is for the
+                    # case where cpu offloading is used, where we will move the
+                    # parameters onto device for processing and back off after.
+                    with device_loading_context(module, target_device):
+                        quant_method.process_weights_after_loading(module)
 
         model.to(target_device)
+        finalize_sail_12bit_model_weights(model)
 
     return model.eval()
 
