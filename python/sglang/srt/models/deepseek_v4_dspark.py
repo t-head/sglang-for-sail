@@ -42,6 +42,7 @@ from sglang.srt.layers.quantization.modelslim.modelslim import (
     remap_dspark_weight_name_npu,
 )
 from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+from sglang.srt.layers.quantization.unquant import sail_deepgemm_bf16_linear
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -501,6 +502,9 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         )
         self._opt_markov_w2_bf16 = envs.SGLANG_DSPARK_OPT_MARKOV_W2_BF16.get()
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+        self._opt_markov_w2_deepgemm = (
+            envs.SGLANG_SAIL_OPT_DSPARK_MARKOV_W2_DEEPGEMM.get()
+        )
         markov_w2_dtype = torch.bfloat16 if self._opt_markov_w2_bf16 else torch.float32
         self.markov_w2 = nn.Linear(
             self.markov_rank, self.vocab_size, bias=False, dtype=markov_w2_dtype
@@ -575,7 +579,18 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     ) -> torch.Tensor:
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
-            return F.linear(latent_states.to(weight.dtype), weight).float()
+            activations = latent_states.to(weight.dtype)
+            out = (
+                sail_deepgemm_bf16_linear(
+                    activations,
+                    weight,
+                )
+                if self._opt_markov_w2_deepgemm
+                else None
+            )
+            if out is not None:
+                return out.float()
+            return F.linear(activations, weight).float()
         return F.linear(latent_states.float(), weight)
 
     def step_bias(
@@ -595,7 +610,18 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         ]
         if self._opt_markov_w2_bf16:
             # Keep the bias in BF16; the step add upcasts it to FP32.
-            return F.linear(latent.to(weight_local.dtype), weight_local), state
+            activations = latent.to(weight_local.dtype)
+            out = (
+                sail_deepgemm_bf16_linear(
+                    activations,
+                    weight_local,
+                )
+                if self._opt_markov_w2_deepgemm
+                else None
+            )
+            if out is not None:
+                return out, state
+            return F.linear(activations, weight_local), state
         return F.linear(latent.float(), weight_local), state
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
