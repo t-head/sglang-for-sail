@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-const {canWrite} = require("../../../scripts/ci/ppu/ppu_approval.cjs");
+const approval = require("../../../scripts/ci/ppu/ppu_approval.cjs");
 const {retryCommenter} = require("../../../scripts/ci/ppu/ppu_slash_approval.cjs");
 const {findCooldown} = require("./history.cjs");
 
@@ -15,11 +15,26 @@ async function checkAttempt({github, context, attempt}) {
   const requester = actor === "github-actions[bot]"
     ? await retryCommenter(github, context.repo, pr.number, run) || pr.user?.login
     : actor;
-  if (await canWrite(github, context.repo, requester)) return;
+  if (await approval.canWrite(github, context.repo, requester)) return;
   // Decide at the time of the click, even when different shards queue for hours.
   return findCooldown({
     github, repo: context.repo, run, requester, running: true, at: Date.parse(run.run_started_at),
   });
 }
 
-module.exports = {checkAttempt};
+// A partial rerun can reuse an earlier green gate. Check the original lane's
+// live approval after history pagination, including for exempt requesters.
+async function guardAttempt({github, context, attempt, label, requireMultinode = false}) {
+  const cooldown = await checkAttempt({github, context, attempt});
+  if (cooldown) return cooldown;
+  const ref = context.payload.pull_request.head.sha;
+  const labels = requireMultinode ? [label, "run-ci-ppu-multinode"] : [label];
+  for (const workload of labels) {
+    const live = await approval.resolve({github, context, label: workload, ref});
+    if (!live.approved || live.sha !== ref) {
+      return "PPU approval is missing or the PR revision changed. Ask a maintainer to review the latest push.";
+    }
+  }
+}
+
+module.exports = {checkAttempt, guardAttempt};

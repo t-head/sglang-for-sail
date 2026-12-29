@@ -66,15 +66,22 @@ async function legacyPullRequest(github, repo, item) {
 }
 
 async function ranForRequester(github, repo, target, item, requester) {
-  if (item.actor?.login === requester || item.triggering_actor?.login === requester) {
-    return ranWork(github, target, item);
+  if ((item.triggering_actor?.login || item.actor?.login) !== "github-actions[bot]") {
+    return (item.actor?.login === requester || item.triggering_actor?.login === requester) &&
+      ranWork(github, target, item);
   }
-  if ((item.triggering_actor?.login || item.actor?.login) !== "github-actions[bot]") return false;
   // Comment retries run under GITHUB_TOKEN. Prefer a verified command.
   const match = /^PPU (?:CI|Performance|Nightly) for PR #(\d+)$/.exec(item.display_title);
   const number = match ? Number(match[1]) : item.pull_requests?.[0]?.number;
   if (number) {
-    return await retryCommenter(github, repo, number, item) === requester && ranWork(github, target, item);
+    const commenter = await retryCommenter(github, repo, number, item);
+    if (commenter) return commenter === requester && ranWork(github, target, item);
+    // A deleted command or missing receipt cannot erase completed work.
+    // Use the same author fallback as the running guard, never for approval alone.
+    if (!await ranWork(github, target, item)) return false;
+    const {data: pr} = await github.rest.pulls.get({...repo, pull_number: number});
+    if (!pr?.user?.login) throw new Error(`Cannot safely attribute PPU run ${item.id}`);
+    return pr.user.login === requester;
   }
   // An approval-only attempt needs no attribution and must never block.
   if (!await ranWork(github, target, item)) return false;

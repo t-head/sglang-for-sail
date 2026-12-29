@@ -191,6 +191,33 @@ test("a verified comment on another PR attributes the bot attempt to its request
   assert.match(await f.manual(), /120 minutes.*14:00:00/);
 });
 
+test("only unattributed bot work needs a PR author lookup, which must fail closed", async () => {
+  const previous = attempt(1, -180, {actor: {login: "maintainer"}});
+  const retry = attempt(2, 0, {
+    actor: previous.actor, triggering_actor: {login: "github-actions[bot]"},
+    display_title: "Nightly Test (PPU)", pull_requests: [{number: 43}], jobs: [],
+  });
+  const f = fixture([previous, retry]);
+  assert.equal(await f.history(time(5)), undefined);
+  delete retry.jobs;
+  f.github.rest.pulls = {get: async args => {
+    assert.deepEqual(args, {...repo, pull_number: 43});
+    return {data: {user: null}};
+  }};
+  await assert.rejects(f.history(time(5)), /attribute PPU run/);
+  f.github.rest.pulls.get = async () => { throw Object.assign(new Error("Not Found"), {status: 404}); };
+  await assert.rejects(f.history(time(5)), {status: 404});
+  f.comments.push(
+    {issue_number: 43, id: 3, node_id: "cmd", user: {login: "other"}, body: "/rerun-failed-ci ppu"},
+    {issue_number: 43, node_id: "receipt", user: {login: "github-actions[bot]"}, body: "<!-- ppu-rerun 7 2 3 -->"},
+  );
+  f.github.graphql = async (_, {id}) => ({node: {
+    body: f.comments.find(c => c.node_id === id).body, lastEditedAt: null,
+  }});
+  f.github.paginate.iterator = () => assert.fail("unexpected job lookup for another user's retry");
+  assert.equal(await f.history(time(5)), undefined);
+});
+
 test("approval-only failure does not delay the first approved run, even on attempt two", async () => {
   const f = fixture([attempt(1, 0, {jobs: []}), attempt(2, 6, {conclusion: null})]);
   assert.equal(await f.manual(), undefined);

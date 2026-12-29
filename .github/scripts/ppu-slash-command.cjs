@@ -39,13 +39,15 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
   // label access, cancellation or a full restart, even on a fork.
   const canWrite = () => approval.canWrite(github, repo, comment.user.login);
   const writer = await canWrite();
-  const ownRetry = retry && Number.isSafeInteger(comment.user.id) && comment.user.id === pr.user?.id;
-  const denyCommand = () => reply(retry
+  const branch = approval.resolveTargetBranch(pr);
+  // Only the v1.0.0 executor has the companion partial-rerun checks.
+  const authorLane = retry && branch === "release/v1.0.0";
+  const ownRetry = authorLane && Number.isSafeInteger(comment.user.id) && comment.user.id === pr.user?.id;
+  const denyCommand = () => reply(authorLane
     ? "Retrying PPU jobs requires repository write access or being the PR author."
     : "Approving or starting PPU CI requires repository write access.");
   if (!writer && !ownRetry) return denyCommand();
 
-  const branch = approval.resolveTargetBranch(pr);
   const executor = targets.get(branch);
   if (!supportsModelSanity(branch) || pr.state !== "open" || pr.draft || !pr.head.repo) {
     return reply("PPU CI requires an open, ready-for-review PR targeting `release/v1.0.0` or `sail/v1.0.1`.");
@@ -91,6 +93,15 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     github, repo, run, requester: comment.user.login,
   }));
 
+  async function stillApproved() {
+    const live = await approval.resolve({
+      github, label, ref: sha,
+      context: {repo, eventName: "pull_request_target", payload: {pull_request: pr}},
+    });
+    return live.approved && live.sha === sha && live.targetBranch === branch && live.pushId === String(push.id);
+  }
+  const needsApproval = () => reply("This commit still needs PPU CI approval. Ask a maintainer to post `/approve-ci`.");
+
   // Allow a newly pushed run to appear in the Actions API.
   const deadline = Date.now() + 120_000;
   while (Date.now() < deadline) {
@@ -127,13 +138,18 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
       jobs = await readRetryState(run, () => github.paginate(
         github.rest.actions.listJobsForWorkflowRun, {...target, per_page: 30},
       ));
+      if (!writer) {
+        if (!await stillApproved()) return needsApproval();
+        // Other lanes may have completed during job and approval pagination.
+        // Finish all retryable history reads before validating the mutation.
+        const refreshed = await checkCooldown(run);
+        if (refreshed) return reply(`${refreshed} ${run.html_url}`);
+        if ((await getPr()).user?.id !== comment.user.id) return denyCommand();
+      }
     }
 
     // The command author and the maintainer who approved the push can differ.
-    const live = await approval.resolve({
-      github, label, ref: sha,
-      context: {repo, eventName: "pull_request_target", payload: {pull_request: pr}},
-    });
+    if (!await stillApproved()) return needsApproval();
     if (!await unedited(github, comment)) return;
     if (retry) {
       // Reapplying the label can start a different run for the same SHA.
@@ -148,9 +164,6 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     if (retry && (run.run_attempt !== checkedAttempt || run.status !== "completed")) {
       return reply(`The PPU run changed while checking jobs. No jobs were restarted. ${run.html_url}`);
     }
-    if (!live.approved || live.sha !== sha || live.targetBranch !== branch) {
-      return reply("This commit still needs PPU CI approval. Ask a maintainer to post `/approve-ci`.");
-    }
     if (writer && !await canWrite()) return denyCommand();
     const receipt = `<!-- ppu-rerun ${run.id} ${run.run_attempt + 1} ${comment.id} -->`;
     if (retry) {
@@ -161,10 +174,6 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
           jobs.some(job => job.name === executor + " / pr-gate / approval" && job.conclusion !== "success")) {
         return reply("The PPU gates did not pass. Ask a maintainer to post `/approve-ci` for a full run.");
       }
-      // Performance or Nightly may have finished while we paged through
-      // jobs and approvals. The workflow checks again on the new attempt.
-      const cooldown = await checkCooldown(run);
-      if (cooldown) return reply(`${cooldown} ${run.html_url}`);
       await github.rest.actions.reRunWorkflowFailedJobs(target);
       return reply(`Retrying failed PPU jobs. ${run.html_url}\n\n${receipt}`);
     }
