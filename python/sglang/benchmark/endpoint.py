@@ -74,7 +74,7 @@ def launch_or_reuse_server(server_args: ServerArgs):
 
     startup_timeout = envs.SGLANG_BENCH_SERVER_STARTUP_TIMEOUT.get() or DEFAULT_TIMEOUT
     deadline = time.monotonic() + startup_timeout
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         # Fail fast if the server died during startup (e.g. OOM).
         if not proc.is_alive():
             raise RuntimeError(
@@ -83,9 +83,9 @@ def launch_or_reuse_server(server_args: ServerArgs):
             )
         # /v1/models is already live during startup warmup. Wait for /ready
         # before the benchmark asks the scheduler to flush its cache.
-        if server_is_up(base_url, timeout=5, path="/ready"):
+        if server_is_up(base_url, timeout=min(5, remaining), path="/ready"):
             return proc, base_url
-        time.sleep(10)
+        time.sleep(min(10, max(0, deadline - time.monotonic())))
 
     # Timed out: kill the half-started server so it does not linger as an orphan.
     kill_process_tree(proc.pid)

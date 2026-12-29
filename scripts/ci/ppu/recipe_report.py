@@ -122,11 +122,13 @@ def main():
     if env["TIER"] == "light_perf" and "cases" in result:
         cases = result.pop("cases")
         result["case_status"] = {name: case["passed"] for name, case in cases.items()}
-        throughput = {
-            name: case["throughput"]
-            for name, case in cases.items()
-            if case.get("throughput", {}).get("rows")
-        }
+        throughput = {}
+        for name, case in cases.items():
+            if not case.get("throughput", {}).get("rows"):
+                continue
+            throughput[name] = case["throughput"]
+            if case.get("baseline_established") is False:
+                throughput[name]["baseline_established"] = False
         if throughput:
             result["throughput"] = throughput
     if outcome == "success" and result.get("outcome") != "pass":

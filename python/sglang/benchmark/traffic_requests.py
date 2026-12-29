@@ -103,6 +103,8 @@ class RequestFuncOutput:
     start_time: float = 0.0
     cached_tokens: int = 0
     cached_tokens_details: Optional[Dict[str, Any]] = None
+    stream_done: bool = False
+    stream_usage: Optional[dict] = None
     spec_accept_length: float = 0.0
     spec_cap_length: float = 0.0
     spec_block_accept_length: float = 0.0
@@ -547,8 +549,13 @@ async def async_request_openai_chat_completions(
                         async for payload_bytes in _stream_payloads(response):
                             latency = time.perf_counter() - st
                             if payload_bytes == b"[DONE]":
+                                output.stream_done = True
                                 continue
                             data = json.loads(payload_bytes)
+                            if (error := data.get("error")) is not None:
+                                raise RuntimeError(f"OpenAI Chat stream error: {error}")
+                            if data.get("usage") is not None:
+                                output.stream_usage = data["usage"]
                             # Check for usage info in final chunks. OpenAI-compatible
                             # servers may emit usage-only chunks with choices=[].
                             output_len = (data.get("usage") or {}).get(

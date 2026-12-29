@@ -174,12 +174,15 @@ class _IndexRecorder(server_batch.BatchStreamRecorder):
         super().__init__(batch_size)
         self.tokens_by_index = [0] * batch_size
 
-    def record_chunk(self, *, index, completion_tokens, finish_type, now):
+    def record_chunk(
+        self, *, index, completion_tokens, finish_type, now, meta_info=None
+    ):
         super().record_chunk(
             index=index,
             completion_tokens=completion_tokens,
             finish_type=finish_type,
             now=now,
+            meta_info=meta_info,
         )
         self.tokens_by_index[index] = completion_tokens
 

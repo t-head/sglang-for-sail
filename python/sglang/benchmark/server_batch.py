@@ -59,6 +59,7 @@ from sglang.benchmark.utils import dp_listener_urls, get_processor, get_tokenize
 from sglang.profiler import run_profile
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_blackwell
 from sglang.srt.utils.auth import admin_auth_headers
@@ -315,6 +316,7 @@ class ServerBatchResult(BaseModel):
     last_ttft: float
     last_gen_throughput: float
     acc_length: float
+    spec_accept_rate: Optional[float] = None
     total_output_tokens: Optional[int] = None
     num_early_stopped: Optional[int] = None
     steady_state_output_throughput: Optional[float] = None
@@ -354,6 +356,8 @@ class ServerBatchResult(BaseModel):
                     else None
                 ),
             }
+            if self.spec_accept_rate is not None:
+                res["spec_accept_rate"] = self.spec_accept_rate
             fout.write(json.dumps(res) + "\n")
 
 
@@ -506,6 +510,7 @@ def _stream_sub_batch(
                 with lock:
                     recorder.record_chunk(
                         index=indices[data["index"]],
+                        meta_info=data["meta_info"],
                         completion_tokens=data["meta_info"]["completion_tokens"],
                         finish_type=(
                             finish_reason["type"] if finish_reason is not None else None
@@ -909,6 +914,9 @@ def run_one_case(
 
     server_info = get_server_info(url, timeout=DEFAULT_TIMEOUT)
     acc_length = server_accept_length(server_info)
+    spec_accept_rate = None
+    if (acceptance := recorder.speculative_acceptance()) is not None:
+        acc_length, spec_accept_rate = acceptance
     if acc_length is None:
         acc_length = -1
     last_gen_throughput = -1
@@ -933,6 +941,8 @@ def run_one_case(
         print(f"output throughput: {output_throughput:.2f} tok/s")
     print(f"last_ttft: {last_ttft:.2f} s")
     print(f"last generation throughput: {last_gen_throughput:.2f} tok/s")
+    if spec_accept_rate is not None:
+        print(f"spec_accept_rate: {spec_accept_rate:.4f}")
     if acc_length > 0:
         print(f"acc_length: {acc_length:.2f} ")
     if metrics_cache_hit_rate is not None:
@@ -969,6 +979,7 @@ def run_one_case(
         last_ttft=last_ttft,
         last_gen_throughput=last_gen_throughput,
         acc_length=acc_length,
+        spec_accept_rate=spec_accept_rate,
         total_output_tokens=total_output_tokens,
         num_early_stopped=num_early_stopped,
         steady_state_output_throughput=steady_state_output_throughput,
@@ -1328,7 +1339,8 @@ def _run_benchmark_on_server(
         )
 
     # Warmup
-    if not bench_args.skip_warmup:
+    warmup_per_shape = envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.get()
+    if not bench_args.skip_warmup and not warmup_per_shape:
         warmup_args = dataclasses.replace(
             bench_args,
             disable_ignore_eos=False,
@@ -1357,6 +1369,7 @@ def _run_benchmark_on_server(
     profile_results = []
     # Benchmark all cases
     cases = []
+    warmed = set()
     for bs, il, ol in itertools.product(
         bench_args.batch_size, bench_args.input_len, bench_args.output_len
     ):
@@ -1374,7 +1387,19 @@ def _run_benchmark_on_server(
             num_dp_ranks,
         ):
             continue
-        cases.append((bs, il, ol))
+        shape = (bs, il, ol)
+        if warmup_per_shape and not bench_args.skip_warmup and shape not in warmed:
+            print(f"Warmup {shape} ...")
+            run_one_case(
+                base_url,
+                dataclasses.replace(bench_args, run_name="", result_filename=""),
+                *shape,
+                tokenizer,
+                admin_api_key=server_args.admin_api_key,
+                listener_urls=listener_urls,
+            )
+            warmed.add(shape)
+        cases.append(shape)
         results.append(
             run_one_case(
                 base_url,

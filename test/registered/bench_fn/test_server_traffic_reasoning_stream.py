@@ -37,6 +37,7 @@ class _SSEHandler(BaseHTTPRequestHandler):
 
     chunks: list = []
     chunk_delay_s: float = 0.02
+    send_done: bool = True
 
     def do_POST(self):  # noqa: N802 (BaseHTTPRequestHandler interface)
         length = int(self.headers.get("Content-Length", "0"))
@@ -50,8 +51,9 @@ class _SSEHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             self.wfile.flush()
             time.sleep(self.chunk_delay_s)
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        if self.send_done:
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
 
     def log_message(self, fmt, *args):  # silence access logs
         return
@@ -109,13 +111,14 @@ class _StrictStringTokenizer:
 
 
 class TestServerTrafficReasoningStream(CustomTestCase):
-    def _run(self, chunks):
+    def _run(self, chunks, *, send_done=True):
         port = _free_port()
 
         class Handler(_SSEHandler):
             pass
 
         Handler.chunks = list(chunks)
+        Handler.send_done = send_done
         server = HTTPServer(("127.0.0.1", port), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -194,6 +197,31 @@ class TestServerTrafficReasoningStream(CustomTestCase):
         self.assertEqual(out.generated_text, "thinking")
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 1)
+        self.assertTrue(out.stream_done)
+
+    def test_eof_without_done_does_not_mark_stream_complete(self):
+        chunks = [
+            _make_chunk(content="partial"),
+            {"choices": [], "usage": {"completion_tokens": 1}},
+        ]
+        out = self._run(chunks, send_done=False)
+
+        self.assertTrue(out.success, msg=out.error)
+        self.assertEqual(out.generated_text, "partial")
+        self.assertFalse(out.stream_done)
+        self.assertEqual(out.stream_usage, {"completion_tokens": 1})
+
+    def test_error_frame_fails_stream_even_with_usage_and_done(self):
+        chunks = [
+            _make_chunk(content="partial"),
+            {"choices": [], "usage": {"completion_tokens": 1}},
+            {"error": {"message": "server aborted the request"}},
+        ]
+        out = self._run(chunks)
+
+        self.assertFalse(out.success)
+        self.assertFalse(out.stream_done)
+        self.assertIn("server aborted the request", out.error)
 
 
 class TestServerTrafficReasoningNonStream(CustomTestCase):

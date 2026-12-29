@@ -58,6 +58,7 @@ import multiprocessing
 import os
 import time
 from array import array
+from multiprocessing.connection import wait as wait_for_sentinels
 from types import SimpleNamespace
 from typing import Optional, Tuple
 
@@ -123,6 +124,7 @@ from sglang.srt.utils import (
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
+from sglang.srt.utils.common import ceil_align
 
 # Selects the benchmarked model for the rest of the process, once loaded.
 _SERVED_MODEL_SCOPE = contextlib.ExitStack()
@@ -463,28 +465,15 @@ def prepare_inputs_for_correctness_test(bench_args, tokenizer, custom_prompts):
         ]
     )
     input_ids = [tokenizer.encode(p) for p in prompts]
-    sampling_params = SamplingParams(
-        temperature=0,
-        max_new_tokens=bench_args.output_len[0],
+    assert all(len(ids) > bench_args.cut_len for ids in input_ids)
+    initial_ids = (
+        [ids[: bench_args.cut_len] for ids in input_ids]
+        if bench_args.cut_len
+        else input_ids
     )
-
-    reqs = []
-    for i in range(len(prompts)):
-        assert len(input_ids[i]) > bench_args.cut_len
-
-        tmp_input_ids = input_ids[i][: bench_args.cut_len]
-        req = Req(
-            rid=i,
-            origin_input_text=prompts[i],
-            origin_input_ids=array("q", tmp_input_ids),
-            sampling_params=sampling_params,
-        )
-        req.full_untruncated_fill_ids = req.origin_input_ids
-        req.logprob_start_len = -1
-        req.extend_end = len(req.origin_input_ids)
-        reqs.append(req)
-
-    return input_ids, reqs
+    return input_ids, _make_benchmark_reqs(
+        initial_ids, bench_args.output_len[0], prompts
+    )
 
 
 def prepare_extend_inputs_for_correctness_test(
@@ -509,6 +498,10 @@ def prepare_synthetic_inputs_for_latency_test(
         if custom_inputs
         else np.random.randint(0, 10000, (batch_size, input_len), dtype=np.int32)
     )
+    return _make_benchmark_reqs(input_ids, output_len)
+
+
+def _make_benchmark_reqs(input_ids, output_len, prompts=None):
     sampling_params = SamplingParams(
         temperature=0,
         max_new_tokens=output_len,
@@ -517,8 +510,8 @@ def prepare_synthetic_inputs_for_latency_test(
     reqs = []
     for i in range(len(input_ids)):
         req = Req(
-            rid=i,
-            origin_input_text="",
+            rid=str(i),
+            origin_input_text=prompts[i] if prompts is not None else "",
             origin_input_ids=array("q", input_ids[i]),
             sampling_params=sampling_params,
         )
@@ -550,7 +543,7 @@ class TreeCacheNamespace(SimpleNamespace):
 
 
 @torch.no_grad
-def extend(reqs, model_runner):
+def _prepare_prefill_batch(reqs, model_runner, spec_algorithm) -> ScheduleBatch:
     # Create dummy tree_cache for benchmarks (no prefix caching, just allocation)
     dummy_tree_cache = TreeCacheNamespace(
         page_size=get_schedule().page_size,
@@ -565,7 +558,7 @@ def extend(reqs, model_runner):
         token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
-        spec_algorithm=SpeculativeAlgorithm.NONE,
+        spec_algorithm=spec_algorithm,
     )
     batch.prepare_for_extend()
     model_runner.sampling_params_pool.write(reqs)
@@ -576,7 +569,11 @@ def extend(reqs, model_runner):
             batch.device, non_blocking=True
         )
         batch.prefill_input_ids_cpu = None
+    return batch
 
+
+def extend(reqs, model_runner):
+    batch = _prepare_prefill_batch(reqs, model_runner, SpeculativeAlgorithm.NONE)
     forward_batch = ForwardBatch.init_new(
         batch,
         model_runner,
@@ -656,11 +653,12 @@ class _SpecBenchRunner:
         self.tp_worker.alloc_memory_pool(
             draft_parallel_layout=self.draft_worker.draft_parallel_layout
         )
-        pool, allocator = self.tp_worker.get_memory_pool()
+        pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
         self.draft_worker.alloc_memory_pool(
             memory_pool_config=self._model_runner.memory_pool_config,
             req_to_token_pool=pool,
             token_to_kv_pool_allocator=allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         self.draft_worker.init_hicache_draft_plan()
         self.tp_worker.init_attention_backends()
@@ -682,37 +680,30 @@ class _SpecBenchRunner:
         self._model_runner.token_to_kv_pool_allocator.clear()
 
     def extend(self, reqs):
-        dummy_tree_cache = TreeCacheNamespace(
-            page_size=get_schedule().page_size,
-            device=self._model_runner.device,
-            req_to_token_pool=self._model_runner.req_to_token_pool,
-            token_to_kv_pool_allocator=self._model_runner.token_to_kv_pool_allocator,
-        )
-        batch = ScheduleBatch.init_new(
-            reqs=reqs,
-            req_to_token_pool=self._model_runner.req_to_token_pool,
-            token_to_kv_pool_allocator=self._model_runner.token_to_kv_pool_allocator,
-            tree_cache=dummy_tree_cache,
-            model_config=self._model_runner.model_config,
-            enable_overlap=False,
-            spec_algorithm=self.spec_algorithm,
-        )
-        batch.prepare_for_extend()
-        _maybe_prepare_mlp_sync_batch(batch, self._model_runner)
-        result = self.model_worker.forward_batch_generation(batch)
-        return self._apply_result(batch, result, is_decode=False)
+        batch = _prepare_prefill_batch(reqs, self._model_runner, self.spec_algorithm)
+        return self._forward(batch)
 
-    def _apply_result(self, batch, result, *, is_decode):
+    @torch.no_grad
+    def _forward(self, batch):
+        # Verify and draft extend reuse batch fields for their own inputs. As in
+        # the synchronous scheduler, only carry the worker's result to the next step.
+        forward_batch = copy.copy(batch)
+        forward_batch.sampling_info = batch.sampling_info.copy_for_forward()
+        result = self.model_worker.forward_batch_generation(forward_batch)
+        batch.input_ids = None
+
         # This benchmark bypasses the scheduler's result processor. Settle the
         # accepted run so the next allocation uses the committed KV length.
-        if result.next_draft_input is not None:
-            batch.spec_info = result.next_draft_input
-        if result.new_seq_lens is not None:
+        batch.spec_info = result.next_draft_input
+        if (
+            result.new_seq_lens is not None
+            and result.new_seq_lens is not batch.seq_lens
+        ):
             batch.seq_lens = result.new_seq_lens
             batch.seq_lens_cpu = result.new_seq_lens.to("cpu")
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
 
-        if is_decode and result.accept_lens is not None:
+        if batch.forward_mode.is_decode() and result.accept_lens is not None:
             stride = result.speculative_output_stride
             if stride is None:
                 stride = result.speculative_num_draft_tokens
@@ -740,12 +731,11 @@ class _SpecBenchRunner:
         return next_token_ids, logits, batch
 
     def decode(self, next_token_ids, batch):
-        batch.output_ids = next_token_ids
-        batch.input_ids = None
+        # The draft input already carries the previous step's bonus tokens.
         batch.prepare_for_decode()
+        _set_sampling_launch_state(batch, self._model_runner)
         _maybe_prepare_mlp_sync_batch(batch, self._model_runner)
-        result = self.model_worker.forward_batch_generation(batch)
-        next_token_ids, logits, _ = self._apply_result(batch, result, is_decode=True)
+        next_token_ids, logits, _ = self._forward(batch)
         return next_token_ids, logits
 
     def cleanup(self, batch):
@@ -925,32 +915,50 @@ def correctness_test(
     )
     rank_print(f"\n{input_ids=}\n")
 
+    speculative = isinstance(model_runner, _SpecBenchRunner)
+    output_len = bench_args.output_len[0]
     if bench_args.cut_len > 0:
         # Prefill
         next_token_ids, next_token_logits, batch = model_runner.extend(reqs)
         rank_print(f"prefill logits (first half): {next_token_logits} \n")
 
-        # Prepare extend inputs
-        torch_runner = (
-            model_runner.torch_runner
-            if isinstance(model_runner, _TorchBenchRunner)
-            else None
-        )
-        reqs = prepare_extend_inputs_for_correctness_test(
-            bench_args, input_ids, reqs, torch_runner
-        )
+        if speculative:
+            # A partial prompt's prediction is diagnostic. Its shifted draft KV
+            # ends with a sampled token instead of the next real prompt token.
+            model_runner.clear()
+            reqs = _make_benchmark_reqs(input_ids, output_len)
+        else:
+            torch_runner = (
+                model_runner.torch_runner
+                if isinstance(model_runner, _TorchBenchRunner)
+                else None
+            )
+            reqs = prepare_extend_inputs_for_correctness_test(
+                bench_args, input_ids, reqs, torch_runner
+            )
 
-    # Extend (prefill w/ KV cache)
+    # Prefill the full prompt, reusing the prefix where supported.
     next_token_ids, next_token_logits, batch = model_runner.extend(reqs)
     rank_print(f"prefill logits (final): {next_token_logits} \n")
 
-    # Decode
-    output_ids = [input_ids[i] + [next_token_ids[i]] for i in range(len(input_ids))]
-    for _ in range(bench_args.output_len[0] - 1):
-        next_token_ids, _ = model_runner.decode(next_token_ids, batch)
-        next_token_ids_list = next_token_ids.tolist()
-        for i in range(len(reqs)):
-            output_ids[i].append(next_token_ids_list[i])
+    if speculative:
+        # A verify can emit multiple tokens per row. The runner records the
+        # whole accepted run on each request and returns only its last token.
+        for _ in range(output_len - 1):
+            if all(len(req.output_ids) >= output_len for req in reqs):
+                break
+            next_token_ids, _ = model_runner.decode(next_token_ids, batch)
+        output_ids = [
+            ids + list(req.output_ids[:output_len]) for ids, req in zip(input_ids, reqs)
+        ]
+    else:
+        output_ids = [
+            ids + [token] for ids, token in zip(input_ids, next_token_ids.tolist())
+        ]
+        for _ in range(output_len - 1):
+            next_token_ids, _ = model_runner.decode(next_token_ids, batch)
+            for ids, token in zip(output_ids, next_token_ids.tolist()):
+                ids.append(token)
 
     # Clean up
     model_runner.cleanup(batch)
@@ -1248,16 +1256,7 @@ def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inp
     return result_list
 
 
-def main(server_args, bench_args):
-    # Ensure plugins are loaded in this process (and in spawned tp workers)
-    # before the model runner's init_attention_backends() consumes the hooks.
-    from sglang.srt.plugins import load_plugins
-
-    load_plugins()
-
-    # The decode phase has to capture the batch sizes this run benchmarks, and
-    # the per-phase convenience knob loses to an explicit --cuda-graph-config
-    # JSON (resolution applies that last), so the size is merged into that JSON.
+def _benchmark_graph_config(server_args, batch_sizes):
     resolved = getattr(server_args, "_resolution_finished", False)
     explicit = (
         resolution_result(server_args, "cuda_graph_config")
@@ -1268,12 +1267,55 @@ def main(server_args, bench_args):
         explicit = explicit.to_dict()
     graph_config = dict(explicit or {})
     decode = dict(graph_config.get(Phase.DECODE) or {})
-    decode["max_bs"] = max(bench_args.batch_size)
+    max_bs = max(batch_sizes)
+    if server_args.attn_cp_size > 1:
+        # A CP-aligned bucket must survive filtering, even for batch-one prefill.
+        requested = decode.get("max_bs") or server_args.cuda_graph_max_bs_decode
+        max_bs = requested or ceil_align(max_bs, server_args.attn_cp_size)
+    decode["max_bs"] = max_bs
     graph_config[Phase.DECODE] = decode
     if resolved:
         # A record the caller already resolved: nothing will parse a raw dict
         # again, so the declaration has to be the finished typed config.
         graph_config = CudaGraphConfig.from_dict(graph_config)
+    return graph_config
+
+
+def _wait_for_tp_workers(workers, local_rank_start):
+    # A failed rank can leave earlier ranks blocked in a collective. Observe
+    # exits in completion order instead of joining workers in rank order.
+    pending = {
+        proc.sentinel: (rank, proc)
+        for rank, proc in enumerate(workers, start=local_rank_start)
+    }
+    try:
+        while pending:
+            for sentinel in wait_for_sentinels(pending):
+                rank, proc = pending.pop(sentinel)
+                proc.join()
+                if proc.exitcode != 0:
+                    raise RuntimeError(
+                        f"model_batch TP rank {rank} exited with code {proc.exitcode}"
+                    )
+    finally:
+        for _, proc in pending.values():
+            if proc.is_alive():
+                proc.kill()
+        for _, proc in pending.values():
+            proc.join()
+
+
+def main(server_args, bench_args):
+    # Ensure plugins are loaded in this process (and in spawned tp workers)
+    # before the model runner's init_attention_backends() consumes the hooks.
+    from sglang.srt.plugins import load_plugins
+
+    load_plugins()
+
+    # The decode phase has to capture the batch sizes this run benchmarks, and
+    # the per-phase convenience knob loses to an explicit --cuda-graph-config
+    # JSON (resolution applies that last), so the size is merged into that JSON.
+    graph_config = _benchmark_graph_config(server_args, bench_args.batch_size)
     declare_resolution(
         server_args, "benchmark.model_batch", cuda_graph_config=graph_config
     )
@@ -1312,8 +1354,7 @@ def main(server_args, bench_args):
                 proc.start()
                 workers.append(proc)
 
-        for proc in workers:
-            proc.join()
+        _wait_for_tp_workers(workers, local_rank_start)
 
 
 def cli_main():
