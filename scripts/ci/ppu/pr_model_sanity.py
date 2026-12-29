@@ -6,19 +6,16 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from copilot_policy import (
+    BLOCKING_ROUNDS,
+    COPILOT,
+    PLAN,
+    blocking_reviews,
+    parse_selection,
+)
 from markdown_it import MarkdownIt
 
-# Copilot's login differs between the review and inline comment endpoints.
-COPILOT = 175728472
 REVIEWERS = {COPILOT: "Copilot", 176961590: "Gemini"}
-PLAN = "PPU_SANITY_V1="
-
-
-def unique_object(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate key")
-    return result
 
 
 def review_lines(body):
@@ -42,19 +39,7 @@ def parse_plan(bodies, catalog):
         return "Missing marker"
     if len(lines) != 1:
         return "Invalid marker count"
-    try:
-        plan = json.loads(lines[0], object_pairs_hook=unique_object)
-    except (ValueError, RecursionError):
-        return "Invalid JSON or duplicate key"
-    if not isinstance(plan, dict) or not plan:
-        return "Expected at least one policy or an explicit skip"
-    if not all(isinstance(r, str) and r.strip() for r in plan.values()):
-        return "Missing reason"
-    if any(len(r) > 2048 for r in plan.values()):
-        return "Reason too long"
-    if set(plan) != {"skip"} and not set(plan) <= catalog:
-        return "Unknown policy or mixed skip and selection"
-    return {key: " ".join(reason.split()) for key, reason in plan.items()}
+    return parse_selection(lines[0], catalog)
 
 
 def describe(bodies, catalog):
@@ -92,15 +77,22 @@ def current_review(uid, sha, reviews, comments):
     return review, inline
 
 
+def copilot_advice(sha, reviews, comments, catalog):
+    """Use the same review and marker validation at planning and finish time."""
+    # Older reviews may have arrived between the service timeout and planning.
+    rounds, _ = blocking_reviews(reviews)
+    if sha not in rounds or rounds[sha] > BLOCKING_ROUNDS:
+        return {}
+    _, inline = current_review(COPILOT, sha, reviews, comments)
+    advice = parse_plan([c.get("body") for c in inline], catalog)
+    return advice if isinstance(advice, dict) and "skip" not in advice else {}
+
+
 def select_matrix(sha, reviews, comments, catalog, rules=None, *, recipe_only=False):
     from recipe_select import BOARD_BY_HARDWARE, select
 
-    _, inline = current_review(COPILOT, sha, reviews, comments)
-    bodies = [c.get("body") for c in inline]
     rules = rules or {}
-    advice = parse_plan(bodies, catalog)
-    if not isinstance(advice, dict) or "skip" in advice:
-        advice = {}
+    advice = copilot_advice(sha, reviews, comments, catalog)
     if recipe_only:
         advice = {key: reason for key, reason in advice.items() if key in rules}
     plan = {}
@@ -198,7 +190,7 @@ def report(
         yield describe([review.get("body")], catalog)
 
 
-def dispatch_outputs(sha, matrix, rules=None):
+def dispatch_outputs(sha, matrix, rules=None, *, advice_catalog=()):
     """Keep review text out of job outputs, filters and runner configuration."""
     rows = [
         {key: row[key] for key in ("model", "board", "nnodes", "ppu_count")}
@@ -208,6 +200,7 @@ def dispatch_outputs(sha, matrix, rules=None):
         "source": sha,
         "matrix": json.dumps(rows, separators=(",", ":")),
         "count": str(len(rows)),
+        "advice_catalog": json.dumps(sorted(advice_catalog), separators=(",", ":")),
         # The comment job gets rule descriptions, never raw Copilot text.
         # The full review reason stays in the linked run summary.
         "multinode_reasons": json.dumps(
@@ -256,7 +249,11 @@ def main():
     )
     print("\n\n".join(summary))
     with args.output.open("a") as output:
-        for key, value in dispatch_outputs(args.sha, matrix, rules).items():
+        # Recipe-only advice can never add cases beyond the changed-file rules.
+        outputs = dispatch_outputs(
+            args.sha, matrix, rules, advice_catalog=() if restrict_advice else catalog
+        )
+        for key, value in outputs.items():
             print(f"{key}={value}", file=output)
 
 

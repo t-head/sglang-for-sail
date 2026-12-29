@@ -243,9 +243,9 @@ async function approvedPullRequest(github, context, label, ref) {
         !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
       return deny("pr_metadata_mismatch");
     }
-    if (label === "run-ci-ppu" && supportsModelSanity(targetBranch)) {
+    if (label === "run-ci-ppu" || label === "run-ci-ppu-e2e-perf") {
       // A force-push can restore a previous SHA. Only this activity identifies
-      // the push for which the dispatcher may reuse a plan and build.
+      // the push for which the dispatcher may recover a run or reuse a plan.
       if (!Number.isSafeInteger(change.id) || change.id <= 0) return deny("head_activity_unavailable");
       return {approved: true, sha: pr.head.sha, targetBranch, pushId: String(change.id)};
     }

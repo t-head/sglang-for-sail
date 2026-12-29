@@ -199,6 +199,7 @@ class PRModelSanityTest(unittest.TestCase):
         "user": {"id": 175728472, "type": "Bot"},
         "submitted_at": "2026-01-01T00:00:00Z",
         "id": 1,
+        "node_id": "PRR_1",
         "commit_id": "head",
         "state": "COMMENTED",
         "body": marker,
@@ -365,6 +366,30 @@ class PRModelSanityTest(unittest.TestCase):
             self.assertEqual(rows[0]["source"], "Rules")
         self.assertEqual(select_matrix("head", [], [], catalog, rules)["include"], rows)
 
+    def test_planning_recomputes_the_round_after_a_copilot_service_timeout(self):
+        rules = {"fixture-tp8": "Changed recipe"}
+        catalog = {"fixture-tp8", "fixture-minimax"}
+        comment = dict(
+            self.comment,
+            pull_request_review_id=4,
+            body=PLAN + '{"fixture-minimax":"coverage"}',
+        )
+        reviews = [dict(self.review, id=4, node_id="PRR_4")] + [
+            dict(self.review, id=i, node_id=f"PRR_{i}", commit_id=str(i))
+            for i in (1, 2, 3)
+        ]
+        # The head is now the fourth distinct reviewed SHA. File rules still apply.
+        rows = select_matrix("head", reviews, [comment], catalog, rules)["include"]
+        self.assertEqual(
+            [(row["model"], row["source"]) for row in rows], [("fixture-tp8", "Rules")]
+        )
+        # A fourth submission on an already reviewed head keeps its original round.
+        reviews[1]["commit_id"] = "head"
+        rows = select_matrix("head", reviews, [comment], catalog, rules)["include"]
+        self.assertEqual(
+            [row["model"] for row in rows], ["fixture-tp8", "fixture-minimax"]
+        )
+
     def test_rules_first_then_all_distinct_suggestions(self):
         keys = ["fixture-minimax", "fixture-tp8", "fixture-glm", "fixture-kimi"]
         rules = {keys[0]: "Policy", keys[1]: "Recipe"}
@@ -468,9 +493,12 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertEqual(empty["matrix"], "[]")
         self.assertEqual(empty["count"], "0")
         self.assertEqual(empty["multinode_reasons"], "{}")
+        self.assertEqual(empty["advice_catalog"], "[]")
         plan = {"fixture-multi": "Never include this review text in the dispatch"}
         matrix = select_matrix("head", [], [], set(plan), plan)
-        outputs = dispatch_outputs("head", matrix)
+        catalog = {"fixture-multi", "fixture-base"}
+        outputs = dispatch_outputs("head", matrix, advice_catalog=catalog)
+        self.assertEqual(json.loads(outputs["advice_catalog"]), sorted(catalog))
         self.assertEqual(
             json.loads(outputs["matrix"]),
             [

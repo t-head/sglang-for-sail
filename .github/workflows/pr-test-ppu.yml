@@ -2,7 +2,8 @@ name: PR Test (PPU)
 run-name: >-
   ${{ github.event_name == 'pull_request_target' &&
       (github.event.action == 'converted_to_draft' && format('PPU cleanup for PR #{0}', github.event.pull_request.number) ||
-       ((github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
+       ((github.event.action != 'edited' || github.event.changes.base != null) &&
+        (github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
          github.event.label.name == 'run-ci-ppu') &&
         format('PPU CI for PR #{0}', github.event.pull_request.number)) ||
        (github.event.label.name == 'run-ci-ppu-e2e-perf' &&
@@ -12,8 +13,9 @@ run-name: >-
 on:
   pull_request_target:
     # GitHub Stacked PRs match pull_request_target.branches against stack.base.ref.
-    branches: ['release/v1.0.0', 'sail/v1.0.1', 'release/v0.5.23']
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft]
+    # Review every release and sail branch. Only explicitly wired targets can run PPU jobs.
+    branches: ['release/**', 'sail/**']
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       preflight_only:
@@ -70,6 +72,8 @@ concurrency:
        (github.event.action == 'converted_to_draft' && format('lifecycle-{0}', github.run_id) ||
         (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
          github.event.label.name == 'run-ci-ppu-e2e-perf' && 'e2e-perf' || 'fast_sanity')) || 'recipe'))) }}-${{
+      (github.event.action == 'edited' && github.event.changes.base == null &&
+       format('ignored-edit-{0}', github.run_id)) ||
       (github.event_name == 'pull_request_target' &&
        contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
        !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
@@ -86,6 +90,8 @@ jobs:
   cancel-stale-ppu-runs:
     if: >-
       github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      contains(fromJSON('["release/v0.5.23","release/v1.0.0","sail/v1.0.1"]'),
+        github.event.pull_request.stack.base.ref || github.event.pull_request.base.ref) &&
       (contains(fromJSON('["synchronize","converted_to_draft"]'), github.event.action) ||
        (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name == 'run-ci-ppu'))
     runs-on: ubuntu-latest
@@ -146,6 +152,9 @@ jobs:
           'ignored-label-pr-gate' || 'pr-gate' }}
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      contains(fromJSON('["release/v0.5.23","release/v1.0.0","sail/v1.0.1"]'),
+        github.event.pull_request.stack.base.ref || github.event.pull_request.base.ref) &&
+      (github.event.action != 'edited' || github.event.changes.base != null) &&
       github.event.action != 'converted_to_draft' &&
       (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
        contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
@@ -156,11 +165,84 @@ jobs:
              contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
              github.event.label.name == 'run-ci-ppu-e2e-perf') && 'run-ci-ppu-e2e-perf' || 'run-ci-ppu' }}
 
-  plan-model-sanity:
-    name: Select required Model Sanity cases
+  # Fork pushes cannot request a paid review until a maintainer approves that head.
+  # Keep write access isolated from the read-only gate and the candidate tree.
+  request-fork-review:
     needs: pr-gate
     if: >-
+      github.event_name == 'pull_request_target' && needs.pr-gate.outputs.approved == 'true' &&
+      needs.pr-gate.result == 'success' && github.event.pull_request.head.repo.full_name != github.repository
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/ppu-model-selection.yml
+    with:
+      approved_fork_sha: ${{ needs.pr-gate.outputs.sha }}
+
+  copilot-review-gate:
+    needs: pr-gate
+    # This check must exist even when the base branch has no PPU executor.
+    # Give skipped events a different name so they cannot satisfy a required review.
+    name: >-
+      ${{ (github.event_name != 'pull_request_target' || inputs.legacy_call ||
+           github.event.pull_request.draft || github.event.action == 'converted_to_draft' ||
+           (github.event.action == 'edited' && github.event.changes.base == null) ||
+           (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+            !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))) &&
+          'ignored-copilot-review' || 'copilot-review-gate' }}
+    if: >-
+      !cancelled() && github.event_name == 'pull_request_target' && !inputs.legacy_call &&
+      !github.event.pull_request.draft && github.event.action != 'converted_to_draft' &&
+      (github.event.action != 'edited' || github.event.changes.base != null) &&
+      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
+       contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      copilot_advice: ${{ steps.review.outputs.copilot_advice }}
+      timed_out: ${{ steps.review.outputs.timed_out }}
+      timeout_sha: ${{ steps.no_response.outputs.sha }}
+      timeout_push_id: ${{ steps.no_response.outputs.push_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - name: Check the first three Copilot review rounds
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B scripts/ci/ppu/copilot_review.py --wait-seconds 900
+      - name: Revalidate PPU approval after a Copilot service timeout
+        id: no_response
+        if: steps.review.outputs.no_response == 'true'
+        uses: actions/github-script@v8
+        env:
+          PR_GATE: ${{ toJSON(needs.pr-gate) }}
+        with:
+          retries: 3
+          script: |
+            const {acceptNoResponse} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
+            const gate = JSON.parse(process.env.PR_GATE);
+            const sha = await acceptNoResponse({github, context, gate});
+            const message = 'Copilot service timeout after 15 minutes. No open blocking findings. Continuing PPU CI for the approved push.';
+            core.warning(message);
+            await core.summary.addRaw(message, true).write();
+            core.setOutput('sha', sha);
+            core.setOutput('push_id', gate.outputs.push_id);
+
+  plan-model-sanity:
+    name: Select required Model Sanity cases
+    needs: [pr-gate, copilot-review-gate]
+    if: >-
       !cancelled() && github.event_name == 'pull_request_target' &&
+      needs.copilot-review-gate.result == 'success' &&
       !inputs.legacy_call && !inputs.run_legacy_sanity &&
       needs.pr-gate.result == 'success' && needs.pr-gate.outputs.approved == 'true' &&
       (needs.pr-gate.outputs.target_branch == 'release/v1.0.0' ||
@@ -178,6 +260,7 @@ jobs:
       push_id: ${{ needs.pr-gate.outputs.push_id }}
       attempt: ${{ github.run_attempt }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      advice_catalog: ${{ steps.plan.outputs.advice_catalog }}
       count: ${{ steps.plan.outputs.count }}
       multinode_reasons: ${{ steps.plan.outputs.multinode_reasons }}
     env:
@@ -237,27 +320,19 @@ jobs:
           fi
           git restore --worktree --ignore-skip-worktree-bits --source="$PR_HEAD" -- "${data[@]}"
           printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
-      - name: Collect current-head Copilot review and inline comments
+      - name: Collect Model Sanity suggestions from a blocking review round
         id: review
+        if: needs.copilot-review-gate.outputs.copilot_advice == 'true'
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/pulls/$PR"
-          deadline=$((SECONDS + 420))
-          while true; do
-            gh api --paginate --slurp "$api/reviews?per_page=100" \
-              | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
-            if jq -e --arg sha "$PR_HEAD" 'any(.[]; .user.id == 175728472 and
-              .user.type == "Bot" and .commit_id == $sha and .submitted_at != null)' \
-              "$RUNNER_TEMP/reviews.json" >/dev/null || (( SECONDS >= deadline )); then
-              break
-            fi
-            sleep 20
-          done
+          gh api --paginate --slurp "$api/reviews?per_page=100" \
+            | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
           gh api --paginate --slurp "$api/comments?per_page=100" \
             | jq 'add // []' > "$RUNNER_TEMP/comments.json"
       - name: Freeze the required policies for this approved head
@@ -268,7 +343,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$REVIEW_STATUS" != success ]]; then
-            echo '::warning::Review unavailable. Applying changed-file rules only.'
+            if [[ "$REVIEW_STATUS" == skipped ]]; then
+              echo 'Advisory round. Applying changed-file rules only.'
+            else
+              echo '::warning::Review suggestions unavailable. Applying changed-file rules only.'
+            fi
             echo '[]' > "$RUNNER_TEMP/reviews.json"
             echo '[]' > "$RUNNER_TEMP/comments.json"
           fi
@@ -411,9 +490,10 @@ jobs:
           PY
 
   release-v0523:
-    needs: pr-gate
+    needs: [pr-gate, copilot-review-gate]
     if: >-
       !cancelled() && needs.pr-gate.result == 'success' &&
+      needs.copilot-review-gate.result == 'success' &&
       github.event_name == 'pull_request_target' &&
       !(contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
         github.event.label.name == 'run-ci-ppu-e2e-perf') &&
@@ -430,9 +510,10 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   release-v100:
-    needs: [pr-gate, plan-performance, plan-model-sanity]
+    needs: [pr-gate, copilot-review-gate, plan-performance, plan-model-sanity]
     if: >-
       !cancelled() && needs.pr-gate.result == 'success' &&
+      needs.copilot-review-gate.result == 'success' &&
       github.event_name == 'pull_request_target' && needs.pr-gate.outputs.approved == 'true' &&
       needs.pr-gate.outputs.target_branch == 'release/v1.0.0' &&
       ((contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
@@ -459,9 +540,10 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   sail-v101:
-    needs: [pr-gate, plan-performance, plan-model-sanity]
+    needs: [pr-gate, copilot-review-gate, plan-performance, plan-model-sanity]
     if: >-
       !cancelled() && needs.pr-gate.result == 'success' &&
+      needs.copilot-review-gate.result == 'success' &&
       github.event_name == 'pull_request_target' && needs.pr-gate.outputs.approved == 'true' &&
       needs.pr-gate.outputs.target_branch == 'sail/v1.0.1' &&
       ((contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
@@ -526,7 +608,7 @@ jobs:
             contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
             github.event.label.name == 'run-ci-ppu-e2e-perf') &&
            'pr-test-ppu-e2e-perf-finish' || 'pr-test-ppu-finish') }}
-    needs: [pr-gate, plan-performance, plan-model-sanity, release-v0523, release-v100, sail-v101]
+    needs: [pr-gate, copilot-review-gate, plan-performance, plan-model-sanity, release-v0523, release-v100, sail-v101]
     if: always() && needs.pr-gate.result != 'skipped'
     runs-on: ubuntu-latest
     env:
@@ -557,6 +639,33 @@ jobs:
         run: |
           echo '### SKIP — PPU tests skipped for a documentation-only PR' >> "$GITHUB_STEP_SUMMARY"
           echo '::notice::SKIP — Only documentation changed and no PPU run was requested.'
+      # The scheduled workflow uses the artifact index for discovery only.
+      # The trusted job step below binds approval to this exact push and attempt.
+      - name: Prepare automatic review recovery
+        id: recovery
+        if: >-
+          !cancelled() && needs.pr-gate.result == 'success' &&
+          needs.pr-gate.outputs.approved == 'true' && needs.pr-gate.outputs.push_id != '' &&
+          needs.copilot-review-gate.result == 'failure' &&
+          needs.copilot-review-gate.outputs.timed_out == 'true' &&
+          (env.PPU_LANE == 'fast_sanity' ||
+           (needs.plan-performance.result == 'success' && needs.pr-gate.outputs.target_branch != 'release/v0.5.23'))
+        run: echo "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/ppu-review-timeout"
+      - name: Copilot timeout / ${{ needs.pr-gate.outputs.target_branch }} / ${{ needs.pr-gate.outputs.push_id }} / ${{ github.run_attempt }}
+        if: ${{ !cancelled() && steps.recovery.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-review-timeout
+          path: ${{ runner.temp }}/ppu-review-timeout
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+      - name: Require Copilot clearance before accepting PPU results
+        if: >-
+          needs.pr-gate.outputs.approved == 'true' && needs.copilot-review-gate.result != 'success'
+        run: |
+          echo '::error::See copilot-review-gate for pending reviews or unresolved threads. Approved review timeouts are checked for automatic recovery.'
+          exit 1
       - name: Require lane results for the approved PR head
         if: steps.docs.outputs.result != 'true'
         uses: actions/github-script@v8
@@ -579,3 +688,22 @@ jobs:
               core.notice(message);
               await core.summary.addRaw(`### SKIP — ${message}`, true).write();
             }
+      - name: Install the Model Sanity recommendation parser
+        if: >-
+          needs.plan-model-sanity.result == 'success' &&
+          needs.plan-model-sanity.outputs.advice_catalog != '[]' &&
+          needs.copilot-review-gate.outputs.copilot_advice == 'true'
+        run: python3 -m pip install --quiet --target "$RUNNER_TEMP/review-parser" 'markdown-it-py>=3,<5'
+      - name: Recheck blocking threads and Model Sanity coverage before reporting success
+        if: steps.docs.outputs.result != 'true'
+        timeout-minutes: 7
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
+          PYTHONPATH: ${{ runner.temp }}/review-parser
+          COPILOT_TIMEOUT_SHA: ${{ needs.copilot-review-gate.outputs.timeout_sha }}
+          MODEL_SANITY_RESULT: ${{ needs.plan-model-sanity.result }}
+          MODEL_SANITY_MATRIX: ${{ needs.plan-model-sanity.outputs.matrix }}
+          ADVICE_CATALOG: ${{ needs.plan-model-sanity.outputs.advice_catalog }}
+        run: python3 -B scripts/ci/ppu/copilot_review.py
