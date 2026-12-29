@@ -19,6 +19,7 @@ on:
         options:
           - model_sanity
           - light_perf
+          - fast_sanity
           - cpu_unit_test
           - ppu_unit_test
       target_ref:
@@ -135,6 +136,12 @@ env:
 jobs:
   pr-gate:
     if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
+      inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
+      inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
+      inputs.target_ref == 'release/v1.0.0' && !inputs.skip_wheel_build &&
+      inputs.wheel_artifact_run_id == '' && inputs.image_tag == '' && inputs.image_digest == '' &&
       github.repository == 't-head/sglang-for-sail' &&
       (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
@@ -155,7 +162,7 @@ jobs:
            (github.event_name == 'pull_request_target' && inputs.tier == 'model_sanity' &&
             inputs.pr_model_matrix != '')) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && inputs.tier == 'fast_sanity' && inputs.target_ref == 'release/v1.0.0' }}
 
   pr-gate-multinode:
     if: >-
@@ -202,6 +209,8 @@ jobs:
   plan:
     needs: [pr-gate, pr-gate-multinode]
     if: >-
+      needs.pr-gate.outputs.protected_sha != '' &&
+      needs.pr-gate.outputs.protected_sha == needs.pr-gate.outputs.sha &&
       inputs.tier != 'cluster_preflight' &&
       needs.pr-gate.outputs.approved == 'true' &&
       (github.event_name != 'pull_request_target' ||
@@ -423,6 +432,9 @@ jobs:
             fi
             all_models=$(PPU_CI_SELECT_GENERATE_ONLY="$mark_generate_only" python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           fi
+          jq -e '.include | length == 1 and .[0].model == "glm-5.3-flash" and
+            .[0].ppu_count == 8 and (.[0].nnodes // 1) == 1 and
+            (.[0].board // "ZW-M890P") == "ZW-M890P"' <<< "$all_models" >/dev/null
           rm -f "${changed_files_tmp:-}"
           models=$(jq -c '{include: [.include[] | select((.nnodes // 1) == 1)]}' <<< "$all_models")
           multinode_models=$(jq -c '{include: [.include[] | select((.nnodes // 1) > 1)]}' <<< "$all_models")
@@ -829,16 +841,18 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch operator cache component from the default branch
+      - name: Fetch the pinned five-cache component from PR 1013
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Use the isolated GLM snapshot store
+        run: python3 -IB .ppu-trusted-ci/scripts/ci/ppu/cache_audit.py isolate
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -1092,12 +1106,12 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch operator cache component from the default branch
+      - name: Fetch the pinned five-cache component from PR 1013
         if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1347,12 +1361,12 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch operator cache component from the default branch
+      - name: Fetch the pinned five-cache component from PR 1013
         if: env.TIER == 'fast_sanity' || env.TIER == 'model_sanity' || env.TIER == 'e2e_perf'
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1523,7 +1537,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
+          ref: 7b157a7565ad286345c5eff0579e25cf4616c9e8
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false
@@ -1534,6 +1548,8 @@ jobs:
           sparse-checkout: cluster-run
           path: .ppu-infra
           persist-credentials: false
+      - name: Use the isolated GLM snapshot store
+        run: python3 -IB scripts/ci/ppu/cache_audit.py isolate
       - name: Resolve the trusted maintenance runtime and attempt
         id: store
         env:
@@ -1570,11 +1586,17 @@ jobs:
           job_suffix: dg-publish-${{ env.TIER }}
           image: ${{ steps.store.outputs.image }}
           source_dir: /workspace/source
-          command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py publish
+          command: cd /workspace/source && python3 -IB scripts/ci/ppu/cache_audit.py publish
           timeout_minutes: '40'
           host_volumes: ${{ steps.store.outputs.publish_mount }}
           dmesg_policy: never
           log_dir: ${{ steps.store.outputs.logs }}
+      - name: Read back the five snapshot manifests after publication
+        if: always() && steps.publish.outputs.job_name != ''
+        env:
+          AUDIT_JOB: ${{ steps.publish.outputs.job_name }}
+          AUDIT_LOGS: ${{ steps.store.outputs.logs }}
+        run: python3 -IB scripts/ci/ppu/cache_audit.py report "$AUDIT_LOGS" "$AUDIT_JOB"
       - name: Remove only this tier's private directories even after cancellation
         id: clean
         if: always() && steps.store.outcome == 'success'

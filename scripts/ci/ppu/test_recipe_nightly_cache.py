@@ -91,7 +91,9 @@ class NightlyCacheTest(unittest.TestCase):
                     for s in job["steps"]
                     if s.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
                 ]
-                self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
+                self.assertEqual(
+                    component["with"]["ref"], "7b157a7565ad286345c5eff0579e25cf4616c9e8"
+                )
                 self.assertIn("env.TIER == 'model_sanity'", component["if"])
                 self.assertIn("env.TIER == 'e2e_perf'", component["if"])
                 if name != "recipe-sanity-multinode":
@@ -175,7 +177,11 @@ class NightlyCacheTest(unittest.TestCase):
         ]
         self.assertEqual(
             [x["ref"] for x in checkouts],
-            ["${{ job.workflow_sha }}", "refs/heads/sail_ci_cd", BACKEND_SHA],
+            [
+                "${{ job.workflow_sha }}",
+                "7b157a7565ad286345c5eff0579e25cf4616c9e8",
+                BACKEND_SHA,
+            ],
         )
         self.assertTrue(all(x["persist-credentials"] == "false" for x in checkouts))
         steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
@@ -192,5 +198,6 @@ class NightlyCacheTest(unittest.TestCase):
                 spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"
             )
             self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
-            self.assertTrue(spec["command"].endswith("snapshot_pod.py " + role))
+            script = "cache_audit.py" if role == "publish" else "snapshot_pod.py"
+            self.assertTrue(spec["command"].endswith(script + " " + role))
             self.assertNotIn("model_filter", spec["command"])
