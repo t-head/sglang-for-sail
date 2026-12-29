@@ -82,12 +82,26 @@ GitHub auto-review settings remain available.
 The read-only gate polls on a GitHub-hosted runner for up to 15 minutes.
 Resolving the last thread during that window lets the run continue without
 another push. If the review is missing, request it in **Reviewers → Copilot**.
-On timeout or persistent API failure the executor stays idle. After clearing
-the issue, rerun the review check. For a full PPU retry, use `/approve-ci`
-where supported or reapply the relevant label for the current head.
-The PPU finish job checks threads again before reporting
-success. Changes to discussions after completion require another run to refresh
-the result.
+If an approved PPU run times out waiting for review, the PPU executor stays
+idle. **Recover PPU review timeouts** checks every five minutes on the default
+branch. GitHub can delay scheduled runs. Once the current review is present
+when required and all blocking threads are resolved, it restarts the full
+workflow for that push. No second `/approve-ci` is needed. Recovery covers
+Fast Sanity and separately approved E2E Performance runs independently.
+
+The scheduler uses the `ppu-review-timeout` artifact name to find candidates.
+It never downloads artifacts or checks out PR code. It verifies the timeout
+step on the latest attempt, rechecks live approval and compares the target,
+HEAD and push activity ID. A new push needs fresh approval even if it restores
+the same SHA. Removing the label, closing the PR or marking it draft prevents
+recovery. The rerun repeats all gates before dispatch.
+
+Automatic recovery requires the marker and a run within GitHub's 30-day
+rerun window. Unapproved checks, persistent API errors, cancellations and
+test failures require manual attention. Rerun a standalone review check
+after clearing its blockers. For a full PPU retry, use `/approve-ci` where
+supported or reapply the relevant label. The PPU finish job checks threads
+again before reporting success.
 
 To enforce the result at merge time across both branch families, require
 `copilot-review-gate` in the matching rulesets. Keep `pr-test-ppu-finish`

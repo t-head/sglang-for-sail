@@ -8,6 +8,7 @@ const {test} = require("node:test");
 const approved = require("./ppu_approval.cjs");
 const handlePpuCommand = require("../../../.github/scripts/ppu-slash-command.cjs");
 const requireFastSanity = require("./ppu_pr_result.cjs");
+const recovery = require("./ppu_review_recovery.cjs");
 const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
 
 const ROOT = path.resolve(__dirname, "../../..");
@@ -19,7 +20,7 @@ const base = "release/v0.5.23";
 
 function expectedPrApproval(targetBranch, label) {
   const expected = {approved: true, sha: head, targetBranch};
-  if (["release/v1.0.0", "sail/v1.0.1"].includes(targetBranch) && label === "run-ci-ppu") expected.pushId = "101";
+  if (label === "run-ci-ppu" || label === "run-ci-ppu-e2e-perf") expected.pushId = "101";
   return expected;
 }
 
@@ -99,6 +100,128 @@ function fixture(label = "run-ci-ppu") {
   };
   return {github, context, label, pr, timeline, change, repo, branchActivity, comments};
 }
+
+function recoveryFixture(branch = "release/v1.0.0", perf = false) {
+  const f = fixture(perf ? "run-ci-ppu-e2e-perf" : "run-ci-ppu");
+  const {github, pr} = f;
+  pr.base.ref = branch;
+  const run = {
+    id: 81, run_attempt: 2, status: "completed", conclusion: "failure",
+    path: ".github/workflows/pr-test-ppu.yml", event: "pull_request_target",
+    created_at: new Date().toISOString(), head_sha: head, head_repository: pr.head.repo,
+    head_branch: pr.head.ref, display_title: perf ? "PPU E2E CI for PR #268" : "PPU CI for PR #268",
+  };
+  const runs = [run, {...run, id: 82, display_title: "PPU CI for PR #269"}];
+  const marker = {name: `Copilot timeout / ${branch} / 101 / 2`, conclusion: "success"};
+  const jobs = [
+    {name: "copilot-review-gate", conclusion: "failure"},
+    {name: perf ? "pr-test-ppu-e2e-perf-finish" : "pr-test-ppu-finish", conclusion: "failure", steps: [marker]},
+  ];
+  const artifact = {workflow_run: {id: 81, head_sha: head, head_branch: pr.head.ref, head_repository_id: 123}};
+  const restarts = [];
+  github.rest.actions = {
+    listArtifactsForRepo: Symbol("artifacts"), listWorkflowRuns: Symbol("runs"),
+    listJobsForWorkflowRunAttempt: Symbol("attempt"),
+    getWorkflowRun: async () => ({data: run}),
+    reRunWorkflow: async ({run_id}) => {
+      restarts.push(run_id);
+      run.status = "queued";
+      run.run_attempt++;
+    },
+  };
+  github.rest.pulls.list = Symbol("pulls");
+  const paginate = github.paginate;
+  github.paginate = async (route, args) => {
+    if (route === github.rest.actions.listArtifactsForRepo) {
+      assert.equal(args.name, "ppu-review-timeout");
+      return [artifact, artifact];
+    }
+    if (route === github.rest.pulls.list) return [pr];
+    if (route === github.rest.actions.listWorkflowRuns) return runs;
+    if (route === github.rest.actions.listJobsForWorkflowRunAttempt) {
+      assert.equal(args.run_id, run.id);
+      assert.equal(args.attempt_number, run.run_attempt);
+      return jobs;
+    }
+    return paginate(route, args);
+  };
+  return {...f, run, runs, marker, jobs, artifact, restarts, core: {warning: assert.fail}};
+}
+
+test("an approved timeout resumes the same run once after review clearance on each PPU lane", async () => {
+  for (const [branch, perf] of [[base, false], ["release/v1.0.0", false], ["sail/v1.0.1", true]]) {
+    const f = recoveryFixture(branch, perf);
+    assert.deepEqual(await recovery.pending(f, () => false), []);
+    const candidates = await recovery.pending(f, () => true);
+    assert.equal(candidates.length, 1);
+    const candidate = candidates[0];
+    await recovery.resume({...f, candidate});
+    await recovery.resume({...f, candidate});
+    assert.deepEqual(f.restarts, [81]);
+    assert.deepEqual(await recovery.pending(f, () => true), []);
+  }
+});
+
+test("a valid slash approval on a fork survives a review timeout without another command", async () => {
+  const f = recoveryFixture();
+  f.pr.head.repo.owner.login = "contributor";
+  f.github.request = async (route, args) => {
+    assert.equal(route, "GET /repos/{owner}/{repo}/activity");
+    assert.equal(args.owner, "contributor");
+    return {data: [f.change]};
+  };
+  f.timeline[0].created_at = "2026-11-20T09:59:00Z";
+  f.comments.push({node_id: "1", user: {login: "maintainer"}, body: "/approve-ci",
+    created_at: "2026-11-20T10:02:00Z"});
+  const [candidate] = await recovery.pending(f, () => true);
+  await recovery.resume({...f, candidate});
+  assert.deepEqual(f.restarts, [81]);
+});
+
+test("a marker alone cannot recover other failures, other PRs or a previous attempt", async () => {
+  for (const change of [
+    f => { f.marker.conclusion = "skipped"; },
+    f => { f.jobs[0].conclusion = "success"; },
+    f => { f.jobs.push({name: "other", conclusion: "failure"}); },
+    f => { f.run.run_attempt++; },
+    f => { f.run.conclusion = "cancelled"; },
+    f => { f.run.path = ".github/workflows/other.yml"; },
+    f => { f.run.event = "pull_request"; },
+    f => { f.run.display_title = "PPU CI for PR #269"; },
+    f => { f.run.head_repository = {id: 999}; },
+    f => { f.run.created_at = "2000-01-01T00:00:00Z"; },
+    f => { f.artifact.expired = true; },
+    f => { f.artifact.workflow_run.id++; },
+    f => { f.pr.head.sha = other; },
+    f => { f.pr.labels = []; },
+    f => { f.runs.push({...f.run, id: 83, conclusion: "success"}); },
+  ]) {
+    const f = recoveryFixture();
+    change(f);
+    assert.deepEqual(await recovery.pending(f, () => true), [], String(change));
+  }
+});
+
+test("live approval, push identity and latest workflow attempt must still match at recovery", async () => {
+  for (const change of [
+    f => { f.pr.state = "closed"; },
+    f => { f.pr.draft = true; },
+    f => { f.pr.head.sha = other; },
+    f => { f.pr.base.ref = base; },
+    f => { f.pr.labels = []; },
+    f => { f.timeline[0].actor.login = "contributor"; },
+    f => { f.change.id++; },
+    f => { f.run.run_attempt++; },
+    f => { f.runs.push({...f.run, id: 83, status: "in_progress"}); },
+    f => { f.github.rest.actions.getWorkflowRun = () => ({data: {...f.run, status: "queued"}}); },
+  ]) {
+    const f = recoveryFixture();
+    const [candidate] = await recovery.pending(f, () => true);
+    change(f);
+    await recovery.resume({...f, candidate});
+    assert.deepEqual(f.restarts, [], String(change));
+  }
+});
 
 test("incomplete or edited slash comments cannot trigger PPU CI", async () => {
   const valid = {body: "/approve-ci", user: {login: "maintainer"}};
@@ -529,7 +652,7 @@ test("maintainer-approved fork PRs work for both label workflows and stay SHA-pi
       return {data: {permission: username === "maintainer" ? "maintain" : "triage"}};
     };
 
-    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: base});
+    assert.deepEqual(await approved.resolve(f), expectedPrApproval(base, label));
     const expected = {owner: "contributor", repo: "sglang-fork", ref: "refs/heads/feature/topic"};
     assert.deepEqual(activityCalls, label === "run-ci-ppu" ? [expected, expected] : [expected]);
     assert.deepEqual(writeCalls, [
@@ -738,7 +861,7 @@ test("all target branches require successful PPU execution on the approved head"
 test("performance approval remains current-head, label-specific and PR-only", async () => {
   const f = fixture("run-ci-ppu-e2e-perf");
   f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
-  assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, targetBranch: "release/v1.0.0"});
+  assert.deepEqual(await approved.resolve(f), expectedPrApproval("release/v1.0.0", f.label));
   for (const change of [
     f => { f.pr.draft = true; },
     f => { f.pr.state = "closed"; },
@@ -1631,7 +1754,7 @@ test("performance approval preserves structured denial reasons and default resul
   }
   const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
   assert.deepEqual(await approved.resolve({...f, includeReason: true}), {
-    approved: true, sha: head, targetBranch: "release/v1.0.0",
+    approved: true, sha: head, targetBranch: "release/v1.0.0", pushId: "101",
   });
 });
 

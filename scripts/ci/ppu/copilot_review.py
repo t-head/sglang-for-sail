@@ -129,6 +129,10 @@ def pull_items(repo, pr, endpoint):
     return [item for page in results for item in page]
 
 
+class ReviewPending(SystemExit):
+    """A verified open PR still needs a review or thread resolution."""
+
+
 def check(repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=()):
     deadline = time.monotonic() + wait_seconds
     while True:
@@ -173,16 +177,18 @@ def check(repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=()):
         print("\n".join(blockers), flush=True)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise SystemExit(
+            raise ReviewPending(
                 "::error::Request a missing Copilot review or resolve the linked "
-                "threads, then rerun the check on the latest PR head."
+                "threads. Approved PPU runs are checked for automatic recovery."
             )
         time.sleep(min(30, remaining))
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wait-seconds", type=int, default=0)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--wait-seconds", type=int, default=0)
+    mode.add_argument("--probe", action="store_true")
     args = parser.parse_args()
     catalog = set()
     executed = set()
@@ -191,13 +197,27 @@ if __name__ == "__main__":
         executed = {
             row["model"] for row in json.loads(os.environ["MODEL_SANITY_MATRIX"])
         }
-    use_advice = check(
-        os.environ["GITHUB_REPOSITORY"],
-        os.environ["PR"],
-        os.environ["PR_HEAD"],
-        args.wait_seconds,
-        advice_catalog=catalog,
-        executed=executed,
-    )
+    try:
+        use_advice = check(
+            os.environ["GITHUB_REPOSITORY"],
+            os.environ["PR"],
+            os.environ["PR_HEAD"],
+            args.wait_seconds,
+            advice_catalog=catalog,
+            executed=executed,
+        )
+    except ReviewPending:
+        if args.probe:
+            raise SystemExit(3) from None
+        if args.wait_seconds > 0:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print("timed_out=true", file=output)
+        raise
+    if args.probe:
+        return
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"copilot_advice={str(use_advice).lower()}", file=output)
+
+
+if __name__ == "__main__":
+    main()

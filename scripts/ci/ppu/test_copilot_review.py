@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import copilot_review as gate
@@ -50,6 +54,64 @@ def suggestion(n, body, **extra):
 
 
 class TestCopilotReview(unittest.TestCase):
+    def test_only_a_real_review_wait_timeout_marks_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = dict(
+                GITHUB_OUTPUT=str(output),
+                GITHUB_REPOSITORY="org/repo",
+                PR="42",
+                PR_HEAD="a",
+            )
+            with (
+                patch.dict(os.environ, env),
+                patch.object(sys, "argv", ["gate", "--wait-seconds", "900"]),
+                patch.object(gate, "pages", side_effect=[[[]], [page("a")]]),
+                patch.object(gate.time, "monotonic", side_effect=[0, 901]),
+                self.assertRaises(gate.ReviewPending),
+            ):
+                gate.main()
+            self.assertEqual(output.read_text(), "timed_out=true\n")
+            output.unlink()
+            for args, error in (
+                ([], gate.ReviewPending("finish check")),
+                (["--wait-seconds", "900"], subprocess.CalledProcessError(1, "gh")),
+                (["--wait-seconds", "900"], RuntimeError("stale head")),
+            ):
+                with (
+                    patch.dict(os.environ, env),
+                    patch.object(sys, "argv", ["gate", *args]),
+                    patch.object(gate, "check", side_effect=error),
+                    self.assertRaises(type(error)),
+                ):
+                    gate.main()
+                self.assertFalse(output.exists())
+
+    def test_recovery_probe_reuses_the_live_gate_without_waiting_or_writing_outputs(
+        self,
+    ):
+        reviews = [[review(1, "a")]]
+        env = dict(GITHUB_REPOSITORY="org/repo", PR="42", PR_HEAD="a")
+        for responses, expected in (
+            ([[[]], [page("a")]], 3),
+            ([reviews, [page("a", thread(1))]], 3),
+            ([reviews, [page("a", thread(1, resolved=True))], reviews], 0),
+            ([reviews, [page("a")], reviews], 0),
+        ):
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(sys, "argv", ["gate", "--probe"]),
+                patch.object(gate, "pages", side_effect=responses),
+                patch.object(gate.time, "sleep") as sleep,
+            ):
+                if expected:
+                    with self.assertRaises(SystemExit) as error:
+                        gate.main()
+                    self.assertEqual(error.exception.code, expected)
+                else:
+                    gate.main()
+                sleep.assert_not_called()
+
     def test_rounds_use_first_submission_per_sha_and_only_the_copilot_bot(self):
         reviews = [
             review(1, "a", user={"type": "User", "id": gate.COPILOT}),

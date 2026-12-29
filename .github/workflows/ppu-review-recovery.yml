@@ -1,0 +1,70 @@
+name: Recover PPU review timeouts
+
+# Resolving a review thread alone does not trigger a GitHub Actions workflow.
+# Scan only timeouts on the default branch, with no long-lived waiting job.
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: ppu-review-recovery
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 't-head/sglang-for-sail'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.scan.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          script: |
+            const {pending} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
+            return pending({github, context, core});
+
+  resume:
+    needs: discover
+    if: needs.discover.outputs.ready != '[]' && needs.discover.outputs.ready != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: ${{ fromJSON(needs.discover.outputs.ready) }}
+    # Use the same per-PR lock as /approve-ci and /rerun-failed-ci.
+    concurrency:
+      group: 'ppu-command-PPU CI for PR #${{ matrix.candidate.number }}'
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        env:
+          CANDIDATE: ${{ toJSON(matrix.candidate) }}
+        with:
+          retries: 0
+          script: |
+            const {resume} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
+            await resume({github, context, candidate: JSON.parse(process.env.CANDIDATE)});

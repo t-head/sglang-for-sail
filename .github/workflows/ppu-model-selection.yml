@@ -15,6 +15,10 @@ on:
     paths:
       - '.github/workflows/ppu-model-selection.yml'
       - '.github/workflows/pr-test-ppu.yml'
+      - '.github/workflows/ppu-approval.yml'
+      - '.github/workflows/ppu-review-recovery.yml'
+      - 'scripts/ci/ppu/ppu_review_recovery.cjs'
+      - 'scripts/ci/ppu/ppu_approval.cjs'
       - 'scripts/ci/ppu/*copilot_review.py'
       - 'scripts/ci/ppu/test_workflow_triggers.py'
       - 'scripts/ci/ppu/*model_sanity*'

@@ -2,6 +2,9 @@ name: PR Test (PPU)
 run-name: >-
   ${{ github.event_name == 'pull_request_target' &&
       (github.event.action == 'converted_to_draft' && format('PPU cleanup for PR #{0}', github.event.pull_request.number) ||
+       (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        github.event.label.name == 'run-ci-ppu-e2e-perf' &&
+        format('PPU E2E CI for PR #{0}', github.event.pull_request.number)) ||
        ((github.event.action != 'edited' || github.event.changes.base != null) &&
         (github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
          github.event.label.name == 'run-ci-ppu') &&
@@ -200,6 +203,7 @@ jobs:
       pull-requests: read
     outputs:
       copilot_advice: ${{ steps.review.outputs.copilot_advice }}
+      timed_out: ${{ steps.review.outputs.timed_out }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -616,11 +620,32 @@ jobs:
         run: |
           echo '### SKIP — PPU tests skipped for a documentation-only PR' >> "$GITHUB_STEP_SUMMARY"
           echo '::notice::SKIP — Only documentation changed and no PPU run was requested.'
+      # The scheduled workflow uses the artifact index for discovery only.
+      # The trusted job step below binds approval to this exact push and attempt.
+      - name: Prepare automatic review recovery
+        id: recovery
+        if: >-
+          !cancelled() && needs.pr-gate.result == 'success' &&
+          needs.pr-gate.outputs.approved == 'true' && needs.pr-gate.outputs.push_id != '' &&
+          needs.copilot-review-gate.result == 'failure' &&
+          needs.copilot-review-gate.outputs.timed_out == 'true' &&
+          (env.PPU_LANE == 'fast_sanity' ||
+           (needs.plan-performance.result == 'success' && needs.pr-gate.outputs.target_branch != 'release/v0.5.23'))
+        run: echo "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/ppu-review-timeout"
+      - name: Copilot timeout / ${{ needs.pr-gate.outputs.target_branch }} / ${{ needs.pr-gate.outputs.push_id }} / ${{ github.run_attempt }}
+        if: ${{ !cancelled() && steps.recovery.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppu-review-timeout
+          path: ${{ runner.temp }}/ppu-review-timeout
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
       - name: Require Copilot clearance before accepting PPU results
         if: >-
           needs.pr-gate.outputs.approved == 'true' && needs.copilot-review-gate.result != 'success'
         run: |
-          echo '::error::See copilot-review-gate for pending reviews or unresolved threads. Retry the approved head after addressing them.'
+          echo '::error::See copilot-review-gate for pending reviews or unresolved threads. Approved review timeouts are checked for automatic recovery.'
           exit 1
       - name: Require lane results for the approved PR head
         if: steps.docs.outputs.result != 'true'

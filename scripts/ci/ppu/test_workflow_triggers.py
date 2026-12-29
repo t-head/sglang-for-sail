@@ -963,6 +963,8 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     self.assertEqual(route["sha"], "a" * 40)
                     self.assertEqual(route["lane"], lane)
                     self.assertEqual(route["finish_lane"], lane)
+                    title = "PPU CI" if lane == "fast_sanity" else "PPU E2E CI"
+                    self.assertEqual(route["run_name"], f"{title} for PR #589")
         self.assertEqual(
             self.workflows["pr"]["concurrency"]["cancel-in-progress"], "true"
         )
@@ -1387,6 +1389,81 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     result = self.routing(label, branch=branch, review=review)
                     self.assertFalse(result[target])
                     self.assertFalse(result["selection"])
+
+    def test_review_timeout_marker_requires_approval_and_an_explicit_timeout(self):
+        jobs = self.workflows["pr"]["jobs"]
+        self.assertEqual(
+            jobs["copilot-review-gate"]["outputs"]["timed_out"],
+            "${{ steps.review.outputs.timed_out }}",
+        )
+        steps = jobs["pr-test-ppu-finish"]["steps"]
+        prepare = next(s for s in steps if s.get("id") == "recovery")
+        upload = next(
+            s for s in steps if s.get("with", {}).get("name") == "ppu-review-timeout"
+        )
+        self.assertIn("steps.recovery.outcome == 'success'", upload["if"])
+        for approved, push_id, timed_out, lane, plan, expected in (
+            ("true", "101", "true", "fast_sanity", "skipped", True),
+            ("false", "101", "true", "fast_sanity", "skipped", False),
+            ("true", "", "true", "fast_sanity", "skipped", False),
+            ("true", "101", "", "fast_sanity", "skipped", False),
+            ("true", "101", "true", "e2e-perf", "failure", False),
+            ("true", "101", "true", "e2e-perf", "success", True),
+        ):
+            scope = {
+                "github": {"run_attempt": 2},
+                "env": {"PPU_LANE": lane},
+                "needs": {
+                    "pr-gate": {
+                        "result": "success",
+                        "outputs": {
+                            "approved": approved,
+                            "push_id": push_id,
+                            "target_branch": "release/v1.0.0",
+                        },
+                    },
+                    "copilot-review-gate": {
+                        "result": "failure",
+                        "outputs": {"timed_out": timed_out},
+                    },
+                    "plan-performance": {"result": plan},
+                },
+            }
+            result = self.evaluate_workflow(
+                {"prepare": prepare["if"], "name": upload["name"]}, scope
+            )
+            self.assertEqual(result["prepare"], expected)
+            self.assertEqual(
+                result["name"], f"Copilot timeout / release/v1.0.0 / {push_id} / 2"
+            )
+
+    def test_review_recovery_only_uses_trusted_scheduled_code_and_serializes_commands(
+        self,
+    ):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/ppu-review-recovery.yml").read_text(),
+            Loader=WorkflowLoader,
+        )
+        self.assertEqual(set(workflow["on"]), {"schedule"})
+        self.assertEqual(workflow["permissions"]["actions"], "read")
+        scan = workflow["jobs"]["discover"]
+        self.assertIn("t-head/sglang-for-sail", scan["if"])
+        resume = workflow["jobs"]["resume"]
+        self.assertEqual(
+            resume["permissions"],
+            {"contents": "read", "pull-requests": "read", "actions": "write"},
+        )
+        self.assertEqual(resume["needs"], "discover")
+        self.assertEqual(
+            resume["concurrency"]["group"],
+            "ppu-command-PPU CI for PR #${{ matrix.candidate.number }}",
+        )
+        self.assertEqual(resume["steps"][-1]["with"]["retries"], "0")
+        for job in [scan, resume]:
+            checkout = job["steps"][0]["with"]
+            self.assertEqual(checkout["ref"], "${{ github.sha }}")
+            self.assertEqual(checkout["persist-credentials"], "false")
+            self.assertNotIn("download-artifact", str(job))
 
     def test_finish_rechecks_advice_against_the_verified_plan(self):
         jobs = self.workflows["pr"]["jobs"]
