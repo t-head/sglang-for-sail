@@ -1,4 +1,4 @@
-"""Run a Qwen QSA checkpoint with the SAIL sparse FA3 interface enabled."""
+"""Exercise SAIL FA3 sparse attention on one PPU with Qwen4-35B-A3B in BF16."""
 
 import io
 import unittest
@@ -13,34 +13,31 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
     terminate_and_kill_process_tree,
+    try_cached_model,
 )
 
 register_ppu_ci(est_time=480, suite="extra-test-1-gpu-ppu")
+
+MODEL = "Qwen/Qwen4-35B-A3B"
 
 
 class TestQwenSailQSA(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        model = envs.SGLANG_TEST_QSA_MODEL.get()
-        if not model:
-            raise unittest.SkipTest(
-                "Set SGLANG_TEST_QSA_MODEL to a local Qwen QSA checkpoint"
-            )
-        tp_size = envs.SGLANG_TEST_QSA_TP_SIZE.get()
-        if tp_size < 1:
-            raise ValueError("SGLANG_TEST_QSA_TP_SIZE must be positive")
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.log = io.StringIO()
         with envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.override(True):
             cls.process = popen_launch_server(
-                model,
+                try_cached_model(MODEL),
                 cls.base_url,
                 timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH * 2,
                 return_stdout_stderr=(cls.log, cls.log),
                 other_args=[
                     "--trust-remote-code",
+                    "--dtype",
+                    "bfloat16",
                     "--tp-size",
-                    str(tp_size),
+                    "1",
                     "--linear-attn-prefill-backend",
                     "triton",
                     "--linear-attn-decode-backend",

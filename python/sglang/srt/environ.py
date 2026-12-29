@@ -487,8 +487,6 @@ class Envs:
     SGLANG_IS_IN_CI_AMD = EnvBool(False)
     SGLANG_TEST_MAX_RETRY = EnvInt(None)
     SGLANG_TEST_OFFLINE_CACHED_MODELS = EnvBool(False)
-    SGLANG_TEST_QSA_MODEL = EnvStr(None)
-    SGLANG_TEST_QSA_TP_SIZE = EnvInt(1)
     SGLANG_TEST_TI2I_INPUT_IMAGE = EnvStr(None)
     # Expand jit_kernel test grids to their full parameter ranges (nightly).
     SGLANG_JIT_KERNEL_RUN_FULL_TESTS = EnvBool(False)
