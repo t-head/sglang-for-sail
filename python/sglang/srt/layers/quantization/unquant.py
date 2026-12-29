@@ -329,6 +329,33 @@ def _ppu_indexer_weights_gemm_nt_bf16(
 #                must be 0 in a validation run
 
 
+def sail_deepgemm_bf16_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    min_sm: int = 89,
+) -> Optional[torch.Tensor]:
+    """Run the installed SAIL BF16 op on demand for a supported projection."""
+    if not (
+        _is_ppu
+        and _PPU_BF16_DENSE_DEVICE_SM >= min_sm
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dim() == 2
+        and weight.dim() == 2
+        and x.shape[0] > 0
+        and weight.shape[0] > 0
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and _is_k_major_bf16_dense(x, weight, None)
+    ):
+        return None
+    return _ppu_bf16_dense_linear(x, weight, log_hits=False)
+
+
 def try_sail_bf16_linear(
     x: torch.Tensor, weight: torch.Tensor
 ) -> Optional[torch.Tensor]:

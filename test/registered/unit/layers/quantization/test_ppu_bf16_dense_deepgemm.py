@@ -9,7 +9,7 @@ registered for the PPU suite instead.
 
 import inspect
 import weakref
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1150,6 +1150,50 @@ class TestDsv41IndexerWeightsProjRoute(CustomTestCase):
         with patch.dict("sys.modules", {"deep_gemm": backend}):
             unquant._ppu_indexer_weights_gemm_nt_bf16.__wrapped__(x, w, out)
         backend.bf16_gemm_nt.assert_called_once_with(x, w, out)
+
+
+class TestSailDeepgemmBf16Projection(CustomTestCase):
+    @staticmethod
+    def _gate_patches():
+        stack = ExitStack()
+        stack.enter_context(patch.object(unquant, "_is_ppu", True))
+        stack.enter_context(patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89))
+        stack.enter_context(
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True)
+        )
+        stack.enter_context(
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            )
+        )
+        stack.enter_context(
+            patch.object(unquant, "is_batch_invariant_mode_enabled", return_value=False)
+        )
+        stack.enter_context(
+            patch.object(torch.compiler, "is_compiling", return_value=False)
+        )
+        stack.enter_context(
+            patch.object(unquant, "_is_k_major_bf16_dense", return_value=True)
+        )
+        return stack
+
+    def test_helper_dispatches_only_requested_projection(self):
+        x = SimpleNamespace(
+            is_cuda=True, dim=lambda: 2, shape=(3, 64), data_ptr=lambda: 0
+        )
+        weight = SimpleNamespace(dim=lambda: 2, shape=(32, 64), data_ptr=lambda: 0)
+        expected = object()
+        with (
+            self._gate_patches(),
+            patch.object(
+                unquant, "_ppu_bf16_dense_linear", return_value=expected
+            ) as dense,
+        ):
+            out = unquant.sail_deepgemm_bf16_linear(x, weight)
+        self.assertIs(out, expected)
+        dense.assert_called_once_with(x, weight, log_hits=False)
 
 
 class TestPpuBf16DenseKernel(CustomTestCase):
