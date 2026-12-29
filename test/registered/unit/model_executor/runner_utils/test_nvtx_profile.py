@@ -407,12 +407,15 @@ class TestNvtxBatchIteration(CustomTestCase):
         self.assertEqual(self.sdk.stack, ["[prof_range]: iter 0"])
 
     def test_benchmark_counts_once_per_extend_and_decode(self):
+        from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+        maybe_stub_sgl_kernel()
         from sglang.benchmark import model_batch
 
         runner = MagicMock(nvtx_profiler=self.profiler)
         batch = MagicMock(nvtx_has_global_work=True)
         spec = MagicMock(_model_runner=runner)
-        spec._apply_result.return_value = (None, None, batch)
+        spec._forward.return_value = (None, None, batch)
         with (
             patch.object(model_batch, "get_schedule"),
             patch.object(model_batch.ScheduleBatch, "init_new", return_value=batch),
