@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import sys
 import unittest
-from unittest.mock import patch
+from types import ModuleType
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -41,11 +43,15 @@ class TestSailGDNVerify(unittest.TestCase):
             k_states_buffer=torch.empty(1, 3, 2, 128),
             g_states_buffer=torch.empty(1, 3, 2),
         )
+        # CPU CI has no PLA installation. Stub the lazy import used by dispatch.
+        decode = ModuleType("pla.decode")
+        pla = Mock()
+        decode.fused_sigmoid_gating_delta_rule_forward_k_last = pla
         with (
             patch.object(op, "is_sail", return_value=True),
             patch.object(op, "is_arch_support_pdl", return_value=False),
             patch.object(op.envs.SGLANG_SAIL_PLA_CUDA, "get", return_value=True),
-            patch("pla.decode.fused_sigmoid_gating_delta_rule_forward_k_last") as pla,
+            patch.dict(sys.modules, {"pla.decode": decode}),
             patch.object(op, "fused_sigmoid_gating_delta_rule_update_kernel") as kernel,
         ):
             op.fused_sigmoid_gating_delta_rule_update(**args, **buffers)
