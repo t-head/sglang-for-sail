@@ -74,7 +74,8 @@ test("the requester's interval is fixed across failures and expires at the exact
     permissions[login] = {cooldown_interval_minutes: value};
     const minutes = [15, 30, 45, 60].includes(value) ? value : 120;
     for (const count of [1, 2, 5]) {
-      const attempts = Array.from({length: count}, (_, i) => attempt(i + 1, (i + 1 - count) * 6, {actor: {login}}));
+      const attempts = Array.from({length: count}, (_, i) =>
+        attempt(i + 1, (i + 1 - count) * 6, {actor: {login}, triggering_actor: undefined}));
       const f = fixture(attempts);
       assert.match(await f.history(time(minutes) - 1, login), new RegExp(minutes + " minutes"));
       assert.equal(await f.history(time(minutes), login), undefined);
@@ -268,7 +269,11 @@ test("bot retries need an unedited receipt to use the commenter's interval or ex
   for (const scenario of ["valid", "revoked", "wrong run", "old attempt", "forged",
     "edited receipt", "edited command", "missing command", "unrelated comment", "no receipt"]) {
     const bot = "github-actions[bot]";
-    const f = fixture([attempt(1, 0, {triggering_actor: {login: "ppu-test-writer"}}), attempt(2, 6, {triggering_actor: {login: bot}, conclusion: null})]);
+    const previous = scenario === "revoked" ? "ppu-test-writer" : "author";
+    const f = fixture([
+      attempt(1, 0, {triggering_actor: {login: previous}}),
+      attempt(2, 6, {triggering_actor: {login: bot}, conclusion: null}),
+    ]);
     const command = {id: 21, node_id: "command", user: {login: "ppu-test-writer"}, body: "/rerun-failed-ci ppu"};
     if (scenario === "unrelated comment") command.body = "Looks good";
     const receipt = {
@@ -351,4 +356,55 @@ test("a retry after two hours avoids any job-history requests", async () => {
   const f = fixture([attempt(12, 0)]);
   assert.equal(await f.history(time(120)), undefined);
   assert.deepEqual(f.inspected, []);
+});
+
+test("only a started workload step counts during a run on another PR", async () => {
+  const step = {name: "Run PPU job via Cluster Run action", status: "queued", conclusion: null};
+  const other = attempt(1, 0, {
+    id: 9, display_title: "PPU CI for PR #43", status: "in_progress", conclusion: null,
+    jobs: [{started_at: iso(1), steps: [{name: "Checkout", status: "in_progress"}, step]}],
+  });
+  const f = fixture([attempt(1, 5, {jobs: []})], [other]);
+  assert.equal(await f.history(time(6)), undefined);
+  step.status = "in_progress";
+  assert.match(await f.history(time(6)), /120 minutes.*14:00:00/);
+  assert.match(await f.manual(), /120 minutes.*14:00:00/);
+  assert.equal(await f.history(time(6), "somebody-else"), undefined);
+});
+
+test("overlapping retries share one reservation per attempt and release it without work", async () => {
+  const earlier = attempt(1, -180, {id: 3, jobs: []});
+  const pending = attempt(2, 0, {
+    id: 3, status: "queued", conclusion: null, display_title: "PPU CI for PR #43", jobs: [],
+  });
+  const current = attempt(2, 0, {status: "in_progress", conclusion: null, jobs: []});
+  const old = attempt(1, -180, {jobs: []});
+  const f = fixture([old, current], [earlier, pending]);
+  assert.match(await f.manual(), /pending.*run 3, attempt 2/);
+  const first = fixture([earlier, pending], [old, current]);
+  assert.equal(await first.manual(), undefined);
+  assert.equal(await first.manual(), undefined);
+  assert.equal(await f.history(time(1), "unrelated"), undefined);
+  Object.assign(pending, {status: "completed", conclusion: "failure"});
+  assert.equal(await f.manual(), undefined);
+});
+
+test("a writer's manual retry never resets the original author's deadline", async () => {
+  const f = fixture([attempt(1, 0), attempt(2, 100, {triggering_actor: {login: "maintainer"}})]);
+  assert.match(await f.history(time(110)), /14:00:00/);
+  assert.equal(await f.history(time(120)), undefined);
+  assert.match(await f.history(time(120), "maintainer"), /15:40:00/);
+});
+
+test("an isolated EvalScope wheel failure counts without copied native builds or skipped models", async () => {
+  const wheel = {name: "Prepare the isolated offline EvalScope wheelhouse", conclusion: "skipped"};
+  const f = fixture([attempt(1, -180), attempt(2, 0, {jobs: [
+    {started_at: iso(-178), steps: [{name: "Build native SAIL wheel and Recipe bundle", conclusion: "success"}]},
+    {started_at: iso(1), steps: [wheel]},
+    {started_at: iso(4), steps: [{name: "Run PPU job via Cluster Run action", conclusion: "skipped"}]},
+  ]})]);
+  assert.equal(await f.history(time(5)), undefined);
+  wheel.conclusion = "failure";
+  assert.match(await f.history(time(5)), /120 minutes.*14:00:00/);
+  assert.equal(await f.history(time(120)), undefined);
 });

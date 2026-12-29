@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const approval = require("../../../scripts/ci/ppu/ppu_approval.cjs");
 const {retryCommenter} = require("../../../scripts/ci/ppu/ppu_slash_approval.cjs");
-const {findCooldown} = require("./history.cjs");
+const {findCooldown, triggeringLogin} = require("./history.cjs");
 
 async function checkAttempt({github, context, attempt}) {
   const pr = context.payload.pull_request;
@@ -11,7 +11,7 @@ async function checkAttempt({github, context, attempt}) {
   }
   // Prefer a verified command. For other Actions bot runs, use the PR
   // author just like the upstream PR gate.
-  const actor = run.triggering_actor?.login || context.actor;
+  const actor = triggeringLogin(run) || context.actor;
   const requester = actor === "github-actions[bot]"
     ? await retryCommenter(github, context.repo, pr.number, run) || pr.user?.login
     : actor;
@@ -26,14 +26,14 @@ async function checkAttempt({github, context, attempt}) {
 // live approval after history pagination, including for exempt requesters.
 async function guardAttempt({github, context, attempt, label, requireMultinode = false}) {
   const cooldown = await checkAttempt({github, context, attempt});
-  if (cooldown) return cooldown;
+  if (cooldown) return {reason: "cooldown", message: cooldown};
   const ref = context.payload.pull_request.head.sha;
-  const labels = requireMultinode ? [label, "run-ci-ppu-multinode"] : [label];
-  for (const workload of labels) {
-    const live = await approval.resolve({github, context, label: workload, ref});
-    if (!live.approved || live.sha !== ref) {
-      return "PPU approval is missing or the PR revision changed. Ask a maintainer to review the latest push.";
-    }
+  const live = await approval.resolve({github, context, label, ref, requireMultinode});
+  if (!live.approved || live.sha !== ref) {
+    return {
+      reason: "approval",
+      message: "PPU approval is missing or the PR revision changed. Ask a maintainer to review the latest push.",
+    };
   }
 }
 

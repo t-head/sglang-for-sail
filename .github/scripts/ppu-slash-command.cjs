@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const {setTimeout: delay} = require("node:timers/promises");
 const approval = require("../../scripts/ci/ppu/ppu_approval.cjs");
-const {findCooldown} = require("../actions/ppu-rerun-cooldown/history.cjs");
+const {cooldownMinutes, findCooldown, recentRuns} = require("../actions/ppu-rerun-cooldown/history.cjs");
 
 const {targets, supportsModelSanity} = require("../../scripts/ci/ppu/ppu_targets.cjs");
 const {firstLine, unedited, routeCommand} = require("../../scripts/ci/ppu/ppu_slash_approval.cjs");
@@ -16,6 +16,32 @@ async function retryRead(read, wait) {
       await wait(1000 * 2 ** attempt);
     }
   }
+}
+
+// A failed release guard skips check-changes. Only an explicit policy marker
+// allows retrying it after the caller has revalidated approval and cooldown.
+function gatesAllowRetry(jobs, executor) {
+  const gate = jobs.find(job => job.name === "pr-gate / approval");
+  if (gate?.conclusion !== "success" ||
+      gate.steps?.some(step => step.name === "PPU approval missing" && step.conclusion === "success") ||
+      jobs.some(job => job.name === executor && job.conclusion === "skipped")) return false;
+  const release = jobs.find(job => job.name === executor + " / pr-gate / approval");
+  const skipped = jobs.some(job => job.name === executor + " / check-changes" && job.conclusion === "skipped");
+  if (!release || release.conclusion === "success") return !skipped;
+  return executor === "release-v100" && skipped && release.conclusion === "failure" &&
+    release.steps?.some(step => step.name === "Check PPU rerun cooldown" && step.conclusion === "failure") &&
+    release.steps.some(step => step.name === "PPU cooldown denied" && step.conclusion === "success");
+}
+
+// Keep the requester's workflow queue until the accepted attempt is visible
+// to the next history reader. A lagging list must never retry the POST.
+async function waitForRetryVisibility(github, repo, run, wait) {
+  for (const ms of [0, 1000, 2000, 4000, 8000]) {
+    if (ms) await wait(ms);
+    const runs = await recentRuns(github, repo, "pr-test-ppu.yml");
+    if (runs.some(item => item.id === run.id && item.run_attempt > run.run_attempt)) return;
+  }
+  console.warn(`Accepted PPU retry for run ${run.id} is not yet visible in recent runs.`);
 }
 
 async function handlePpuCommand({github, context, completedRun, wait = delay}) {
@@ -167,15 +193,15 @@ async function handlePpuCommand({github, context, completedRun, wait = delay}) {
     if (writer && !await canWrite()) return denyCommand();
     const receipt = `<!-- ppu-rerun ${run.id} ${run.run_attempt + 1} ${comment.id} -->`;
     if (retry) {
-      const gate = jobs.find(job => job.name === "pr-gate / approval");
-      if (gate?.conclusion !== "success" ||
-          gate.steps?.some(step => step.name === "PPU approval missing" && step.conclusion === "success") ||
-          jobs.some(job => [executor, executor + " / check-changes"].includes(job.name) && job.conclusion === "skipped") ||
-          jobs.some(job => job.name === executor + " / pr-gate / approval" && job.conclusion !== "success")) {
+      if (!gatesAllowRetry(jobs, executor)) {
         return reply("The PPU gates did not pass. Ask a maintainer to post `/approve-ci` for a full run.");
       }
       await github.rest.actions.reRunWorkflowFailedJobs(target);
-      return reply(`Retrying failed PPU jobs. ${run.html_url}\n\n${receipt}`);
+      const response = await reply(`Retrying failed PPU jobs. ${run.html_url}\n\n${receipt}`);
+      if (!writer && cooldownMinutes(comment.user.login) > 0) {
+        await waitForRetryVisibility(github, repo, run, wait);
+      }
+      return response;
     }
 
     if (run.status !== "completed") {

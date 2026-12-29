@@ -2,6 +2,7 @@
 const {retryCommenter} = require("../../../scripts/ci/ppu/ppu_slash_approval.cjs");
 const DEFAULT_MINUTES = 120;
 const MINUTE = 60_000;
+const ACTIVE = new Set(["queued", "in_progress", "pending", "waiting", "requested"]);
 
 function cooldownMinutes(requester) {
   // Both entry points load this module from sail_ci_cd. Resolve the policy
@@ -21,6 +22,7 @@ function cooldownMinutes(requester) {
 const WORK_STEPS = new Set([
   "Run Recipe and PPU infrastructure selftests",
   "Validate policies and public failure fixtures",
+  "Prepare the isolated offline EvalScope wheelhouse",
   "Build native SAIL wheels",
   "Build native SAIL wheel and Recipe bundle",
   "Run registered CPU tests",
@@ -41,6 +43,7 @@ async function ranWork(github, target, attempt) {
       if (!(Date.parse(job.started_at) >= started)) continue;
       for (const step of job.steps || []) {
         if (!WORK_STEPS.has(step.name)) continue;
+        if (step.status === "in_progress") return true;
         if (["success", "failure", "timed_out", "action_required"].includes(step.conclusion)) return true;
         if (job.conclusion === "timed_out" && step.conclusion === "cancelled") return true;
       }
@@ -65,29 +68,42 @@ async function legacyPullRequest(github, repo, item) {
   return matches[0];
 }
 
-async function ranForRequester(github, repo, target, item, requester) {
-  if ((item.triggering_actor?.login || item.actor?.login) !== "github-actions[bot]") {
-    return (item.actor?.login === requester || item.triggering_actor?.login === requester) &&
-      ranWork(github, target, item);
-  }
-  // Comment retries run under GITHUB_TOKEN. Prefer a verified command.
+// A rerun retains the initial actor even when someone else clicks Re-run.
+function triggeringLogin(run) {
+  return run.triggering_actor?.login || run.actor?.login;
+}
+
+// Reserve an accepted retry until GitHub reports the first workload step.
+// An attempt that ends at the gate releases its slot without starting a timer.
+async function requesterWork(github, repo, target, item, requester, reserve) {
+  const actor = triggeringLogin(item);
+  const bot = actor === "github-actions[bot]";
+  if (!bot && actor !== requester) return;
   const match = /^PPU (?:CI|Performance|Nightly) for PR #(\d+)$/.exec(item.display_title);
   const number = match ? Number(match[1]) : item.pull_requests?.[0]?.number;
-  if (number) {
-    const commenter = await retryCommenter(github, repo, number, item);
-    if (commenter) return commenter === requester && ranWork(github, target, item);
-    // A deleted command or missing receipt cannot erase completed work.
-    // Use the same author fallback as the running guard, never for approval alone.
-    if (!await ranWork(github, target, item)) return false;
-    const {data: pr} = await github.rest.pulls.get({...repo, pull_number: number});
+  const commenter = bot && number && await retryCommenter(github, repo, number, item);
+  if (commenter && commenter !== requester) return;
+
+  const worked = await ranWork(github, target, item);
+  if (!worked && !reserve) return;
+  if (bot && !commenter) {
+    // Missing or edited receipts cannot erase work. Avoid an author lookup
+    // for completed attempts that never got past approval.
+    const pr = number
+      ? (await github.rest.pulls.get({...repo, pull_number: number})).data
+      : await legacyPullRequest(github, repo, item);
     if (!pr?.user?.login) throw new Error(`Cannot safely attribute PPU run ${item.id}`);
-    return pr.user.login === requester;
+    const legacy = !number && await retryCommenter(github, repo, pr.number, item);
+    if ((legacy || pr.user.login) !== requester) return;
   }
-  // An approval-only attempt needs no attribution and must never block.
-  if (!await ranWork(github, target, item)) return false;
-  const pr = await legacyPullRequest(github, repo, item);
-  const commenter = await retryCommenter(github, repo, pr.number, item);
-  return (commenter || pr.user.login) === requester;
+  return worked ? "started" : "pending";
+}
+
+async function recentRuns(github, repo, workflow_id) {
+  const {data} = await github.rest.actions.listWorkflowRuns({
+    ...repo, workflow_id, event: "pull_request_target", per_page: 100,
+  });
+  return data.workflow_runs;
 }
 
 async function findCooldown({github, repo, run, requester, at = Date.now(), running = false}) {
@@ -101,10 +117,7 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
   const actions = github.rest.actions;
   const runs = new Map();
   for (const workflow_id of ["pr-test-ppu.yml", "nightly-test-ppu.yml"]) {
-    const {data} = await actions.listWorkflowRuns({
-      ...repo, workflow_id, event: "pull_request_target", per_page: 100,
-    });
-    for (const item of data.workflow_runs) runs.set(String(item.id), item);
+    for (const item of await recentRuns(github, repo, workflow_id)) runs.set(String(item.id), item);
   }
   // The list endpoint can lag behind the current attempt.
   runs.set(String(run.id), run);
@@ -121,11 +134,22 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
     // Reruns reuse a run ID. Skip only the attempt executing this guard.
     // A comment is checked before starting a retry, so nothing is excluded.
     const current = running && String(item.id) === String(run.id) && item.run_attempt === run.run_attempt;
-    if (!current && started <= at && await ranForRequester(github, repo, target, item, requester)) {
-      const remaining = Math.ceil((until - Date.now()) / MINUTE);
-      const wait = remaining > 0 ? ` (${remaining} min remaining)` : "";
-      return `PPU CI cooldown for @${requester}: ${minutes} minutes across PRs. ` +
-        `Retry at or after ${new Date(until).toISOString()}${wait}.`;
+    if (!current && started <= at) {
+      // The lower run ID wins a same-second race before either starts work.
+      // Every shard of the current attempt shares the same reservation.
+      const reserve = item.run_attempt > 1 && ACTIVE.has(item.status) &&
+        (!running || started < at || item.id < run.id);
+      const work = await requesterWork(github, repo, target, item, requester, reserve);
+      if (work === "pending") {
+        return `Another PPU retry for @${requester} is pending (run ${item.id}, attempt ${item.run_attempt}). ` +
+          "Try again once it starts or finishes.";
+      }
+      if (work === "started") {
+        const remaining = Math.ceil((until - Date.now()) / MINUTE);
+        const wait = remaining > 0 ? ` (${remaining} min remaining)` : "";
+        return `PPU CI cooldown for @${requester}: ${minutes} minutes across PRs. ` +
+          `Retry at or after ${new Date(until).toISOString()}${wait}.`;
+      }
     }
     if (item.run_attempt > 1) {
       const {data} = await actions.getWorkflowRunAttempt({
@@ -136,4 +160,4 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
   }
 }
 
-module.exports = {findCooldown};
+module.exports = {cooldownMinutes, findCooldown, recentRuns, triggeringLogin};

@@ -13,6 +13,16 @@ permissions:
   actions: write       # Required to rerun workflows
   issues: write        # Required for comment reactions in some contexts
 
+# Serialize failed-job commands across PRs for one requester. Keep the job's
+# per-PR queue below so an approval or cancellation cannot race a retry.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        contains(github.event.comment.body, '/rerun-failed-ci') &&
+        format('ppu-retry-user-{0}', github.event.comment.user.id) ||
+        format('slash-command-run-{0}', github.run_id) }}
+  queue: max
+
 jobs:
   resume_ppu:
     if: >-

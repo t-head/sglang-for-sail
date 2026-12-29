@@ -67,7 +67,7 @@ async function hasSlashApproval(github, repo, pr, label, timeline, lastLabel, pu
 
 // Comment pagination and permission lookups can span another push or relabel.
 // Compare event identities too, since a force-push can restore the same SHA.
-async function stillCurrent(github, repo, pr, label, lastLabel, change) {
+async function stillCurrent(github, repo, pr, approvals, change) {
   const [timeline, activity, current] = await Promise.all([
     github.paginate(github.rest.issues.listEventsForTimeline, {
       ...repo, issue_number: pr.number, per_page: 100,
@@ -78,16 +78,19 @@ async function stillCurrent(github, repo, pr, label, lastLabel, change) {
     }),
     github.rest.pulls.get({...repo, pull_number: pr.number}),
   ]);
-  const latest = timeline.findLast(item =>
-    (item.event === "labeled" || item.event === "unlabeled") && item.label?.name === label);
   const push = activity.data[0];
   const live = current.data;
   return live.state === "open" && !live.draft && live.head.sha === pr.head.sha &&
     live.head.ref === pr.head.ref && live.head.repo?.id === pr.head.repo.id &&
     live.base.ref === pr.base.ref && live.stack?.base?.ref === pr.stack?.base?.ref &&
-    live.labels.some(item => item.name === label) &&
-    latest?.event === "labeled" && latest.id === lastLabel.id &&
-    latest.created_at === lastLabel.created_at && latest.actor?.login === lastLabel.actor?.login &&
+    approvals.every(lastLabel => {
+      const label = lastLabel.label.name;
+      const latest = timeline.findLast(item =>
+        (item.event === "labeled" || item.event === "unlabeled") && item.label?.name === label);
+      return live.labels.some(item => item.name === label) &&
+        latest?.event === "labeled" && latest.id === lastLabel.id &&
+        latest.created_at === lastLabel.created_at && latest.actor?.login === lastLabel.actor?.login;
+    }) &&
     push?.after === change.after && push.ref === change.ref &&
     push.id === change.id && push.timestamp === change.timestamp;
 }
