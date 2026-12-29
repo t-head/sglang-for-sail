@@ -2043,30 +2043,31 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
-        k_buffer, v_buffer = pool.layer_router.read(layer.layer_id).kv()
         sequence_lens_tensor = torch.tensor(
             sequence_lens, dtype=torch.int32, device=q.device
         )
-        if save_kv_cache and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn:
-            metadata = self._resolve_metadata(forward_batch)
-            slot_table = (
-                metadata.token_slot_table
-                if self._kv_shard_pool is None
-                else metadata.kv_shard_slot_table
-            )
-            if not metadata.is_cuda_graph and slot_table is not None:
-                output = sparse_gqa_paged_prefill_triton(
-                    q,
-                    k_buffer,
-                    v_buffer,
-                    slot_table,
-                    topk_indices,
-                    cu_seqlens_q,
-                    sequence_lens_tensor,
-                    layer.scaling,
-                    max_q=max(extend_lens),
+        if save_kv_cache and fp4_kv is None:
+            k_buffer, v_buffer = pool.layer_router.read(layer.layer_id).kv()
+            if k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn:
+                metadata = self._resolve_metadata(forward_batch)
+                slot_table = (
+                    metadata.token_slot_table
+                    if self._kv_shard_pool is None
+                    else metadata.kv_shard_slot_table
                 )
-                return self._pad_extend_output(output, num_output_rows)
+                if not metadata.is_cuda_graph and slot_table is not None:
+                    output = sparse_gqa_paged_prefill_triton(
+                        q,
+                        k_buffer,
+                        v_buffer,
+                        slot_table,
+                        topk_indices,
+                        cu_seqlens_q,
+                        sequence_lens_tensor,
+                        layer.scaling,
+                        max_q=max(extend_lens),
+                    )
+                    return self._pad_extend_output(output, num_output_rows)
 
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         req_to_token = self.req_to_token_pool.req_to_token
@@ -2116,6 +2117,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         must be the tensors later passed to the layer's attention, unmodified:
         the side stream reads them until that join. Stream waits in both
         directions around the gathered K/V's reads replace record_stream."""
+        if QwenSparseAttnBackend._fp4_kv(self, layer.layer_id) is not None:
+            raise NotImplementedError("FP4 QSA KV cache is not supported in prefill CP")
         assert self._cp_kv_pending is None, "unjoined QSA CP K/V prefetch"
         stream = get_stream("qsa_cp_kv")
         stream.wait_stream(torch.cuda.current_stream())
@@ -2152,6 +2155,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             strategy_name = strategy.name if strategy is not None else "none"
             raise NotImplementedError(f"Unsupported QSA prefill CP: {strategy_name}.")
         interleaved = strategy.kind == ContextParallelStrategyKind.INTERLEAVE
+        if QwenSparseAttnBackend._fp4_kv(self, layer.layer_id) is not None:
+            raise NotImplementedError("FP4 QSA KV cache is not supported in prefill CP")
         meta = forward_batch.attn_cp_metadata
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
         num_output_rows = q.shape[0]
