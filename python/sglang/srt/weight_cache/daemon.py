@@ -415,14 +415,20 @@ class WeightCacheDaemon:
         )
         tic = time.perf_counter()
 
-        # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
+        # Load model using DefaultModelLoader (includes TP sharding + quant post-process).
+        # Defer SAIL 12-bit prepacking: the daemon only exports base weights via IPC and
+        # never executes forward passes; clients prepack locally in IpcModelLoader.
+        from sglang.srt.layers.quantization.unquant import defer_sail_12bit_prepack
         from sglang.srt.model_loader.loader import resolve_model_shared_experts
         from sglang.srt.runtime_context import get_model
 
         # No runner selects this model's values: bind its layout for the build.
         shared_experts = resolve_model_shared_experts(model_config, load_config)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
-        with get_model().override(shared_experts=shared_experts):
+        with (
+            get_model().override(shared_experts=shared_experts),
+            defer_sail_12bit_prepack(),
+        ):
             self.model = loader.load_model(
                 model_config=model_config,
                 device_config=DeviceConfig(current_platform.device_type, self.gpu_id),

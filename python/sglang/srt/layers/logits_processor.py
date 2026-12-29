@@ -96,6 +96,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_npu,
     is_pin_memory_available,
+    is_sail,
     use_intel_amx_backend,
 )
 
@@ -115,6 +116,21 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_ppu = is_sail()
+_SAIL_12BIT_ALLOC = None
+
+
+def _get_sail_12bit_alloc():
+    global _SAIL_12BIT_ALLOC
+    if _SAIL_12BIT_ALLOC is None:
+        from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+            try_sail_12bit_dense_alloc,
+        )
+
+        _SAIL_12BIT_ALLOC = try_sail_12bit_dense_alloc
+    return _SAIL_12BIT_ALLOC
+
+
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
 if _use_aiter_lm_head:
@@ -1984,18 +2000,46 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
-                    logits = torch.matmul(lhs, lm_head.weight.T, out=out)
-                else:
-                    logits = None
-                    if self.use_sail_deepgemm_lm_head:
-                        from sglang.srt.layers.quantization.unquant import (
-                            try_sail_bf16_linear,
-                        )
+                used_sail_12bit = False
+                if (
+                    _is_ppu
+                    and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+                    and lhs.is_cuda
+                    and lhs.dim() == 2
+                    and 1 <= lhs.shape[0] <= 64
+                    and lhs.shape[1] > 0
+                    and lhs.dtype == torch.bfloat16
+                    and type(lm_head.weight.data) is torch.Tensor
+                    and lm_head.weight.dtype == torch.bfloat16
+                    and not lhs.requires_grad
+                    and not lm_head.weight.requires_grad
+                    and not torch.compiler.is_compiling()
+                ):
+                    out_12bit = _get_sail_12bit_alloc()(
+                        lhs,
+                        lm_head.weight,
+                        out=(
+                            out
+                            if (out is not None and out.dtype == torch.bfloat16)
+                            else None
+                        ),
+                    )
+                    if out_12bit is not None:
+                        logits = out_12bit
+                        used_sail_12bit = True
+                if not used_sail_12bit:
+                    if out is not None and out.dtype == lm_head.weight.dtype:
+                        logits = torch.matmul(lhs, lm_head.weight.T, out=out)
+                    else:
+                        logits = None
+                        if self.use_sail_deepgemm_lm_head:
+                            from sglang.srt.layers.quantization.unquant import (
+                                try_sail_bf16_linear,
+                            )
 
-                        logits = try_sail_bf16_linear(lhs, lm_head.weight)
-                    if logits is None:
-                        logits = torch.matmul(lhs, lm_head.weight.T)
+                            logits = try_sail_bf16_linear(lhs, lm_head.weight)
+                        if logits is None:
+                            logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
