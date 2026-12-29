@@ -639,6 +639,9 @@ class Envs:
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    # Route-local opt-out for the DSpark Markov w2 SAIL DeepGEMM BF16 projection
+    # (project_bias and TP-sharded step_bias); set to 0 to keep F.linear.
+    SGLANG_SAIL_OPT_DSPARK_MARKOV_W2_DEEPGEMM = EnvBool(_default_sail)
     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
     # draft graph (sm_90, graph buckets bs <= 64); near-tie draft tokens can differ
     # from the bf16 walk.

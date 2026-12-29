@@ -4,7 +4,7 @@ import collections
 import logging
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -265,14 +265,29 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
     return n % 2 == 0 and k % 16 == 0 and x.shape[-1] == k and x.device == weight.device
 
 
-def _ppu_gemm_nt_bf16_fake(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
+def _ppu_gemm_nt_bf16_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    warmup_m_list: Optional[List[int]] = None,
+) -> None:
     # Fake impl for export/tracing: C is mutated in place, nothing to return.
     return None
 
 
 @register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
-def _ppu_gemm_nt_bf16(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
-    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C)
+def _ppu_gemm_nt_bf16(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    warmup_m_list: Optional[List[int]] = None,
+) -> None:
+    if warmup_m_list is None:
+        deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C)
+    else:
+        deep_gemm_wrapper.gemm_nt_bf16bf16bf16(
+            A, B, C, warmup_m_list=tuple(warmup_m_list)
+        )
 
 
 @register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
@@ -364,6 +379,7 @@ def _ppu_bf16_dense_linear(
     engram_wkv: bool = False,
     indexer_weights: bool = False,
     log_hits: bool = True,
+    warmup_m_list: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
@@ -383,8 +399,15 @@ def _ppu_bf16_dense_linear(
             _ppu_engram_wkv_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
         elif indexer_weights:
             _ppu_indexer_weights_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
-        else:
+        elif warmup_m_list is None:
             _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        else:
+            _ppu_gemm_nt_bf16(
+                x.view(-1, x_shapes[-1]),
+                weight,
+                out,
+                warmup_m_list=list(warmup_m_list),
+            )
     except Exception as exc:  # noqa: BLE001
         # Never take the server down on an opt-in path: count it, log once with
         # the failing shape, and serve this layer from acblas instead.
@@ -428,6 +451,46 @@ def _ppu_bf16_dense_linear(
                 weight.shape[1],
             )
     return out.view(*x_shapes[:-1], -1)
+
+
+def sail_deepgemm_bf16_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    min_sm: int = 89,
+    warmup_m_list: Optional[Sequence[int]] = None,
+) -> Optional[torch.Tensor]:
+    """Route a bias-free 2-D BF16 projection to DeepGEMM on SAIL, or return None.
+
+    ``warmup_m_list`` optionally bounds the DeepGEMM JIT precompile sweep to
+    the caller's supported row counts; passing ``None`` keeps the generic dense
+    warmup behaviour for existing callers.
+    """
+    if not (
+        _is_ppu
+        and _PPU_BF16_DENSE_DEVICE_SM >= min_sm
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dim() == 2
+        and weight.dim() == 2
+        and x.shape[0] > 0
+        and weight.shape[0] > 0
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+        and _is_k_major_bf16_dense(x, weight, None)
+    ):
+        return None
+    # Default-on route: log_hits=False keeps the success marker quiet during
+    # ordinary serving so it cannot consume the generic dense cadence.
+    if warmup_m_list is None:
+        return _ppu_bf16_dense_linear(x, weight, log_hits=False)
+    bounded_m_list = tuple(sorted({int(m) for m in warmup_m_list}))
+    return _ppu_bf16_dense_linear(
+        x, weight, warmup_m_list=bounded_m_list, log_hits=False
+    )
 
 
 class Bf16GemmBackend(Enum):

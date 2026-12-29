@@ -157,7 +157,7 @@ def test_router_uses_the_configured_precompile_hook():
     assert shapes == [
         (
             (compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16, 512, 2560, 1),
-            {"m_list": tuple(range(2, 33))},
+            {"m_list": tuple(range(2, 33)), "current_m": 3},
         )
     ]
     reference = x.float() @ weight.float().T

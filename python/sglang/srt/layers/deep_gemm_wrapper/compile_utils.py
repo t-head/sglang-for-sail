@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import time
+import traceback
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum, auto
 from functools import partial
@@ -177,6 +178,18 @@ class DeepGemmKernelType(IntEnum):
 # Legacy keys are (kind, N, K, E); W4A8 appends its dispatch layout.
 _INITIALIZATION_DICT: Dict[Tuple, bool] = dict()
 
+# A persistently failing warmup must not repeat the full M sweep, its
+# temporary allocations and the cross-rank lock on every eager call: allow
+# the initial attempt plus one retry per key, then leave the key marked so
+# runtime shapes fall back to on-demand JIT compilation at launch.
+_MAX_WARMUP_ATTEMPTS = 2
+_WARMUP_FAILURE_COUNTS: Dict[Tuple, int] = dict()
+# Shapes whose single-shape recovery did not actually compile the kernel (for
+# example memory pruning removed the only row count). CUDA Graph capture must
+# not launch an unprepared kernel for these; the caller falls back to F.linear
+# until an eager launch prepares the shape and clears the mark.
+_UNPREPARED_CAPTURE_SHAPES: set = set()
+
 
 @contextmanager
 def _local_rank_compile_lock(
@@ -201,6 +214,28 @@ def _local_rank_compile_lock(
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
+def _clear_exception_frames(exc: BaseException) -> None:
+    # A wrapped compilation error keeps warmup buffers alive through the
+    # tracebacks of its cause/context (or an ExceptionGroup's members), not
+    # just its own. Clear frame locals across the whole chain so recovery can
+    # release the failed executor; a visited set guards cyclic cause/context
+    # links. File/line diagnostics on each traceback are preserved.
+    seen: set = set()
+    stack = [exc]
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if node.__traceback__ is not None:
+            traceback.clear_frames(node.__traceback__)
+        stack.append(node.__cause__)
+        stack.append(node.__context__)
+        members = getattr(node, "exceptions", None)
+        if members:
+            stack.extend(members)
+
+
 # TODO improve code
 def _maybe_compile_deep_gemm_one_type_all(
     kernel_type: DeepGemmKernelType,
@@ -209,10 +244,26 @@ def _maybe_compile_deep_gemm_one_type_all(
     num_groups: int,
     *,
     m_list: Tuple[int, ...] | None = None,
+    current_m: int | None = None,
     **executor_kwargs,
 ) -> None:
     global _INITIALIZATION_DICT
     global _BUILTIN_M_LIST
+
+    # Capture must not launch a kernel whose recovery never prepared it (e.g.
+    # memory pruning removed the only row count). Raise so the caller's
+    # exception handler serves this projection from F.linear instead of
+    # entering an unprepared DeepGEMM kernel inside the graph.
+    if (
+        current_m is not None
+        and _UNPREPARED_CAPTURE_SHAPES
+        and (kernel_type, n, k, num_groups, current_m) in _UNPREPARED_CAPTURE_SHAPES
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        raise RuntimeError(
+            f"DeepGEMM shape m={current_m} for <{kernel_type.name}> N={n} K={k} "
+            "was not prepared before CUDA Graph capture; falling back to F.linear."
+        )
 
     query_key = (kernel_type, n, k, num_groups)
     if m_list is not None:
@@ -228,36 +279,133 @@ def _maybe_compile_deep_gemm_one_type_all(
         and not torch.cuda.is_current_stream_capturing()
         and _INITIALIZATION_DICT.get(query_key) is None
     ):
+        # Marked up front to guard against re-entry. A failed warmup clears
+        # the key for a bounded retry; once retries are exhausted the key
+        # stays marked so a broken sweep cannot re-run on every eager call.
         _INITIALIZATION_DICT[query_key] = True
 
-        # TODO maybe improve logs
-        if not _IN_PRECOMPILE_STAGE and _IS_FIRST_RANK_ON_NODE:
-            logger.warning(
-                "Entering DeepGEMM JIT Pre-Compile session. "
-                "It may take a long time (typically 10-20 mins) "
-                "if you have not run `sglang.compile_deep_gemm`. "
-                "It is recommended to run `sglang.compile_deep_gemm` with same args as `sglang.launch_server`"
-                " for pre-compilation to reduce the overhead if you have not run it before. "
-                "For example: "
-                "`python3 -m sglang.compile_deep_gemm --model deepseek-ai/DeepSeek-V3 --tp 8 --trust-remote-code`"
+        try:
+            # TODO maybe improve logs
+            if not _IN_PRECOMPILE_STAGE and _IS_FIRST_RANK_ON_NODE:
+                logger.warning(
+                    "Entering DeepGEMM JIT Pre-Compile session. "
+                    "It may take a long time (typically 10-20 mins) "
+                    "if you have not run `sglang.compile_deep_gemm`. "
+                    "It is recommended to run `sglang.compile_deep_gemm` with same args as `sglang.launch_server`"
+                    " for pre-compilation to reduce the overhead if you have not run it before. "
+                    "For example: "
+                    "`python3 -m sglang.compile_deep_gemm --model deepseek-ai/DeepSeek-V3 --tp 8 --trust-remote-code`"
+                )
+
+            logger.info(
+                f"Try DeepGEMM JIT Compiling for "
+                f"<{kernel_type.name}> N={n}, K={k}, num_groups={num_groups} "
+                f"with {len(_BUILTIN_M_LIST) if m_list is None else len(m_list)} M values."
+                f"{' It only takes a little time (typically 1 sec) if you have run `python3 -m sglang.compile_deep_gemm`. ' if not _IN_PRECOMPILE_STAGE else ''}"
             )
 
-        logger.info(
-            f"Try DeepGEMM JIT Compiling for "
-            f"<{kernel_type.name}> N={n}, K={k}, num_groups={num_groups} "
-            f"with {len(_BUILTIN_M_LIST) if m_list is None else len(m_list)} M values."
-            f"{' It only takes a little time (typically 1 sec) if you have run `python3 -m sglang.compile_deep_gemm`. ' if not _IN_PRECOMPILE_STAGE else ''}"
-        )
-
-        with _local_rank_compile_lock(kernel_type, n, k, num_groups):
-            _compile_deep_gemm_one_type_all(
-                kernel_type=kernel_type,
-                n=n,
-                k=k,
-                num_groups=num_groups,
-                m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
-                **executor_kwargs,
-            )
+            with _local_rank_compile_lock(kernel_type, n, k, num_groups):
+                _compile_deep_gemm_one_type_all(
+                    kernel_type=kernel_type,
+                    n=n,
+                    k=k,
+                    num_groups=num_groups,
+                    m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
+                    **executor_kwargs,
+                )
+        except BaseException as exc:
+            failures = _WARMUP_FAILURE_COUNTS.get(query_key, 0) + 1
+            _WARMUP_FAILURE_COUNTS[query_key] = failures
+            if failures < _MAX_WARMUP_ATTEMPTS:
+                _INITIALIZATION_DICT.pop(query_key, None)
+            else:
+                logger.warning(
+                    "DeepGEMM warmup for <%s> N=%s K=%s num_groups=%s failed "
+                    "%s times; skipping further bulk sweeps. Runtime shapes "
+                    "still JIT-compile on demand at launch.",
+                    kernel_type.name,
+                    n,
+                    k,
+                    num_groups,
+                    failures,
+                )
+            # Graph capture skips precompilation entirely, so a failed sweep
+            # must not leave the caller's current shape cold: warm just that
+            # shape eagerly (best effort, no cross-rank lock for one kernel)
+            # before the caller falls back, so an immediately following
+            # capture launches an already-compiled kernel. Recovery is
+            # limited to ordinary failures on the dense BF16 executor:
+            # interrupts and exit requests must propagate without starting
+            # more GPU work, FP8 and several grouped executors skip
+            # m >= max_m, and grouped-contiguous layouts drop unaligned row
+            # counts, so a single-shape sweep there would allocate buffers
+            # without ever warming the requested shape.
+            if (
+                isinstance(exc, Exception)
+                and current_m is not None
+                and current_m > 0
+                and kernel_type == DeepGemmKernelType.GEMM_NT_BF16BF16BF16
+            ):
+                # The failed sweep's traceback pins its executor's activation,
+                # weight, and output buffers. Drain in-flight kernels, then
+                # clear the traceback frame locals (the traceback keeps its
+                # file/line diagnostics for the re-raised error) so recovery
+                # does not stack a second executor's buffers on the first.
+                try:
+                    torch.cuda.current_stream().synchronize()
+                except Exception:
+                    logger.warning(
+                        "Device synchronize after failed DeepGEMM warmup failed.",
+                        exc_info=True,
+                    )
+                _clear_exception_frames(exc)
+                try:
+                    warmed_ms = _compile_deep_gemm_one_type_all(
+                        kernel_type=kernel_type,
+                        n=n,
+                        k=k,
+                        num_groups=num_groups,
+                        m_list=[current_m],
+                        **executor_kwargs,
+                    )
+                except Exception:
+                    warmed_ms = []
+                    logger.warning(
+                        "DeepGEMM single-shape warmup for <%s> N=%s K=%s "
+                        "num_groups=%s m=%s also failed.",
+                        kernel_type.name,
+                        n,
+                        k,
+                        num_groups,
+                        current_m,
+                    )
+                if current_m in warmed_ms:
+                    # A previous failed recovery may have marked this shape;
+                    # it is prepared now, so capture must use the kernel again.
+                    _UNPREPARED_CAPTURE_SHAPES.discard(
+                        (kernel_type, n, k, num_groups, current_m)
+                    )
+                else:
+                    # Recovery did not compile this shape (memory pruning can
+                    # remove the only row count without executing a kernel).
+                    # Mark it so an immediately following capture falls back to
+                    # F.linear instead of launching an unprepared kernel.
+                    _UNPREPARED_CAPTURE_SHAPES.add(
+                        (kernel_type, n, k, num_groups, current_m)
+                    )
+                    logger.warning(
+                        "DeepGEMM shape m=%s for <%s> N=%s K=%s num_groups=%s "
+                        "was not prepared by recovery; CUDA Graph capture will "
+                        "fall back to F.linear.",
+                        current_m,
+                        kernel_type.name,
+                        n,
+                        k,
+                        num_groups,
+                    )
+            raise
+        else:
+            _WARMUP_FAILURE_COUNTS.pop(query_key, None)
 
 
 # NOTE(alcanderian): get_num_sms should be change when 2-batch-overlap is introduced
@@ -268,7 +416,10 @@ def _compile_deep_gemm_one_type_all(
     num_groups: int,
     m_list: List[int],
     **executor_kwargs,
-) -> None:
+) -> List[int]:
+    # Returns the row counts actually compiled (after alignment filtering,
+    # memory pruning, and allocation-retry shrink), so callers can tell whether
+    # a requested shape was prepared rather than silently skipped.
     # Symmetric memory allocation performs a collective operation across all the GPUs.
     # Temporary disable symmetric memory during compilation since it only runs on the first rank.
     saved_context = disable_symmetric_memory_context()
@@ -343,16 +494,37 @@ def _compile_deep_gemm_one_type_all(
             old_compile_mode = deep_gemm.get_compile_mode()
             deep_gemm.set_compile_mode(1)
 
-        # TODO can use multi thread
-        for m in tqdm(m_list, desc="DeepGEMM warmup"):
-            executor.execute(m=m)
-        if has_compile_mode_api:
-            deep_gemm.set_compile_mode(old_compile_mode)
+        try:
+            # TODO can use multi thread
+            for m in tqdm(m_list, desc="DeepGEMM warmup"):
+                executor.execute(m=m)
+        finally:
+            # A failed warmup must also leave ONLY_COMPILE mode: otherwise
+            # every later GEMM skips its kernel launch and returns the
+            # unwritten output buffer.
+            if has_compile_mode_api:
+                deep_gemm.set_compile_mode(old_compile_mode)
+
+        # Allocation retries in _BaseWarmupExecutor.__init__ can shrink
+        # executor.max_m below the requested max_m, and execute() then
+        # silently skips rows beyond it (m > max_m for the dense BF16
+        # executor, m >= max_m for the others). Report only the rows the
+        # executor actually compiled. Executors without max_m (e.g.
+        # _BF16F32WarmupExecutor) never skip rows, so all rows completed;
+        # read the attribute defensively like check_and_skip_execute does.
+        executor_max_m = getattr(executor, "max_m", None)
+        if executor_max_m is None:
+            warmed_ms = m_list
+        elif kernel_type == DeepGemmKernelType.GEMM_NT_BF16BF16BF16:
+            warmed_ms = [m for m in m_list if m <= executor_max_m]
+        else:
+            warmed_ms = [m for m in m_list if m < executor_max_m]
 
         # clean up input buffers
         torch.cuda.current_stream().synchronize()
         del executor
         torch.cuda.empty_cache()
+        return warmed_ms
     finally:
         # Restore symmetric memory context
         restore_symmetric_memory_context(saved_context)
@@ -1017,9 +1189,14 @@ def _deep_gemm_execution_hook(
 ):
     if m > 0:
         _maybe_compile_deep_gemm_one_type_all(
-            kernel_type, n, k, num_groups, **executor_kwargs
+            kernel_type, n, k, num_groups, current_m=m, **executor_kwargs
         )
     yield
+    # A successful eager launch prepared this shape on demand; clear any
+    # recovery-failure mark so later captures may use the kernel again. This
+    # post-yield code runs only when the wrapped GEMM did not raise.
+    if m > 0 and kernel_type == DeepGemmKernelType.GEMM_NT_BF16BF16BF16:
+        _UNPREPARED_CAPTURE_SHAPES.discard((kernel_type, n, k, num_groups, m))
 
 
 def pp_parallel_deep_gemm_warmup(runner) -> None:
