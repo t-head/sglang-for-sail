@@ -346,11 +346,17 @@ class TestPPUCIWorkflow(unittest.TestCase):
         action = "t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd"
         approval = yaml.safe_load((root / "ppu-approval.yml").read_text())
         gate = approval["jobs"]["approval"]
-        self.assertEqual(gate["steps"][-1]["uses"], action)
-        self.assertEqual(gate["outputs"]["approval-label"], "${{ inputs.label }}")
+        cooldown, marker = gate["steps"][-2:]
+        self.assertEqual(cooldown["id"], "cooldown")
+        self.assertEqual(cooldown["uses"], action)
+        self.assertEqual(marker["name"], "PPU cooldown denied")
         self.assertEqual(
-            gate["steps"][-1]["with"]["approval-label"], "${{ inputs.label }}"
+            marker["if"],
+            "failure() && steps.cooldown.outcome == 'failure' && "
+            "steps.cooldown.outputs.denial-reason == 'cooldown'",
         )
+        self.assertEqual(gate["outputs"]["approval-label"], "${{ inputs.label }}")
+        self.assertEqual(cooldown["with"]["approval-label"], "${{ inputs.label }}")
         self.assertEqual(
             approval[True]["workflow_call"]["outputs"]["approval-label"]["value"],
             "${{ jobs.approval.outputs.approval-label }}",

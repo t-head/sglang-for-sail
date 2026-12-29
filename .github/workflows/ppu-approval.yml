@@ -78,3 +78,8 @@ jobs:
         uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
         with:
           approval-label: ${{ inputs.label }}
+      # The comment handler can retry this failed gate once the wait expires.
+      # Approval denials and API errors must never produce this marker.
+      - name: PPU cooldown denied
+        if: failure() && steps.cooldown.outcome == 'failure' && steps.cooldown.outputs.denial-reason == 'cooldown'
+        run: echo '::notice::Retry failed jobs after the PPU cooldown expires.'
