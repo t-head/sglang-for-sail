@@ -467,3 +467,44 @@ def publish_recent_failures(root, current_run, model_filter="", fallback_root=No
     )
     if records:
         print(json.dumps({"prior_cluster_diagnostics": records}, sort_keys=True))
+
+
+# A local P2P channel or an environment setting alone cannot establish that
+# a collective crossed hosts on ICN. Report separate observations, not a verdict.
+_CHANNEL = r"\bChannel\s+\d+[^\r\n]{0,180}?\bvia\s+"
+_TRANSPORT_RULES = {
+    "channel_icn": _CHANNEL + r"\S{0,50}\bICN\b",
+    "channel_mnnvl": _CHANNEL + r"\S{0,50}\bMNNVL\b",
+    "channel_p2p": _CHANNEL + r"P2P\b",
+    # Full 890P hosts have eight ranks each. This only describes rank ordering.
+    "p2p_across_rank_blocks": (
+        r"\bChannel\s+\d+[/\d]*\s*:\s*[0-7]\s*\[[^\]\r\n]{1,24}\]\s*->\s*"
+        r"(?:[89]|\d{2,})\s*\[[^\]\r\n]{1,24}\]\s+via\s+P2P\b"
+    ),
+    "deepep_via_icn": r"\bDeep[_ ]?EP\b[^\r\n]{0,120}\bvia\s+ICN\b",
+    "channel_net_ib": _CHANNEL + r"NET/IB\b",
+    "channel_net_socket": _CHANNEL + r"NET/Socket\b",
+    "channel_gdrdma": _CHANNEL + r"\S{0,60}\bGDRDMA\b",
+    "comm_mnnvl": r"\bnRanks\s+\d+[^\r\n]{0,200}\bMNNVL\s+1\b",
+    "imex_error": r"\b(?:WARN|ERROR)\b[^\r\n]{0,180}(?:IMEX|mnnvl\.cc)",
+}
+
+
+def transport_codes(directory):
+    """Return allowlisted channel observations from rank zero and its peers."""
+    codes = set()
+    results = _safe_subdir(directory, ("results",))
+    if results is not None:
+        for path in results.glob("sglang_serve_*.log"):
+            codes.update(_scan_file_codes(path, _TRANSPORT_RULES))
+    ranks = _safe_subdir(directory, ("ranks",))
+    if ranks is not None:
+        for path, _ in _iter_safe_rank_logs(ranks):
+            if path.match("sglang_serve_*.log"):
+                codes.update(_scan_file_codes(path, _TRANSPORT_RULES))
+    return sorted(codes)
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--transport":
+    codes = transport_codes(Path(sys.argv[2]))
+    print("collective_transport:", ",".join(codes) or "unknown")

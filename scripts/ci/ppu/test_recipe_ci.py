@@ -57,6 +57,7 @@ from recipe_cluster_diagnostics import (
     _archive_outcome,
     diagnostic_codes,
     recent_failures,
+    transport_codes,
 )
 from recipe_commands import light_perf_argv
 from recipe_policy import load_policy, resolve_test, validate_policy_structure
@@ -10766,6 +10767,69 @@ class MultiNodeRecipeTest(unittest.TestCase):
             "jobs.recipe-sanity-finish.outputs.result",
             workflow["on"]["workflow_call"]["outputs"]["sanity-result"]["value"],
         )
+
+    def test_multinode_transport_defaults(self):
+        script = (REPO_ROOT / "scripts/ci/ppu/run_recipe_pod.sh").read_text()
+        section = script.split('export PCCL_IB_GID_INDEX="$NCCL_IB_GID_INDEX"', 1)[1]
+        section = section.split("export SGLANG_WARMUP_TIMEOUT", 1)[0]
+        fallback = {"SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_MULTINODE": "0"}
+        for lib in ("NCCL", "PCCL"):
+            for key in ("MNNVL_ENABLE", "CUMEM_ENABLE", "DMABUF_ENABLE"):
+                fallback[f"{lib}_{key}"] = "0"
+            fallback[f"{lib}_NET_GDR_LEVEL"] = "LOC"
+        for board, count, inherited in (
+            ("ZW-M890P", 2, {}),
+            ("ZW-M890P", 6, {"NCCL_MNNVL_ENABLE": "1", "PCCL_NET_GDR_LEVEL": "SYS"}),
+            ("OAM-810E", 2, {}),
+            ("ZW-M890P", 1, {}),
+        ):
+            with self.subTest(board=board, count=count):
+                env = {k: v for k, v in os.environ.items() if k not in fallback}
+                env.update(PPU_CI_BOARD=board, nnodes=str(count), **inherited)
+                output = subprocess.check_output(
+                    ["bash", "-eu", "-c", section + "\nenv"], env=env, text=True
+                )
+                actual = dict(
+                    line.split("=", 1)
+                    for line in output.splitlines()
+                    if line.partition("=")[0] in fallback
+                )
+                native = board == "ZW-M890P" and count > 1
+                self.assertEqual(actual, inherited if native else fallback)
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "Linux private log reader")
+    def test_collective_transport_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            results = root / "results"
+            results.mkdir()
+            server = results / "sglang_serve_model_sanity.log"
+            server.write_text(
+                "NCCL_MNNVL_ENABLE=1\nICN supported\nNET/IB : Using adapter\n"
+            )
+            self.assertEqual(transport_codes(root), [])
+            server.write_text("PCCL INFO Channel 00/0 : 0[0] -> 1[1] via P2P/IPC\n")
+            self.assertEqual(transport_codes(root), ["channel_p2p"])
+            other = root / "ranks/rank-1/results"
+            other.mkdir(parents=True)
+            (other / "sglang_serve_decode.log").write_text(
+                "PCCL INFO Channel 00/0 : 7[7] -> 8[0] via P2P/CUMEM\n"
+                "PCCL INFO Channel 01 : 1 -> 9 via NET/IB/0/GDRDMA\n"
+                "PCCL INFO Channel 02 : 2 -> 10 via ICN/private-device\n"
+                "PCCL INFO comm nRanks 16 nNodes 2 localRank 1 MNNVL 1\n"
+            )
+            (other / "evalscope.log").write_text("Channel 00 : 0 -> 8 via NET/Socket\n")
+            self.assertEqual(
+                transport_codes(root),
+                [
+                    "channel_gdrdma",
+                    "channel_icn",
+                    "channel_net_ib",
+                    "channel_p2p",
+                    "comm_mnnvl",
+                    "p2p_across_rank_blocks",
+                ],
+            )
 
     def test_multinode_pod_exports_roce_overrides_and_diagnostics_classify_nccl_causes(
         self,

@@ -822,24 +822,25 @@ PY
     export NCCL_SOCKET_IFNAME="=${GLOO_SOCKET_IFNAME}"
     export PCCL_SOCKET_IFNAME="=${GLOO_SOCKET_IFNAME}"
     export PCCL_IB_GID_INDEX="$NCCL_IB_GID_INDEX"
-    # Disable MNNVL and cuMem cross-node fabric auto-enablement (engine.py sets
-    # NCCL_MNNVL_ENABLE=1 and NCCL_CUMEM_ENABLE=1 when nnodes>1 on SAIL, while
-    # ZW-M890P multi-node runs over RoCE v2 without an IMEX daemon) and disable
-    # custom all-reduce v2 multinode. Mirror both PCCL_* and NCCL_* names and
-    # enable WARN-level private logs for deterministic diagnostics.
-    export PCCL_MNNVL_ENABLE=0
-    export NCCL_MNNVL_ENABLE=0
-    export PCCL_CUMEM_ENABLE=0
-    export NCCL_CUMEM_ENABLE=0
-    # Stage cross-node RoCE v2 RDMA through host pinned memory (LOC = disable GDR)
-    # to avoid ibv_reg_mr_iova2 EFAULT on device buffers across ZW-M890P nodes.
-    export PCCL_NET_GDR_LEVEL=LOC
-    export NCCL_NET_GDR_LEVEL=LOC
-    export PCCL_DMABUF_ENABLE=0
-    export NCCL_DMABUF_ENABLE=0
-    export PCCL_DEBUG=WARN
-    export NCCL_DEBUG=WARN
-    export SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_MULTINODE=0
+    if [[ "$PPU_CI_BOARD" == ZW-M890P ]] && (( nnodes > 1 )); then
+        # Same-rack 890P workers inherit the runtime's fabric and GDR settings.
+        # Keep the detailed transport logs private. Finalize reports fixed codes.
+        export PCCL_DEBUG=INFO NCCL_DEBUG=INFO
+        export PCCL_DEBUG_SUBSYS=INIT,GRAPH,P2P,NET NCCL_DEBUG_SUBSYS=INIT,GRAPH,P2P,NET
+    else
+        # Preserve the existing RoCE fallback for 810E and collocated PD.
+        export PCCL_MNNVL_ENABLE=0
+        export NCCL_MNNVL_ENABLE=0
+        export PCCL_CUMEM_ENABLE=0
+        export NCCL_CUMEM_ENABLE=0
+        export PCCL_NET_GDR_LEVEL=LOC
+        export NCCL_NET_GDR_LEVEL=LOC
+        export PCCL_DMABUF_ENABLE=0
+        export NCCL_DMABUF_ENABLE=0
+        export PCCL_DEBUG=WARN
+        export NCCL_DEBUG=WARN
+        export SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_MULTINODE=0
+    fi
     export SGLANG_WARMUP_TIMEOUT="${SGLANG_WARMUP_TIMEOUT:-3600}"
     echo "multinode: rank=${node_rank}/${nnodes} dist_init_addr=${PPU_CI_DIST_INIT_ADDR:-local} gid=${NCCL_IB_GID_INDEX} iface=${GLOO_SOCKET_IFNAME}"
 else

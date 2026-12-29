@@ -1268,6 +1268,11 @@ if [[ "$mode" == legacy ]]; then
     exit "$rc"
 fi
 
+# Emit only fixed transport codes before retention moves the private server logs.
+if [[ "${PPU_CI_BOARD:-}" == ZW-M890P ]] && (( WORKER_POD_COUNT > 1 )); then
+    timeout 30s python3 -I -B "$SCRIPT_DIR/recipe_cluster_diagnostics.py" --transport "$raw" >&3 ||
+        echo 'collective_transport: unknown' >&3
+fi
 python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
 if [[ -f "$raw/public-candidate.json" ]] && jq -e '.private_retention == true' "$raw/public-candidate.json" >/dev/null 2>&1; then
     if ! write_archive_committed_marker || ( [[ "$cluster_clean_ok" == true ]] && ! purge_archived_local_logs ); then
