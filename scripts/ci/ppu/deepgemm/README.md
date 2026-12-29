@@ -74,7 +74,16 @@ adjusting paths in their own writable copy.
   names carry the target checksum. Workers rebuild group `child_paths` and
   kernel `cache_dir` fields for the private location.
 * FlashInfer appends `.cache/flashinfer` to `FLASHINFER_WORKSPACE_BASE`.
-  Workers rebase workspace paths in `build.ninja` and `.ninja_log`.
+  Each Pod uses the same container path for a given rank, normally
+  `/recipe-jit/worker-0/flashinfer/cache`. The backing mount is private
+  to each model and attempt. If the directory is occupied, the worker
+  creates fresh private scratch instead of sharing it.
+  Export, publication and restore preserve the build timestamps required
+  by Ninja. Its native checks for changed flags, source and headers stay active.
+  Text paths in `build.ninja` and `.ninja_log` are rebased when necessary,
+  but binaries built under a different absolute path or copied without their
+  original timestamps may still rebuild. Use a fresh FlashInfer store for such
+  seeds. Existing keys are immutable.
   Existing seed locks and logs are readable. Live locks and transient files
   do not create new keys.
 * TileLang uses `TILELANG_CACHE_DIR` and a separate temporary directory.

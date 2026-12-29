@@ -164,12 +164,14 @@ class FlashInfer(DirectoryCache):
         for name in ("build.ninja", ".ninja_log"):
             if name in files:
                 path = folder / name
+                original = path.read_text()
                 text = re.sub(
                     r"(?:/[A-Za-z0-9_.+-]+)+(?=/\.cache/flashinfer/)",
                     lambda _: str(workspace),
-                    path.read_text(),
+                    original,
                 )
-                path.write_text(text)
+                if text != original:
+                    path.write_text(text)
 
 
 class TileLang(DirectoryCache):

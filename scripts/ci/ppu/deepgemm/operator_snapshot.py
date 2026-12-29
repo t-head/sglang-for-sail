@@ -173,6 +173,14 @@ def artifact_digest(path, files, op):
     return digest(path, allow_empty=allow_empty(op, path.name))
 
 
+def preserve_build_time(src, dst, op):
+    # Ninja compares object mtimes against .ninja_deps. Preserve nanoseconds
+    # on each copy, without carrying permissions or touching shared hard links.
+    if op is FlashInfer:
+        mtime = src.lstat().st_mtime_ns
+        os.utime(dst, ns=(mtime, mtime), follow_symlinks=False)
+
+
 def copy_artifact(src, dst, files, op, *, hardlink=False):
     payload = artifact(src, files, op)
     if payload != src:
@@ -181,6 +189,7 @@ def copy_artifact(src, dst, files, op, *, hardlink=False):
         os.link(src, dst)
     else:
         shutil.copyfile(src, dst)
+        preserve_build_time(src, dst, op)
 
 
 def triton_links(cache, entries):
@@ -266,6 +275,7 @@ def restore_entries(store: Path, private: Path, op=DeepGEMM) -> dict:
                                 out.write(chunk)
                         if checksum.hexdigest() != expected:
                             raise ValueError("operator checksum mismatch")
+                        preserve_build_time(payload, dest / name, op)
                     if issubclass(op, DirectoryCache):
                         op.relocate(dest, private / "cache" / key, files)
 

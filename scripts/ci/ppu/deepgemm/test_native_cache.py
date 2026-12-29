@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -131,6 +132,107 @@ class NativeCacheTest(unittest.TestCase):
                         self.root / op.name, build(op), "OAM-810E", op
                     ).exists()
                 )
+
+    def test_pod_path_never_reuses_another_invocations_files(self):
+        def allocate(rank):
+            return Path(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        "-euc",
+                        'source "$1/worker.sh"; _deepgemm_private_workdir "$2" "$3"',
+                        "test",
+                        Path(__file__).resolve().parent,
+                        self.base,
+                        rank,
+                    ],
+                    text=True,
+                ).strip()
+            )
+
+        primary = allocate("0")
+        self.assertEqual(primary, self.base / "worker-0")
+        self.assertNotEqual(allocate("0"), primary)
+        self.assertNotEqual(allocate("1"), primary)
+        self.assertNotEqual(allocate(""), primary)
+        primary.rmdir()
+        self.assertEqual(allocate("0"), primary)
+        primary.rmdir()
+        primary.symlink_to(self.base)
+        self.assertNotEqual(allocate("0"), primary)
+        self.assertTrue(primary.is_symlink())
+
+    def test_flashinfer_preserves_build_times_through_all_three_copies(self):
+        self.root.mkdir()
+        op = snap.FlashInfer
+        private = self.base / "worker-0/flashinfer"
+        self.prepare(private, op)
+        key = fixture(private, op, 1)
+        folder = private / "cache" / key
+        for name in ("a.o", ".ninja_log", ".ninja_deps"):
+            (folder / name).write_bytes(b"data")
+        times = {}
+        for i, path in enumerate(sorted(folder.iterdir())):
+            ns = 1700000000123456789 + i * 100000001
+            os.utime(path, ns=(ns, ns))
+            times[path.name] = path.stat().st_mtime_ns
+        delta = self.base / "export"
+        cache.export_delta(private, delta, private / "baseline", op)
+        store = self.store(op)
+        writer.publish(store, delta, op)
+        shutil.rmtree(private)
+        self.prepare(private, op)
+        for root in (delta, store / "current", private):
+            group = root / "cache" / key
+            self.assertEqual(
+                {p.name: p.stat().st_mtime_ns for p in group.iterdir()}, times
+            )
+        self.assertFalse(
+            (folder / "a.so").samefile(store / "current/cache" / key / "a.so")
+        )
+
+    @unittest.skipUnless(
+        shutil.which("ninja") and shutil.which("cc"), "requires Ninja and cc"
+    )
+    def test_flashinfer_real_ninja_reuses_objects_but_checks_headers_and_flags(self):
+        self.root.mkdir()
+        op = snap.FlashInfer
+        private = self.base / "worker-0/flashinfer"
+        self.prepare(private, op)
+        folder = private / "cache/.cache/flashinfer/0.6.18/89/cached_ops/mod"
+        folder.mkdir(parents=True)
+        header = self.base / "input.h"
+        header.write_text("#define VALUE 1\n")
+        source = self.base / "kernel.c"
+        source.write_text('#include "input.h"\nint f(void) {return VALUE;}\n')
+        spec = folder / "build.ninja"
+        spec.write_text(f"""rule compile
+  command = cc -fPIC -MMD -MF $out.d -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+rule link
+  command = cc -shared $in -o $out
+build {folder}/mod.o: compile {source}
+build {folder}/mod.so: link {folder}/mod.o
+default {folder}/mod.so
+""")
+
+        def ninja(*args):
+            return subprocess.check_output(["ninja", *args], cwd=folder, text=True)
+
+        ninja()
+        delta = self.base / "export"
+        cache.export_delta(private, delta, private / "baseline", op)
+        writer.publish(self.store(op), delta, op)
+        shutil.rmtree(private)
+        self.prepare(private, op)
+        self.assertIn("no work to do", ninja())
+        original = spec.read_text()
+        spec.write_text(original.replace("-fPIC", "-fPIC -DOTHER"))
+        self.assertIn("-DOTHER", ninja("-n"))
+        spec.write_text(original)
+        header.write_text("#define VALUE 2\n")
+        self.assertIn("kernel.c", ninja("-n"))
 
     def test_concurrent_overlap_conflicts_and_retention(self):
         for op in NATIVE:
