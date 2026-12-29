@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: Apache-2.0
+import unittest
+from unittest.mock import patch
+
+import copilot_review as gate
+
+
+def review(n, sha, **extra):
+    return {
+        "id": n,
+        "user": {"type": "Bot", "id": gate.COPILOT},
+        "commit_id": sha,
+        "state": "COMMENTED",
+        "submitted_at": f"2026-12-01T00:00:{n:02d}Z",
+        **extra,
+    }
+
+
+def thread(n, body="Fix this", resolved=False):
+    return {
+        "isResolved": resolved,
+        "comments": {
+            "nodes": [
+                {
+                    "pullRequestReview": {"databaseId": n},
+                    "body": body,
+                    "url": f"https://github.com/org/repo/pull/42#discussion_r{n}",
+                }
+            ]
+        },
+    }
+
+
+def page(sha, *threads, state="OPEN"):
+    pull = {"headRefOid": sha, "state": state, "reviewThreads": {"nodes": threads}}
+    return {"data": {"repository": {"pullRequest": pull}}}
+
+
+class TestCopilotReview(unittest.TestCase):
+    def test_rounds_use_first_submission_per_sha_and_only_the_copilot_bot(self):
+        reviews = [
+            review(1, "a", user={"type": "User", "id": gate.COPILOT}),
+            review(2, "b", user={"type": "Bot", "id": 123}),
+            review(3, "c", submitted_at=None),
+            review(4, "d", state="DISMISSED"),
+            review(5, "e"),
+            review(6, "f"),
+            review(7, "g"),
+            review(8, "e"),
+        ]
+        rounds, active = gate.blocking_reviews(reversed(reviews))
+        self.assertEqual(rounds, {"d": 1, "e": 2, "f": 3, "g": 4})
+        self.assertEqual(active, {5: 2, 6: 3, 8: 2})
+
+    def test_only_standalone_selection_metadata_is_exempt(self):
+        marker = 'PPU_SANITY_V1={"skip":"Documentation only"}'
+        self.assertTrue(gate.selection_only(marker + "\n"))
+        self.assertTrue(gate.selection_only('PPU_SANITY_V1={"model-a":"coverage"}'))
+        for text in (marker + "\nFix this", "Issue\n" + marker, "PPU_SANITY_V1={", ""):
+            self.assertFalse(gate.selection_only(text))
+
+    def test_first_three_rounds_pass_early_but_never_skip_the_current_review(self):
+        for n in range(1, 4):
+            sha = str(n)
+            reviews = [review(i, str(i)) for i in range(1, n)]
+            with patch.object(gate, "pages", side_effect=[[reviews], [page(sha)]]):
+                with self.assertRaisesRegex(SystemExit, "missing Copilot review"):
+                    gate.check("org/repo", 42, sha, 0)
+            reviews.append(review(n, sha))
+            with patch.object(gate, "pages", side_effect=[[reviews], [page(sha)]]):
+                self.assertTrue(gate.check("org/repo", 42, sha, 0))
+
+    def test_late_reviews_cannot_add_blockers_or_clear_old_ones(self):
+        reviews = [[review(1, "a"), review(2, "b")], [review(3, "c")]]
+        # The fourth head can dispatch even when no review has been requested.
+        with patch.object(gate, "pages", side_effect=[reviews, [page("d")]]):
+            self.assertFalse(gate.check("org/repo", 42, "d", 0))
+        reviews[1].append(review(4, "d"))
+        first = page("d", thread(1, resolved=True), thread(4), thread(999))
+        old = dict(thread(3), isOutdated=True)
+        with patch.object(
+            gate, "pages", side_effect=[reviews, [first, page("d", old)]]
+        ):
+            with self.assertRaises(SystemExit):
+                gate.check("org/repo", 42, "d", 0)
+        old["isResolved"] = True
+        with patch.object(
+            gate, "pages", side_effect=[reviews, [first, page("d", old)]]
+        ):
+            self.assertFalse(gate.check("org/repo", 42, "d", 0))
+
+    def test_poll_until_review_arrives_and_threads_resolve_without_a_push(self):
+        reviews = [[review(1, "a")]]
+        marker = thread(1, 'PPU_SANITY_V1={"model-a":"coverage"}')
+        responses = [
+            [[]],
+            [page("a")],
+            reviews,
+            [page("a", thread(1), marker)],
+            reviews,
+            [page("a", thread(1, resolved=True), marker)],
+        ]
+        with (
+            patch.object(gate, "pages", side_effect=responses),
+            patch.object(gate.time, "sleep") as sleep,
+        ):
+            self.assertTrue(gate.check("org/repo", 42, "a", 900))
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_fail_closed_on_stale_head_closed_pr_or_incomplete_read(self):
+        for result in (
+            [],
+            [page("b")],
+            [page("a", state="CLOSED")],
+            [page("a"), dict(page("a"), errors=[{"message": "incomplete"}])],
+        ):
+            with patch.object(gate, "pages", side_effect=[[[review(1, "a")]], result]):
+                with self.assertRaises(RuntimeError):
+                    gate.check("org/repo", 42, "a", 0)

@@ -45,21 +45,57 @@ Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` for
 the model mapping and tie breaks. The report labels each case **Rules**,
 **Copilot** or **Rules + Copilot**.
 
-### Copilot suggestions
+### Copilot review before PPU dispatch
 
-An isolated GitHub-hosted job requests Copilot review when a same-repository
-PR targeting `release/v1.0.0` or `sail/v1.0.1` opens or receives a new push.
-It never checks out candidate code. It
-skips repeated requests on reruns and retries review conflicts for up to
-20 minutes. Forks need native auto-review or a manual request.
+For `release/v1.0.0` and `sail/v1.0.1`, the first three distinct commits
+reviewed by Copilot on this PR can block Fast Sanity, Model Sanity and E2E
+Performance. A clean first review is enough to proceed. A push without a
+submitted review consumes no round. Multiple reviews of the same SHA share
+the original round, including after a force-push. Dismissing a review removes
+its findings without renumbering the rounds.
+
+| Approved head | What must clear before the PPU executor starts |
+| --- | --- |
+| Rounds 1–3 | A submitted Copilot review for this SHA and all open Copilot findings from these rounds |
+| Round 4 onward | Only unresolved findings from rounds 1–3. No wait for a new review |
+
+Open **PR Test (PPU) → copilot-review-gate** for links to blocking threads.
+Resolve addressed threads even if the line is outdated. A standalone
+`PPU_SANITY_V1=` JSON recommendation does not require resolution. A comment
+that also contains a code finding still counts. Human approvals and the
+existing per-push PPU authorization are independent of this check.
+
+The isolated request job reads PR metadata without checking out code. For
+same-repository PRs it runs on open and push. For forks the dispatcher can
+request a missing review only after a maintainer approves that head. The
+job stops requesting reviews after three reviewed SHAs. Manual reviews and
+GitHub auto-review settings remain available.
+
+The read-only gate polls on a GitHub-hosted runner for up to 15 minutes.
+Resolving the last thread during that window lets the run continue without
+another push. If the review is missing, request it in **Reviewers → Copilot**.
+On timeout or API failure the executor stays idle. After clearing the issue,
+ask a maintainer to run `/approve-ci` for routine CI or reapply the performance
+label for E2E Performance. The finish job checks threads again before reporting
+success. Changes to discussions after completion require another run to refresh
+the result.
+
+To enforce the result at merge time, require `pr-test-ppu-finish` on each
+target branch. GitHub's separate rule requiring every conversation to be
+resolved would also block advisory threads. The dispatcher does not edit
+branch protection. Documentation-only exemptions, `release/v0.5.23`, Nightly
+and manual dispatch keep their existing behavior.
+
+### Copilot suggestions
 
 The release branch documents the inline comment format for Copilot in
 `.github/copilot-instructions.md`. The dispatcher owns validation and selection.
-The planner waits up to about seven minutes for Copilot and accepts a single
+For rounds 1–3, the planner accepts a single
 standalone `PPU_SANITY_V1=` JSON object in a new top-level line comment from
 the latest submitted review on this SHA. The keys must be runnable policy
-slugs and each reason can contain up to 2,048 characters. A missing review,
-a skip or invalid input leaves all deterministic matches intact. Review
+slugs and each reason can contain up to 2,048 characters. A skip or invalid
+input leaves all deterministic matches intact. From round 4 onward only
+changed-file rules select required cases, even if a review already exists. Review
 summaries, replies, stale comments and Gemini observations cannot add cases.
 The workflow passes only validated keys and hardware metadata to the runner.
 

@@ -1,6 +1,12 @@
 name: PPU Model Sanity selection
 
 on:
+  workflow_call:
+    inputs:
+      approved_fork_sha:
+        description: "Fork head approved by the trusted PPU dispatcher"
+        required: true
+        type: string
   pull_request_target:
     branches: ['release/v1.0.0', 'sail/v1.0.1']
     types: [opened, synchronize]
@@ -9,6 +15,8 @@ on:
     paths:
       - '.github/workflows/ppu-model-selection.yml'
       - '.github/workflows/pr-test-ppu.yml'
+      - 'scripts/ci/ppu/*copilot_review.py'
+      - 'scripts/ci/ppu/test_workflow_triggers.py'
       - 'scripts/ci/ppu/*model_sanity*'
       - 'scripts/ci/ppu/ppu_pr_result.cjs'
       - 'scripts/ci/ppu/ppu_targets.cjs'
@@ -23,8 +31,10 @@ jobs:
     name: Request Copilot review for the latest PR head
     if: >-
       github.event_name == 'pull_request_target' && github.repository == 't-head/sglang-for-sail' &&
-      (github.event.action == 'opened' || github.event.action == 'synchronize') && github.run_attempt == 1 &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      ((github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.event.action == 'opened' || github.event.action == 'synchronize') && github.run_attempt == 1) ||
+       (github.event.pull_request.head.repo.full_name != github.repository &&
+        inputs.approved_fork_sha != '' && inputs.approved_fork_sha == github.event.pull_request.head.sha))
     # Never check out or run PR code in the job that can request a review.
     permissions:
       pull-requests: write
@@ -50,10 +60,13 @@ jobs:
               echo "PR closed or superseded. Skipping review."
               exit 0
             fi
-            if gh api --paginate --slurp "$repo/pulls/$PR/reviews?per_page=100" |
-              jq -e --arg sha "$PR_HEAD" 'add // [] | any(.[]; .user.id == 175728472 and
-                .user.type == "Bot" and .commit_id == $sha and .submitted_at != null)' >/dev/null; then
-              echo "Copilot already reviewed this PR at $PR_HEAD."
+            # Keep the write job checkout-free. Count the same submitted SHAs
+            # as copilot_review.py, including retries of a dismissed review.
+            reviewed=$(gh api --paginate --slurp "$repo/pulls/$PR/reviews?per_page=100" |
+              jq -c 'add // [] | [.[] | select(.user.id == 175728472 and .user.type == "Bot"
+                and .submitted_at and .commit_id) | .commit_id] | unique')
+            if jq -e --arg sha "$PR_HEAD" 'length >= 3 or index($sha) != null' <<< "$reviewed" >/dev/null; then
+              echo "Head already reviewed or three Copilot rounds completed. Skipping request."
               exit 0
             fi
             if response=$(gh api --method POST -H 'X-GitHub-Api-Version: 2026-03-10' "$repo/pulls/$PR/copilot-code-review"); then
@@ -61,7 +74,7 @@ jobs:
               exit 0
             fi
             if ! jq -e '.failure_reason == "REQUEST_CONFLICT"' <<< "$response" >/dev/null || (( SECONDS >= deadline )); then
-              echo "::warning::Could not request Copilot review. The required planner can still use changed-file rules."
+              echo "::warning::Could not request Copilot review. Request it manually in the PR Reviewers menu."
               exit 1
             fi
             sleep 30
@@ -84,6 +97,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /scripts/ci/ppu/
+            /scripts/ci/opt_in_ci_tiers.json
             /.github/scripts/
             /.github/workflows/
       - name: Load the release/v1.0.0 policy resolver
@@ -114,5 +128,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_copilot_review.py
+      - run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_workflow_triggers.py
       - run: PYTHONPATH=release/scripts/ci/ppu python3 -B -m unittest discover -s scripts/ci/ppu -p test_pr_model_sanity.py
       - run: node --test scripts/ci/ppu/test_ppu_approval.cjs

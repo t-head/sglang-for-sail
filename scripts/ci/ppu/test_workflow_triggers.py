@@ -449,6 +449,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["needs"],
             [
                 "pr-gate",
+                "copilot-review-gate",
                 "plan-performance",
                 "plan-model-sanity",
                 "release-v0523",
@@ -539,6 +540,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         selection_matrix="[]",
         push_id="101",
         selection_push="101",
+        review="success",
+        fork=False,
         **inputs,
     ):
         workflow = self.workflows["pr"]
@@ -548,6 +551,8 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             "group": workflow["concurrency"]["group"],
             "cancel": jobs["cancel-stale-ppu-runs"]["if"],
             "gate": jobs["pr-gate"]["if"],
+            "review": jobs["copilot-review-gate"]["if"],
+            "fork_request": jobs["request-fork-review"]["if"],
             "label": jobs["pr-gate"]["with"]["label"],
             "plan": jobs["plan-performance"]["if"],
             "selection": jobs["plan-model-sanity"]["if"],
@@ -576,6 +581,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             },
             "github": {
                 "event_name": event,
+                "repository": "org/repo",
                 "run_id": 10,
                 "run_attempt": attempt,
                 "ref": "refs/heads/sail_ci_cd",
@@ -584,6 +590,9 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                     "label": {"name": label},
                     "pull_request": {
                         "number": 589,
+                        "head": {
+                            "repo": {"full_name": "fork/repo" if fork else "org/repo"}
+                        },
                         "labels": [
                             {"name": "run-ci-ppu"},
                             {"name": "run-ci-ppu-e2e-perf"},
@@ -602,6 +611,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                         "target_branch": branch,
                     },
                 },
+                "copilot-review-gate": {"result": review},
                 "plan-model-sanity": {
                     "result": selection,
                     "outputs": {
@@ -1274,13 +1284,88 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             self.assertFalse(result["selection"], change)
             self.assertEqual(result["matrix"], "", change)
 
+    def test_review_gate_blocks_both_executors_and_keeps_fork_requests_isolated(self):
+        jobs = self.workflows["pr"]["jobs"]
+        gate = jobs["copilot-review-gate"]
+        self.assertEqual(
+            gate["permissions"], {"contents": "read", "pull-requests": "read"}
+        )
+        self.assertEqual(gate["steps"][0]["with"]["ref"], "${{ github.workflow_sha }}")
+        self.assertEqual(
+            jobs["request-fork-review"]["with"]["approved_fork_sha"],
+            "${{ needs.pr-gate.outputs.sha }}",
+        )
+        self.assertIn(
+            "copilot_review.py", jobs["pr-test-ppu-finish"]["steps"][-1]["run"]
+        )
+        for branch, target in (("release/v1.0.0", "v100"), ("sail/v1.0.1", "v101")):
+            self.assertFalse(self.routing(branch=branch)["fork_request"])
+            self.assertTrue(self.routing(branch=branch, fork=True)["fork_request"])
+            denied = self.routing(branch=branch, fork=True, approved="false")
+            self.assertFalse(denied["review"])
+            self.assertFalse(denied["fork_request"])
+            for review in ("skipped", "failure", "cancelled"):
+                for label in ("run-ci-ppu", "run-ci-ppu-e2e-perf"):
+                    result = self.routing(label, branch=branch, review=review)
+                    self.assertFalse(result[target])
+                    self.assertFalse(result["selection"])
+        legacy = self.routing(branch="release/v0.5.23", review="skipped", fork=True)
+        self.assertTrue(legacy["v0523"])
+        self.assertFalse(legacy["review"])
+        self.assertFalse(legacy["fork_request"])
+
+    def test_request_requires_approved_fork_sha_and_advice_requires_blocking_round(
+        self,
+    ):
+        request = yaml.load(
+            (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
+            Loader=WorkflowLoader,
+        )["jobs"]["request-review"]
+        self.assertEqual(request["permissions"], {"pull-requests": "write"})
+        self.assertFalse(any("uses" in step for step in request["steps"]))
+        planner = self.workflows["pr"]["jobs"]["plan-model-sanity"]
+        collect = next(s for s in planner["steps"] if s.get("id") == "review")
+        repo = "t-head/sglang-for-sail"
+        sha = "a" * 40
+        for head_repo, approved, expected in (
+            (repo, "", True),
+            ("contributor/fork", "", False),
+            ("contributor/fork", "b" * 40, False),
+            ("contributor/fork", sha, True),
+        ):
+            scope = {
+                "github": {
+                    "repository": repo,
+                    "event_name": "pull_request_target",
+                    "run_attempt": 1,
+                    "event": {
+                        "action": "synchronize",
+                        "pull_request": {
+                            "head": {"repo": {"full_name": head_repo}, "sha": sha}
+                        },
+                    },
+                },
+                "inputs": {"approved_fork_sha": approved},
+                "needs": {
+                    "pr-gate": {"result": "success"},
+                    "copilot-review-gate": {"outputs": {"copilot_advice": "false"}},
+                },
+            }
+            expressions = {"request": request["if"], "collect": collect["if"]}
+            self.assertEqual(
+                self.evaluate_workflow(expressions, scope),
+                {"request": expected, "collect": False},
+            )
+        scope["needs"]["copilot-review-gate"]["outputs"]["copilot_advice"] = "true"
+        self.assertTrue(self.evaluate_workflow(expressions, scope)["collect"])
+
     def test_copilot_review_is_scoped_to_the_pr_even_for_identical_heads(self):
         workflow = yaml.load(
             (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
             Loader=WorkflowLoader,
         )
         script = workflow["jobs"]["request-review"]["steps"][0]["run"]
-        # Both PRs point to the same commit. Only PR 41 has a submitted review.
+        # Same head, different histories. PR 41 is reviewed, PR 44 hit the cap.
         stub = r"""
 gh() {
   case "$*" in
@@ -1289,12 +1374,23 @@ gh() {
       jq -n --arg sha "$PR_HEAD" '[[{user: {id: 175728472, type: "Bot"},
         commit_id: $sha, submitted_at: "now"}]]' ;;
     *"repos/org/repo/pulls/42/reviews?"*) echo '[[]]' ;;
+    *"repos/org/repo/pulls/43/reviews?"*|*"repos/org/repo/pulls/44/reviews?"*)
+      jq -n --arg pr "$PR" '
+        def review($sha): {user:{id:175728472,type:"Bot"},commit_id:$sha,submitted_at:"now"};
+        [[review("a"),review("b")],
+         [review("b"),(review("c") | .submitted_at=null),(review("c") | .user.type="User")]
+         + (if $pr=="44" then [review("c")] else [] end)]' ;;
     *"repos/org/repo/pulls/$PR/copilot-code-review") echo "requested $PR" >&2 ;;
     *) echo "unexpected API call: $*" >&2; return 1 ;;
   esac
 }
 """
-        for pr, expected in (("41", ""), ("42", "requested 42")):
+        for pr, expected in (
+            ("41", ""),
+            ("42", "requested 42"),
+            ("43", "requested 43"),
+            ("44", ""),
+        ):
             with self.subTest(pr=pr):
                 result = subprocess.run(
                     ["bash", "-c", stub + script],

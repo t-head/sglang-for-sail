@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check the first three reviewed revisions of a PR before spending PPU time."""
+
+import argparse
+import json
+import os
+import subprocess
+import time
+
+COPILOT = 175728472
+BLOCKING_ROUNDS = 3
+PLAN = "PPU_SANITY_V1="
+
+THREADS = """
+query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $pr) {
+      headRefOid
+      state
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          isResolved
+          comments(first: 1) {
+            nodes { body url pullRequestReview { databaseId } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def blocking_reviews(reviews):
+    """Same-SHA retries share a round. Dismissing a review never renumbers later ones."""
+    submitted = [
+        review
+        for review in reviews
+        if (review.get("user") or {}).get("id") == COPILOT
+        and review["user"]["type"] == "Bot"
+        and review.get("submitted_at")
+        and review.get("commit_id")
+    ]
+    rounds = {}
+    active = {}
+    for review in sorted(submitted, key=lambda r: (r["submitted_at"], r["id"])):
+        sha = review["commit_id"]
+        number = rounds.setdefault(sha, len(rounds) + 1)
+        if number <= BLOCKING_ROUNDS and review["state"] != "DISMISSED":
+            active[review["id"]] = number
+    return rounds, active
+
+
+def selection_only(body):
+    # A machine-readable test recommendation has no code change to resolve.
+    # Never exempt a finding just because it also contains a marker.
+    text = body.strip()
+    if not text.startswith(PLAN) or len(text.splitlines()) != 1:
+        return False
+    try:
+        data = json.loads(text[len(PLAN) :])
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(data, dict)
+        and bool(data)
+        and all(isinstance(reason, str) and reason.strip() for reason in data.values())
+    )
+
+
+def unresolved(threads, active):
+    for thread in threads:
+        if thread["isResolved"]:
+            continue
+        # Only the root review owns a thread. Replies and later pushes (even
+        # if the line becomes outdated) cannot move it into a different round.
+        root = thread["comments"]["nodes"][0]
+        review = root["pullRequestReview"]
+        if (
+            review
+            and review["databaseId"] in active
+            and not selection_only(root["body"])
+        ):
+            yield f"Round {active[review['databaseId']]}: {root['url']}"
+
+
+def pages(*args):
+    return json.loads(
+        subprocess.check_output(["gh", "api", "--paginate", "--slurp", *args])
+    )
+
+
+def review_threads(repo, pr, sha):
+    owner, name = repo.split("/")
+    results = pages(
+        "graphql",
+        "-f",
+        f"query={THREADS}",
+        "-f",
+        f"owner={owner}",
+        "-f",
+        f"repo={name}",
+        "-F",
+        f"pr={pr}",
+    )
+    if not results:
+        raise RuntimeError("No review thread response from GitHub")
+    for page in results:
+        pull = page["data"]["repository"]["pullRequest"]
+        if page.get("errors") or pull["state"] != "OPEN" or pull["headRefOid"] != sha:
+            raise RuntimeError("Cannot verify review threads for the approved open PR")
+        yield from pull["reviewThreads"]["nodes"]
+
+
+def check(repo, pr, sha, wait_seconds):
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        reviews = pages(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+        rounds, active = blocking_reviews(r for page in reviews for r in page)
+        number = rounds.get(sha, len(rounds) + 1)
+        required = number <= BLOCKING_ROUNDS
+        blockers = list(unresolved(review_threads(repo, pr, sha), active))
+        if required and sha not in rounds:
+            blockers.append(f"Waiting for Copilot review of {sha} (round {number}).")
+        if not blockers:
+            policy = "blocking" if required else "advisory"
+            print(
+                f"Copilot round {number} ({policy}) for {sha}. No open blocking threads."
+            )
+            return required
+        print("\n".join(blockers), flush=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SystemExit(
+                "::error::Request a missing Copilot review or resolve the linked "
+                "threads. Retry with /approve-ci for routine CI or reapply the "
+                "performance label for E2E Performance."
+            )
+        time.sleep(min(30, remaining))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wait-seconds", type=int, default=0)
+    args = parser.parse_args()
+    use_advice = check(
+        os.environ["GITHUB_REPOSITORY"],
+        os.environ["PR"],
+        os.environ["PR_HEAD"],
+        args.wait_seconds,
+    )
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"copilot_advice={str(use_advice).lower()}", file=output)
