@@ -2292,12 +2292,33 @@ class RecipeContractTest(unittest.TestCase):
             os.environ["PPU_CI_CHECKPOINT_REPO"] = "fixture/other"
             self.assertEqual(cached_model_path(repo, None), (str(snapshot), revision))
 
+    def test_malformed_offline_ref_uses_validated_local_checkpoint(self):
+        with self._local_checkpoint() as (repo, raw, ref, download):
+            for value in (b"main", b"", b"a" * 39, b"\xff"):
+                with self.subTest(value=value):
+                    ref.write_bytes(value)
+                    path, revision = cached_model_path(repo, None)
+                    self.assertEqual(path, str(raw))
+                    self.assertRegex(revision, r"^local:[0-9a-f]{64}$")
+            ref.write_text("main")
+            (raw / "part.safetensors").unlink()
+            with self.assertRaisesRegex(ValueError, "missing shards"):
+                cached_model_path(repo, None)
+            download.assert_not_called()
+
+    def test_local_checkpoint_does_not_override_pinned_or_valid_revision(self):
+        with self._local_checkpoint() as (repo, _, ref, download):
+            with self.assertRaisesRegex(ValueError, "pinned model snapshot"):
+                cached_model_path(repo, "main")
+            download.assert_not_called()
+            ref.write_text("b" * 40)
+            download.side_effect = FileNotFoundError("missing HF snapshot")
+            with self.assertRaisesRegex(FileNotFoundError, "missing HF snapshot"):
+                cached_model_path(repo, None)
+            download.assert_called_once()
+
     def test_local_checkpoint_discovery(self):
         with self._local_checkpoint() as (repo, raw, ref, download):
-            ref.write_text("invalid")
-            with self.assertRaises(ValueError):
-                cached_model_path(repo, None)
-            ref.unlink()
             self.assertEqual(cached_model_path(repo, None)[0], str(raw))
             other = raw.parent.parent / raw.name
             shutil.copytree(raw, other)

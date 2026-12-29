@@ -1336,7 +1336,8 @@ def _offline_hf_revision(repo_id):
     cache = Path(os.environ["HF_HUB_CACHE"])
     repo_dir = cache / repo_folder_name(repo_id=repo_id, repo_type="model")
     try:
-        return (repo_dir / "refs/main").read_text().strip()
+        ref = repo_dir / "refs/main"
+        return ref.read_text(encoding="utf-8", errors="replace").strip()
     except FileNotFoundError:
         return None
 
@@ -1346,29 +1347,32 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
     # The Hub limits the name component to 96 characters. Longer names
     # identify raw checkpoints only, even when the Hub cache is mounted.
     local_only = len(repo_id.split("/", 1)[1]) > 96
-    if revision is not None and local_only:
-        raise ValueError("a local-only checkpoint cannot use a pinned HF revision")
-
     # An explicit revision always wins, including a peer's locked snapshot.
-    if revision is None and os.environ.get("PPU_CI_CHECKPOINT_REPO") == repo_id:
+    pinned = revision is not None
+    if pinned and local_only:
+        raise ValueError("a local-only checkpoint cannot use a pinned HF revision")
+    if not pinned and os.environ.get("PPU_CI_CHECKPOINT_REPO") == repo_id:
         return _local_checkpoint(
             Path(os.environ["PPU_CI_CHECKPOINT_PATH"]), require_weights=require_weights
         )
-    if revision is None and not local_only:
+    if not pinned and not local_only:
         revision = _offline_hf_revision(repo_id)
-    if revision is None:
-        local = _dataset_checkpoint(repo_id)
-        if local is None:
-            source = (
-                "dataset checkpoint"
-                if local_only
-                else "offline refs/main or dataset checkpoint"
-            )
-            raise FileNotFoundError(f"no {source} for {repo_id}")
-        return _local_checkpoint(local, require_weights=require_weights)
 
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("expected a pinned model snapshot")
+    if revision is None or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        local = None if pinned else _dataset_checkpoint(repo_id)
+        if local is not None:
+            if revision is not None:
+                print("Invalid refs/main, trying dataset checkpoint", flush=True)
+            return _local_checkpoint(local, require_weights=require_weights)
+        if revision is not None:
+            raise ValueError("expected a pinned model snapshot")
+        source = (
+            "dataset checkpoint"
+            if local_only
+            else "offline refs/main or dataset checkpoint"
+        )
+        raise FileNotFoundError(f"no {source} for {repo_id}")
+
     from huggingface_hub import snapshot_download
 
     cache = Path(os.environ["HF_HUB_CACHE"])
