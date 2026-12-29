@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.model_executor.runner_utils import nvtx_profile
 from sglang.srt.observability.scheduler_stage_metrics import (
@@ -405,6 +405,29 @@ class TestNvtxBatchIteration(CustomTestCase):
         )
         self.assertEqual(self.profiler.iteration, 1)
         self.assertEqual(self.sdk.stack, ["[prof_range]: iter 0"])
+
+    def test_benchmark_counts_once_per_extend_and_decode(self):
+        from sglang.benchmark import model_batch
+
+        runner = MagicMock(nvtx_profiler=self.profiler)
+        batch = MagicMock(nvtx_has_global_work=True)
+        spec = MagicMock(_model_runner=runner)
+        spec._apply_result.return_value = (None, None, batch)
+        with (
+            patch.object(model_batch, "get_schedule"),
+            patch.object(model_batch.ScheduleBatch, "init_new", return_value=batch),
+            patch.object(model_batch, "_maybe_prepare_mlp_sync_batch"),
+            patch.object(model_batch.ForwardBatch, "init_new"),
+        ):
+            model_batch.extend([], runner)
+            self.assertEqual(self.sdk.stack, ["[prof_range]: iter 0"])
+            model_batch.decode(MagicMock(), batch, runner)
+            self.assertEqual(self.sdk.stack, ["[prof_range]: iter 1"])
+            model_batch._SpecBenchRunner.extend(spec, [])
+            self.assertEqual(self.sdk.stack, ["[prof_range]: iter 2"])
+            model_batch._SpecBenchRunner.decode(spec, MagicMock(), batch)
+            self.assertEqual(self.sdk.stack, ["[prof_range]: iter 3"])
+            self.assertEqual(self.profiler.iteration, 4)
 
     def test_model_forward_does_not_advance_batch_iteration(self):
         """Leaving the old runner call would swap ranges again inside target forward."""

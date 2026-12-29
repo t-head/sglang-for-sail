@@ -583,7 +583,6 @@ def extend(reqs, model_runner):
         model_runner,
         return_hidden_states_before_norm=False,
     )
-    profile_model_batch_iteration(model_runner, batch)
     logits_output = model_runner.forward(forward_batch).logits_output
     next_token_ids = model_runner.sample(logits_output, forward_batch)
     return next_token_ids, logits_output.next_token_logits, batch
@@ -601,7 +600,6 @@ def decode(input_token_ids, batch, model_runner):
         model_runner,
         return_hidden_states_before_norm=False,
     )
-    profile_model_batch_iteration(model_runner, batch)
     logits_output = model_runner.forward(forward_batch).logits_output
     next_token_ids = model_runner.sample(logits_output, forward_batch)
     return next_token_ids, logits_output.next_token_logits
