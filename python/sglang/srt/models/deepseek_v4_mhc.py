@@ -763,6 +763,28 @@ def post(
     return post_torch_impl(x, residual, post_mix, comb)
 
 
+def post_uses_sum_first_torch(cfg: HcConfig, x: torch.Tensor) -> bool:
+    """Whether post() would fall through to the pure-torch implementation that
+    sums the residual streams before adding post*x. The SAIL fused post+gate
+    kernel adds post*x first, so it is only a drop-in replacement when the
+    regular post does not use this sum-first order; mirrors post()'s dispatch."""
+    if x.shape[0] == 0 or _is_npu or _is_xpu or _is_hip:
+        return False
+    if (
+        get_platform().is_blackwell
+        and cfg.pre_from_prev
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and x.shape[0] <= 384
+    ):
+        return False
+    if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
+        return False
+    if envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get():
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Planning the post
 # ---------------------------------------------------------------------------

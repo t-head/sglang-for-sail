@@ -211,25 +211,50 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
         expected = engram_gate(hidden, kv, weight, weight, 1e-6, 1e-6)
         self.assertFalse(torch.equal(expected[1], hidden[1]))
         expected[1] = hidden[1]
-        for contains_mm in (False, True):
-            batch = SimpleNamespace(
-                forward_mode=ForwardMode.EXTEND,
-                input_ids=ids,
-                contains_mm_inputs=lambda: contains_mm,
-            )
-            with (
-                patch.object(dsv4, "is_cp_active", return_value=False),
-                patch.object(dsv4, "is_in_breakable_cuda_graph", return_value=False),
-                patch.object(
-                    dsv4, "get_forward", return_value=SimpleNamespace(sp_active=False)
-                ),
-                patch.object(dsv4, "check_cuda_graph_backend", return_value=True),
-                patch.object(dsv4, "_is_hip", False),
-            ):
-                actual, _, _ = dsv4.DeepseekV4Model._forward_layers_hc_pre_from_prev(
-                    model, torch.arange(3), hidden, batch, ids, ids, False, []
-                )
-            torch.testing.assert_close(actual, expected)
+        # The CUDA layer loop reads layer.engram before any model attribute;
+        # a SimpleNamespace model without hc_pre_from_prev_sublayer must not
+        # raise there (the sole production caller already gates on the flag).
+        for is_cuda in (False, True):
+            for contains_mm in (False, True):
+                with self.subTest(is_cuda=is_cuda, contains_mm=contains_mm):
+                    batch = SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND,
+                        input_ids=ids,
+                        contains_mm_inputs=lambda: contains_mm,
+                        residual_stream=None,
+                    )
+                    hc_read = Mock()
+                    hc_read.return_value.bind.return_value.next_boundary = None
+                    with (
+                        patch.object(dsv4, "is_cp_active", return_value=False),
+                        patch.object(
+                            dsv4, "is_in_breakable_cuda_graph", return_value=False
+                        ),
+                        patch.object(
+                            dsv4,
+                            "get_forward",
+                            return_value=SimpleNamespace(sp_active=False),
+                        ),
+                        patch.object(
+                            dsv4, "check_cuda_graph_backend", return_value=True
+                        ),
+                        patch.object(dsv4, "_is_cuda", is_cuda),
+                        patch.object(dsv4, "_is_hip", False),
+                        patch.object(dsv4.hc_boundary, "HcRead", hc_read),
+                    ):
+                        actual, _, _ = (
+                            dsv4.DeepseekV4Model._forward_layers_hc_pre_from_prev(
+                                model,
+                                torch.arange(3),
+                                hidden,
+                                batch,
+                                ids,
+                                ids,
+                                False,
+                                [],
+                            )
+                        )
+                    torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":

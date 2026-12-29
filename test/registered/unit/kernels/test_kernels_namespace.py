@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -254,6 +254,297 @@ def test_unknown_op_or_backend_raises():
         K.select_kernel("does_not.exist")
     with pytest.raises(KeyError):
         K.select_kernel("gemm.fp8_scaled_mm", backend=KernelBackend.TRITON)
+
+
+def test_engram_gate_registers_distinct_triton_and_jit_backends():
+    """The SAIL JIT gate must be its own JIT entry, not the TRITON dispatcher."""
+    op = "embeddings.fused_engram_gate"
+    specs = K.registry.get(op)
+    assert {s.backend for s in specs} == {KernelBackend.TRITON, KernelBackend.JIT}
+    triton = K.select_kernel(op, backend=KernelBackend.TRITON)
+    # Selecting JIT must resolve rather than raise KeyError.
+    jit = K.select_kernel(op, backend=KernelBackend.JIT)
+    assert (
+        triton.target
+        == "sglang.kernels.ops.embeddings.engram_gate:fused_engram_gate_triton"
+    )
+    assert (
+        jit.target == "sglang.kernels.ops.embeddings.engram_gate:fused_engram_gate_sail"
+    )
+    # The auto-routing dispatcher is not itself a registered backend target.
+    assert all(not s.target.endswith(":fused_engram_gate") for s in specs)
+    # JIT is SAIL SM89+ only; Triton is the unrestricted fallback.
+    assert jit.is_available(_SM89_SAIL)
+    assert not jit.is_available(_SM89)
+    assert not jit.is_available(_SM90)
+    assert not jit.is_available(_CPU)
+    assert K.capabilities_satisfied(triton.capabilities, _CPU)
+    for spec in specs:
+        module, attr = spec.target.split(":")
+        assert attr in _module_level_names(module)
+
+
+class TestEngramGateBackendDispatch(CustomTestCase):
+    """Each registered backend runs only its own implementation; the public
+    dispatcher keeps auto-routing by platform gating. CPU-only via mocked
+    launchers (no SAIL device or JIT compilation needed)."""
+
+    T, HC, D = 5, 2, 8
+
+    def _inputs(self):
+        import torch
+
+        x = torch.randn(self.T, self.HC, self.D, dtype=torch.bfloat16)
+        kv = torch.randn(self.T, (self.HC + 1) * self.D, dtype=torch.bfloat16)
+        q_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        k_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        return x, kv, q_weight, k_weight
+
+    def test_explicit_triton_backend_runs_only_triton(self):
+        import torch
+
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        x, kv, qw, kw = self._inputs()
+        kernel = MagicMock()
+        gate_mod = MagicMock()
+        fn = K.select_kernel(
+            "embeddings.fused_engram_gate", backend=KernelBackend.TRITON
+        ).load()
+        # Force SAIL eligibility: if the TRITON entry were the auto-routing
+        # dispatcher it would run the JIT kernel here, which is the bug.
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+            patch.object(engram_gate, "_engram_gate_kernel", kernel),
+            patch.object(
+                engram_gate, "_engram_gate_sail_module", return_value=gate_mod
+            ),
+            patch.object(engram_gate, "_engram_gate_sail_available", return_value=True),
+        ):
+            fn(x, kv, qw, kw, 1e-6, 1e-6)
+        kernel.__getitem__.assert_called_once()
+        gate_mod.gate.assert_not_called()
+
+    def test_explicit_jit_backend_runs_sail_without_keyerror(self):
+        import torch
+
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        x, kv, qw, kw = self._inputs()
+        kernel = MagicMock()
+        gate_mod = MagicMock()
+        fn = K.select_kernel(
+            "embeddings.fused_engram_gate", backend=KernelBackend.JIT
+        ).load()
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+            patch.object(engram_gate, "_engram_gate_kernel", kernel),
+            patch.object(
+                engram_gate, "_engram_gate_sail_module", return_value=gate_mod
+            ),
+        ):
+            fn(x, kv, qw, kw, 1e-6, 1e-6)
+        gate_mod.gate.assert_called_once()
+        kernel.__getitem__.assert_not_called()
+
+    def test_default_dispatcher_routes_by_platform_gating(self):
+        import torch
+
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        x, kv, qw, kw = self._inputs()
+        for sail_available in (True, False):
+            with self.subTest(sail_available=sail_available):
+                kernel = MagicMock()
+                gate_mod = MagicMock()
+                with (
+                    patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+                    patch.object(engram_gate, "_engram_gate_kernel", kernel),
+                    patch.object(
+                        engram_gate, "_engram_gate_sail_module", return_value=gate_mod
+                    ),
+                    patch.object(
+                        engram_gate,
+                        "_engram_gate_sail_available",
+                        return_value=sail_available,
+                    ),
+                ):
+                    engram_gate.fused_engram_gate(x, kv, qw, kw, 1e-6, 1e-6)
+                if sail_available:
+                    gate_mod.gate.assert_called_once()
+                    kernel.__getitem__.assert_not_called()
+                else:
+                    kernel.__getitem__.assert_called_once()
+                    gate_mod.gate.assert_not_called()
+
+
+def test_engram_post_gate_registers_distinct_jit_and_torch_backends():
+    """The SAIL fused post+gate must be its own JIT entry, not the dispatcher."""
+    op = "embeddings.fused_engram_post_gate"
+    specs = K.registry.get(op)
+    assert {s.backend for s in specs} == {KernelBackend.JIT, KernelBackend.TORCH}
+    jit = K.select_kernel(op, backend=KernelBackend.JIT)
+    torch_fb = K.select_kernel(op, backend=KernelBackend.TORCH)
+    assert (
+        jit.target
+        == "sglang.kernels.ops.embeddings.engram_gate:fused_engram_post_gate_sail"
+    )
+    assert (
+        torch_fb.target
+        == "sglang.kernels.ops.embeddings.engram_gate:fused_engram_post_gate_torch"
+    )
+    # The auto-routing dispatcher is not itself a registered backend target.
+    assert all(not s.target.endswith(":fused_engram_post_gate") for s in specs)
+    # JIT is SAIL SM89+ only; the torch fallback is CUDA-only (its gate requires
+    # CUDA tensors), so it is unavailable on CPU but available on any CUDA device.
+    assert jit.is_available(_SM89_SAIL)
+    assert not jit.is_available(_SM89)
+    assert not jit.is_available(_SM90)
+    assert not jit.is_available(_CPU)
+    assert not torch_fb.is_available(_CPU)
+    assert torch_fb.is_available(_SM89)
+    assert torch_fb.is_available(_SM89_SAIL)
+    assert torch_fb.is_available(_SM90)
+    for spec in specs:
+        module, attr = spec.target.split(":")
+        assert attr in _module_level_names(module)
+
+
+class TestEngramPostGateBackendDispatch(CustomTestCase):
+    """The JIT entry runs only the SAIL fused kernel, the TORCH entry only the
+    eager post + gate fallback, and the dispatcher keeps auto-routing. CPU-only
+    via mocked launchers."""
+
+    T, HC, D = 5, 2, 8
+
+    def _inputs(self):
+        import torch
+
+        x = torch.randn(self.T, self.HC, self.D, dtype=torch.bfloat16)
+        y = torch.randn(self.T, self.D, dtype=torch.bfloat16)
+        post_mix = torch.rand(self.T, self.HC, dtype=torch.float32)
+        comb = torch.rand(self.T, self.HC, self.HC, dtype=torch.float32)
+        kv = torch.randn(self.T, (self.HC + 1) * self.D, dtype=torch.bfloat16)
+        q_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        k_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        return x, y, post_mix, comb, kv, q_weight, k_weight
+
+    def test_explicit_jit_backend_runs_sail_without_keyerror(self):
+        import torch
+
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        x, y, post_mix, comb, kv, qw, kw = self._inputs()
+        post_mod = MagicMock()
+        gate = MagicMock(side_effect=AssertionError("JIT must not run the fallback"))
+        fn = K.select_kernel(
+            "embeddings.fused_engram_post_gate", backend=KernelBackend.JIT
+        ).load()
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+            patch.object(
+                engram_gate, "_engram_post_gate_sail_module", return_value=post_mod
+            ),
+            patch.object(engram_gate, "fused_engram_gate", gate),
+        ):
+            fn(x, y, None, post_mix, comb, kv, qw, kw, 1e-6, 1e-6)
+        post_mod.post_gate.assert_called_once()
+        gate.assert_not_called()
+
+    def test_explicit_torch_backend_runs_only_fallback(self):
+        import torch
+
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        x, y, post_mix, comb, kv, qw, kw = self._inputs()
+        # Independent eager post + gate reference, computed before any stubs.
+        t, hc, d = x.shape
+        acc = post_mix.unsqueeze(-1) * y.float().unsqueeze(1)
+        for j in range(hc):
+            acc.addcmul_(comb[:, j, :].unsqueeze(-1), x[:, j, :].float().unsqueeze(1))
+        residual = acc.to(torch.bfloat16).float()
+        key, value = kv.split([hc * d, d], dim=-1)
+        key = key.float().view(t, hc, d)
+        weight = qw.float() * kw.float()
+        rstd = torch.rsqrt(residual.square().mean(-1) + 1e-6) * torch.rsqrt(
+            key.square().mean(-1) + 1e-6
+        )
+        dot = (residual * weight * key).sum(-1) * rstd * (float(d) ** -0.5)
+        gate_val = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
+        expected = (residual + gate_val.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
+            torch.bfloat16
+        )
+
+        def forbid(name):
+            return MagicMock(side_effect=AssertionError(f"TORCH must not run {name}"))
+
+        triton_kernel = MagicMock()
+        triton_kernel.__getitem__.side_effect = AssertionError(
+            "TORCH must not run the Triton gate"
+        )
+        fn = K.select_kernel(
+            "embeddings.fused_engram_post_gate", backend=KernelBackend.TORCH
+        ).load()
+        # Force SAIL eligibility: the TORCH entry must stay pure torch even
+        # when the JIT fast path and the Triton gate are both reachable.
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+            patch.object(
+                engram_gate,
+                "_engram_post_gate_sail_module",
+                forbid("the SAIL post+gate JIT"),
+            ),
+            patch.object(
+                engram_gate, "_engram_gate_sail_module", forbid("the SAIL gate JIT")
+            ),
+            patch.object(engram_gate, "_engram_gate_kernel", triton_kernel),
+            patch.object(
+                engram_gate, "fused_engram_gate", forbid("the gate dispatcher")
+            ),
+            patch.object(
+                engram_gate, "fused_engram_gate_triton", forbid("the Triton gate entry")
+            ),
+            patch.object(
+                engram_gate, "fused_engram_gate_sail", forbid("the SAIL gate entry")
+            ),
+            patch.object(engram_gate, "engram_post_gate_available", return_value=True),
+        ):
+            out = fn(x, y, None, post_mix, comb, kv, qw, kw, 1e-6, 1e-6)
+        torch.testing.assert_close(out, expected)
+
+    def test_default_dispatcher_routes_by_platform_gating(self):
+        import torch
+
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        x, y, post_mix, comb, kv, qw, kw = self._inputs()
+        for sail_available in (True, False):
+            with self.subTest(sail_available=sail_available):
+                post_mod = MagicMock()
+                gate = MagicMock(return_value=torch.empty_like(x))
+                with (
+                    patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+                    patch.object(
+                        engram_gate,
+                        "_engram_post_gate_sail_module",
+                        return_value=post_mod,
+                    ),
+                    patch.object(engram_gate, "fused_engram_gate", gate),
+                    patch.object(
+                        engram_gate,
+                        "engram_post_gate_available",
+                        return_value=sail_available,
+                    ),
+                ):
+                    engram_gate.fused_engram_post_gate(
+                        x, y, None, post_mix, comb, kv, qw, kw, 1e-6, 1e-6
+                    )
+                if sail_available:
+                    post_mod.post_gate.assert_called_once()
+                    gate.assert_not_called()
+                else:
+                    gate.assert_called_once()
+                    post_mod.post_gate.assert_not_called()
 
 
 @pytest.mark.parametrize(
