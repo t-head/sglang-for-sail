@@ -18,6 +18,7 @@ from sglang.kernels.ops.quantization.fp8_bytes import (
     e4m3_from_byte,
     fp8_loads_from_bytes,
 )
+from sglang.srt.utils.device import get_device_sm, is_sail
 
 # e8m0 has no zero: the exponent byte 0 encodes 2**-127.
 _E8M0_ZERO = 2.0**-127
@@ -246,7 +247,10 @@ def _gather_kernel() -> triton.JITFunction:
 
 def _gather_rows_per_program() -> int:
     """Rows per program of the local gather: 16 on SM103 and SM107, where one row
-    per program is bound by its chain of dependent loads; 1 on GPUs not measured."""
+    per program is bound by its chain of dependent loads; 32 on SAIL SM89+ PPU
+    (measured 2.5x over one row per program on 393K rows); 1 elsewhere."""
+    if is_sail() and get_device_sm() >= 89:
+        return 32
     cuda = current_arch().cuda
     return 16 if cuda is not None and cuda.capability in ((10, 3), (10, 7)) else 1
 
