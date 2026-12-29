@@ -12,6 +12,7 @@ const iso = minutes => new Date(time(minutes)).toISOString();
 
 function attempt(n, start, fields = {}) {
   return {
+    event: "pull_request_target", path: ".github/workflows/pr-test-ppu.yml",
     id: 7, run_attempt: n, created_at: iso(start), run_started_at: iso(start), updated_at: iso(start + 5),
     actor: {login: "author"}, triggering_actor: {login: "author"},
     conclusion: "failure", head_sha: pr.head.sha, head_repository: pr.head.repo,
@@ -22,15 +23,16 @@ function attempt(n, start, fields = {}) {
 function fixture(attempts, others = []) {
   const run = attempts.at(-1);
   const comments = [];
+  const receipts = [];
   const actions = {
     getWorkflowRun: async () => ({data: run}),
     listWorkflowRuns: async args => {
-      assert.equal(args.event, "pull_request_target");
+      assert.equal(args.event, undefined);
       assert.equal(args.per_page, 100);
       assert.equal(args.head_sha, undefined);
       return {data: {workflow_runs: [run, ...others].filter(item =>
         (item.workflow || "pr-test-ppu.yml") === args.workflow_id
-      )}};
+      ).slice((args.page - 1) * 100, args.page * 100)}};
     },
     listJobsForWorkflowRunAttempt: Symbol("jobs"),
     getWorkflowRunAttempt: async ({attempt_number, run_id}) => {
@@ -40,8 +42,12 @@ function fixture(attempts, others = []) {
     },
   };
   const github = {
-    rest: {actions, repos: {getCollaboratorPermissionLevel: async () => ({data: {permission: "read"}})}, issues: {listComments: Symbol("comments")}},
+    rest: {
+      actions, repos: {getCollaboratorPermissionLevel: async () => ({data: {permission: "read"}})},
+      issues: {listComments: Symbol("comments"), listCommentsForRepo: Symbol("receipts")},
+    },
     paginate: async (route, args) => {
+      if (route === github.rest.issues.listCommentsForRepo) return receipts;
       assert.equal(route, github.rest.issues.listComments);
       assert.equal(args.per_page, 100);
       return comments.filter(c => (c.issue_number || pr.number) === args.issue_number);
@@ -61,7 +67,7 @@ function fixture(attempts, others = []) {
   };
   const context = {repo, runId: run.id, payload: {pull_request: pr}};
   return {
-    github, inspected, comments,
+    github, inspected, comments, receipts,
     history: (at, requester = "author") => findCooldown({github, repo, run, at, requester}),
     manual: () => checkAttempt({github, context, attempt: run.run_attempt}),
   };
@@ -142,7 +148,7 @@ test("legacy bot work on a fork requires a unique trusted PR head", async () => 
   f.github.rest.pulls = {list: Symbol("pulls")};
   const paginate = f.github.paginate;
   f.github.paginate = async (route, args) => {
-    if (route === f.github.rest.issues.listComments) return paginate(route, args);
+    if (route !== f.github.rest.pulls.list) return paginate(route, args);
     assert.equal(route, f.github.rest.pulls.list);
     assert.deepEqual(args, {...repo, state: "all", head: "fork-owner:feature", per_page: 100});
     return candidates;
@@ -345,7 +351,7 @@ test("exclude only the current ID and attempt, even when the same run has five a
 test("one timed-out attempt with multiple test shards counts once", async () => {
   const job = {
     started_at: iso(1), conclusion: "timed_out",
-    steps: [{name: "Run registered CPU tests", conclusion: "cancelled"}],
+    steps: [{name: "Run registered CPU tests", started_at: iso(1), conclusion: "cancelled"}],
   };
   const f = fixture([attempt(1, 0, {conclusion: "timed_out", jobs: [job, job]})]);
   assert.match(await f.history(time(1)), /120 minutes/);
@@ -407,4 +413,83 @@ test("an isolated EvalScope wheel failure counts without copied native builds or
   wheel.conclusion = "failure";
   assert.match(await f.history(time(5)), /120 minutes.*14:00:00/);
   assert.equal(await f.history(time(120)), undefined);
+});
+
+test("a truncated page does not silently clear the cooldown", async () => {
+  const f = fixture([attempt(1, 0, {jobs: []})]);
+  f.github.rest.actions.listWorkflowRuns = async () => ({data: {total_count: 101, workflow_runs: []}});
+  await assert.rejects(f.manual(), /Incomplete PPU run history/);
+});
+
+test("an accepted retry on an old run is found past both page one and the filtered 1000-run cap", async () => {
+  const filler = Array.from({length: 1000}, (_, i) =>
+    attempt(1, -180 - i, {id: i + 100, actor: {login: "other"}, jobs: []}));
+  const other = attempt(2, 3, {
+    id: 9, created_at: iso(-2000), display_title: "PPU CI for PR #43",
+    status: "in_progress", conclusion: null, jobs: [],
+  });
+  const f = fixture([attempt(1, 5, {jobs: []})], [...filler, other]);
+  assert.match(await f.history(time(6)), /pending.*run 9, attempt 2/);
+  assert.match(await f.manual(), /pending.*run 9, attempt 2/);
+  other.jobs.push({started_at: iso(4), steps: [{name: "Run registered CPU tests", conclusion: "failure"}]});
+  other.status = "completed";
+  assert.match(await f.manual(), /14:03:00/);
+  assert.match(await f.history(time(6)), /14:03:00/);
+});
+
+test("a validated cross-PR receipt finds a missing attempt by ID or fails closed", async () => {
+  const bot = {login: "github-actions[bot]"};
+  const other = attempt(2, 2, {
+    id: 19, triggering_actor: bot, status: "queued", jobs: [], display_title: "PPU CI for PR #43",
+  });
+  const f = fixture([attempt(1, 4, {jobs: []})], [other]);
+  f.github.rest.actions.listWorkflowRuns = async () => ({data: {workflow_runs: []}});
+  const receipt = {
+    issue_number: 43, created_at: iso(2), node_id: "receipt", user: bot, body: "<!-- ppu-rerun 19 2 3 -->",
+  };
+  f.receipts.push(receipt);
+  f.comments.push(receipt, {
+    issue_number: 43, id: 3, node_id: "cmd", user: {login: "author"}, body: "/rerun-failed-ci ppu",
+  });
+  f.github.graphql = async (_, {id}) => ({node: {
+    body: f.comments.find(c => c.node_id === id).body, lastEditedAt: null,
+  }});
+  const real = f.github.rest.actions.getWorkflowRunAttempt;
+  f.github.rest.actions.getWorkflowRunAttempt = async () => {
+    throw Object.assign(new Error("attempt unavailable"), {status: 404});
+  };
+  await assert.rejects(f.history(time(5)), {status: 404});
+  await assert.rejects(f.manual(), {status: 404});
+  f.github.rest.actions.getWorkflowRunAttempt = real;
+  assert.match(await f.manual(), /pending.*run 19, attempt 2/);
+  assert.match(await f.history(time(5)), /pending.*run 19, attempt 2/);
+  other.jobs.push({started_at: iso(3), steps: [{name: "Run registered CPU tests", status: "in_progress"}]});
+  assert.match(await f.history(time(5)), /14:02:00/);
+  assert.match(await f.manual(), /14:02:00/);
+});
+
+test("an idle reservation outlives the interval and is released on a no-work completion", async t => {
+  const login = "ppu-test-queue";
+  permissions[login] = {cooldown_interval_minutes: 15};
+  t.after(() => delete permissions[login]);
+  const other = attempt(2, 0, {id: 9, triggering_actor: {login}, status: "queued", jobs: []});
+  const f = fixture([attempt(1, 16, {jobs: [], triggering_actor: {login}})], [other]);
+  assert.match(await f.history(time(16), login), /pending/);
+  assert.match(await f.manual(), /pending/);
+  other.status = "completed";
+  assert.equal(await f.manual(), undefined);
+  assert.equal(await f.history(time(16), login), undefined);
+});
+
+test("a cancelled workload counts only when the step started on this attempt", async () => {
+  const step = {name: "Prepare the isolated offline EvalScope wheelhouse", conclusion: "cancelled"};
+  const f = fixture([attempt(1, 0, {conclusion: "cancelled", jobs: [
+    {started_at: iso(1), conclusion: "cancelled", steps: [step]},
+  ]})]);
+  for (const started_at of [null, iso(-1), iso(2)]) {
+    step.started_at = started_at;
+    const message = await f.history(time(6));
+    if (started_at === iso(2)) assert.match(message, /14:00:00/);
+    else assert.equal(message, undefined);
+  }
 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // This module runs on a GitHub-hosted runner from the trusted workflow revision.
 const {execFileSync} = require("node:child_process");
-const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
+const {slashApprover, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
@@ -211,10 +211,10 @@ async function approvedPullRequest(github, context, label, ref, requireMultinode
   const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
     ...context.repo, issue_number: pr.number, per_page: 100,
   });
-  const approvals = labels.map(name => timeline.findLast(item =>
+  const events = labels.map(name => timeline.findLast(item =>
     (item.event === "labeled" || item.event === "unlabeled") && item.label?.name === name
   ));
-  if (approvals.some(item => item?.event !== "labeled")) return deny("missing_label_event");
+  if (events.some(item => item?.event !== "labeled")) return deny("missing_label_event");
 
   // Repository activity timestamps are server receipt times. Commit dates can
   // predate a push or stay unchanged when a branch is force-pushed back.
@@ -233,16 +233,19 @@ async function approvedPullRequest(github, context, label, ref, requireMultinode
   if (!change) return deny("head_activity_unavailable");
   if (change.ref !== branchRef || change.after !== pr.head.sha) return deny("head_activity_mismatch");
   const pushTime = Date.parse(change.timestamp);
-  for (const lastLabel of approvals) {
+  const approvals = [];
+  for (const lastLabel of events) {
     const labelTime = Date.parse(lastLabel.created_at);
     if (!Number.isFinite(labelTime) || !Number.isFinite(pushTime)) return deny("activity_timestamp_invalid");
-    if (labelTime > pushTime && await canWrite(github, context.repo, lastLabel.actor?.login)) continue;
-    if (!await hasSlashApproval(github, context.repo, pr, lastLabel.label.name, timeline, lastLabel, pushTime, canWrite)) {
-      return deny(labelTime > pushTime ? "label_actor_not_authorized" : "stale_label");
-    }
+    const actor = lastLabel.actor?.login;
+    const approver = labelTime > pushTime && await canWrite(github, context.repo, actor)
+      ? actor
+      : await slashApprover(github, context.repo, pr, lastLabel.label.name, timeline, lastLabel, pushTime, canWrite);
+    if (!approver) return deny(labelTime > pushTime ? "label_actor_not_authorized" : "stale_label");
+    approvals.push({lastLabel, approver});
   }
   // Validate every required label against one final snapshot after all permission checks.
-  if (!await stillCurrent(github, context.repo, pr, approvals, change)) return deny("pr_metadata_mismatch");
+  if (!await stillCurrent(github, context.repo, pr, approvals, change, canWrite)) return deny("pr_metadata_mismatch");
   if (label === "run-ci-ppu" || label === "run-ci-ppu-e2e-perf") {
     // A force-push can restore a previous SHA. Only this activity identifies
     // the push for which the dispatcher may recover a run or reuse a plan.

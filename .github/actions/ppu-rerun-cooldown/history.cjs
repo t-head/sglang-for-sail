@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-const {retryCommenter} = require("../../../scripts/ci/ppu/ppu_slash_approval.cjs");
+const {retryCommenter, retryReceipt, unedited} = require("../../../scripts/ci/ppu/ppu_slash_approval.cjs");
 const DEFAULT_MINUTES = 120;
 const MINUTE = 60_000;
 const ACTIVE = new Set(["queued", "in_progress", "pending", "waiting", "requested"]);
@@ -45,7 +45,7 @@ async function ranWork(github, target, attempt) {
         if (!WORK_STEPS.has(step.name)) continue;
         if (step.status === "in_progress") return true;
         if (["success", "failure", "timed_out", "action_required"].includes(step.conclusion)) return true;
-        if (job.conclusion === "timed_out" && step.conclusion === "cancelled") return true;
+        if (step.conclusion === "cancelled" && Date.parse(step.started_at) >= started) return true;
       }
     }
   }
@@ -99,11 +99,52 @@ async function requesterWork(github, repo, target, item, requester, reserve) {
   return worked ? "started" : "pending";
 }
 
-async function recentRuns(github, repo, workflow_id) {
-  const {data} = await github.rest.actions.listWorkflowRuns({
-    ...repo, workflow_id, event: "pull_request_target", per_page: 100,
+const WORKFLOWS = ["pr-test-ppu.yml", "nightly-test-ppu.yml"];
+const start = item => Date.parse(item.run_attempt === 1 ? item.created_at : item.run_started_at);
+const activeRetry = item => item.run_attempt > 1 && ACTIVE.has(item.status);
+
+// Run pages are ordered by creation, not by the latest retry. GitHub allows
+// reruns for 30 days. Do not pass an event filter: filtered searches truncate
+// at 1,000 results. Discard expired rows before retaining the page.
+async function collectRuns(github, repo, workflow_id, since, runs) {
+  const oldest = since - 30 * 24 * 60 * MINUTE;
+  for (let page = 1; ; page++) {
+    const {data} = await github.rest.actions.listWorkflowRuns({...repo, workflow_id, per_page: 100, page});
+    for (const item of data.workflow_runs) {
+      if (item.event !== "pull_request_target") continue;
+      if (start(item) <= since && !activeRetry(item)) continue;
+      runs.set(String(item.id), item);
+    }
+    if (data.workflow_runs.length < 100) {
+      if (data.total_count > (page - 1) * 100 + data.workflow_runs.length) {
+        throw new Error("Incomplete PPU run history");
+      }
+      break;
+    }
+    if (Date.parse(data.workflow_runs.at(-1).created_at) < oldest) break;
+  }
+}
+
+// The command receipt survives the requester queue. If Actions is still
+// returning a stale run list, read the accepted attempt by ID. A receipt
+// only locates a run: requesterWork independently verifies its attribution.
+async function collectReceipts(github, repo, since, runs) {
+  const comments = await github.paginate(github.rest.issues.listCommentsForRepo, {
+    ...repo, since: new Date(since).toISOString(), per_page: 100,
   });
-  return data.workflow_runs;
+  for (const comment of comments) {
+    const receipt = retryReceipt(comment);
+    if (!receipt || Date.parse(comment.created_at) < since) continue;
+    const {run_id, attempt_number} = receipt;
+    if (runs.get(String(run_id))?.run_attempt >= attempt_number) continue;
+    if (!await unedited(github, comment)) continue;
+    const {data} = await github.rest.actions.getWorkflowRunAttempt({...repo, run_id, attempt_number});
+    if (data.id !== run_id || data.run_attempt !== attempt_number ||
+        data.event !== "pull_request_target" || !WORKFLOWS.some(name => data.path === ".github/workflows/" + name)) {
+      throw new Error("Cannot verify the accepted PPU retry");
+    }
+    runs.set(String(run_id), data);
+  }
 }
 
 async function findCooldown({github, repo, run, requester, at = Date.now(), running = false}) {
@@ -112,24 +153,22 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
   const minutes = cooldownMinutes(requester);
   if (minutes === 0) return;
 
-  // As in pr-gate, inspect the user's recent runs across PRs and commits,
-  // including successful work. GitHub lists only the latest attempt per run.
   const actions = github.rest.actions;
+  const since = at - minutes * MINUTE;
   const runs = new Map();
-  for (const workflow_id of ["pr-test-ppu.yml", "nightly-test-ppu.yml"]) {
-    for (const item of await recentRuns(github, repo, workflow_id)) runs.set(String(item.id), item);
-  }
-  // The list endpoint can lag behind the current attempt.
+  for (const workflow of WORKFLOWS) await collectRuns(github, repo, workflow, since, runs);
   runs.set(String(run.id), run);
+  // Use the full receipt window even for short personal intervals. Active
+  // attempts in the run history have no cooldown-based expiration.
+  await collectReceipts(github, repo, at - DEFAULT_MINUTES * MINUTE, runs);
   const pending = [...runs.values()];
-  const start = item => Date.parse(item.run_attempt === 1 ? item.created_at : item.run_started_at);
   while (pending.length) {
     pending.sort((a, b) => start(a) - start(b));
     const item = pending.pop();
     const started = start(item);
     if (!Number.isFinite(started)) throw new Error("Missing PPU run time");
     const until = started + minutes * MINUTE;
-    if (until <= at) return;
+    if (until <= at && !activeRetry(item)) continue;
     const target = {...repo, run_id: item.id, attempt_number: item.run_attempt};
     // Reruns reuse a run ID. Skip only the attempt executing this guard.
     // A comment is checked before starting a retry, so nothing is excluded.
@@ -137,21 +176,20 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
     if (!current && started <= at) {
       // The lower run ID wins a same-second race before either starts work.
       // Every shard of the current attempt shares the same reservation.
-      const reserve = item.run_attempt > 1 && ACTIVE.has(item.status) &&
-        (!running || started < at || item.id < run.id);
+      const reserve = activeRetry(item) && (!running || started < at || item.id < run.id);
       const work = await requesterWork(github, repo, target, item, requester, reserve);
       if (work === "pending") {
         return `Another PPU retry for @${requester} is pending (run ${item.id}, attempt ${item.run_attempt}). ` +
           "Try again once it starts or finishes.";
       }
-      if (work === "started") {
+      if (work === "started" && until > at) {
         const remaining = Math.ceil((until - Date.now()) / MINUTE);
         const wait = remaining > 0 ? ` (${remaining} min remaining)` : "";
         return `PPU CI cooldown for @${requester}: ${minutes} minutes across PRs. ` +
           `Retry at or after ${new Date(until).toISOString()}${wait}.`;
       }
     }
-    if (item.run_attempt > 1) {
+    if (item.run_attempt > 1 && until > at) {
       const {data} = await actions.getWorkflowRunAttempt({
         ...target, attempt_number: item.run_attempt - 1,
       });
@@ -160,4 +198,4 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
   }
 }
 
-module.exports = {cooldownMinutes, findCooldown, recentRuns, triggeringLogin};
+module.exports = {cooldownMinutes, findCooldown, triggeringLogin};
