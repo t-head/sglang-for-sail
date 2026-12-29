@@ -19,12 +19,13 @@ namespace sglang {
 /// Level-one keys of the two-level indexer: the max of each kBlockTokens-score
 /// block, the row's newest block forced to +inf. Scores and keys are each fp32
 /// or bf16; a bf16 score's max is exact in either key type. Contract: BlockAmaxKernel.
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, bool kWideDecode = false>
 struct BlockAmaxConfig {
   using DType = InT;
   using KeyT = OutT;
+  static constexpr bool kTilesAlongX = kWideDecode;
   static constexpr uint32_t kBlockTokens = 8;  // scores per key
-  static constexpr uint32_t kBlockSize = 512;
+  static constexpr uint32_t kBlockSize = kWideDecode ? 256 : 512;
   static constexpr uint32_t kOccupancy = 4;
   // One fp32 block is 32 B: a single load on Blackwell, two 16 B loads before it.
   // A bf16 block is one 16 B load anywhere.
@@ -32,7 +33,7 @@ struct BlockAmaxConfig {
   static constexpr uint32_t kVecBytes = std::min<uint32_t>(kBlockBytes, device::kMaxVecBytes);
   static constexpr uint32_t kVecSize = kVecBytes / sizeof(DType);
   static constexpr uint32_t kVecsPerBlock = kBlockTokens / kVecSize;
-  static constexpr uint32_t kNumItems = 64 / kBlockBytes;  // 64B scores (16 registers) per thread
+  static constexpr uint32_t kNumItems = (kWideDecode ? 128 : 64) / kBlockBytes;
   static constexpr uint32_t kKeysPerCTA = kBlockSize * kNumItems;
   static_assert(kVecsPerBlock * kVecSize == kBlockTokens);
   using vec_t = device::AlignedVector<DType, kVecSize>;
@@ -53,16 +54,15 @@ struct BlockAmaxParams {
   uint32_t topk;               // rows with <= topk blocks are skipped, 0 = never skip
 };
 
-/// grid = (rows, ceil(max_keys / kKeysPerCTA)); a CTA owns kKeysPerCTA consecutive
-/// keys of one row, a thread kNumItems keys kBlockSize apart (coalesced loads).
-template <bool kUsePDL, typename InT, typename OutT>
-__global__ __launch_bounds__(BlockAmaxConfig<InT, OutT>::kBlockSize, BlockAmaxConfig<InT, OutT>::kOccupancy)  //
+/// A CTA owns kKeysPerCTA consecutive keys of one row. Each thread handles
+/// kNumItems keys kBlockSize apart for coalesced loads.
+template <bool kUsePDL, typename InT, typename OutT, typename C = BlockAmaxConfig<InT, OutT>>
+__global__ __launch_bounds__(C::kBlockSize, C::kOccupancy)  //
     void amax8_varlen_kernel(const __grid_constant__ BlockAmaxParams<InT, OutT> params) {
   using namespace device;
-  using C = BlockAmaxConfig<InT, OutT>;
   using vec_t = typename C::vec_t;
-  const auto bx = blockIdx.x;
-  const auto by = blockIdx.y;
+  const auto bx = C::kTilesAlongX ? blockIdx.y : blockIdx.x;
+  const auto by = C::kTilesAlongX ? blockIdx.x : blockIdx.y;
   const auto tx = threadIdx.x;
 
   PDLWaitPrimary<kUsePDL>();  // seq_len and scores are the previous kernels' outputs
@@ -213,6 +213,21 @@ struct BlockAmaxKernel {
     const auto grid = dim3(
         static_cast<uint32_t>(B.unwrap()),
         static_cast<uint32_t>(div_ceil(max_keys, static_cast<int64_t>(C::kKeysPerCTA))));
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+    // V900 decode captures the context capacity, often far beyond the live keys.
+    // Use fewer threads per tile and schedule adjacent tiles of a row together.
+    // Transposing the grid requires the row count to fit the grid.y limit.
+    if constexpr (std::is_same_v<InT, bf16_t> && std::is_same_v<OutT, bf16_t>) {
+      if (nblocks && grid.x >= 128 && grid.x <= 65535 && grid.y >= 32) {
+        using Wide = BlockAmaxConfig<InT, OutT, true>;
+        static_assert(Wide::kKeysPerCTA == C::kKeysPerCTA);
+        LaunchKernel(dim3(grid.y, grid.x), Wide::kBlockSize, device_.unwrap())
+            .config({.use_pdl = kPDL})
+            .launch(amax8_varlen_kernel<kPDL, InT, OutT, Wide>, params);
+        return;
+      }
+    }
+#endif
     LaunchKernel(grid, C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
         .launch(amax8_varlen_kernel<kPDL, InT, OutT>, params);

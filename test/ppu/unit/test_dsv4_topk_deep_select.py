@@ -212,6 +212,46 @@ def test_v900_two_level_replay(monkeypatch: pytest.MonkeyPatch, wheel: bool) -> 
     assert valid.item() == 16377
 
 
+def test_v900_wide_decode_amax_replay() -> None:
+    if not sail_ds.supports_v900_topk(2048):
+        pytest.skip("requires the V900 BF16 selector")
+    from sglang.kernels.ops.attention.dsv4.candidate_blocks import _jit_block_amax_module
+
+    # Exercise the wide launch boundary with a padded score stride.
+    rows, width = 128, 524288
+    scores = torch.randn(rows, width + 8, device="cuda", dtype=torch.bfloat16)
+    scores = scores[:, :width]
+    lengths = torch.tensor(
+        [0, 1, 8, 16383, 16384, 16385, 131073, width], device="cuda", dtype=torch.int32
+    ).repeat(rows // 8)
+    keys = scores.new_full((rows, width // 8), -123)
+    counts, valid = torch.empty_like(lengths), torch.empty_like(lengths)
+    module = _jit_block_amax_module(scores.dtype, keys.dtype)
+
+    def run():
+        module.with_lens(scores, lengths, keys, counts, valid, 2048)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # Replay must use the new lengths, including rows that become empty.
+    lengths.copy_(lengths.roll(1))
+    keys.fill_(-123)
+    counts.fill_(-1)
+    valid.fill_(-1)
+    graph.replay()
+
+    expected_counts = (lengths + 7) // 8
+    assert torch.equal(counts, expected_counts)
+    assert torch.equal(valid, lengths - (expected_counts - 2048).clamp_min(0) * 8)
+    expected = scores.reshape(rows, -1, 8).amax(-1)
+    columns = torch.arange(width // 8, device="cuda")[None, :]
+    expected.masked_fill_(columns == expected_counts[:, None] - 1, float("inf"))
+    expected.masked_fill_(columns >= expected_counts[:, None], -123)
+    assert torch.equal(keys, expected)
+
+
 def test_two_level_nonstandard_k() -> None:
     if not sail_ds.supports_v900_topk(64, paged=True):
         pytest.skip("requires the V900 paged wheel")
