@@ -1,4 +1,4 @@
-"""CPU contracts for the optional SAIL FA3 QSA interface."""
+"""Dispatch and fallback contracts for the optional SAIL FA3 QSA interface."""
 
 import unittest
 from types import SimpleNamespace
@@ -12,65 +12,40 @@ from sglang.srt.hardware_backend.sail.attention.qwen_sparse_attn_backend import 
     SailQwenSparseAttnBackend,
 )
 from sglang.srt.layers.attention import attention_registry
-from sglang.srt.layers.attention.qsa import mqa
 from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
 )
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_ppu_ci(est_time=5, suite="extra-test-1-gpu-ppu")
 
 
 class TestSailFA3QSA(CustomTestCase):
-    def test_decode_mqa_zero_pads_to_sail_mma_width(self):
-        # TileLang rejects the eight-head CUDA layout on SAIL. The extra heads
-        # must not contribute to the indexer's sum over heads.
-        q = torch.ones(2, 4, 128, dtype=torch.bfloat16)
-        k = torch.ones(2, 16, 1, 128, dtype=q.dtype)
-        pages = torch.tensor([[0], [1]], dtype=torch.int32)
-        lengths = torch.tensor([8, 12], dtype=torch.int32)
-
-        def kernel(query, cache, table, lens, logits, scale):
-            self.assertEqual(query.shape, (2, 1, 16, 128))
-            logits.copy_(
-                mqa.torch_qsa_mqa_decode(query[:, 0], cache, table, lens, 16, scale)
-            )
-
-        with (
-            patch.object(mqa, "is_sail", return_value=True),
-            patch.object(mqa, "is_hip", return_value=False),
-            patch.object(mqa, "HAS_TILELANG", True),
-            patch.object(mqa, "_decode_ctas_per_row", return_value=1),
-            patch.object(
-                mqa, "_tilelang_qsa_mqa_decode_kernel", return_value=kernel, create=True
-            ),
-        ):
-            actual = mqa.tilelang_qsa_mqa_decode(q, k, pages, lengths, 16, 1.0)
-        expected = mqa.torch_qsa_mqa_decode(q, k, pages, lengths, 16, 1.0)
-        torch.testing.assert_close(actual, expected)
-
     def test_resolver_checks_both_interfaces(self):
         def native(qsa_allow_aiu=False):
             pass
 
         wrapper = SimpleNamespace(flash_attn_with_kvcache=native)
         fwd = SimpleNamespace(_schemas={"": "fwd(bool qsa_allow_aiu)"})
+        resolve = qsa._resolve_fa3_qsa.__wrapped__
         with (
             patch.object(qsa.importlib, "import_module", side_effect=[wrapper]) as load,
             patch.object(torch.ops, "flash_attn_3", SimpleNamespace(fwd=fwd)),
         ):
-            # Importing a second valid wrapper invalidates the first op handles.
-            resolve = qsa._resolve_fa3_qsa.__wrapped__
             self.assertIs(resolve(), native)
-            load.side_effect = [wrapper, ImportError()]
+            load.side_effect = [ImportError(), wrapper]
+            self.assertIs(resolve(), native)
+
+            # The alternate wrapper would register the same operators again.
+            # Supplying a single result makes an extra import fail the test.
+            load.side_effect = [SimpleNamespace(flash_attn_with_kvcache=lambda: None)]
+            self.assertIsNone(resolve())
+            load.side_effect = [wrapper]
             fwd._schemas = {"": "fwd()"}
             self.assertIsNone(resolve())
-            load.side_effect = [ImportError(), wrapper]
-            fwd._schemas = {"": "fwd(bool qsa_allow_aiu)"}
-            self.assertIs(resolve(), native)
 
     def test_opt_in_is_sail_only(self):
         for sail, enabled in ((False, True), (True, False), (True, True)):
@@ -138,7 +113,15 @@ class TestSailFA3QSA(CustomTestCase):
             with patch.object(qsa, "qwen_sparse_fa3_page_table_triton", compact):
                 return op(query, cache, cache, 0.0625, metadata, indices, prefill=True)
 
-        torch.testing.assert_close(run(q, kv), q.flatten(1))
+        for invariant in (True, False):
+            with (
+                self.subTest(invariant=invariant),
+                patch.object(
+                    qsa, "is_batch_invariant_mode_enabled", return_value=invariant
+                ),
+            ):
+                torch.testing.assert_close(run(q, kv), q.flatten(1))
+                self.assertEqual(native.call_args.kwargs["num_splits"], int(invariant))
         args = native.call_args.kwargs
         self.assertEqual(args["page_table"].tolist(), [[[5, 0]], [[2, 8]], [[9, 0]]])
         self.assertEqual(args["k_cache"].shape, (10, 1, 1, 256))
@@ -147,18 +130,19 @@ class TestSailFA3QSA(CustomTestCase):
         self.assertEqual(args["cache_seqlens"].tolist(), [1, 2, 1])
         self.assertFalse(args["qsa_allow_aiu"])
         self.assertTrue(args["causal"])
+        native.reset_mock()
         self.assertIsNone(run(q, kv.to(torch.float8_e4m3fn)))
         self.assertIsNone(run(q[..., :128], kv[..., :128]))
         self.assertIsNone(run(q[:, :1].expand(-1, 33, -1), kv))
         self.assertIsNone(run(q[:, :5], kv.expand(-1, 2, -1)))
-        self.assertEqual(native.call_count, 1)
+        native.assert_not_called()
         native.side_effect = RuntimeError("kernel failure")
         with self.assertRaisesRegex(RuntimeError, "kernel failure"):
             run(q, kv)
         native.side_effect = RuntimeError("QSA is not compiled in")
         self.assertIsNone(run(q, kv))
         self.assertIsNone(run(q, kv))
-        self.assertEqual(native.call_count, 3)
+        self.assertEqual(native.call_count, 2)
 
 
 if __name__ == "__main__":

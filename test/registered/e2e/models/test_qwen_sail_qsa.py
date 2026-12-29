@@ -1,7 +1,6 @@
 """Run a Qwen QSA checkpoint with the SAIL sparse FA3 interface enabled."""
 
 import io
-import os
 import unittest
 
 import requests
@@ -22,11 +21,14 @@ register_ppu_ci(est_time=480, suite="extra-test-1-gpu-ppu")
 class TestQwenSailQSA(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        model = os.environ.get("SGLANG_TEST_QSA_MODEL")
+        model = envs.SGLANG_TEST_QSA_MODEL.get()
         if not model:
             raise unittest.SkipTest(
                 "Set SGLANG_TEST_QSA_MODEL to a local Qwen QSA checkpoint"
             )
+        tp_size = envs.SGLANG_TEST_QSA_TP_SIZE.get()
+        if tp_size < 1:
+            raise ValueError("SGLANG_TEST_QSA_TP_SIZE must be positive")
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.log = io.StringIO()
         with envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.override(True):
@@ -38,7 +40,7 @@ class TestQwenSailQSA(CustomTestCase):
                 other_args=[
                     "--trust-remote-code",
                     "--tp-size",
-                    os.environ.get("SGLANG_TEST_QSA_TP_SIZE", "1"),
+                    str(tp_size),
                     "--linear-attn-prefill-backend",
                     "triton",
                     "--linear-attn-decode-backend",

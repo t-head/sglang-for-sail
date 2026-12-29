@@ -7,6 +7,7 @@ from functools import lru_cache
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa3_page_table_triton,
 )
@@ -16,7 +17,8 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def _resolve_fa3_qsa():
-    # Importing both wrappers can register the same custom ops twice.
+    # Only try the alternate import if the first import fails. Both wrappers
+    # register the same custom ops, even when the installed build lacks QSA.
     for name in ("flash_attn_interface", "hopper.flash_attn_interface"):
         try:
             module = importlib.import_module(name)
@@ -25,16 +27,14 @@ def _resolve_fa3_qsa():
         fn = getattr(module, "flash_attn_with_kvcache", None)
         try:
             if "qsa_allow_aiu" not in inspect.signature(fn).parameters:
-                continue
-        except (TypeError, ValueError):
-            continue
-        # A newer Python wrapper can be installed over an older extension.
-        try:
+                break
+            # A newer Python wrapper can be installed over an older extension.
             schemas = torch.ops.flash_attn_3.fwd._schemas
-        except (AttributeError, RuntimeError):
-            continue
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            break
         if any("qsa_allow_aiu" in str(schema) for schema in schemas.values()):
             return fn
+        break
     logger.warning_once("SAIL FA3 lacks the QSA interface. Using the QSA fallback.")
     return None
 
@@ -117,7 +117,7 @@ class SailFA3QSA:
                 max_seqlen_q=1,
                 softmax_scale=scaling,
                 causal=True,
-                num_splits=0,
+                num_splits=1 if is_batch_invariant_mode_enabled() else 0,
                 pack_gqa=True,
                 # Top-k does not guarantee contiguous runs of 16 tokens.
                 qsa_allow_aiu=False,

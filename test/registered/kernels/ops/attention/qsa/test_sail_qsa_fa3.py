@@ -10,6 +10,10 @@ from sglang.srt.hardware_backend.sail.attention.qwen_sparse_attn_backend import 
     SailQwenSparseAttnBackend,
 )
 from sglang.srt.layers.attention.attention_registry import create_qsa_backend
+from sglang.srt.layers.attention.qsa.mqa import (
+    tilelang_qsa_mqa_decode,
+    torch_qsa_mqa_decode,
+)
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnMetadata,
 )
@@ -19,6 +23,38 @@ from sglang.test.mem_cache_utils import routed
 from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
+
+
+class TestSailQSADecode(CustomTestCase):
+    def test_four_head_tilelang_decode_graph(self):
+        # Small integral operands make the four-head sum exactly representable.
+        torch.manual_seed(42)
+        q = torch.randint(-3, 4, (2, 4, 128), device="cuda").to(torch.bfloat16)
+        k = torch.randint(-3, 4, (4, 16, 1, 128), device="cuda").to(q.dtype)
+        pages = torch.tensor([[1, 0], [3, 2]], device="cuda", dtype=torch.int32)
+        lengths = torch.tensor([17, 29], device="cuda", dtype=torch.int32)
+
+        def decode():
+            return tilelang_qsa_mqa_decode(q, k, pages, lengths, 32, 1.0)
+
+        def check(output):
+            expected = torch_qsa_mqa_decode(q, k, pages, lengths, 32, 1.0)
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            eager = decode()
+        torch.cuda.current_stream().wait_stream(stream)
+        check(eager)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = decode()
+        graph.replay()
+        check(output)
+        lengths.copy_(torch.tensor([32, 7], device="cuda", dtype=torch.int32))
+        graph.replay()
+        check(output)
 
 
 class TestSailQSAKernel(CustomTestCase):
@@ -128,6 +164,8 @@ class TestSailQSAKernel(CustomTestCase):
         with torch.cuda.graph(graph):
             output = decode()
         for ids in ([2, 1, 0], [1, 3, 2]):
+            # Keep the captured allocation but remap the physical KV slots.
+            self.table.copy_(self.table.roll(1, dims=1))
             req.copy_(torch.tensor(ids, device="cuda"))
             lengths.copy_(torch.tensor([8, 3, 1], device="cuda"))
             idx[0, 1] = 7
