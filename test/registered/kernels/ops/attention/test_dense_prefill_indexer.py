@@ -882,28 +882,33 @@ class TestDensePrefillTopkTwoLevel(CustomTestCase):
     while this path also runs (and is what the PPU prefill uses) on PPU.
     """
 
-    # The candidate level ranks fp32 logits only; with the bf16 default (SM100,
-    # PPU) both sides would take DeepSelect, whose pick among tied bf16 scores is
-    # unspecified, so pin fp32 to compare the two levels on untied values.
+    # Ask DeepGEMM for fp32 where the backend supports it.
     @patch.object(index_logits, "index_logits_dtype", lambda: torch.float32)
     @unittest.skipIf(
         is_sail() and get_device_sm() == 80,
         "The MXFP4 indexer is unavailable on 810E",
     )
     def test_two_level_matches_dense(self):
+        score_tiles = scoring.score_tiles
+
+        def fp32_tiles(data, kv):
+            for tile, logits in score_tiles(data, kv):
+                # PPU MXFP4 always emits bf16. Both paths would use DeepSelect
+                # and could pick different tied columns. Stable ranks preserve
+                # score order, break ties by column and exercise fp32 candidates.
+                if logits.dtype == torch.bfloat16:
+                    cols = torch.arange(logits.shape[1], device=logits.device)
+                    logits.masked_fill_(
+                        cols >= data.compress_lens[tile, None], -torch.inf
+                    )
+                    logits = logits.argsort(stable=True).argsort().float()
+                self.assertEqual(logits.dtype, torch.float32)
+                yield tile, logits
+
         for ratio in (1, 2):
             with self.subTest(ratio=ratio):
                 inputs = make_inputs([(8, 8192), (4, 40000)], ratio=ratio)
-                data = scoring.DeepGEMMPrefillData(
-                    k_slots=torch.arange(inputs["kv"][0].shape[0], device="cuda"),
-                    request_starts=inputs["starts"],
-                    lens_per_request=[n for _, n in inputs["request_lengths"]],
-                    rows_per_request=[q for q, _ in inputs["request_lengths"]],
-                    compress_lens=inputs["lengths"],
-                    q_fp4=inputs["q"][0],
-                    q_sf=inputs["q"][1],
-                    weights=inputs["weights"],
-                )
+                data = prefill_data(inputs)
                 self.assertGreater(
                     int(data.compress_lens.max()) // 8,
                     inputs["topk"],
@@ -911,13 +916,14 @@ class TestDensePrefillTopkTwoLevel(CustomTestCase):
                 )
                 rows, k = data.compress_lens.shape[0], inputs["topk"]
                 dense = torch.full((rows, k), -1, dtype=torch.int32, device="cuda")
-                scoring.dense_prefill_topk(
-                    data, inputs["kv"], out=dense, two_level=False
-                )
                 two_level = torch.full_like(dense, -1)
-                scoring.dense_prefill_topk(
-                    data, inputs["kv"], out=two_level, two_level=True
-                )
+                with patch.object(scoring, "score_tiles", fp32_tiles):
+                    scoring.dense_prefill_topk(
+                        data, inputs["kv"], out=dense, two_level=False
+                    )
+                    scoring.dense_prefill_topk(
+                        data, inputs["kv"], out=two_level, two_level=True
+                    )
                 # Selection is exact, so with untied fp32 scores the two sides
                 # agree on the position set; only the emit order is unspecified.
                 for row in range(rows):
