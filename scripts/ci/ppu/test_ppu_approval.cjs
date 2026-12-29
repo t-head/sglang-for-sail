@@ -91,7 +91,7 @@ test("approval fails closed when a push or label change races the comment lookup
     f => { f.change.timestamp = "2026-11-20T10:04:00Z"; },
   ]) {
     const f = fixture();
-    f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "sail/v1.0.1";
     f.timeline[0].id = f.change.id = 1;
     f.timeline[0].actor.login = "github-actions[bot]";
     const comment = {
@@ -531,6 +531,22 @@ test("multinode host-access approval requires dedicated run-ci-ppu-multinode lab
   assert.deepEqual(await approved.resolve(multi), {approved: true, sha: head, targetBranch: base});
 });
 
+test("multi-node dispatch rejects approval withdrawn or replaced during the permission check", async () => {
+  for (const reapply of [false, true]) {
+    const f = fixture("run-ci-ppu-multinode");
+    f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+    f.timeline[0].id = 1;
+    f.github.rest.pulls.get = async () => ({data: structuredClone(f.pr)});
+    f.github.rest.repos.getCollaboratorPermissionLevel = async () => {
+      f.timeline.push({...f.timeline[0], id: 2, event: "unlabeled"});
+      if (reapply) f.timeline.push({...f.timeline[0], id: 3});
+      else f.pr.labels = [];
+      return {data: {permission: "maintain"}};
+    };
+    assert.equal(await approved(f), false);
+  }
+});
+
 test("PPU approval works with workload label alone and preserves dual-label compatibility", async () => {
   for (const label of ["run-ci-ppu", "run-ci-ppu-nightly", "run-ci-ppu-multinode", "run-ci-ppu-e2e-perf"]) {
     const single = fixture(label);
@@ -586,6 +602,7 @@ test("pr-check-comment appends PPU run-ci-ppu guidance only for PPU target branc
   }];
   for (const pr of [
     {base: {ref: "release/v1.0.0"}},
+    {base: {ref: "sail/v1.0.1"}},
     {base: {ref: "feat/child"}, stack: {base: {ref: "release/v0.5.23"}}},
   ]) {
     const theadBody = await buildBody(
@@ -664,4 +681,34 @@ test("overlapping run-ci-ppu-nightly and run-ci-ppu-multinode label events give 
     assert.deepEqual(await approved.resolve({...syncEvent, label: firstLabel}), {approved: true, sha: head, targetBranch: base});
     assert.deepEqual(await approved.resolve({...syncEvent, label: secondLabel}), {approved: true, sha: head, targetBranch: base});
   }
+});
+
+test("sail branch dispatch requires the protected v1.0.1 head, including for bots", async t => {
+  const f = fixture();
+  const branch = "sail/v1.0.1";
+  const sha = "d".repeat(40);
+  const bot = "ci[bot]";
+  f.repo.defaultBranch = "sail_ci_cd";
+  f.allowedDispatchBots = bot;
+  t.mock.method(f.github.rest.repos, "getBranch", async ({branch: name}) => ({
+    data: {name, protected: true, commit: {sha}},
+  }));
+  f.github.paginate = async () => [{name: branch, protected: true, commit: {sha}}];
+  const previous = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = previous;
+  });
+  process.env.GITHUB_TRIGGERING_ACTOR = bot;
+  Object.assign(f.context, {eventName: "workflow_dispatch", actor: bot, ref: "refs/heads/sail_ci_cd"});
+  for (const ref of [branch, sha]) {
+    assert.deepEqual(await approved.resolve({...f, ref}), {approved: true, sha});
+  }
+  for (const ref of ["sail/other", "sail/v1.0.10", "e".repeat(40)]) {
+    assert.equal(await approved({...f, ref}), false);
+  }
+  Object.assign(f.context, {ref: "refs/heads/" + branch, sha});
+  assert.equal(await approved(f), true);
+  f.github.rest.repos.getBranch = async () => ({data: {name: branch, protected: false, commit: {sha}}});
+  assert.equal(await approved(f), false);
 });

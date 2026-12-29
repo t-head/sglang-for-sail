@@ -113,7 +113,8 @@ async function approvedPullRequest(github, context, label, ref) {
   if (!manual && !await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushedAt, canWrite)) {
     return DENIED;
   }
-  if (label === "run-ci-ppu" && !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
+  if ((label === "run-ci-ppu" || label === "run-ci-ppu-multinode") &&
+      !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
     return DENIED;
   }
   const targetBranch = pr.stack != null ? (pr.stack.base?.ref || "") : pr.base.ref;
@@ -137,7 +138,7 @@ async function approvedTargetBranch(github, repo, branch) {
 }
 
 function isTrustedReleaseBranchName(branch) {
-  return branch === "yuhe/v1.0.0" || branch.startsWith("release/");
+  return branch === "yuhe/v1.0.0" || branch === "sail/v1.0.1" || branch.startsWith("release/");
 }
 
 async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
@@ -155,7 +156,7 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
   const protectedBranches = await github.paginate(github.rest.repos.listBranches, {
     ...repo, protected: true, per_page: 100,
   });
-  return protectedBranches.some(item => item.name.startsWith("release/") && item.commit?.sha === ref)
+  return protectedBranches.some(item => (item.name === "sail/v1.0.1" || item.name.startsWith("release/")) && item.commit?.sha === ref)
     ? {approved: true, sha: ref}
     : DENIED;
 }

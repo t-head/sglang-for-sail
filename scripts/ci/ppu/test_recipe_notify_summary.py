@@ -4,6 +4,7 @@
 import io
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -333,15 +334,17 @@ class NotifySummaryTest(unittest.TestCase):
         self.assertEqual(30, result["job_elapsed_s"])
 
     def test_targets_json_routes_single_target_and_does_not_fallback_on_failure(self):
+        route_secret = secrets.token_hex(16)
+        legacy_secret = secrets.token_hex(16)
         targets = {
             "default": {
                 "webhook_url": "https://example.com/robot/send?access_token=default-tok",
-                "signing_secret": "SEC-default",
+                "signing_secret": secrets.token_hex(16),
             },
             "routes": {
                 "v1.0.0": {
                     "webhook_url": "https://example.com/robot/send?access_token=v100-tok",
-                    "signing_secret": "SEC-v100",
+                    "signing_secret": route_secret,
                 }
             },
         }
@@ -354,7 +357,7 @@ class NotifySummaryTest(unittest.TestCase):
                     {
                         notify.TARGETS: json.dumps(targets),
                         notify.URL: "https://example.com/robot/send?access_token=legacy-tok",
-                        notify.SECRET: "SEC-legacy",
+                        notify.SECRET: legacy_secret,
                         "NOTIFY_REF": "yuhe/v1.0.0",
                     },
                 ),
@@ -371,7 +374,7 @@ class NotifySummaryTest(unittest.TestCase):
                 self.assertEqual(["v100-tok"], qs["access_token"])
                 expected_signed = notify.signed_url(
                     targets["routes"]["v1.0.0"]["webhook_url"],
-                    "SEC-v100",
+                    route_secret,
                     int(qs["timestamp"][0]),
                 )
                 self.assertEqual(expected_signed, req.full_url)
@@ -386,7 +389,7 @@ class NotifySummaryTest(unittest.TestCase):
                     {
                         notify.TARGETS: json.dumps(targets),
                         notify.URL: "https://example.com/robot/send?access_token=legacy-tok",
-                        notify.SECRET: "SEC-legacy",
+                        notify.SECRET: legacy_secret,
                         "NOTIFY_REF": "yuhe/v1.0.0",
                     },
                 ),
@@ -412,7 +415,7 @@ class NotifySummaryTest(unittest.TestCase):
         targets_with_default = {
             "default": {
                 "webhook_url": "https://example.com/robot/send?access_token=default-tok",
-                "signing_secret": "SEC-default",
+                "signing_secret": secrets.token_hex(16),
             },
             "routes": {
                 "v1.0.0": {
@@ -752,6 +755,8 @@ class NotifySummaryTest(unittest.TestCase):
             ("", "releases/v0.35.0", "", "v0.35.0"),
             ("", "refs/heads/releases/v0.35.0", "", "v0.35.0"),
             ("", "release/v1.1.0", "", "v1.1.0"),
+            ("", "sail/v1.0.1", "", "v1.0.1"),
+            ("", "refs/heads/sail/v1.0.1", "", "v1.0.1"),
             ("", "refs/heads/release/v1.1.0", "", "v1.1.0"),
             ("", "yuhe/v1.0.0", "", "v1.0.0"),
             ("", "refs/heads/yuhe/v1.0.0", "", "v1.0.0"),
@@ -959,7 +964,7 @@ class SGLangNotificationTest(unittest.TestCase):
             evidence.parent.mkdir()
             evidence.write_text(json.dumps(payload))
             jobs = {
-                f"release-v100 / Model Sanity ({model})": notify.JobExecution(
+                f"sail-v101 / Model Sanity ({model})": notify.JobExecution(
                     "failure", 2, 456, 30
                 )
             }
@@ -1048,7 +1053,7 @@ class SGLangNotificationTest(unittest.TestCase):
             evidence.parent.mkdir()
             evidence.write_text(json.dumps(payload))
             jobs = {
-                f"release-v100 / Model Sanity ({model}, 2x8)": notify.JobExecution(
+                f"sail-v101 / Model Sanity ({model}, 2x8)": notify.JobExecution(
                     "success", 1, 789, 7200
                 )
             }
@@ -1209,7 +1214,7 @@ class SGLangNotificationTest(unittest.TestCase):
             evidence.parent.mkdir()
             evidence.write_text(json.dumps(payload))
             jobs = {
-                f"release-v100 / Model Sanity ({model})": notify.JobExecution(
+                f"sail-v101 / Model Sanity ({model})": notify.JobExecution(
                     "success", 1, 789, 46
                 )
             }

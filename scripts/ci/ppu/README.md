@@ -3,10 +3,11 @@
 The release branch owns the SGLang serving recipes, test policies and chip-specific accuracy references (`accuracy_<key>_<chip>.json`) in `test/ppu`. Native SAIL wheels and their Recipe bundle carry the same source revision. The runner verifies the wheel inventory, archive and recipe tree before installation and records the release runtime's manifest digest.
 
 - **Fast Sanity** runs single-node `fast_sanity` policies (all `ZW-M890P` policies plus the `OAM-810E` core subset on routine PRs, expanding touched `OAM-810E` models on recipe/policy changes). The current models start directly with full-layer dummy weights. The model policy controls prefix caching. Both non-streaming and streaming probes must complete.
-- **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. It runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
+- **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. It asks the 10 shared questions in `recipe_runner.py` as independent non-streaming requests. At least 6 final answers must match, ignoring case and surrounding formatting. Only text after the last `</think>` counts when reasoning appears inline. Only `stop` responses can earn a point. A `length` response scores zero, and any other or missing finish reason fails the probe. The private `results/chat-probe-response.json` records the score and each response. A separate streaming request must complete. It then runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
+- **Four-device communication** runs `extra-test-4-gpu-ppu` before model loading when the Recipe allocation has at least four devices. On v1.0.1 it checks AllGather, AllReduce and ReduceScatter through the SGLang group coordinator.
 - **Legacy single-device sanity** runs EAGLE3 and DFlash on both board types when explicitly requested. Each test reports its original result and the runner retains the raw output privately.
 
-For PRs targeting `release/x.x.x`, review the latest push before approving PPU CI. Replace `x.x.x` with the full release version, including any `v` prefix.
+For PRs targeting `sail/v1.0.1`, review the latest push before approving PPU CI.
 
 GitHub reads `.github/workflows/slash-command-handler.yml` from the **default branch**. Its **Route release PPU commands** step selects which PR targets use `.github/scripts/ppu-slash-command.cjs`. For other targets, use the manual column.
 
@@ -14,24 +15,49 @@ PPU approval and retries require write access or higher. Put the command on the 
 
 | Action | PR comment | Manual alternative |
 | --- | --- | --- |
-| Start Fast Sanity, unit tests and Light Perf | `/tag-and-rerun-ci ppu` | Add `run-ci-ppu` |
+| Start Fast Sanity, unit tests, Light Perf and any selected Model Sanity cases | `/tag-and-rerun-ci ppu` | Add `run-ci-ppu` |
 | Approve a new push or restart the full suite | `/approve-ci` | Remove and reapply `run-ci-ppu` |
 | Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Select **Re-run failed jobs** on the PPU run |
 
 Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. PR authors can use `/rerun-failed-ci` for eligible non-PPU failures such as lint. PPU retries still require write access and an approved push. Do not add `run-ci` for PPU tests.
 
-Model Sanity still requires `run-ci-ppu-nightly`. Multi-node models (`nnodes >= 2`) require privileged host-network Pods and the additional `run-ci-ppu-multinode` label. Without it, routine Fast Sanity and unfiltered Model Sanity skip multi-node models. Explicit multi-node Model Sanity filters fail in `plan` without that approval. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
+On a routine PR, `run-ci-ppu` approves the exact Model Sanity selection, including multi-node cases. Multi-node jobs use privileged host-network Pods. Review the current push with that access in mind.
 
-For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests and Light Perf. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
+For a separate full Nightly run on a PR, use `run-ci-ppu-nightly` and add `run-ci-ppu-multinode` to include multi-node models. Without that second approval, unfiltered Nightly skips multi-node cases and explicit multi-node filters fail in `plan`. Apply the labels in either order and refresh each selected label after every push, including on forks. Nightly dispatch and reusable inputs also allow an exact model filter and reuse of a candidate build with `skip_wheel_build` and `wheel_artifact_run_id`.
 
-The CLI examples use `release/x.x.x` as the workflow branch. Substitute the branch you want to test.
+For changes in PPU scope, the PR finish check covers infrastructure selftests, the native build, runner preflight, Fast Sanity, unit tests, Light Perf and selected Model Sanity cases. The default branch dispatches the target branch’s reusable workflow, which tests the approved PR head SHA. For the standalone single-device checks, dispatch the workflow in legacy-only mode.
+
+The CLI examples use `sail/v1.0.1` as the workflow branch. Substitute the branch you want to test.
 
 ```bash
 gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
-  --ref release/x.x.x -f run_legacy_sanity=true
+  --ref sail/v1.0.1 -f run_legacy_sanity=true
 ```
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
+
+## Model Sanity execution interface for approved PRs
+
+The default-branch dispatcher can pass `pr_model_matrix` to the reusable
+`pr-test-ppu.yml` workflow. Omitting the input or passing an empty JSON
+array (including `[ ]`) skips Model Sanity and leaves `model-sanity-result`
+empty. Invalid JSON and non-array values fail validation. For requested
+cases the output is `success`, `failure` or `cancelled`, even if planning
+ends before the nested summary runs. A nonempty array lists exact allocations.
+
+```json
+[{"model":"deepseek-v4-flash-tp8","board":"ZW-M890P","nnodes":1,"ppu_count":8}]
+```
+
+The executor uses the approved PR head and the same wheel as Fast Sanity.
+It validates the filter and checks the resolved single-node and multi-node
+groups before any selected case starts. For this matrix only, the
+multi-node gate verifies `run-ci-ppu` on the same SHA. The default branch
+posts an informational PR comment when the matrix includes multi-node
+cases. Execution does not wait for a comment or another label. A failed or missing
+required group cannot produce a successful `model-sanity-result` output.
+The caller owns case selection, the empty-plan decision and the required
+merge check. Manual dispatch and full Nightly keep their existing inputs.
 
 ## Registered Unit Tests
 
@@ -115,11 +141,19 @@ optional `benchmark` blocks apply only to Light Perf. The tier block can
 disable recipe features, set the benchmark topology, and add or remove flags.
 Each case can then add or remove flags for its own workload. Cases retain their original `one_batch` or
 `one_batch_server` engine. The server benchmark uses synthetic `random-ids`
-prompts. Each shape uses the lowest throughput measured for that shape in the
+prompts. By default, each shape uses the lowest throughput measured in the
 three reference CI runs as its baseline
 ([run 1](https://github.com/t-head/sglang-for-sail/actions/runs/45749088627),
 [run 2](https://github.com/t-head/sglang-for-sail/actions/runs/45781044140),
 [run 3](https://github.com/t-head/sglang-for-sail/actions/runs/45781086154)).
+GLM-5.3 prefill uses `warmup_per_shape: true` and `samples_per_shape: 3`.
+For each input length, `one_batch` runs one unscored warmup followed by three
+measurements in the same process. The gate compares the median throughput
+with the corresponding warmed [reference median](https://github.com/t-head/sglang-for-sail/actions/runs/51487788773).
+The private JSONL retains all measured samples. Missing, extra or invalid
+samples fail the case. Other cases keep the single initial warmup and one
+measurement per shape.
+
 Policies store the original measurements in token/s.
 `threshold.min_tokens_per_s` accepts a single baseline for the entire case
 or a mapping from every declared `input_len` to its own baseline.
@@ -169,7 +203,7 @@ To dispatch the same workload from the CLI, choose a branch that provides the se
 
 ```bash
 gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
-  --ref release/x.x.x -f tier=light_perf -f model_filter=qwen3.8-27b-810e
+  --ref sail/v1.0.1 -f tier=light_perf -f model_filter=qwen3.8-27b-810e
 ```
 
 For a direct run, use the selected board with the allocation shown above and
@@ -204,7 +238,7 @@ Check [`test/ppu/README.md`](../../../test/ppu/README.md) for the exact policy s
 | Routine PR validation | Post `/tag-and-rerun-ci ppu` or apply `run-ci-ppu` | Dummy-weight Fast Sanity across all single-node `fast_sanity` policies, Light Perf, and the CPU and single-device PPU unit suites (PR Fast has no `model_filter` and stays single-node) |
 | Re-run PR CI after push / force-push | Post `/approve-ci` with `run-ci-ppu` present or reapply the label. Refresh nightly and multi-node labels separately. | Approve the new revision for each selected workload |
 | Full single-node real-weight PR gate | Apply `run-ci-ppu-nightly` only on the PR (do not add `run-ci`) | Real-weight GSM8K + microbench across all single-node `model_sanity` policies |
-| Multi-node flagship PR gate (Model Sanity) | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
+| Multi-node coverage for a separate Nightly PR run | Add `run-ci-ppu-multinode` alongside `run-ci-ppu-nightly` (do not add `run-ci`) | Enables serial multi-node (`nnodes >= 2`) real-weight Model Sanity (incremental label skips duplicating already-scheduled single-node matrix) |
 | Multi-node flagship dummy smoke (Fast Sanity) | Dispatch `pr-test-ppu.yml` or `nightly-test-ppu.yml` (`tier=fast_sanity`) with `model_filter=qwen3.8-2.4t-mxfp4` | Dummy-weight 2x8 Fast Sanity on the explicitly requested multi-node flagship |
 | Branch / framework upgrade smoke (no PR) | Dispatch `pr-test-ppu.yml` with `run_model_sanity=true` and `model_filter` | Real-weight GSM8K + microbench on 1–2 sampled `model_sanity` models |
 | On-demand Nightly spot check | Dispatch `nightly-test-ppu.yml` with `model_filter` | Real-weight GSM8K + microbench on selected `model_sanity` models (optional wheel reuse) |
@@ -213,7 +247,7 @@ Dispatch `pr-test-ppu.yml` on a same-repository maintainer branch to sample 1–
 
 ```bash
 gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
-  --ref release/x.x.x -f run_model_sanity=true \
+  --ref sail/v1.0.1 -f run_model_sanity=true \
   -f model_filter=glm-5.3-flash,deepseek-v4-flash
 ```
 
@@ -221,14 +255,14 @@ To run dummy-weight Fast Sanity on a subset of models (including `fast_sanity`-o
 
 ```bash
 gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
-  --ref release/x.x.x -f model_filter=qwen3.8-27b,deepseek-v4-flash
+  --ref sail/v1.0.1 -f model_filter=qwen3.8-27b,deepseek-v4-flash
 ```
 
 To trigger `nightly-test-ppu.yml` on demand with `model_filter` (optionally reusing a prior wheel build via `skip_wheel_build=true` and `wheel_artifact_run_id=<run_id>`):
 
 ```bash
 gh workflow run nightly-test-ppu.yml --repo t-head/sglang-for-sail \
-  --ref release/x.x.x -f model_filter=glm-5.3-flash,deepseek-v4-flash
+  --ref sail/v1.0.1 -f model_filter=glm-5.3-flash,deepseek-v4-flash
 ```
 
 ### Troubleshooting Skipped Reruns & Stale-Label Failures

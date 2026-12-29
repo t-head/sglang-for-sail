@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from statistics import median
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -41,6 +42,22 @@ from ppu_recipe import (
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
 RESULTS = Path(os.environ.get("PPU_CI_ARTIFACT_DIR", "/artifacts")) / "results"
+MODEL_SANITY_MIN_CORRECT = 6
+MODEL_SANITY_QUESTIONS = (
+    ("What is the capital of France? Reply with the city name only.", "Paris"),
+    ("Compute 6 * 7 and reply with the integer only.", "42"),
+    ("What is the capital of Japan? Reply with the city name only.", "Tokyo"),
+    ("Which planet is called the Red Planet? Reply with one word.", "Mars"),
+    ("Which day comes immediately after Monday? Reply with one word.", "Tuesday"),
+    ("What is the opposite of hot? Reply with one word.", "cold"),
+    ("Which planet do we live on? Reply with one word.", "Earth"),
+    (
+        "What is the first month of the Gregorian calendar? Reply with one word.",
+        "January",
+    ),
+    ("What is the first letter of the English alphabet? Reply with one letter.", "A"),
+    ("What color is a clear daytime sky? Reply with one word.", "blue"),
+)
 MODEL_SANITY_READY_TIMEOUTS = {
     # GLM's 141-shard cold load took 63 minutes on TP4 before CUDA graph capture and DeepGEMM warmup.
     "zai-org/GLM-5.3": 6600,
@@ -853,11 +870,63 @@ def server(
             raise wait_error
 
 
+def _chat_completion(payload):
+    with request(
+        "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
+    ) as response:
+        return json.load(response)["choices"][0]
+
+
+def _score_model_sanity(payload):
+    answers = []
+    protocol_error = None
+    for prompt, expected in MODEL_SANITY_QUESTIONS:
+        messages = [{"role": "user", "content": prompt}]
+        answer = _chat_completion({**payload, "messages": messages})
+        entry = {
+            "prompt": prompt,
+            "expected": expected,
+            "correct": False,
+            "response": answer,
+        }
+        answers.append(entry)
+        finish = answer.get("finish_reason")
+        if finish not in ("stop", "length"):
+            protocol_error = (
+                f"incomplete non-streaming response (finish_reason={finish!r})"
+            )
+            break
+        # Without a reasoning parser, GLM returns reasoning and the answer together.
+        content = answer["message"].get("content")
+        final = content.rsplit("</think>", 1)[-1] if isinstance(content, str) else ""
+        # A truncated answer can look correct even when it is only a prefix.
+        entry["correct"] = finish == "stop" and (
+            final.strip(" \t\r\n*_`'\".!").casefold() == expected.casefold()
+        )
+
+    correct = sum(item["correct"] for item in answers)
+    report = {
+        "correct": correct,
+        "total": len(answers),
+        "required": MODEL_SANITY_MIN_CORRECT,
+        "answers": answers,
+    }
+    (RESULTS / "chat-probe-response.json").write_text(json.dumps(report) + "\n")
+    if protocol_error is not None:
+        raise ValueError(protocol_error)
+    score = f"Model Sanity scored {correct}/{len(answers)} correct (need {MODEL_SANITY_MIN_CORRECT})"
+    print(score, flush=True)
+    if correct < MODEL_SANITY_MIN_CORRECT:
+        raise ValueError(score)
+
+
 def probes(cfg, *, fast):
     phase("chat_probe")
+    # Reuse the first scored question for one unscored streaming protocol check.
+    prompt = cfg["prompt"] if fast else MODEL_SANITY_QUESTIONS[0][0]
     payload = {
         "model": MODEL,
-        "messages": [{"role": "user", "content": cfg["prompt"]}],
+        "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
         "seed": cfg.get("seed", 42),
         "max_tokens": cfg["max_tokens"],
@@ -866,6 +935,15 @@ def probes(cfg, *, fast):
         payload.update(
             (key, cfg[key]) for key in ("temperature", "top_p", "top_k") if key in cfg
         )
+        answer = _chat_completion(payload)
+        (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
+        message = answer["message"]
+        text_fields = (message.get("content"), message.get("reasoning_content"))
+        if (
+            not any(isinstance(field, str) and field.strip() for field in text_fields)
+            or not answer["finish_reason"]
+        ):
+            raise ValueError("incomplete non-streaming response")
     else:
         if "thinking" in cfg:
             if cfg["thinking"] is not None:
@@ -874,23 +952,7 @@ def probes(cfg, *, fast):
             payload["thinking"] = {"type": "disabled"}
         if "chat_template_kwargs" in cfg:
             payload["chat_template_kwargs"] = cfg["chat_template_kwargs"]
-    with request(
-        "/v1/chat/completions", json.dumps(payload).encode(), timeout=180
-    ) as response:
-        answer = json.load(response)["choices"][0]
-    (RESULTS / "chat-probe-response.json").write_text(json.dumps(answer) + "\n")
-    message = answer["message"]
-    content = message.get("content")
-    text_fields = (content, message.get("reasoning_content")) if fast else (content,)
-    if (
-        not any(isinstance(field, str) and field.strip() for field in text_fields)
-        or not answer["finish_reason"]
-    ):
-        raise ValueError("incomplete non-streaming response")
-    if not fast and not re.search(
-        r"(?<!\d)" + re.escape(cfg["expected_substring"]) + r"(?!\d)", content
-    ):
-        raise ValueError("deterministic sanity answer did not match")
+        _score_model_sanity(payload)
 
     payload["stream"] = True
     token_seen = False
@@ -1976,12 +2038,16 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
     )
     throughput_ratio = 1 - threshold.get("allowed_drop_ratio", 0)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
-    measured = set()
-    measurements = []
-    passed = True
+    samples = case.get("samples_per_shape", 1)
+    by_shape = {}
     for row in rows:
         key = (row["batch_size"], row["input_len"], row["output_len"])
-        if row["run_name"] != case["id"] or key not in expected or key in measured:
+        group = by_shape.setdefault(key, [])
+        if (
+            row["run_name"] != case["id"]
+            or key not in expected
+            or len(group) >= samples
+        ):
             raise ValueError(f"{case['id']}: unexpected or duplicate one_batch result")
         if (
             engine == "one_batch_server"
@@ -1990,23 +2056,30 @@ def check_one_batch_results(output, case, *, engine="one_batch"):
             raise ValueError(
                 f"{case['id']}: server did not generate the requested tokens"
             )
-        measured.add(key)
-        value = row.get(threshold["metric"])
-        valid_throughput = type(value) in (int, float) and 0 <= value < math.inf
-        if valid_throughput:
-            measurements.append(
-                {
-                    "batch_size": key[0],
-                    "input_len": key[1],
-                    "output_len": key[2],
-                    "tokens_per_s": value,
-                }
-            )
-        passed &= valid_throughput and value >= floors[key[1]] * throughput_ratio
-    if measured != expected:
+        group.append(row.get(threshold["metric"]))
+    missing = [key for key in expected if len(by_shape.get(key, ())) != samples]
+    if missing:
         raise ValueError(
-            f"{case['id']}: missing one_batch results for {sorted(expected - measured)}"
+            f"{case['id']}: missing one_batch results for {sorted(missing)}"
         )
+
+    passed = True
+    measurements = []
+    for (batch_size, length, output_len), values in by_shape.items():
+        # A median must not hide a failed or malformed sample.
+        if not all(type(v) in (int, float) and 0 < v < math.inf for v in values):
+            passed = False
+            continue
+        value = median(values)
+        measurements.append(
+            {
+                "batch_size": batch_size,
+                "input_len": length,
+                "output_len": output_len,
+                "tokens_per_s": value,
+            }
+        )
+        passed &= value >= floors[length] * throughput_ratio
     return passed, measurements
 
 
@@ -2118,6 +2191,8 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
         case_id = case["id"]
         worker_args, node_rank = light_perf_worker_args(config, os.environ)
         env = {**os.environ, **config["server_env"]}
+        if case.get("warmup_per_shape"):
+            env["SGLANG_BENCHMARK_WARMUP_PER_SHAPE"] = "1"
         multi_node = config["nodes"] > 1
         if multi_node:
             shared_results = Path(os.environ["PPU_CI_WORKER_ARTIFACT_DIR"])
@@ -2135,7 +2210,13 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
             "--batch-size",
             str(shape["batch_size"]),
             "--input-len",
-            *map(str, shape["input_len"]),
+            # one_batch iterates the Cartesian product in order. Keep all
+            # samples of each length together in the same model process.
+            *(
+                str(length)
+                for length in shape["input_len"]
+                for _ in range(case.get("samples_per_shape", 1))
+            ),
             "--output-len",
             str(shape["output_len"]),
             "--run-name",

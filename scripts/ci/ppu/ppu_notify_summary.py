@@ -190,7 +190,7 @@ def _extract_version(raw, *, allow_bare_version=True):
         branch = candidate[len("refs/heads/") :]
         if branch == "main":
             return "main"
-        for prefix in ("releases/", "release/", "yuhe/"):
+        for prefix in ("releases/", "release/", "yuhe/", "sail/"):
             if branch.startswith(prefix):
                 version = branch[len(prefix) :]
                 if (
@@ -202,7 +202,7 @@ def _extract_version(raw, *, allow_bare_version=True):
         return ""
     if candidate == "main":
         return "main"
-    for prefix in ("releases/", "release/", "yuhe/"):
+    for prefix in ("releases/", "release/", "yuhe/", "sail/"):
         if candidate.startswith(prefix):
             version = candidate[len(prefix) :]
             if version != "main" and len(version) <= 64 and VERSION.fullmatch(version):

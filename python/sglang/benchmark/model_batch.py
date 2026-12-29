@@ -1156,32 +1156,26 @@ def latency_test(
         set_cpu_affinity=get_bool_env_var("SGLANG_SET_CPU_AFFINITY"),
     )
 
-    # Prepare inputs for warm up
-    # Shorter decoding to speed up the warmup.
-    warmup_output_len = min(32, bench_args.output_len[0])
-    reqs = prepare_synthetic_inputs_for_latency_test(
-        bench_args.batch_size[0],
-        bench_args.input_len[0],
-        output_len=warmup_output_len,
-    )
-
-    # Warm up
-    rank_print("Warmup ...")
-    latency_test_run_once(
-        dataclasses.replace(bench_args, log_decode_step=0),
-        model_runner,
-        rank_print,
-        reqs,
-        bench_args.batch_size[0],
-        bench_args.input_len[0],
-        warmup_output_len,
-        profile=False,
-    )
-
-    rank_print("Benchmark ...")
-
     custom_inputs = _read_prompts_from_file(bench_args.prompt_filename, rank_print)
     custom_inputs = [tokenizer.encode(p.strip()) for p in custom_inputs]
+    result_list = _run_latency_sweep(
+        bench_args, model_runner, rank_print, tp_rank, custom_inputs
+    )
+
+    # Write results in jsonlines format on rank 0.
+    if tp_rank == 0 and bench_args.result_filename:
+        with open(bench_args.result_filename, "a") as fout:
+            for result in result_list:
+                fout.write(json.dumps(result) + "\n")
+
+    if cfg.tp_size > 1:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+def _run_latency_sweep(bench_args, model_runner, rank_print, tp_rank, custom_inputs):
+    warmup_per_shape = envs.SGLANG_BENCHMARK_WARMUP_PER_SHAPE.get()
+    warmed_shapes = set()
     custom_input_len = len(custom_inputs)
 
     # Run the sweep
@@ -1209,6 +1203,30 @@ def latency_test(
                     [bs_aligned_inputs[-1]] * (bs - custom_input_len)
                 )
 
+        shape = (bs, il, ol)
+        if not warmed_shapes or (warmup_per_shape and shape not in warmed_shapes):
+            rank_print(f"Warmup {shape} ..." if warmup_per_shape else "Warmup ...")
+            warmup_output_len = min(32, ol)
+            # The forward pass mutates requests. Always time a fresh batch.
+            warmup_reqs = prepare_synthetic_inputs_for_latency_test(
+                bs,
+                il,
+                bs_aligned_inputs if warmup_per_shape else None,
+                output_len=warmup_output_len,
+            )
+            latency_test_run_once(
+                dataclasses.replace(bench_args, log_decode_step=0),
+                model_runner,
+                rank_print,
+                warmup_reqs,
+                bs,
+                il,
+                warmup_output_len,
+                profile=False,
+            )
+            warmed_shapes.add(shape)
+            rank_print("Benchmark ...")
+
         reqs = prepare_synthetic_inputs_for_latency_test(
             bs, il, bs_aligned_inputs, output_len=ol
         )
@@ -1227,15 +1245,7 @@ def latency_test(
         if ret is not None:
             result_list.append(ret)
 
-    # Write results in jsonlines format on rank 0.
-    if tp_rank == 0 and bench_args.result_filename:
-        with open(bench_args.result_filename, "a") as fout:
-            for result in result_list:
-                fout.write(json.dumps(result) + "\n")
-
-    if cfg.tp_size > 1:
-        destroy_model_parallel()
-        destroy_distributed_environment()
+    return result_list
 
 
 def main(server_args, bench_args):

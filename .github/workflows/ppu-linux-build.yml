@@ -2,7 +2,7 @@ name: PPU Linux Build
 
 on:
   push:
-    branches: [release/v1.0.0]
+    branches: [sail/v1.0.1]
   workflow_dispatch:
 
 env:
@@ -15,6 +15,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || github.ref_protected
     name: Build cuda-free wheels
     # PPU SDK, the PPU build of torch, and the Rust toolchain are preinstalled; the working directory is filled by the checkout below.
     runs-on: 8-ppu-m890p

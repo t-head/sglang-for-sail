@@ -4377,7 +4377,8 @@ def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> Non
         keys = {"id", "input", "threshold"}
         _check_keys(
             case,
-            allowed=keys | {"engine", "cache", "preset"},
+            allowed=keys
+            | {"engine", "cache", "preset", "warmup_per_shape", "samples_per_shape"},
             required=keys,
             context=location,
         )
@@ -4416,6 +4417,16 @@ def _validate_light_perf(tier, recipe_path: Path | None, *, context: str) -> Non
             )
         ):
             raise ValidationError(f"{location}: expected positive, distinct shapes")
+        if "warmup_per_shape" in case or "samples_per_shape" in case:
+            if engine != "one_batch" or shape["output_len"] != 1:
+                raise ValidationError(
+                    f"{location}: warmup_per_shape and samples_per_shape require one_batch prefill"
+                )
+            if type(case.get("warmup_per_shape", False)) is not bool:
+                raise ValidationError(f"{location}: warmup_per_shape must be a boolean")
+            samples = case.get("samples_per_shape", 1)
+            if type(samples) is not int or samples not in (1, 3):
+                raise ValidationError(f"{location}: samples_per_shape must be 1 or 3")
         keys = {"metric", "min_tokens_per_s"}
         threshold = _check_keys(
             case["threshold"],

@@ -417,6 +417,8 @@ class Envs:
     # In seconds. If a warmup forward batch takes longer than this, the server will crash to prevent hanging.
     # Recommend to increase warmup timeout to 1800 to accommodate some kernel JIT precache e.g. deep gemm
     SGLANG_WARMUP_TIMEOUT = EnvFloat(-1)
+    # Warm up each distinct model_batch shape before taking measurements.
+    SGLANG_BENCHMARK_WARMUP_PER_SHAPE = EnvBool(False)
     # Readiness timeout in seconds for a server spawned by an HTTP benchmark.
     SGLANG_BENCH_SERVER_STARTUP_TIMEOUT = EnvPositiveInt(None)
     # Largest M the startup bf16 GEMM warmup covers (the prefill chunk; about
