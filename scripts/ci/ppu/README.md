@@ -138,8 +138,11 @@ environment variable alone does not trigger every model.
 - `pr-test-ppu-finish` requires successful execution and checked evidence
   for every selected policy. Planning errors, missing results, failures,
   cancellations and timeouts block merge. Retry failed jobs only while the
-  same push remains approved. A later Copilot recommendation requires a full
-  restart to produce a new plan.
+  same push remains approved. Before reporting success, the finish job checks
+  the latest eligible Copilot recommendation against the executed cases.
+  If a same-SHA review in rounds 1–3 adds a missing case, use **Re-run all
+  jobs** to plan and execute it. A changed reason or an already covered case
+  does not require a restart.
 - The plan records the approved branch activity ID and workflow attempt.
   A new push invalidates the previous approval and results even when it
   restores the same SHA. Review and approve the new push, then run the

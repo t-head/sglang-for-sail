@@ -237,6 +237,7 @@ jobs:
       push_id: ${{ needs.pr-gate.outputs.push_id }}
       attempt: ${{ github.run_attempt }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      advice_catalog: ${{ steps.plan.outputs.advice_catalog }}
       count: ${{ steps.plan.outputs.count }}
       multinode_reasons: ${{ steps.plan.outputs.multinode_reasons }}
     env:
@@ -643,11 +644,21 @@ jobs:
               core.notice(message);
               await core.summary.addRaw(`### SKIP — ${message}`, true).write();
             }
-      - name: Recheck blocking threads before reporting success
+      - name: Install the Model Sanity recommendation parser
+        if: >-
+          needs.plan-model-sanity.result == 'success' &&
+          needs.plan-model-sanity.outputs.advice_catalog != '[]' &&
+          needs.copilot-review-gate.outputs.copilot_advice == 'true'
+        run: python3 -m pip install --quiet --target "$RUNNER_TEMP/review-parser" 'markdown-it-py>=3,<5'
+      - name: Recheck blocking threads and Model Sanity coverage before reporting success
         if: steps.docs.outputs.result != 'true'
-        timeout-minutes: 2
+        timeout-minutes: 7
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
+          PYTHONPATH: ${{ runner.temp }}/review-parser
+          MODEL_SANITY_RESULT: ${{ needs.plan-model-sanity.result }}
+          MODEL_SANITY_MATRIX: ${{ needs.plan-model-sanity.outputs.matrix }}
+          ADVICE_CATALOG: ${{ needs.plan-model-sanity.outputs.advice_catalog }}
         run: python3 -B scripts/ci/ppu/copilot_review.py

@@ -122,24 +122,41 @@ def review_threads(repo, pr, sha):
         yield from pull["reviewThreads"]["nodes"]
 
 
-def review_snapshot(repo, pr):
-    reviews = pages(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
-    return blocking_reviews(r for page in reviews for r in page)
+def pull_items(repo, pr, endpoint):
+    results = pages(f"repos/{repo}/pulls/{pr}/{endpoint}?per_page=100")
+    if not results:
+        raise RuntimeError(f"No {endpoint} response from GitHub")
+    return [item for page in results for item in page]
 
 
-def check(repo, pr, sha, wait_seconds):
+def check(repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=()):
     deadline = time.monotonic() + wait_seconds
     while True:
-        rounds, active = review_snapshot(repo, pr)
+        reviews = pull_items(repo, pr, "reviews")
+        rounds, active = blocking_reviews(reviews)
         number = rounds.get(sha, len(rounds) + 1)
         required = number <= BLOCKING_ROUNDS
         blockers = list(unresolved(review_threads(repo, pr, sha), active))
         if required and sha not in rounds:
             blockers.append(f"Waiting for Copilot review of {sha} (round {number}).")
+        if not blockers and required and advice_catalog:
+            # Only the finish job has a verified execution matrix. Read inline
+            # recommendations inside the same review snapshot as the threads.
+            from pr_model_sanity import copilot_advice
+
+            comments = pull_items(repo, pr, "comments")
+            advice = copilot_advice(sha, reviews, comments, advice_catalog)
+            missing = advice.keys() - executed
+            if missing:
+                raise SystemExit(
+                    "::error::Copilot added required Model Sanity cases missing "
+                    f"from this run: {', '.join(sorted(missing))}. "
+                    "Re-run all jobs to generate and execute a new plan."
+                )
         if not blockers:
             # A same-SHA review can add a thread between the REST and GraphQL
             # reads. Only changes to blocking rounds invalidate a clean snapshot.
-            latest, live = review_snapshot(repo, pr)
+            latest, live = blocking_reviews(pull_items(repo, pr, "reviews"))
             if (
                 active != live
                 or list(rounds)[:BLOCKING_ROUNDS] != list(latest)[:BLOCKING_ROUNDS]
@@ -167,11 +184,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wait-seconds", type=int, default=0)
     args = parser.parse_args()
+    catalog = set()
+    executed = set()
+    if os.environ.get("MODEL_SANITY_RESULT") == "success":
+        catalog = set(json.loads(os.environ["ADVICE_CATALOG"]))
+        executed = {
+            row["model"] for row in json.loads(os.environ["MODEL_SANITY_MATRIX"])
+        }
     use_advice = check(
         os.environ["GITHUB_REPOSITORY"],
         os.environ["PR"],
         os.environ["PR_HEAD"],
         args.wait_seconds,
+        advice_catalog=catalog,
+        executed=executed,
     )
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"copilot_advice={str(use_advice).lower()}", file=output)

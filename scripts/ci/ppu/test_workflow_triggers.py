@@ -1388,6 +1388,45 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     self.assertFalse(result[target])
                     self.assertFalse(result["selection"])
 
+    def test_finish_rechecks_advice_against_the_verified_plan(self):
+        jobs = self.workflows["pr"]["jobs"]
+        planner = jobs["plan-model-sanity"]
+        self.assertEqual(
+            planner["outputs"]["advice_catalog"],
+            "${{ steps.plan.outputs.advice_catalog }}",
+        )
+        steps = jobs["pr-test-ppu-finish"]["steps"]
+        install, recheck = steps[-2:]
+        self.assertIn("markdown-it-py", install["run"])
+        self.assertIn("copilot_review.py", recheck["run"])
+        for name, expr in {
+            "MODEL_SANITY_RESULT": "result",
+            "MODEL_SANITY_MATRIX": "outputs.matrix",
+            "ADVICE_CATALOG": "outputs.advice_catalog",
+        }.items():
+            self.assertEqual(
+                recheck["env"][name], "${{ needs.plan-model-sanity." + expr + " }}"
+            )
+        for result, catalog, blocking, expected in (
+            ("success", '["model-a"]', "true", True),
+            ("success", '["model-a"]', "false", False),
+            ("success", "[]", "true", False),
+            ("skipped", "", "true", False),
+        ):
+            scope = {
+                "needs": {
+                    "plan-model-sanity": {
+                        "result": result,
+                        "outputs": {"advice_catalog": catalog},
+                    },
+                    "copilot-review-gate": {"outputs": {"copilot_advice": blocking}},
+                }
+            }
+            self.assertEqual(
+                self.evaluate_workflow({"install": install["if"]}, scope)["install"],
+                expected,
+            )
+
     def test_request_requires_approved_fork_sha_and_advice_requires_blocking_round(
         self,
     ):

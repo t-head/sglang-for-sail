@@ -37,6 +37,18 @@ def page(sha, *threads, state="OPEN"):
     return {"data": {"repository": {"pullRequest": pull}}}
 
 
+def suggestion(n, body, **extra):
+    return {
+        "user": {"type": "Bot", "id": gate.COPILOT},
+        "pull_request_review_id": n,
+        "original_commit_id": "a",
+        "subject_type": "line",
+        "original_line": 12,
+        "body": body,
+        **extra,
+    }
+
+
 class TestCopilotReview(unittest.TestCase):
     def test_rounds_use_first_submission_per_sha_and_only_the_copilot_bot(self):
         reviews = [
@@ -126,6 +138,67 @@ class TestCopilotReview(unittest.TestCase):
             gate, "pages", side_effect=[three, [page("d", thread(4))], four]
         ):
             self.assertFalse(gate.check("org/repo", 42, "d", 0))
+
+    def test_finish_requires_a_replan_only_for_missing_eligible_cases(self):
+        reviews = [[review(1, "a"), review(2, "a")]]
+        marker = 'PPU_SANITY_V1={"model-b":"new coverage"}'
+        threads = [page("a", thread(2, marker))]
+        comments = [
+            [suggestion(1, 'PPU_SANITY_V1={"model-a":"old"}')],
+            [suggestion(2, marker)],
+        ]
+        for executed in (set(), {"model-a"}, {"model-b"}):
+            with (
+                self.subTest(executed=executed),
+                patch.object(
+                    gate, "pages", side_effect=[reviews, threads, comments, reviews]
+                ),
+            ):
+                args = dict(advice_catalog={"model-a", "model-b"}, executed=executed)
+                if "model-b" in executed:
+                    self.assertTrue(gate.check("org/repo", 42, "a", 0, **args))
+                else:
+                    with self.assertRaisesRegex(SystemExit, "model-b.*Re-run all jobs"):
+                        gate.check("org/repo", 42, "a", 0, **args)
+
+    def test_finish_ignores_ineligible_advice_and_rechecks_review_ids(self):
+        reviews = [[review(1, "a")]]
+        marker = 'PPU_SANITY_V1={"model-a":"coverage"}'
+        for comment in (
+            suggestion(1, marker, in_reply_to_id=42),
+            suggestion(1, marker, original_commit_id="old"),
+            suggestion(1, 'PPU_SANITY_V1={"unknown":"invalid"}'),
+            suggestion(1, 'PPU_SANITY_V1={"skip":"docs"}'),
+        ):
+            with patch.object(
+                gate, "pages", side_effect=[reviews, [page("a")], [[comment]], reviews]
+            ):
+                self.assertTrue(
+                    gate.check("org/repo", 42, "a", 0, advice_catalog={"model-a"})
+                )
+        retry = [[review(1, "a"), review(2, "a")]]
+        with patch.object(
+            gate,
+            "pages",
+            side_effect=[reviews, [page("a")], [[suggestion(2, marker)]], retry],
+        ):
+            with self.assertRaises(SystemExit):
+                gate.check("org/repo", 42, "a", 0, advice_catalog={"model-a"})
+
+    def test_finish_skips_advice_for_recipe_only_and_advisory_rounds(self):
+        first = [review(1, "a")]
+        fourth = first + [review(2, "b"), review(3, "c"), review(4, "d")]
+        for reviews, sha, catalog in ((first, "a", set()), (fourth, "d", {"model-a"})):
+            with patch.object(
+                gate, "pages", side_effect=[[reviews], [page(sha)], [reviews]]
+            ) as reads:
+                self.assertEqual(
+                    gate.check("org/repo", 42, sha, 0, advice_catalog=catalog),
+                    sha == "a",
+                )
+                self.assertFalse(
+                    any("/comments?" in call.args[0] for call in reads.call_args_list)
+                )
 
     def test_retry_transient_api_errors_but_fail_closed_after_three_attempts(self):
         failure = subprocess.CalledProcessError(1, "gh")

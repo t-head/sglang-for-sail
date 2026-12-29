@@ -468,9 +468,12 @@ class PRModelSanityTest(unittest.TestCase):
         self.assertEqual(empty["matrix"], "[]")
         self.assertEqual(empty["count"], "0")
         self.assertEqual(empty["multinode_reasons"], "{}")
+        self.assertEqual(empty["advice_catalog"], "[]")
         plan = {"fixture-multi": "Never include this review text in the dispatch"}
         matrix = select_matrix("head", [], [], set(plan), plan)
-        outputs = dispatch_outputs("head", matrix)
+        catalog = {"fixture-multi", "fixture-base"}
+        outputs = dispatch_outputs("head", matrix, advice_catalog=catalog)
+        self.assertEqual(json.loads(outputs["advice_catalog"]), sorted(catalog))
         self.assertEqual(
             json.loads(outputs["matrix"]),
             [
