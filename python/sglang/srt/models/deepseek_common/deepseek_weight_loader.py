@@ -171,6 +171,93 @@ def _dequant_indexer_shard(
     return block_quant_dequant(weight, scale, block_size, torch.bfloat16)
 
 
+def _kv_b_is_transposed(
+    w: torch.Tensor,
+    weight_scale: torch.Tensor,
+    label: str,
+    out_features: Optional[int] = None,
+    *,
+    square_transposed: Optional[bool] = None,
+) -> bool:
+    """Locate the rank-local output axis before dequantization or requantization.
+
+    The absorbed-MLA split below unflattens dim 0 as the output-channel axis,
+    which is the checkpoint layout. A post_load pass that runs after
+    ``process_weights_after_loading`` (glm_loop ``rebind_shared_parameters``)
+    sees the channel-wise methods' transposed ``[input, output]`` weight
+    instead, so align the per-channel scale with whichever axis actually
+    carries the output channels.
+
+    The rank-local output width distinguishes non-square layouts even with
+    a per-tensor scale. For square shards the caller must identify the load
+    phase: checkpoint rows are outputs, postprocessed rows are inputs.
+    """
+    n_channels = weight_scale.numel()
+
+    transposed: Optional[bool] = None
+    if out_features is not None:
+        if w.shape[0] == w.shape[1] == out_features:
+            if square_transposed is None:
+                raise RuntimeError(
+                    f"{label}: square weight {tuple(w.shape)} needs an explicit layout"
+                )
+            transposed = square_transposed
+        elif w.shape[0] == out_features:
+            transposed = False
+        elif w.shape[1] == out_features:
+            transposed = True
+        else:
+            raise RuntimeError(
+                f"{label}: kv_b_proj weight {tuple(w.shape)} matches neither axis of "
+                f"the module's {out_features} output features; the MLA split would "
+                "build w_kc/w_vc from the wrong orientation."
+            )
+    elif n_channels > 1 and w.shape[0] == w.shape[1] == n_channels:
+        raise RuntimeError(
+            f"{label}: square weight {tuple(w.shape)} with {n_channels} "
+            "per-channel scales cannot tell which axis carries the output "
+            "channels; refusing to guess rather than silently building "
+            "incorrect w_kc/w_vc."
+        )
+
+    if transposed is None:
+        # No module signal: fall back to the scale count, which is unambiguous
+        # for a non-square per-channel shard (the shapes GLM ships).
+        if n_channels > 1 and n_channels not in (w.shape[0], w.shape[1]):
+            raise RuntimeError(
+                f"{label}: kv_b_proj weight {tuple(w.shape)} has no axis matching "
+                f"{n_channels} per-channel scales"
+            )
+        transposed = n_channels > 1 and w.shape[0] != n_channels
+
+    return transposed
+
+
+def _channelwise_dequant_kv_b(
+    w: torch.Tensor,
+    weight_scale: torch.Tensor,
+    label: str,
+    out_features: Optional[int] = None,
+    *,
+    square_transposed: Optional[bool] = None,
+) -> torch.Tensor:
+    """Dequantize to bf16 in checkpoint [output, input] orientation."""
+    transposed = _kv_b_is_transposed(
+        w, weight_scale, label, out_features, square_transposed=square_transposed
+    )
+    n_channels = weight_scale.numel()
+    if n_channels == 1:
+        # Per-tensor scale: broadcasts the same in either layout, but the result
+        # still has to be returned as [output, input].
+        out = w.to(torch.bfloat16) * weight_scale.to(torch.bfloat16)
+        return out.t().contiguous() if transposed else out
+    if transposed:
+        scale = weight_scale.reshape(1, n_channels)
+        return (w.to(torch.bfloat16) * scale.to(torch.bfloat16)).t().contiguous()
+    scale = weight_scale.reshape(n_channels, 1)
+    return w.to(torch.bfloat16) * scale.to(torch.bfloat16)
+
+
 def _load_fused_indexer_wk(
     name: str,
     loaded_weight: torch.Tensor,
@@ -683,6 +770,8 @@ class DeepseekV2WeightLoaderMixin:
         self,
         is_nextn: bool = False,
         weight_names: Optional[Iterable[str]] = None,
+        *,
+        after_quantization: bool = False,
     ) -> None:
         """Post-process weights after loading.
 
@@ -694,6 +783,7 @@ class DeepseekV2WeightLoaderMixin:
         Args:
             is_nextn: Whether processing NextN weights
             weight_names: Optional list of loaded weight names to determine which layers to process
+            after_quantization: Refresh readable projections after the quantizer's layout conversion.
         """
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
@@ -754,6 +844,13 @@ class DeepseekV2WeightLoaderMixin:
             elif isinstance(
                 self_attn.kv_b_proj.quant_method, CompressedTensorsLinearMethod
             ) and isinstance(self_attn.kv_b_proj.scheme, CompressedTensorsWNA16):
+                if after_quantization and self_attn.kv_b_proj.wna16_repacked:
+                    # The repack is irreversible. Keep this owner's original pair.
+                    if self_attn.w_kc is None or self_attn.w_vc is None:
+                        raise RuntimeError(
+                            "Repacked WNA16 projection lacks absorbed MLA weights"
+                        )
+                    continue
                 # Still in the checkpoint layout: the kernel repack runs after
                 # load_weights.
                 w = self_attn.kv_b_proj.scheme.dequantize_weight(self_attn.kv_b_proj)
@@ -858,8 +955,24 @@ class DeepseekV2WeightLoaderMixin:
 
                     if _is_sail:
                         # dequant channel-wise fp8 to bf16
-                        w = w.to(torch.bfloat16) * weight_scale.to(torch.bfloat16)
+                        w = _channelwise_dequant_kv_b(
+                            w,
+                            weight_scale,
+                            "fp8 channel-wise kv_b_proj",
+                            out_features=self_attn.kv_b_proj.output_size_per_partition,
+                            square_transposed=after_quantization,
+                        )
                     else:
+                        # The requantizer broadcasts scales down rows, and the
+                        # absorbed MLA split always takes heads from dim 0.
+                        if after_quantization and _kv_b_is_transposed(
+                            weight,
+                            weight_scale,
+                            "fp8 kv_b_proj",
+                            self_attn.kv_b_proj.output_size_per_partition,
+                            square_transposed=True,
+                        ):
+                            weight = weight.t().contiguous()
                         w, scale = channel_quant_to_tensor_quant(weight, weight_scale)
                         self_attn.w_scale = scale
 
@@ -877,8 +990,12 @@ class DeepseekV2WeightLoaderMixin:
                     )
                 else:
                     # channel-wise int8 need it
-                    w = w.to(torch.bfloat16) * self_attn.kv_b_proj.weight_scale.to(
-                        torch.bfloat16
+                    w = _channelwise_dequant_kv_b(
+                        w,
+                        self_attn.kv_b_proj.weight_scale,
+                        "int8 channel-wise kv_b_proj",
+                        out_features=self_attn.kv_b_proj.output_size_per_partition,
+                        square_transposed=after_quantization,
                     )
 
             # GLM ships kv_b_proj as bf16, which falls back to torch.bmm. Quantize to

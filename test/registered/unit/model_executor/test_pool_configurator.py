@@ -586,6 +586,68 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
 
+    def test_glm_loop_swa_allocation_matches_capacity(self):
+        """Check both banks and a private NextN layer with noncontiguous full layers."""
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+        from sglang.srt.model_executor.pool_configurator import (
+            create_memory_pool_configurator,
+        )
+
+        mr = _make_model_runner(
+            self,
+            use_mla_backend=True,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0, 1, 4, 5],
+            swa_attention_layer_ids=[2, 3],
+            swa_kv_lora_rank=512,
+            swa_qk_rope_head_dim=64,
+            swa_full_tokens_ratio=0.5,
+        )
+        _configure_dsa_model(mr)
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+        hf = mr.model_config.hf_config
+        hf.indexer_types = ["full", "shared", "shared", "shared", "full", "shared"]
+        # A non-loop model keeps its raw window geometry and all index rows.
+        cases = [
+            ("GlmMoeDsaForCausalLM", 656, None, None),
+            ("GlmLoopForConditionalGeneration", 576, None, [False, True] * 2),
+            ("GlmLoopForConditionalGeneration", 656, 656, [False, True] * 2),
+        ]
+        hf.loop_prelude_layers, hf.loop_layers = 0, 2
+        hf.loop_cycles, hf.loop_coda_layers = 2, 2
+        for arch, full_width, packed_width, skip in cases:
+            hf.architectures = [arch]
+            with (
+                self.subTest(arch=arch, full_width=full_width),
+                mock_cpu_env(kv_size=1),
+                patch.object(
+                    kcc, "calculate_mla_kv_cache_dim", return_value=full_width
+                ),
+                patch.object(kcc, "SWAKVPool") as pool,
+            ):
+                cfg = create_memory_pool_configurator(mr)
+                kcc.KVCacheConfigurator._build_hybrid_mla_swa_kv_pool(
+                    mr,
+                    full_max_total_num_tokens=1024,
+                    swa_max_total_num_tokens=512,
+                    req_to_token_pool=None,
+                    is_dsa_model=True,
+                    mla_pool_class=kcc.MLATokenToKVPool,
+                    dsa_pool_class=kcc.DSATokenToKVPool,
+                )
+                full = pool.call_args.kwargs["full_kv_pool_kwargs"]
+                swa = pool.call_args.kwargs["swa_kv_pool_kwargs"]
+                self.assertEqual(full.get("skip_topk_layers"), skip)
+                self.assertEqual(swa.get("override_kv_cache_dim"), packed_width)
+                # Four full layers and the draft, plus two half-sized SWA layers.
+                producers = 5 - sum(skip or ())
+                self.assertEqual(
+                    cfg._cell_size,
+                    5 * full_width + 132 * producers + (packed_width or 576),
+                )
+
     def test_ratio_respected(self):
         """swa_tokens ~= full_tokens * ratio (within page alignment)"""
         available = 10_000_000

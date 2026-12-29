@@ -8,15 +8,20 @@ import contextlib
 import random
 import types
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.srt.eplb import expert_location_updater
+from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
+    ModelConfigForExpertLocation,
     _compute_logical_to_all_physical_map,
     get_global_expert_location_metadata,
     set_global_expert_location_metadata,
 )
+from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization import moe_wna16
 from sglang.srt.runtime_context import get_context
@@ -163,6 +168,215 @@ def _load_with_fused_moe(
 def _scale_up_layout(num_logical, per_rank):
     """EP 2 -> 4 scale-up: the new ranks' slots repeat experts 0..num_logical-1."""
     return [list(range(num_logical)) + [i % num_logical for i in range(2 * per_rank)]]
+
+
+@contextlib.contextmanager
+def _shared_layer_model(shared_layers, *, num_layers=3, num_logical_experts=8):
+    """EP 2 on one node, with an expert-location config that declares shared layers."""
+    config = ModelConfigForExpertLocation(
+        num_layers=num_layers,
+        num_logical_experts=num_logical_experts,
+        shared_layers=shared_layers,
+    )
+    with (
+        mock.patch.object(
+            ModelConfigForExpertLocation, "from_model_config", return_value=config
+        ),
+        get_context().override_server_args(
+            ep_size=2,
+            nnodes=1,
+            ep_num_redundant_experts=0,
+            eplb_algorithm="deepseek",
+            # init_by_eplb builds no per-rank table under dynamic dispatch, so no process group.
+            ep_dispatch_algorithm="dynamic",
+            device="cpu",
+        ),
+    ):
+        yield
+
+
+class TestSharedLayerPlacement(CustomTestCase):
+    """A layer that shares another layer's expert weights (GLM LoopLM's later
+    loop cycles) must route through exactly the placement those weights were
+    loaded with, or its tokens silently reach the wrong experts."""
+
+    def test_copy_manager_without_model_config_has_no_shared_layers(self):
+        from sglang.srt.eplb import eplb_manager as manager
+
+        with (
+            get_context().override_server_args(
+                enable_eplb=True,
+                eplb_rebalance_num_iterations=10,
+                expert_distribution_recorder_buffer_size=5,
+            ),
+            mock.patch.object(manager, "get_global_expert_distribution_recorder"),
+            mock.patch.object(EPLBManager, "_init_async_migrator") as init,
+        ):
+            instance = EPLBManager(
+                model_config=None,
+                get_model=lambda: None,
+                get_expert_location_updater=lambda: None,
+                get_expert_backup_client=lambda: None,
+                get_weight_updater=lambda: None,
+                get_forward_pass_id=lambda: 0,
+            )
+            self.assertEqual(instance._owner_of_shared_layer, {})
+            init.assert_called_once_with()
+
+    def test_sharing_layer_routes_through_the_owner_placement_of_both_counts(self):
+        # Layer 1 owns the weights that layer 2 shares; their hot experts differ,
+        # so a placement fitted to either layer alone is not the shared one.
+        counts = torch.ones(1, 3, 8, dtype=torch.int64)
+        counts[0, 1, :2] = 100
+        counts[0, 2, 6:] = 100
+        with _shared_layer_model(((2, 1),)):
+            shared = ExpertLocationMetadata.init_by_eplb(None, logical_count=counts)
+        folded = counts.clone()
+        folded[0, 1] += counts[0, 2]
+        with _shared_layer_model(()):
+            reference = ExpertLocationMetadata.init_by_eplb(None, logical_count=folded)
+            alone = ExpertLocationMetadata.init_by_eplb(None, logical_count=counts)
+
+        owner_row = reference.physical_to_logical_map_cpu[1]
+        for layer in (1, 2):
+            self.assertTrue(
+                torch.equal(shared.physical_to_logical_map_cpu[layer], owner_row)
+            )
+            self.assertTrue(
+                torch.equal(
+                    shared.logical_to_all_physical_map_cpu[layer],
+                    reference.logical_to_all_physical_map_cpu[1],
+                )
+            )
+        # The fixture is only meaningful if the shared layer alone would differ.
+        self.assertFalse(torch.equal(alone.physical_to_logical_map_cpu[2], owner_row))
+
+    def test_shared_experts_keep_the_synchronous_transport(self):
+        """Even a usable copy engine cannot switch an alias independently."""
+        from sglang.srt.eplb import eplb_manager as manager
+
+        def create():
+            return EPLBManager(
+                model_config=mock.sentinel.model_config,
+                get_model=lambda: None,
+                get_expert_location_updater=lambda: None,
+                get_expert_backup_client=lambda: None,
+                get_weight_updater=lambda: None,
+                get_forward_pass_id=lambda: 0,
+            )
+
+        with (
+            _shared_layer_model(((2, 1),)),
+            get_context().override_server_args(
+                enable_eplb=True,
+                eplb_rebalance_num_iterations=10,
+                expert_distribution_recorder_buffer_size=5,
+            ),
+            mock.patch.object(manager, "get_global_expert_distribution_recorder"),
+            mock.patch.object(
+                manager, "eplb_async_unavailable_reason", return_value=None
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_copy_engine.ExpertCopyEngine.try_create",
+                side_effect=AssertionError(
+                    "Unexpected asynchronous copy for shared experts"
+                ),
+            ),
+        ):
+            self.assertIsNone(create()._async_migrator)
+            with get_context().override_server_args(enable_eplb_async=True):
+                with self.assertRaisesRegex(ValueError, "synchronous EPLB"):
+                    create()
+
+    def test_cpu_planner_and_device_maps_apply_the_same_shared_rows(self):
+        """A host planner can produce unrelated placements for the alias."""
+        from sglang.srt.eplb import expert_location as el
+
+        placements = torch.arange(8).repeat(3, 1)
+        placements[2] = placements[2].flip(0)
+        inverse = placements.unsqueeze(-1).clone()
+        with (
+            _shared_layer_model(((2, 1),)),
+            get_context().override_server_args(enable_eplb_async=True),
+            mock.patch.object(
+                el, "get_buffer", return_value=torch.empty((3, 8), dtype=torch.int64)
+            ),
+            mock.patch.object(
+                el,
+                "rebalance_experts_cpp",
+                return_value=(placements, inverse, torch.ones(3, 8)),
+            ),
+            mock.patch.object(torch.Tensor, "pin_memory", lambda tensor: tensor),
+        ):
+            result = ExpertLocationMetadata.init_by_eplb(
+                None, logical_count=torch.ones(3, 8, dtype=torch.int64)
+            )
+        for host, device in (
+            (result.physical_to_logical_map_cpu, result.physical_to_logical_map),
+            (
+                result.logical_to_all_physical_map_cpu,
+                result.logical_to_all_physical_map,
+            ),
+        ):
+            torch.testing.assert_close(host[2], device[1].cpu())
+            torch.testing.assert_close(device[2], device[1])
+
+    def test_a_mapping_that_splits_shared_layers_is_rejected(self):
+        trivial = list(range(8))
+        swapped = [1, 0] + list(range(2, 8))
+        with _shared_layer_model(((2, 1),)):
+            ExpertLocationMetadata.init_by_mapping(
+                None, physical_to_logical_map=[trivial, swapped, swapped], moe_ep_rank=0
+            )
+            with self.assertRaises(ValueError):
+                ExpertLocationMetadata.init_by_mapping(
+                    None,
+                    physical_to_logical_map=[trivial, swapped, trivial],
+                    moe_ep_rank=0,
+                )
+
+    def test_rebalance_moves_shared_weights_once_and_switches_both_tables(self):
+        """Each rebalance chunk moves only owner weights (a second move permutes shared
+        storage twice) and switches owner and sharing tables together."""
+        moe_layer_ids = [3, 26, 27, 54, 55, 82]
+        manager = types.SimpleNamespace(
+            _owner_of_shared_layer={54: 26, 55: 27},
+            _rebalance_layers_per_chunk=1,
+            _get_model=lambda: types.SimpleNamespace(
+                routed_experts_weights_of_layer={i: [] for i in moe_layer_ids}
+            ),
+        )
+        updater = ExpertLocationUpdater()
+        updater._first_execution = False  # skips the device empty_cache; no device here
+        moved, switched = [], []
+        old_metadata = mock.Mock()
+        old_metadata.update.side_effect = lambda _new, *, update_layer_ids: (
+            switched.append(update_layer_ids)
+        )
+        with (
+            mock.patch.object(
+                expert_location_updater,
+                "_update_expert_weights",
+                side_effect=lambda **kw: moved.extend(kw["update_layer_ids"]) or {},
+            ),
+            mock.patch.object(
+                expert_location_updater,
+                "get_global_expert_location_metadata",
+                return_value=old_metadata,
+            ),
+        ):
+            for chunk in EPLBManager._compute_update_layer_ids_chunks(manager):
+                updater.update(
+                    {},
+                    new_expert_location_metadata=None,
+                    update_layer_ids=chunk,
+                    nnodes=1,
+                    rank=0,
+                    sharing_layer_ids=EPLBManager._sharing_layer_ids(manager, chunk),
+                )
+        self.assertEqual(sorted(moved), [3, 26, 27, 82])
+        self.assertIn([26, 54], switched)
+        self.assertIn([27, 55], switched)
 
 
 class TestExpertLocationWeightLoading(CustomTestCase):

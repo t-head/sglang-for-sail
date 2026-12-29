@@ -1,4 +1,4 @@
-"""Unit and PPU SM89 kernel tests for SAIL flashmla_sparse_q8."""
+"""Unit and PPU SM89 kernel tests for SAIL FlashMLA sparse attention."""
 
 from __future__ import annotations
 
@@ -10,10 +10,15 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+    flash_mla_with_kvcache,
     forward_sail_flashmla_sparse_q8_prefill,
     validate_sail_flashmla_sparse_q8,
 )
+from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -718,6 +723,133 @@ class TestSAILFlashMLASparseQ8Execution(CustomTestCase):
         g.replay()
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(cg_o, ref))
+
+
+@unittest.skipUnless(
+    get_platform().is_sail and get_platform().device_sm == 89, "requires SAIL SM89"
+)
+class TestGlmLoopBf16FlashMlaKv(CustomTestCase):
+    def test_cache_layouts(self):
+        for mode, requests, tokens_per_req, layout in (
+            (ForwardMode.DECODE, 1, 1, "dual"),
+            (ForwardMode.TARGET_VERIFY, 17, 4, "window"),
+            (ForwardMode.DECODE, 2, 1, "single"),
+        ):
+            with self.subTest(mode=mode, rows=requests * tokens_per_req, layout=layout):
+                self._check_cache_layout(mode, requests, tokens_per_req, layout)
+
+    def _check_cache_layout(self, mode, requests, tokens_per_req, layout):
+        rows = requests * tokens_per_req
+        prefix_kv = torch.zeros((193, 1, 576), device="cuda", dtype=torch.bfloat16)
+        current_kv = torch.zeros((197, 1, 576), device="cuda", dtype=torch.bfloat16)
+        prefix_kv[65, :, :512] = 2
+        prefix_kv[129, :, :512] = 3
+        prefix_kv[129, :, 512] = -1
+        window_start = 51 if layout == "window" else 31
+        window_end = window_start + 130
+        current_kv[window_start:window_end, :, :512] = 6
+        current_kv[window_start + 2 : window_end : 2, :, :512] = 5
+        current_kv[window_start:window_end, :, 512] = 1
+
+        caches = [
+            SimpleNamespace(key=lambda: prefix_kv),
+            SimpleNamespace(key=lambda: current_kv),
+        ]
+        req_to_token = torch.arange(31, 161, device="cuda", dtype=torch.int32)
+
+        def in_window_pool(layer_id, kind):
+            return (
+                layout == "window"
+                and layer_id == 1
+                and kind == IdSpaceKind.SLIDING_WINDOW
+            )
+
+        def window_ids(slots):
+            # Full-pool addresses are distinct from the window pool addresses.
+            return torch.where(slots > 0, slots + window_start - 31, slots)
+
+        kv_layers = SimpleNamespace(read=caches.__getitem__, plays=in_window_pool)
+        backend = SimpleNamespace(
+            _call_flash_mla_with_kvcache=flash_mla_with_kvcache,
+            dsa_kv_cache_store_fp8=False,
+            device_capability=(8, 9),
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_dim=576,
+            dsa_index_kpool=1,
+            attn_dcp_size=1,
+            kv_layers=kv_layers,
+            token_to_kv_pool=SimpleNamespace(
+                translate_loc_from_full_to_swa=window_ids,
+            ),
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token.unsqueeze(0)),
+            loop_window_offsets=lambda window, leading_in_range: (
+                dsa_loop.window_offsets(
+                    window, "cuda", leading_in_range=leading_in_range
+                )
+            ),
+        )
+        layer = SimpleNamespace(
+            layer_id=0 if layout == "single" else 1,
+            loop_prefix_layer_id=None if layout == "single" else 0,
+            loop_split_decode=True,
+            loop_current_bank=None,
+            loop_window=128,
+            tp_q_head_num=64,
+            v_head_dim=512,
+        )
+        positions = [129] if rows == 1 else [row % 2 * 129 for row in range(rows)]
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            out_cache_loc=torch.ones(rows, device="cuda", dtype=torch.int64),
+            req_pool_indices=torch.zeros(requests, device="cuda", dtype=torch.int64),
+            positions=torch.tensor(positions, device="cuda"),
+            attn_cp_metadata=None,
+            spec_info=SimpleNamespace(draft_token_num=tokens_per_req),
+        )
+        if rows > 1:
+            batch.out_cache_loc[-1] = 0  # Padded query in the verify batch.
+        q = torch.zeros((rows, 64, 576), device="cuda", dtype=torch.bfloat16)
+        q[..., 512] = 1
+        prefix_slots = torch.full((rows, 2048), -1, device="cuda", dtype=torch.int32)
+        prefix_slots[:, 0] = 65
+        prefix_slots[:, 1] = 129
+        if rows > 1:
+            prefix_slots[-1].fill_(-1)
+
+        self.assertTrue(
+            dsa_loop.flashmla_kv_decode_applies(
+                backend, layer=layer, forward_batch=batch
+            )
+        )
+        actual = dsa_loop.forward_flashmla_kv_decode(
+            backend,
+            layer=layer,
+            forward_batch=batch,
+            q_all=q,
+            prefix_slots=prefix_slots,
+            sm_scale=1.0,
+            query_heads=64,
+        )
+
+        # Explicit FP32 softmax over the selected physical rows.
+        main = prefix_kv[[65, 129], 0].float()
+        expected = []
+        for pos in (0, 129):
+            keys = main
+            if layout != "single":
+                window = current_kv[
+                    window_start + max(0, pos - 127) : window_start + pos + 1, 0
+                ].float()
+                keys = torch.cat((main, window))
+            expected.append((keys[:, 512].softmax(0) * keys[:, 0]).sum())
+        expected = torch.stack(expected)[batch.positions.ne(0).long()]
+        expected = expected.masked_fill(batch.out_cache_loc.eq(0), 0.0)
+        torch.testing.assert_close(
+            actual.float(),
+            expected[:, None, None].expand_as(actual),
+            atol=0.03,
+            rtol=0,
+        )
 
 
 if __name__ == "__main__":

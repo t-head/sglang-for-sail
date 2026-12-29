@@ -808,20 +808,22 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         self._sliding_window_size = kvc.sliding_window_size
         self._page_size = kvc.page_size
         self._enable_unified_memory = get_memory().enable_unified_memory
+        self._elided_index_bytes = 0
 
         if model_config.attention_arch == AttentionArch.MLA:
             # MLA pool sizing uses latent dimensions rather than MHA heads.
             from sglang.srt.mem_cache.kv_cache_configurator import (
                 calculate_mla_kv_cache_dim,
+                glm_loop_swa_layout,
             )
 
-            self._full_per_token = (
-                calculate_mla_kv_cache_dim(
-                    model_config=model_config,
-                    kv_cache_dtype=kv_cache_dtype,
-                )
-                * kv_size
+            full_width = calculate_mla_kv_cache_dim(
+                model_config=model_config, kv_cache_dtype=kv_cache_dtype
             )
+            swa_width = (
+                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+            )
+            self._full_per_token = full_width * kv_size
             if is_deepseek_dsa(model_config.hf_config):
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
                 index_elements = ceil_div(
@@ -834,12 +836,18 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     ),
                     get_dsa_index_kpool(model_config.hf_config),
                 )
-                self._full_per_token += index_elements * torch._utils._element_size(
+                index_bytes = index_elements * torch._utils._element_size(
                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
                 )
-            self._swa_per_token = (
-                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
-            ) * kv_size
+                self._full_per_token += index_bytes
+                layout = glm_loop_swa_layout(kvc, full_width)
+                if layout is not None:
+                    packed_width, skip_topk_layers = layout
+                    swa_width = packed_width or swa_width
+                    # Only the target skips index keys. A NextN draft still
+                    # needs a complete index row for each of its full layers.
+                    self._elided_index_bytes = sum(skip_topk_layers or ()) * index_bytes
+            self._swa_per_token = swa_width * kv_size
         else:
             # Full layer per-token memory (bytes)
             self._full_per_token = (
@@ -926,8 +934,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         there, else the target's rows plus the private draft's full rows."""
         if self._fused_full_entry is not None:
             return self._fused_full_entry
-        return self._full_per_token * (
-            self._full_layers_num + self._draft_full_layers_num
+        return (
+            self._full_per_token * (self._full_layers_num + self._draft_full_layers_num)
+            - self._elided_index_bytes
         )
 
     def _swa_cell_bytes(self) -> int:

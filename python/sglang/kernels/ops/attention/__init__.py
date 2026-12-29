@@ -379,6 +379,7 @@ for _mod, _fn in [
     ("fused_qk_norm_rope_store", "fused_qk_norm_rope_swa_store"),
     ("fused_qk_rmsnorm_rope_gate", "fused_qk_gemma_rmsnorm_rope_gate"),
     ("rotary_triton", "triton_mrope_fused"),
+    ("rotary_triton", "triton_mrope_fused_into"),
     ("rotary_triton", "triton_ernie45_rope_fused_inplace"),
     ("mrope", "apply_interleaved_rope_triton"),
 ]:
@@ -913,6 +914,14 @@ register_kernel(
         op="attention.append_window_to_topk",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.attention.dsa.append_window_to_topk:append_window_to_topk",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="attention.glm_loop_sparse_mla_decode",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.glm_loop_sparse_decode:sparse_mla_decode",
         capabilities=CUDA_ONLY,
     )
 )

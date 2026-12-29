@@ -95,6 +95,7 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
+    _load_fused_indexer_wk,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _device_sm,
@@ -155,10 +156,11 @@ _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
 
 
 @torch.compile
-def swiglu_clamped(y: torch.Tensor, limit: float):
+def swiglu_clamped(y: torch.Tensor, limit: Optional[float]):
     gate, up = torch.chunk(y, 2, dim=-1)
-    gate = torch.clamp(gate, max=limit)
-    up = torch.clamp(up, min=-limit, max=limit)
+    if limit is not None:
+        gate = torch.clamp(gate, max=limit)
+        up = torch.clamp(up, min=-limit, max=limit)
     return F.silu(gate) * up
 
 
@@ -167,7 +169,7 @@ class Glm5NextVisionMLP(GlmOcrVisionMLP):
         self,
         in_features: int,
         hidden_features: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
         bias: bool = False,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
@@ -195,7 +197,8 @@ class Glm5NextVisionPatchMerger(GlmOcrVisionPatchMerger):
         self,
         d_model: int,
         context_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
+        layer_norm_eps: float,
         quant_config: Optional[QuantizationConfig] = None,
         bias: bool = False,
         prefix: str = "",
@@ -208,6 +211,7 @@ class Glm5NextVisionPatchMerger(GlmOcrVisionPatchMerger):
             bias=bias,
             prefix=prefix,
             use_data_parallel=use_data_parallel,
+            layer_norm_eps=layer_norm_eps,
         )
         self.swiglu_limit = swiglu_limit
 
@@ -226,7 +230,7 @@ class Glm5NextVisionBlock(GlmOcrVisionBlock):
         dim: int,
         intermediate_dim: int,
         num_heads: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         attn_qkv_bias: bool = True,
@@ -330,6 +334,7 @@ class Glm5NextVisionModel(GlmOcrVisionModel):
             prefix=add_prefix("merger", prefix),
             use_data_parallel=use_data_parallel,
             swiglu_limit=vision_config.swiglu_limit,
+            layer_norm_eps=vision_config.rms_norm_eps,
         )
 
         # These non-overlapping patches are equivalent to unfold + linear and
@@ -756,6 +761,13 @@ class Glm5NextLinearAttention(nn.Module):
         )
 
 
+def _shares_storage(*, a: torch.Tensor, b: Optional[torch.Tensor]) -> bool:
+    return (
+        isinstance(b, torch.Tensor)
+        and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+    )
+
+
 class Glm5NextDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -809,7 +821,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=add_prefix("self_attn", prefix),
                 alt_stream=alt_stream,
                 is_nextn=is_nextn,
-                skip_rope=True,
+                # A NoPE checkpoint rotates nothing in MLA; one that carries a
+                # rope split applies it here.
+                skip_rope=config.qk_rope_head_dim == 0,
             )
 
         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
@@ -1065,7 +1079,13 @@ class Glm5NextDecoderLayer(nn.Module):
             isinstance(self.mlp, Glm5NextMoE)
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
+            and isinstance(hidden_states_orig, torch.Tensor)
             and hidden_states_orig.shape[0] == hidden_states.shape[0]
+            # GLM LoopLM's region entry writes its input as the residual; when the add+norm
+            # updated it in place, the MoE output must not reuse that storage.
+            and not _shares_storage(
+                a=hidden_states_orig, b=forward_batch.residual_stream.residual
+            )
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 
@@ -1086,6 +1106,7 @@ class Glm5NextDecoderLayer(nn.Module):
 
 class Glm5NextModel(nn.Module):
     fall_back_to_pt_during_load = False
+    decoder_layer_cls = Glm5NextDecoderLayer
 
     def __init__(
         self,
@@ -1119,17 +1140,22 @@ class Glm5NextModel(nn.Module):
             else None
         )
 
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: Glm5NextDecoderLayer(
+        def build_layer(idx: int, prefix: str) -> nn.Module:
+            layer = self.decoder_layer_cls(
                 config=config,
                 layer_id=idx,
                 quant_config=quant_config,
                 prefix=prefix,
                 alt_stream=self.alt_stream,
-            ),
+            )
+            self._on_layer_built(idx, layer)
+            return layer
+
+        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+            config.num_hidden_layers,
+            build_layer,
             prefix=add_prefix("layers", prefix),
-            stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
+            stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1191,6 +1217,9 @@ class Glm5NextModel(nn.Module):
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
+
+    def _on_layer_built(self, idx: int, layer: nn.Module) -> None:
+        """Let repeated-layer models share parameters before building the next layer."""
 
     def _prepare_aux_hidden_state(self, aux_hidden_state: torch.Tensor) -> torch.Tensor:
         if self.dflash_capture and self.config.mhc:
@@ -1382,8 +1411,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.num_fused_shared_experts = get_num_fused_shared_experts()
             if self.num_fused_shared_experts:
                 log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
-            self.model = Glm5NextModel(
-                text_config, quant_config, prefix=add_prefix("model", prefix)
+            self.model = self._build_model(
+                text_config, quant_config, add_prefix("model", prefix)
             )
             if self.pp_group.is_last_rank:
                 if self.pp_group.world_size == 1 and text_config.tie_word_embeddings:
@@ -1439,6 +1468,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 "get_input_embeddings() is not available in encoder-only mode"
             )
         return self.model.embed_tokens
+
+    def _build_model(self, text_config, quant_config, prefix: str) -> nn.Module:
+        """The backbone; the extension point a repeated-layer model takes."""
+        return Glm5NextModel(text_config, quant_config, prefix=prefix)
 
     @property
     def routed_experts_weights_of_layer(self):
@@ -1872,6 +1905,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
 
         weight_names = []
+        pending_indexer_wk = {}
+        # Only LoopLM requires a complete set of checkpoint-backed owners.
+        # Count actual writes, not source names that might have been skipped.
+        coverage_cls = getattr(type(self), "_checkpoint_coverage_cls", None)
+        coverage = coverage_cls(self, params_dict, is_nextn) if coverage_cls else None
         for name, loaded_weight in weights:
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
@@ -1928,6 +1966,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 continue
             if "hc_head" in name:
                 continue
+            if (
+                ".indexer.wk." in name or ".indexer.weights_proj." in name
+            ) and _load_fused_indexer_wk(
+                name,
+                loaded_weight,
+                params_dict,
+                pending_indexer_wk,
+                self.quant_config,
+            ):
+                if coverage is not None and name.endswith(".weight"):
+                    prefix, shard = name.rsplit(".indexer.", 1)
+                    coverage.record(prefix + ".indexer.wk_weights_proj.weight", shard)
+                continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
@@ -1955,6 +2006,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
+                if coverage is not None:
+                    coverage.record(name, shard_id)
                 break
             else:
                 is_expert_weight = False
@@ -1979,6 +2032,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         shard_id=shard_id,
                         expert_id=expert_id,
                     )
+                    if coverage is not None:
+                        coverage.record(name, (expert_id, shard_id))
                     break
                 else:
                     if is_expert_weight:
@@ -2026,6 +2081,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                                     param, "weight_loader", default_weight_loader
                                 )
                                 weight_loader(param, fused_weight)
+                                if coverage is not None:
+                                    coverage.record(target)
                             cached_a_proj.pop(q_a_proj_name, None)
                             cached_a_proj.pop(kv_a_proj_name, None)
                         continue
@@ -2042,8 +2099,17 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
+                    if coverage is not None:
+                        coverage.record(name)
 
+        if pending_indexer_wk:
+            raise ValueError(
+                "Incomplete DSA indexer wk weights: "
+                + ", ".join(sorted(pending_indexer_wk)[:6])
+            )
         int8_validator.finish()
+        if coverage is not None:
+            coverage.finish()
 
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):
@@ -2061,11 +2127,20 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 self, is_nextn=is_nextn, weight_names=weight_names
             )
 
-    def post_load_weights(self, is_nextn: bool = False, weight_names=None):
+    def post_load_weights(
+        self,
+        is_nextn: bool = False,
+        weight_names=None,
+        *,
+        after_quantization: bool = False,
+    ):
         if self.encoder_only:
             return
         DeepseekV2WeightLoaderMixin.post_load_weights(
-            self, is_nextn=is_nextn, weight_names=weight_names
+            self,
+            is_nextn=is_nextn,
+            weight_names=weight_names,
+            after_quantization=after_quantization,
         )
         # Loaders that skip load_weights (dummy, sharded state, remote instance)
         # call only this.

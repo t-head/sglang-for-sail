@@ -16,6 +16,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
 from sglang.srt.layers.attention.dsa_backend import (
+    DeepseekSparseAttnBackend,
     prepare_kv_for_attention,
     uses_raw_fp8_dsa_kv_layout,
 )
@@ -38,6 +39,7 @@ from sglang.srt.layers.dcp.layout import (
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -158,6 +160,9 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
             module, attn_bmm_output, attention_output_gate
         )
     output, _ = module.o_proj(attn_bmm_output)
+    # A later cycle consumes the indices even if the adjacent slot computes its own.
+    if getattr(module, "loop_return_topk", False):
+        return output, topk_indices
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
@@ -410,6 +415,50 @@ class DeepseekMLAForwardMixin:
         if eligible is None or not eligible(forward_batch, self.num_local_heads):
             return None
         return backend
+
+    def _loop_padded_query(
+        self: DeepseekV2AttentionMLA,
+        forward_batch: ForwardBatch,
+        q_nope: torch.Tensor,
+        *,
+        uses_other_query_path: bool,
+        llama_4_scaling: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """The zeroed head-padded buffer this GLM LoopLM slot assembles its MLA
+        query in, or None to hand q_nope_out and q_pe to the backend apart.
+
+        The W_UK bmm and the MRoPE write the real heads in place, so the sparse
+        kernel reads the buffer without a concat or a per-call padded copy.
+        """
+        buffer = self.loop_query_buffer
+        if (
+            buffer is None
+            or self.needs_unfused_mla_qkv
+            or uses_other_query_path
+            or llama_4_scaling is not None
+        ):
+            return None
+        if self.current_attention_backend not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
+            return None
+        if self.use_deep_gemm_bmm or self.w_kc.dtype != torch.bfloat16:
+            return None
+        if is_kv_b_lora_active(self) or _SGLANG_EXPERIMENTAL_LORA_OPTI:
+            return None
+        if not isinstance(self.rotary_emb, MRotaryEmbedding):
+            return None
+        backend = get_attn_backend()
+        if not isinstance(backend, DeepseekSparseAttnBackend):
+            return None
+        num_heads = backend.loop_padded_query_heads(forward_batch, self.attn_mqa)
+        if num_heads is None:
+            return None
+        return buffer.take(
+            num_rows=q_nope.shape[0],
+            num_heads=num_heads,
+            head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+            dtype=q_nope.dtype,
+            device=q_nope.device,
+        )
 
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
@@ -724,6 +773,19 @@ class DeepseekMLAForwardMixin:
             born_q_backend = self._q8kv8_born_fp8_q_backend(
                 forward_batch, llama_4_scaling
             )
+        padded_query = self._loop_padded_query(
+            forward_batch,
+            q_nope,
+            uses_other_query_path=(
+                q_nope_out_alt is not None
+                or q_replicate_active
+                or fusion_plan is not None
+                or born_q_backend is not None
+                or cp_overlap is not None
+                or self._q8kv8_qprep_overlap_pending
+            ),
+            llama_4_scaling=llama_4_scaling,
+        )
         if q_nope_out_alt is not None:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
@@ -751,6 +813,15 @@ class DeepseekMLAForwardMixin:
             # bmm+concat+cast kernel (launched after rope below) writes the
             # fp8 q directly into the q8kv8 backend buffer.
             q_nope_out = None
+        elif padded_query is not None:
+            torch.bmm(
+                q_nope.transpose(0, 1),
+                self.w_kc,
+                out=padded_query[
+                    :, : self.num_local_heads, : self.kv_lora_rank
+                ].transpose(0, 1),
+            )
+            q_nope_out = padded_query
         else:
             kv_b_lora = kv_b_lora_correction(self)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
@@ -829,7 +900,20 @@ class DeepseekMLAForwardMixin:
                 )
 
         fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
-        if (
+        if padded_query is not None:
+            k_pe = self.rotary_emb.forward_into(
+                positions,
+                q_pe,
+                k_pe,
+                query_out=padded_query[:, : self.num_local_heads, self.kv_lora_rank :],
+            )
+            if get_attn_backend().loop_padded_query_is_split(forward_batch):
+                q_nope_out = padded_query[..., : self.kv_lora_rank]
+                q_pe = padded_query[..., self.kv_lora_rank :]
+            else:
+                # The rotated q_pe lives in padded_query, which the backend reads whole.
+                q_pe = None
+        elif (
             self.rotary_emb is not None
             and not fuse_rope_for_trtllm_mla
             # Already applied at the q-prep/indexer overlap fork.
@@ -1274,6 +1358,10 @@ class DeepseekMLAForwardMixin:
         Check if we should skip rope and do fused rope+quantize for TRTLLM MLA decode in fp8_e4m3 path.
         """
         if self.rotary_emb is None:
+            return False
+        # The fused kernel rotates by the 1-D forward_batch.positions; an MRoPE
+        # model's image tokens and the text after them carry 3-axis positions.
+        if isinstance(self.rotary_emb, MRotaryEmbedding):
             return False
         if self.current_attention_backend == "dsa":
             return (

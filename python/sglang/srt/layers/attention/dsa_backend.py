@@ -57,11 +57,13 @@ from sglang.kernels.ops.attention.utils import (
     mla_quantize_for_fp8_no_rope,
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
     DeepseekSparseAttnBackendKPoolMixin,
     _KPoolForwardInputs,
@@ -198,6 +200,45 @@ def prepare_kv_for_attention(
         k_nope,
         k_pe,
     )
+
+
+def flashmla_sparse_query_heads(num_heads: int, sm_major: int) -> int:
+    """The query head count FlashMLA's sparse kernels run ``num_heads`` local heads at.
+
+    The 128-head kernel is taken only when the local heads exceed 64: the
+    64-head one does half the work, and the two round differently.
+    """
+    return 128 if sm_major >= 10 and num_heads > 64 else 64
+
+
+def _check_loop_padded_query(
+    q: torch.Tensor,
+    q_rope: Optional[torch.Tensor],
+    layer: RadixAttention,
+    dsa_impl: str,
+    attn_sink: Optional[torch.Tensor],
+) -> bool:
+    """Whether an MLA call's ``q`` is a GLM LoopLM query assembled in a
+    head-padded buffer.
+
+    Such a query is ``[rows, padded heads, head_dim]`` with the layer's heads
+    leading (``dsa_loop.PaddedQueryBuffer``) and arrives without ``q_rope``.
+    """
+    if not getattr(layer, "loop_padded_query", False) or q_rope is not None:
+        return False
+    if dsa_impl != "flashmla_sparse" or attn_sink is not None:
+        raise RuntimeError(
+            "a head-padded GLM LoopLM query is read by flashmla_sparse without "
+            f"an attention sink; layer {layer.layer_id} runs {dsa_impl!r}"
+            f"{' with a sink' if attn_sink is not None else ''}"
+        )
+    if q.dim() != 3 or q.shape[1] < layer.tp_q_head_num or q.shape[2] != layer.head_dim:
+        raise RuntimeError(
+            f"GLM LoopLM padded query of layer {layer.layer_id} has shape "
+            f"{tuple(q.shape)}, expected [rows, >= {layer.tp_q_head_num} heads, "
+            f"{layer.head_dim}]"
+        )
+    return True
 
 
 _is_cuda = is_cuda()
@@ -880,6 +921,13 @@ class DeepseekSparseAttnBackend(
     # Extend metadata pads the per-token seqlens to the MLP-sync padded rows
     # (pad_dsa_cache_seqlens), so the queries must keep those rows too.
     plans_padded_extend_rows: bool = True
+    # __init__ overrides this from the KV pool; the class default keeps
+    # __new__-built test stubs readable by dsa_loop._is_packed_fp8.
+    dsa_kv_cache_store_fp8: bool = False
+    # PPU-only branches read these; on CUDA the _is_sail guard short-circuits
+    # before the attribute access, so reference test stubs never set them.
+    kimi_k31: bool = False
+    flashmla_padding: int = 64
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
     # (page-table width) and never reads seq_lens_cpu / seq_lens_sum; opt out of
     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
@@ -1130,6 +1178,21 @@ class DeepseekSparseAttnBackend(
         self._is_blackwell = is_blackwell
 
         self._arange_buf = torch.arange(16384, device=self.device, dtype=torch.int32)
+
+        # GLM LoopLM: the causal window offsets of a later-cycle slot, built
+        # once so decode CUDA graph capture and replay read the same buffer.
+        self._loop_window_offsets: Dict[Tuple[int, bool], torch.Tensor] = {}
+        # GLM LoopLM split-K decode partials, at their largest size before any
+        # CUDA graph captures their address (dsa_loop.forward_split_decode).
+        self.loop_split_decode_workspace = dsa_loop.SparseDecodeWorkspace()
+        if is_glm_loop_config(hf_config):
+            if self._prims_ts is not None:
+                self._prims_ts.pad_single_bank = True
+            self.loop_split_decode_workspace.reserve(
+                entries=dsa_loop.split_decode_workspace_entries(self.num_q_heads),
+                d_v=self.kv_lora_rank,
+                device=self.device,
+            )
 
         if _is_hip:
             max_bs = model_runner.req_to_token_pool.size
@@ -1889,6 +1952,18 @@ class DeepseekSparseAttnBackend(
                 next_pow_of_2, device=self.device, dtype=torch.int32
             )
         return self._arange_buf[:length]
+
+    def loop_window_offsets(
+        self, window: int, *, leading_in_range: bool
+    ) -> torch.Tensor:
+        key = (window, leading_in_range)
+        offsets = self._loop_window_offsets.get(key)
+        if offsets is None:
+            offsets = dsa_loop.window_offsets(
+                window, self.device, leading_in_range=leading_in_range
+            )
+            self._loop_window_offsets[key] = offsets
+        return offsets
 
     def update_verify_buffers_to_fill_after_draft(self, *args, **kwargs):
         return None
@@ -3253,8 +3328,17 @@ class DeepseekSparseAttnBackend(
         )
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, dsa_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
+        # The MHA one-shot below also takes q without q_rope; only an MLA call
+        # can carry an assembled query.
+        query_assembled = (
+            not self.use_mha or getattr(layer, "loop_force_mla", False)
+        ) and _check_loop_padded_query(q, q_rope, layer, dsa_impl, attn_sink)
 
-        if uses_raw_fp8_dsa_kv_layout(dsa_impl) and not self.use_mha:
+        # A loop slot forced onto MLA inside an MHA one-shot batch still reads
+        # the sparse kernel its backend selects.
+        if uses_raw_fp8_dsa_kv_layout(dsa_impl) and (
+            not self.use_mha or getattr(layer, "loop_force_mla", False)
+        ):
             return self._forward_trtllm(
                 q,
                 k,
@@ -3278,13 +3362,17 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    dsa_loop.kv_write_loc(
+                        self,
+                        layer=layer,
+                        loc=KVWriteLoc.for_layer(forward_batch, layer),
+                    ),
                     k,
                     k_rope,
                 )
 
         # Use MHA kernel if in MHA_ONE_SHOT mode
-        if self.use_mha:
+        if self.use_mha and not getattr(layer, "loop_force_mla", False):
             assert k is not None and v is not None
             assert q_rope is None, "MHA_ONE_SHOT path should not pass q_rope"
             assert layer.tp_k_head_num == layer.tp_q_head_num > 1, (
@@ -3307,7 +3395,11 @@ class DeepseekSparseAttnBackend(
         ):
             kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
 
-        if q_rope is not None:
+        if query_assembled:
+            q_all = q
+            q_nope = q_all[:, : layer.tp_q_head_num, : layer.v_head_dim]
+            q_rope = q_all[:, : layer.tp_q_head_num, layer.v_head_dim :]
+        elif q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
                 q_nope.shape[0],
@@ -3473,7 +3565,7 @@ class DeepseekSparseAttnBackend(
             "flashmla_sparse_q8",
             "triton_sparse_mla",
         ):
-            if q_rope is not None:
+            if not query_assembled and q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if _is_sail and dsa_impl == "flashmla_sparse_q8" and phase == "decode":
                 return self._forward_sail_flashmla_sparse_q8_decode(
@@ -3490,10 +3582,12 @@ class DeepseekSparseAttnBackend(
 
             # The PPU sparse FlashMLA kernel requires 64 query heads. Preserve
             # its padding contract independently of the community helper's
-            # architecture-specific padding.
+            # architecture-specific padding. An assembled loop query already
+            # arrives padded to the kernel's head count.
             if (
                 _is_sail
                 and not self.kimi_k31
+                and not query_assembled
                 and dsa_impl != "flashmla_sparse_q8"
                 and layer.tp_q_head_num % self.flashmla_padding != 0
             ):
@@ -3564,7 +3658,10 @@ class DeepseekSparseAttnBackend(
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
                 # same inputs (concatenated q, dequantized bf16 KV, top-k list
                 # as the slot table) and differ only in the kernel they call.
-                if _has_prefix:
+                if getattr(layer, "loop_prefix_layer_id", None) is not None:
+                    # A later cycle dequantizes both of its banks itself.
+                    pass
+                elif _has_prefix:
                     page_table_1_flattened = (
                         self.forward_metadata.page_table_1_flattened
                     )
@@ -3590,6 +3687,54 @@ class DeepseekSparseAttnBackend(
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
+            ragged = topk_transform_method == TopkTransformMethod.RAGGED
+            if (
+                dsa_impl == "flashmla_sparse"
+                and not ragged
+                and dsa_loop.split_decode_applies(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    attn_sink=attn_sink,
+                )
+            ):
+                return dsa_loop.forward_split_decode(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q=q_all,
+                    prefix_slots=page_table_1,
+                    sm_scale=layer.scaling,
+                )
+            if getattr(layer, "loop_prefix_layer_id", None) is not None:
+                dsa_loop.check_dual_bank_supported(
+                    layer=layer,
+                    dsa_impl=dsa_impl,
+                    fused_topk_is_ragged=ragged,
+                    packed_fp8=self.dsa_kv_cache_store_fp8,
+                )
+                return dsa_loop.forward_dual_bank(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q_all=q_all,
+                    prefix_slots=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                    ragged=ragged,
+                )
+            if (
+                getattr(layer, "loop_split_decode", False)
+                and self.dsa_kv_cache_store_fp8
+                and not ragged
+            ):
+                # Packed fp8 rows at physical slots: the bf16 kernels read the
+                # selected rows dequantized.
+                kv_cache, page_table_1 = dsa_loop.dequant_selected(
+                    kv_cache, page_table_1
+                )
             if dsa_impl == "triton_sparse_mla":
                 return self._forward_triton_sparse_mla(
                     q_all=q_all,
@@ -3625,7 +3770,7 @@ class DeepseekSparseAttnBackend(
                     topk_length=metadata.dsa_cache_seqlens_int32,
                     attn_sink=attn_sink,
                 )[:, : layer.tp_q_head_num, :]
-            return self._forward_flashmla_sparse(
+            out = self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
@@ -3635,6 +3780,7 @@ class DeepseekSparseAttnBackend(
                 attn_sink=attn_sink,
                 allow_small_heads=True,
             )
+            return out[:, : layer.tp_q_head_num] if query_assembled else out
         elif dsa_impl == "flashinfer_sparse_mla":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -3669,6 +3815,17 @@ class DeepseekSparseAttnBackend(
                     return packed_out
             if q_rope is not None:
                 q_all = self._flashmla_kv_q(q_nope, q_rope)
+            loop_out = self._forward_loop_flashmla_kv(
+                layer=layer,
+                forward_batch=forward_batch,
+                q_all=q_all,
+                page_table_1=page_table_1,
+                fused_topk_is_ragged=(
+                    topk_transform_method == TopkTransformMethod.RAGGED
+                ),
+            )
+            if loop_out is not None:
+                return loop_out
             return self._forward_flashmla_kv(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3766,6 +3923,16 @@ class DeepseekSparseAttnBackend(
                 f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
             )
 
+        if getattr(layer, "loop_prefix_layer_id", None) is not None:
+            # Decode never takes the RAGGED transform (see
+            # get_topk_transform_method), so the Top-K is in physical slots.
+            dsa_loop.check_dual_bank_supported(
+                layer=layer, dsa_impl=dsa_impl, fused_topk_is_ragged=False
+            )
+        query_assembled = _check_loop_padded_query(
+            q, q_rope, layer, dsa_impl, attn_sink
+        )
+
         if uses_raw_fp8_dsa_kv_layout(dsa_impl):
             return self._forward_trtllm(
                 q,
@@ -3789,14 +3956,22 @@ class DeepseekSparseAttnBackend(
             if save_kv_cache:
                 self.kv_layers.layer(layer.layer_id).store_mla(
                     layer,
-                    KVWriteLoc.for_layer(forward_batch, layer),
+                    dsa_loop.kv_write_loc(
+                        self,
+                        layer=layer,
+                        loc=KVWriteLoc.for_layer(forward_batch, layer),
+                    ),
                     k,
                     k_rope,
                 )
 
         # Do absorbed multi-latent attention
         kv_cache = self.kv_layers.read(layer.layer_id).key()
-        if q_rope is not None:
+        if query_assembled:
+            q_all = q
+            q_nope = q_all[:, : layer.tp_q_head_num, : layer.v_head_dim]
+            q_rope = q_all[:, : layer.tp_q_head_num, layer.v_head_dim :]
+        elif q_rope is not None:
             q_nope = q.view(-1, layer.tp_q_head_num, layer.v_head_dim)
             q_rope = q_rope.view(
                 q_nope.shape[0],
@@ -3836,9 +4011,42 @@ class DeepseekSparseAttnBackend(
             )
 
         if dsa_impl == "flashmla_sparse":
-            if q_rope is not None:
+            if q_rope is not None and not query_assembled:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
-            return self._forward_flashmla_sparse(
+            if dsa_loop.split_decode_applies(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_all=q_all,
+                kv_cache=kv_cache,
+                attn_sink=attn_sink,
+            ):
+                return dsa_loop.forward_split_decode(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q=q_all,
+                    prefix_slots=page_table_1,
+                    sm_scale=layer.scaling,
+                )
+            if getattr(layer, "loop_prefix_layer_id", None) is not None:
+                return dsa_loop.forward_dual_bank(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q_all=q_all,
+                    prefix_slots=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                )
+            if (
+                getattr(layer, "loop_split_decode", False)
+                and self.dsa_kv_cache_store_fp8
+            ):
+                kv_cache, page_table_1 = dsa_loop.dequant_selected(
+                    kv_cache, page_table_1
+                )
+            out = self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
@@ -3847,6 +4055,7 @@ class DeepseekSparseAttnBackend(
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
             )
+            return out[:, : layer.tp_q_head_num] if query_assembled else out
         elif dsa_impl == "flashinfer_sparse_mla":
             if q_all is None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
@@ -3886,6 +4095,15 @@ class DeepseekSparseAttnBackend(
         elif dsa_impl == "flashmla_kv":
             if q_rope is not None:
                 q_all = self._flashmla_kv_q(q_nope, q_rope)
+            loop_out = self._forward_loop_flashmla_kv(
+                layer=layer,
+                forward_batch=forward_batch,
+                q_all=q_all,
+                page_table_1=page_table_1,
+                fused_topk_is_ragged=False,
+            )
+            if loop_out is not None:
+                return loop_out
             return self._forward_flashmla_kv(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -4055,13 +4273,16 @@ class DeepseekSparseAttnBackend(
         topk_length: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
         allow_small_heads: bool = False,
-    ) -> torch.Tensor:
+        return_lse: bool = False,
+    ):
         # FlashMLA sparse kernels are instantiated at 64 heads (Hopper and
         # Blackwell) and 128 heads (Blackwell); with TP the local head count may
         # be smaller (e.g., 64 // 4 = 16) and is padded up.
         num_tokens, num_heads, head_dim = q_all.shape
+        # The compact kernel returns no LSE, which a dual-bank merge needs.
         use_small_heads = (
             allow_small_heads
+            and not return_lse
             and self.sparse_prefill_small_heads
             and 0 < num_heads <= 32
             and head_dim in (512, 576)
@@ -4074,7 +4295,9 @@ class DeepseekSparseAttnBackend(
 
         # Compact calls use Q64; native calls retain their existing padding.
         required_padding = (
-            64 if use_small_heads else (128 if self.device_sm_major >= 10 else 64)
+            64
+            if use_small_heads or (return_lse and num_heads <= 64)
+            else (128 if self.device_sm_major >= 10 else 64)
         )
         if _is_sail and self.kimi_k31:
             required_padding = (
@@ -4149,7 +4372,7 @@ class DeepseekSparseAttnBackend(
                 topk_length,
             )
         else:
-            o, _, _ = self._call_flash_mla_sparse_fwd(
+            o, _, lse = self._call_flash_mla_sparse_fwd(
                 q=q_input,
                 kv=kv_cache,
                 indices=indices_input,
@@ -4159,11 +4382,55 @@ class DeepseekSparseAttnBackend(
                 topk_length=topk_length,
             )
 
-        # Trim output back to original num_heads if we padded
+        # Trim both tensors to the live query heads before merging banks.
         if need_padding:
             o = o[:, :num_heads, :]
+            if return_lse:
+                lse = lse[:, :num_heads]
 
+        if return_lse:
+            return o, lse
         return o
+
+    def loop_padded_query_heads(
+        self, forward_batch: ForwardBatch, layer: RadixAttention
+    ) -> Optional[int]:
+        """The head count of the zero-padded query this forward's sparse kernel
+        reads for ``layer``, or None when it runs a kernel that takes the
+        layer's own heads.
+
+        A GLM LoopLM slot that gets a count assembles its query in a
+        ``dsa_loop.PaddedQueryBuffer``; forward_decode / forward_extend then
+        read it as is (``_check_loop_padded_query``).
+        """
+        mode = forward_batch.forward_mode
+        decode_phase = (
+            mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+        )
+        dsa_impl = self.dsa_decode_impl if decode_phase else self.dsa_prefill_impl
+        split = self.loop_padded_query_is_split(forward_batch)
+        if dsa_impl != "flashmla_sparse" and not split:
+            return None
+        if split and not dsa_loop.trtllm_query_in_place(self, layer):
+            return None
+        if self.dsa_index_kpool > 1 or self.hisparse_coordinator is not None:
+            return None
+        if self.attn_dcp_size > 1 or (
+            self.use_mha and not getattr(layer, "loop_force_mla", False)
+        ):
+            return None
+        if split:
+            return layer.tp_q_head_num
+        return flashmla_sparse_query_heads(layer.tp_q_head_num, self.device_sm_major)
+
+    def loop_padded_query_is_split(self, forward_batch: ForwardBatch) -> bool:
+        """Whether this forward hands a padded GLM LoopLM query over as its latent
+        and RoPE views (the trtllm decode route) rather than whole."""
+        mode = forward_batch.forward_mode
+        decode_phase = (
+            mode.is_decode() or mode.is_target_verify() or mode.is_draft_extend_v2()
+        )
+        return decode_phase and self.dsa_decode_impl == "trtllm"
 
     def q8kv8_born_fp8_q_eligible(
         self, forward_batch: ForwardBatch, num_heads: int
@@ -4902,6 +5169,45 @@ class DeepseekSparseAttnBackend(
             sm_scale=sm_scale,
             skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
         )
+
+    def _forward_loop_flashmla_kv(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        q_all: torch.Tensor,
+        page_table_1: torch.Tensor,
+        fused_topk_is_ragged: bool,
+    ) -> Optional[torch.Tensor]:
+        """A GLM LoopLM decode-phase slot on flashmla_kv, or None for any other
+        call. A later cycle that this does not serve would read one bank only,
+        so it raises instead of falling through."""
+        if dsa_loop.flashmla_kv_decode_applies(
+            self, layer=layer, forward_batch=forward_batch
+        ):
+            if getattr(layer, "loop_prefix_layer_id", None) is not None:
+                dsa_loop.check_dual_bank_supported(
+                    layer=layer,
+                    dsa_impl="flashmla_kv",
+                    fused_topk_is_ragged=fused_topk_is_ragged,
+                )
+            return dsa_loop.forward_flashmla_kv_decode(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_all=q_all,
+                prefix_slots=page_table_1,
+                sm_scale=layer.scaling,
+                query_heads=_flashmla_kv_padded_heads(layer.tp_q_head_num),
+            )
+        if getattr(layer, "loop_prefix_layer_id", None) is not None:
+            raise NotImplementedError(
+                "GLM LoopLM later cycles on flashmla_kv require a supported "
+                "decode-phase slot with packed FP8 KV or SAIL SM89 H64 BF16 KV; "
+                f"layer {layer.layer_id} got {forward_batch.forward_mode.name} "
+                f"with {self.kv_cache_dtype}, {layer.tp_q_head_num} heads"
+            )
+        return None
 
     def _flashmla_kv_q(
         self, q_nope: torch.Tensor, q_rope: torch.Tensor
@@ -5650,9 +5956,31 @@ class DeepseekSparseAttnBackend(
     ) -> torch.Tensor:
         """Forward using TRT-LLM sparse MLA kernel, or Prims-TS with use_prims_ts."""
         cp_store_cache_loc = None
-        import flashinfer.decode
 
         metadata = self.forward_metadata
+
+        k_scale = (
+            layer.k_scale_float
+            if getattr(layer, "k_scale_float", None) is not None
+            else 1.0
+        )
+        # The split-K decode reads the bf16 query, taken before the fp8 cast below.
+        # GLM LoopLM's MLA slots pass [rows, heads, 512] with q_rope apart; any other
+        # layout (a flattened q, a merged CP query, the zero-width NoPE q_rope) fails
+        # the shape test in the predicate and stays on trtllm-gen.
+        split_query = (
+            (q, q_rope)
+            if dsa_loop.trtllm_split_decode_applies(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_nope=q,
+                q_rope=q_rope,
+                cos_sin_cache=cos_sin_cache,
+                k_scale=k_scale,
+            )
+            else None
+        )
 
         # The BF16 no-RoPE path passes a zero-width q_rope tensor.
         merge_query = q_rope is not None and self.qk_rope_head_dim > 0
@@ -5773,14 +6101,16 @@ class DeepseekSparseAttnBackend(
                     cp_store_cache_loc,
                     physical=forward_batch.out_cache_loc_is_physical,
                 )
-            self.kv_layers.layer(layer.layer_id).store_mla(layer, write_loc, k, k_rope)
+            self.kv_layers.layer(layer.layer_id).store_mla(
+                layer,
+                dsa_loop.kv_write_loc(self, layer=layer, loc=write_loc),
+                k,
+                k_rope,
+            )
 
         k_cache = self.kv_layers.read(layer.layer_id).key()
         if sharded_dcp and not dcp_partial:
             k_cache = self.dcp_gather_kv_cache(k_cache, forward_batch, metadata)
-        kv_cache = k_cache.view(
-            -1, self.physical_page_size, self.kv_cache_dim
-        ).unsqueeze(1)
 
         if q_prebuilt:
             pass
@@ -5841,6 +6171,22 @@ class DeepseekSparseAttnBackend(
         page_table_1, sparse_mla_top_k = self._pad_trtllm_sparse_page_table(
             page_table_1
         )
+        if split_query is not None:
+            num_rows = q_all.shape[0]
+            q_nope, q_pe = split_query
+            out = dsa_loop.forward_split_decode(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                q=q_nope[:num_rows],
+                q_rope=q_pe[:num_rows],
+                prefix_slots=page_table_1,
+                sm_scale=layer.scaling,
+            )
+            return _restore_live_rows(
+                out.view(num_rows, 1, layer.tp_q_head_num, -1),
+                row_plan,
+            )
         if self.attn_dcp_size > 1 and (not self.dsa_shards_index_k or dcp_partial):
             page_table_1, seq_lens = localize_dcp_page_table(
                 self._dcp_page_table_cache,
@@ -5856,19 +6202,56 @@ class DeepseekSparseAttnBackend(
             sparse_mla_top_k_lens = prepare_trtllm_nope_sparse_metadata(page_table_1)
 
         q_scale = 1.0
-        k_scale = (
-            layer.k_scale_float
-            if getattr(layer, "k_scale_float", None) is not None
-            else 1.0
-        )
         bmm1_scale = q_scale * k_scale * layer.scaling
 
         batch_size, num_heads, head_dim = q_all.shape
 
         if use_prims_ts:
+            if k_scale != 1.0:
+                # The raw FP8 store casts K/V unscaled (quant_scale_kv=1.0), and
+                # trtllm-gen applies the scale to the logits only.
+                raise ValueError(
+                    "--dsa-*-backend prims_ts does not support a checkpoint KV "
+                    f"scale (k_scale={k_scale}); the raw FP8 MLA cache is stored "
+                    "unscaled."
+                )
+            prims_attn_output = None
+            if (
+                getattr(layer, "loop_split_decode", False)
+                and is_prefill
+                and not (replicated_dcp or dcp_partial)
+                and not row_plan.q_pad_rows
+                and num_heads == layer.tp_q_head_num
+            ):
+                candidate = getattr(forward_batch, "_attn_output", None)
+                if (
+                    candidate is not None
+                    and candidate.dtype == torch.bfloat16
+                    and candidate.is_contiguous()
+                    and candidate.numel() == batch_size * num_heads * self.kv_lora_rank
+                ):
+                    prims_attn_output = candidate.view(
+                        batch_size, num_heads, self.kv_lora_rank
+                    )
+            if getattr(layer, "loop_prefix_layer_id", None) is not None:
+                out = dsa_loop.forward_dual_bank_prims_ts(
+                    self,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    query=q_all,
+                    prefix_slots=page_table_1,
+                    prefix_lens=seq_lens,
+                    sm_scale=layer.scaling,
+                    out=prims_attn_output,
+                )
+                return _restore_live_rows(out, row_plan)
             return self._forward_prims_ts(
                 q_all=q_all,
-                kv_cache=kv_cache,
+                # Prims-TS reads the rows as one flat run; a unified pool is
+                # refused at boot.
+                kv_cache=k_cache.view(
+                    -1, self.physical_page_size, self.kv_cache_dim
+                ).unsqueeze(1),
                 page_table_1=page_table_1,
                 seq_lens=seq_lens,
                 metadata=metadata,
@@ -5878,6 +6261,7 @@ class DeepseekSparseAttnBackend(
                 partial=replicated_dcp or dcp_partial,
                 clamp_lengths=not dcp_partial,
                 row_plan=row_plan,
+                out=prims_attn_output,
             )
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
@@ -5888,8 +6272,7 @@ class DeepseekSparseAttnBackend(
             padded_q[:, :num_heads].copy_(q_all)
             q_all = padded_q
         q = q_all.view(batch_size, 1, kernel_heads, head_dim)
-        kv = kv_cache.view(-1, 1, self.physical_page_size, self.kv_cache_dim)
-        block_tables = page_table_1.unsqueeze(1)
+        kv = k_cache.view(-1, 1, self.physical_page_size, self.kv_cache_dim)
         if row_plan.meta_pad_rows:
             # CP graph metadata includes the physical shard's padding; its
             # eager attention bridge can narrow Q to the live local rows.
@@ -5909,6 +6292,20 @@ class DeepseekSparseAttnBackend(
             sparse_mla_top_k_lens=sparse_mla_top_k_lens,
             multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
         )
+
+        if getattr(layer, "loop_prefix_layer_id", None) is not None:
+            out = dsa_loop.forward_dual_bank_trtllm(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                query=q,
+                prefix_slots=page_table_1,
+                prefix_lens=seq_lens,
+                attention_kwargs=attention_kwargs,
+            )
+            return _restore_live_rows(out, row_plan)
+
+        block_tables = page_table_1.unsqueeze(1)
 
         if (self.attn_dcp_size > 1 and not self.dsa_shards_index_k) or dcp_partial:
             out, lse = dcp_trtllm_sparse_attention(
@@ -5937,6 +6334,8 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
+        import flashinfer.decode
+
         out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
             query=q,
             block_tables=block_tables,
@@ -5961,15 +6360,9 @@ class DeepseekSparseAttnBackend(
         partial: bool,
         clamp_lengths: bool,
         row_plan: _RowPlan,
+        out: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         assert self._prims_ts is not None
-        if k_scale != 1.0:
-            # The raw FP8 store casts K/V unscaled (quant_scale_kv=1.0), and
-            # trtllm-gen applies the scale to the logits only.
-            raise ValueError(
-                "--dsa-*-backend prims_ts does not support a checkpoint KV scale "
-                f"(k_scale={k_scale}); the raw FP8 MLA cache is stored unscaled."
-            )
         rows = q_all.shape[0]
         assert q_all.shape[1] == layer.tp_q_head_num
         lengths = metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
@@ -5986,6 +6379,7 @@ class DeepseekSparseAttnBackend(
             lengths=lengths,
             sm_scale=layer.scaling,
             kv_scale=k_scale,
+            out=out,
         )
         out = _restore_live_rows(out, row_plan)
         if not partial:

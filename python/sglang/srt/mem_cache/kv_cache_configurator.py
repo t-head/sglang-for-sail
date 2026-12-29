@@ -1937,6 +1937,7 @@ class KVCacheConfigurator:
             token_to_kv_pool = self._build_hybrid_mla_swa_kv_pool(
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                req_to_token_pool=req_to_token_pool,
                 is_dsa_model=is_dsa_model,
                 mla_pool_class=mla_pool_class,
                 dsa_pool_class=dsa_pool_class,
@@ -2588,6 +2589,7 @@ class KVCacheConfigurator:
         *,
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: int,
+        req_to_token_pool: ReqToTokenPool,
         is_dsa_model: bool,
         mla_pool_class: type,
         dsa_pool_class: type,
@@ -2609,6 +2611,11 @@ class KVCacheConfigurator:
             "kv_lora_rank": self.model_config.kv_lora_rank,
             "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
         }
+        swa_pool_kwargs = {
+            **common,
+            "kv_lora_rank": self.model_config.swa_kv_lora_rank,
+            "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
+        }
         if is_dsa_model:
             full_pool_kwargs.update(
                 index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
@@ -2620,6 +2627,22 @@ class KVCacheConfigurator:
                     get_dsa_index_kpool(self.model_config.hf_config)
                 ),
             )
+            layout = glm_loop_swa_layout(self, full_pool_kwargs["kv_cache_dim"])
+            if layout is not None:
+                swa_row_width, skip_topk_layers = layout
+                full_pool_kwargs["skip_topk_layers"] = skip_topk_layers
+                hf_config = self.model_config.hf_config
+                if get_dsa_index_kpool(hf_config) > 1:
+                    full_pool_kwargs.update(
+                        index_kpool=get_dsa_index_kpool(hf_config),
+                        index_kpool_compress=get_dsa_index_kpool_compress(hf_config),
+                        tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
+                        max_running_requests=req_to_token_pool.req_to_token.shape[0],
+                    )
+                if swa_row_width is not None:
+                    swa_pool_kwargs.update(
+                        use_dsa=True, override_kv_cache_dim=swa_row_width
+                    )
 
         return SWAKVPool(
             size=full_max_total_num_tokens,
@@ -2634,11 +2657,7 @@ class KVCacheConfigurator:
             full_kv_pool_class=full_pool_class,
             swa_kv_pool_class=mla_pool_class,
             full_kv_pool_kwargs=full_pool_kwargs,
-            swa_kv_pool_kwargs={
-                **common,
-                "kv_lora_rank": self.model_config.swa_kv_lora_rank,
-                "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
-            },
+            swa_kv_pool_kwargs=swa_pool_kwargs,
         )
 
     def _build_mla_fp4_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
@@ -4042,6 +4061,33 @@ class KVCacheConfigurator:
             1 << 30
         )
         return total_rest_memory - mamba_state_memory
+
+
+def glm_loop_swa_layout(
+    kvc: KVCacheConfigurator, full_row_width: int
+) -> Optional[tuple[Optional[int], Optional[list[bool]]]]:
+    """Packed window width and index elision mask for sizing and allocation.
+
+    Both banks feed the same softmax, so a packed prefix requires a packed
+    window. Only the full sub-pool holds index keys, in its own layer order.
+    """
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+    model = kvc.model_config
+    if not is_glm_loop_config(model.hf_config):
+        return None
+    packed_width = None
+    if full_row_width != model.kv_lora_rank + model.qk_rope_head_dim:
+        packed_width = fp8_ds_mla_row_width(
+            model.swa_kv_lora_rank, model.swa_qk_rope_head_dim
+        )
+    skip = None
+    if _should_elide_dsa_index_k(is_draft_worker=kvc.is_draft_worker):
+        skip = [
+            dsa_layer_skips_topk(model.hf_config, layer_id)
+            for layer_id in kvc.layer_info.full_attention_layer_ids
+        ]
+    return packed_width, skip
 
 
 def calculate_mla_kv_cache_dim(
