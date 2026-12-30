@@ -116,6 +116,8 @@ jobs:
     uses: ./.github/workflows/nightly-test-ppu.yml
     with:
       target_ref: release/v1.0.0
+      skip_wheel_build: true
+      wheel_artifact_run_id: '52557329955'
       tier: model_sanity
       model_filter: glm-5.3-flash
       hardware_filter: zhenwu_m890

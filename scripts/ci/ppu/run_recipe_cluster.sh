@@ -835,6 +835,14 @@ PY
             [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared &&
                "$PPU_CI_OPERATOR_CACHE_ROOT" == */glm-five-ab-1229-* ]]
             runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
+            # The candidate release predates the Model Sanity cache entry.
+            # Stage only the trusted #1022 launcher in this private worker copy.
+            if [[ "$mode" == model_sanity ]]; then
+                launcher="$GITHUB_WORKSPACE/scripts/ci/ppu/recipe_container.sh"
+                [[ -f "$launcher" && ! -L "$launcher" &&
+                   "$(realpath "$launcher")" == "$launcher" ]] || exit 2
+                install -m 755 "$SCRIPT_DIR/recipe_container.sh" "$launcher"
+            fi
             python3 -IB "$SCRIPT_DIR/cache_audit.py" stage "$runtime"
         fi
     fi

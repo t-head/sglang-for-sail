@@ -141,8 +141,8 @@ jobs:
       startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
       inputs.tier == 'model_sanity' &&
       inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
-      inputs.target_ref == 'release/v1.0.0' && !inputs.skip_wheel_build &&
-      inputs.wheel_artifact_run_id == '' && inputs.image_tag == '' && inputs.image_digest == '' &&
+      inputs.target_ref == 'release/v1.0.0' && inputs.skip_wheel_build &&
+      inputs.wheel_artifact_run_id == '52557329955' && inputs.image_tag == '' && inputs.image_digest == '' &&
       github.repository == 't-head/sglang-for-sail' &&
       (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
