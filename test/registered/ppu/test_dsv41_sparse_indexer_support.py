@@ -380,7 +380,7 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
 
         fn = load_function(
             LAYERS / "attention/dsv4/v41_indexer/scoring.py",
-            "_index_q_and_weights",
+            "index_q_and_weights",
             {
                 "torch": torch,
                 "index_q_rope_pack_weights": fake_pack,

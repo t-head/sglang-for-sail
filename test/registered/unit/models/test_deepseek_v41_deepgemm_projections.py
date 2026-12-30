@@ -30,19 +30,9 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-class _TailProjectionLayer(MQALayer):
+class _ProjectionLayer(MQALayer):
     def __init__(self):
         torch.nn.Module.__init__(self)
-
-
-class _ProjectionLayer(torch.nn.Module):
-    _v41f_channel_weight = staticmethod(MQALayer._v41f_channel_weight)
-    _prepare_v41f_projections = MQALayer._prepare_v41f_projections
-    _can_use_v41f_qkv = MQALayer._can_use_v41f_qkv
-    _try_v41f_qkv_lora = MQALayer._try_v41f_qkv_lora
-    _log_v41f_projection = MQALayer._log_v41f_projection
-    maybe_use_decode_attn_tp = MQALayer.maybe_use_decode_attn_tp
-    forward = MQALayer.forward
 
 
 class _SlotBackend:
@@ -533,7 +523,7 @@ def _make_forward_layer(
     n_local_groups=8,
     o_lora_rank=1024,
 ):
-    layer = _TailProjectionLayer()
+    layer = _ProjectionLayer()
     layer.mega_wq_b_permuted = True
     layer._v41f_o_weight = v41f_o_weight
     layer.attn_tp_size = attn_tp_size
@@ -654,7 +644,7 @@ class TestTailV41fWvO(CustomTestCase):
             self.assertFalse(layer._v41f_tail_output_enabled(262144))
 
     def test_mega_core_writes_v41f_directly_into_out(self):
-        layer = _TailProjectionLayer()
+        layer = _ProjectionLayer()
         layer.attn_tp_size = 1
         layer._v41f_o_weight = ("o_weight", "o_scale")
         layer.wo_b = SimpleNamespace(deepgemm_mxfp8_input=False)
@@ -707,7 +697,7 @@ class TestTailV41fWvO(CustomTestCase):
         self.assertTrue(torch.equal(out, torch.full_like(out, 3.5)))
 
     def test_mega_core_full_prefill_v41f_path_unchanged(self):
-        layer = _TailProjectionLayer()
+        layer = _ProjectionLayer()
         layer.attn_tp_size = 1
         layer._v41f_o_weight = ("o_weight", "o_scale")
         layer.wo_b = SimpleNamespace(deepgemm_mxfp8_input=False)
@@ -752,7 +742,7 @@ class TestTailV41fWvO(CustomTestCase):
         self.assertTrue(torch.equal(result, torch.full_like(result, 2.5)))
 
     def test_mega_core_tail_fallback_when_v41f_contract_fails(self):
-        layer = _TailProjectionLayer()
+        layer = _ProjectionLayer()
         layer.attn_tp_size = 1
         layer._v41f_o_weight = ("o_weight", "o_scale")
         layer.wo_b = SimpleNamespace(deepgemm_mxfp8_input=False)
