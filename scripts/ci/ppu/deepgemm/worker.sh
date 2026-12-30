@@ -16,6 +16,7 @@ _deepgemm_private_workdir() {
 }
 
 deepgemm_worker_prepare() {
+    flashinfer_relocated=""
     local cache_work candidate_cache cache_parent=${TMPDIR:-/tmp} rank=""
     local -a copy_args
     seed_stage="$source_dir/.ppu-deepgemm-seed${1:+/$1}"
@@ -86,10 +87,14 @@ deepgemm_worker_prepare() {
             if [[ -n "$flashinfer" && -d "$flashinfer/cache" ]]; then
                 # FlashInfer appends .cache/flashinfer to the workspace base.
                 export FLASHINFER_WORKSPACE_BASE="$flashinfer/cache"
-                if [[ -n "$alias_root" && -L "$alias_root" &&
-                      -f "$flashinfer/USE_BUILD_PATH" && "$alias_root" -ef "$flashinfer/alias" &&
-                      "$alias_root/native/flashinfer" -ef "$flashinfer/cache" ]]; then
-                    cleanup_dirs+=("$alias_root")
+                # Rename on one filesystem via the scratch mount. Access the
+                # very same files via the real offline build prefix inside the Pod.
+                local import_root="${flashinfer%/*}/offline"
+                if [[ -n "$alias_root" && -f "$flashinfer/USE_BUILD_PATH" &&
+                      "$alias_root" -ef "$import_root" && ! -L "$import_root" &&
+                      -d "$import_root/native" && ! -L "$import_root/native" ]]; then
+                    mv -T -- "$flashinfer/cache" "$import_root/native/flashinfer" || return 1
+                    flashinfer_relocated="$flashinfer"
                     export FLASHINFER_WORKSPACE_BASE="$alias_root/native/flashinfer"
                 fi
             fi
@@ -121,6 +126,15 @@ deepgemm_worker_prepare() {
 
 deepgemm_worker_run() {
     python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
+    # Put the private workspace back before scanning for new keys. Leave
+    # shared files and the other workers' scratch untouched.
+    if [[ -n "${flashinfer_relocated:-}" ]]; then
+        local native="${flashinfer_relocated%/*}/offline/native"
+        mv -T -- "$native/flashinfer" "$flashinfer_relocated/cache" || return 1
+        rmdir -- "$native" || return 1
+        export FLASHINFER_WORKSPACE_BASE="$flashinfer_relocated/cache"
+        flashinfer_relocated=""
+    fi
     local -a export_args
     if [[ "$seed_mode" == shared_update ]]; then
         python3 -I -B "$_deepgemm_component/operator_cache.py" export \

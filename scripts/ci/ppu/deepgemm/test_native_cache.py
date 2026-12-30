@@ -208,13 +208,13 @@ class NativeCacheTest(unittest.TestCase):
         op = snap.FlashInfer
         private = self.base / "worker-0/flashinfer"
         self.prepare(private, op)
-        alias = self.base / "offline"
+        alias = self.base / "moved/offline"
         workspace = private / "cache"
         if imported:
             workspace.mkdir(parents=True, exist_ok=True)
             (alias / "native").mkdir(parents=True)
-            (alias / "native/flashinfer").symlink_to(workspace)
             workspace = alias / "native/flashinfer"
+            workspace.mkdir()
         key = ".cache/flashinfer/0.6.18/89/cached_ops/mod"
         folder = workspace / key
         folder.mkdir(parents=True)
@@ -239,12 +239,15 @@ default {folder}/mod.so
 
         ninja()
         original_mtime = (folder / "mod.o").stat().st_mtime_ns
+        if imported:
+            (private / "cache").rmdir()
+            workspace.rename(private / "cache")
         delta = self.base / "export"
         cache.export_delta(private, delta, private / "baseline", op)
         writer.publish(self.store(op), delta, op)
         shutil.rmtree(private)
         if imported:
-            shutil.rmtree(alias)
+            shutil.rmtree(alias / "native")
             obj = self.store(op) / "current/cache" / key / "mod.o"
             # A transfer rewrote the object's timestamp but kept its content.
             os.utime(obj, ns=(original_mtime + 1000000000,) * 2)
@@ -252,13 +255,18 @@ default {folder}/mod.so
             with patch.dict(os.environ, PPU_CI_FLASHINFER_ALIAS_ROOT=str(alias)):
                 self.prepare(private, op)
                 # Another concurrent worker must not claim or replace this alias.
-                other = self.base / "another/worker-1"
+                other = self.base / "moved/worker-1"
                 self.prepare(other, op)
                 self.assertFalse((other / "USE_BUILD_PATH").exists())
                 self.assertIn(
                     str(other), (other / "cache" / key / "build.ninja").read_text()
                 )
-            self.assertTrue(workspace.samefile(private / "cache"))
+            self.assertTrue((private / "USE_BUILD_PATH").is_file())
+            (private / "cache").rename(workspace)
+            # The SDK canonicalizes all output paths on each invocation.
+            self.assertEqual(workspace.resolve(), workspace)
+            canonical = spec.read_text().replace(str(folder), str(folder.resolve()))
+            self.assertEqual(spec.read_text(), canonical)
             self.assertEqual((folder / "mod.o").stat().st_mtime_ns, original_mtime)
             self.assertEqual(obj.stat().st_mtime_ns, original_mtime + 1000000000)
             self.assertIn("(VALID)", ninja("-t", "deps"))

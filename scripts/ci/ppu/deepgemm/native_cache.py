@@ -198,7 +198,7 @@ class FlashInfer(DirectoryCache):
     @classmethod
     def prepare_workspace(cls, staged, private, entries):
         # Ninja keys both the compiler command and binary dependency records
-        # by absolute path. Retain them when the worker owns the original alias.
+        # by absolute path. Retain them on a private mount at the original path.
         workspace = private / "cache"
         root = os.environ.get("PPU_CI_FLASHINFER_ALIAS_ROOT")
         if root:
@@ -210,19 +210,20 @@ class FlashInfer(DirectoryCache):
                 and prefix in (staged / key / ".ninja_deps").read_bytes()
                 for key, files in entries.items()
             ):
-                # The only entry in Pod-local /tmp is an exclusive symlink.
-                # Never follow, replace or remove another worker's directory.
+                # FlashInfer resolves symlinks when regenerating build.ninja.
+                # Only claim the second mount of this case's private NAS scratch.
                 try:
-                    local = private / "alias"
-                    local.mkdir(mode=0o700)
-                    (local / "native").mkdir(mode=0o700)
-                    (local / "native/flashinfer").symlink_to(workspace)
-                    Path(root).symlink_to(local)
-                    (private / "USE_BUILD_PATH").touch()
+                    local = private.parent / "offline"
+                    if (
+                        local.resolve() == local
+                        and Path(root).resolve() == Path(root)
+                        and Path(root).samefile(local)
+                    ):
+                        (local / "native").mkdir(mode=0o700)
+                        (private / "USE_BUILD_PATH").touch(exist_ok=False)
+                        workspace = alias
                 except OSError:
-                    pass  # Use normal relocation if this path is occupied.
-                else:
-                    workspace = alias
+                    pass  # Occupied or unavailable. Keep the default workspace.
         for key, files in entries.items():
             folder = staged / key
             target = workspace / key

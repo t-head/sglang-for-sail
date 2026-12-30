@@ -95,10 +95,15 @@ def scratch_paths(plan):
 
 
 def worker_mounts(plan, board, model):
-    return ",".join(
-        f"{case_path(base, board, model)}:/recipe-jit/{op.name}:rw"
-        for op, base in scratch_paths(plan).items()
-    )
+    mounts = []
+    for op, base in scratch_paths(plan).items():
+        case = case_path(base, board, model)
+        mounts.append(f"{case}:/recipe-jit/{op.name}:rw")
+        if op is snapshot.FlashInfer and board == "ZW-M890P":
+            # FlashInfer resolves paths before writing Ninja commands. Mount
+            # only a child of this attempt's writable scratch at the build prefix.
+            mounts.append(f"{case}/offline:/tmp/axmerged:rw")
+    return ",".join(mounts)
 
 
 def setup():

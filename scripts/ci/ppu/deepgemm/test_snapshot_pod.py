@@ -215,9 +215,14 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
             folder = self.root.parent / name / ".ci-runs"
             path = folder / "42-3/model_sanity" / BOARD / MODEL
             expected.append(f"{path}:/recipe-jit/{name}:rw")
+            if name == "flashinfer":
+                expected.append(f"{path}/offline:/tmp/axmerged:rw")
             for scope in ("42-3/model_sanity", "42-3/light_perf", "42-2/model_sanity"):
                 (scratch / name / scope / "residue").mkdir(parents=True)
         self.assertEqual(mounts, expected)
+        self.assertNotIn(
+            "/tmp/axmerged", pod.worker_mounts(self.plan, "OAM-810E", MODEL)
+        )
         self.assertFalse(self.root.parent.exists())
         for _ in range(2):
             pod.clean(self.plan, scratch)

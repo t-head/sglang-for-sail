@@ -84,12 +84,15 @@ adjusting paths in their own writable copy.
   Export, publication and restore preserve the build timestamps required
   by Ninja. Its native checks for changed flags, source and headers stay active.
   For the offline bundle built at `/tmp/axmerged/native/flashinfer`, the Pod
-  claims an exclusive local symlink to the verified private NAS copy. This
-  preserves Ninja's absolute target names and compiler command hashes.
+  mounts the 890P case's own FlashInfer scratch subdirectory `offline/` at
+  `/tmp/axmerged`. This keeps absolute target names and command hashes stable
+  even when FlashInfer regenerates the build graph with resolved paths. Only
+  the worker that exclusively creates `native/` uses this path. It moves the
+  verified copy back within the same private mount before delta collection.
   When a transfer has changed object timestamps, the worker restores the
   recorded nanoseconds from Ninja v4 dependency records on matching private
   objects only. Neither shared files nor source and header timestamps change.
-  If the alias is occupied, the worker uses the normal private workspace and
+  If the build path is occupied, the worker uses the normal private workspace and
   rebases the text paths. Ninja may then rebuild. No new snapshot is required.
   Existing seed locks and logs are readable. Live locks and transient files
   do not create new keys.
