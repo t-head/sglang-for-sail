@@ -68,7 +68,14 @@ deepgemm_worker_prepare() {
         copy_args=("$seed_stage" "$candidate_cache")
         if [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
             operator_work=$cache_work
-            python3 -I -B "$_deepgemm_component/operator_cache.py" prepare \
+            # The offline bundle uses this absolute container path. Restrict
+            # the alias to Pods and never accept a root from the snapshot.
+            local alias_root=""
+            if [[ -n "$flashinfer" && -f "$cache_work/POD" ]]; then
+                alias_root=/tmp/axmerged
+            fi
+            PPU_CI_FLASHINFER_ALIAS_ROOT="$alias_root" \
+                python3 -I -B "$_deepgemm_component/operator_cache.py" prepare \
                 "$source_dir/.ppu-deepgemm-seed" "$operator_work" || echo 'Operator restore skipped.'
             if [[ -n "$rtc" && -f "$rtc/config/acompute.cfg" ]]; then
                 export ALIPPU_CONFIG_PATH="$rtc/config"
@@ -79,6 +86,12 @@ deepgemm_worker_prepare() {
             if [[ -n "$flashinfer" && -d "$flashinfer/cache" ]]; then
                 # FlashInfer appends .cache/flashinfer to the workspace base.
                 export FLASHINFER_WORKSPACE_BASE="$flashinfer/cache"
+                if [[ -n "$alias_root" && -L "$alias_root" &&
+                      -f "$flashinfer/USE_BUILD_PATH" && "$alias_root" -ef "$flashinfer/alias" &&
+                      "$alias_root/native/flashinfer" -ef "$flashinfer/cache" ]]; then
+                    cleanup_dirs+=("$alias_root")
+                    export FLASHINFER_WORKSPACE_BASE="$alias_root/native/flashinfer"
+                fi
             fi
             if [[ -n "$tilelang" && -d "$tilelang/cache" ]]; then
                 export TILELANG_CACHE_DIR="$tilelang/cache"

@@ -83,10 +83,14 @@ adjusting paths in their own writable copy.
   creates fresh private scratch instead of sharing it.
   Export, publication and restore preserve the build timestamps required
   by Ninja. Its native checks for changed flags, source and headers stay active.
-  Text paths in `build.ninja` and `.ninja_log` are rebased when necessary,
-  but binaries built under a different absolute path or copied without their
-  original timestamps may still rebuild. Use a fresh FlashInfer store for such
-  seeds. Existing keys are immutable.
+  For the offline bundle built at `/tmp/axmerged/native/flashinfer`, the Pod
+  claims an exclusive local symlink to the verified private NAS copy. This
+  preserves Ninja's absolute target names and compiler command hashes.
+  When a transfer has changed object timestamps, the worker restores the
+  recorded nanoseconds from Ninja v4 dependency records on matching private
+  objects only. Neither shared files nor source and header timestamps change.
+  If the alias is occupied, the worker uses the normal private workspace and
+  rebases the text paths. Ninja may then rebuild. No new snapshot is required.
   Existing seed locks and logs are readable. Live locks and transient files
   do not create new keys.
 * TileLang uses `TILELANG_CACHE_DIR` and a separate temporary directory.

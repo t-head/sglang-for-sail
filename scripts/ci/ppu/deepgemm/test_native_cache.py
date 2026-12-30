@@ -195,11 +195,28 @@ class NativeCacheTest(unittest.TestCase):
         shutil.which("ninja") and shutil.which("cc"), "requires Ninja and cc"
     )
     def test_flashinfer_real_ninja_reuses_objects_but_checks_headers_and_flags(self):
+        self.check_ninja_reuse(imported=False)
+
+    @unittest.skipUnless(
+        shutil.which("ninja") and shutil.which("cc"), "requires Ninja and cc"
+    )
+    def test_flashinfer_import_restores_original_ninja_identity(self):
+        self.check_ninja_reuse(imported=True)
+
+    def check_ninja_reuse(self, *, imported):
         self.root.mkdir()
         op = snap.FlashInfer
         private = self.base / "worker-0/flashinfer"
         self.prepare(private, op)
-        folder = private / "cache/.cache/flashinfer/0.6.18/89/cached_ops/mod"
+        alias = self.base / "offline"
+        workspace = private / "cache"
+        if imported:
+            workspace.mkdir(parents=True, exist_ok=True)
+            (alias / "native").mkdir(parents=True)
+            (alias / "native/flashinfer").symlink_to(workspace)
+            workspace = alias / "native/flashinfer"
+        key = ".cache/flashinfer/0.6.18/89/cached_ops/mod"
+        folder = workspace / key
         folder.mkdir(parents=True)
         header = self.base / "input.h"
         header.write_text("#define VALUE 1\n")
@@ -221,11 +238,32 @@ default {folder}/mod.so
             return subprocess.check_output(["ninja", *args], cwd=folder, text=True)
 
         ninja()
+        original_mtime = (folder / "mod.o").stat().st_mtime_ns
         delta = self.base / "export"
         cache.export_delta(private, delta, private / "baseline", op)
         writer.publish(self.store(op), delta, op)
         shutil.rmtree(private)
-        self.prepare(private, op)
+        if imported:
+            shutil.rmtree(alias)
+            obj = self.store(op) / "current/cache" / key / "mod.o"
+            # A transfer rewrote the object's timestamp but kept its content.
+            os.utime(obj, ns=(original_mtime + 1000000000,) * 2)
+            private = self.base / "moved/worker-0"
+            with patch.dict(os.environ, PPU_CI_FLASHINFER_ALIAS_ROOT=str(alias)):
+                self.prepare(private, op)
+                # Another concurrent worker must not claim or replace this alias.
+                other = self.base / "another/worker-1"
+                self.prepare(other, op)
+                self.assertFalse((other / "USE_BUILD_PATH").exists())
+                self.assertIn(
+                    str(other), (other / "cache" / key / "build.ninja").read_text()
+                )
+            self.assertTrue(workspace.samefile(private / "cache"))
+            self.assertEqual((folder / "mod.o").stat().st_mtime_ns, original_mtime)
+            self.assertEqual(obj.stat().st_mtime_ns, original_mtime + 1000000000)
+            self.assertIn("(VALID)", ninja("-t", "deps"))
+        else:
+            self.prepare(private, op)
         self.assertIn("no work to do", ninja())
         original = spec.read_text()
         spec.write_text(original.replace("-fPIC", "-fPIC -DOTHER"))
@@ -233,6 +271,11 @@ default {folder}/mod.so
         spec.write_text(original)
         header.write_text("#define VALUE 2\n")
         self.assertIn("kernel.c", ninja("-n"))
+
+    def test_flashinfer_unrecognized_or_incomplete_ninja_data(self):
+        magic = b"# ninjadeps\n\x04\x00\x00\x00"
+        for data in (b"bad", magic + b"\x01", magic + b"\x08" + bytes(11)):
+            self.assertEqual(snap.FlashInfer.object_times(data, self.base, {"x.o"}), {})
 
     def test_concurrent_overlap_conflicts_and_retention(self):
         for op in NATIVE:

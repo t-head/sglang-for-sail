@@ -276,7 +276,7 @@ def restore_entries(store: Path, private: Path, op=DeepGEMM) -> dict:
                         if checksum.hexdigest() != expected:
                             raise ValueError("operator checksum mismatch")
                         preserve_build_time(payload, dest / name, op)
-                    if issubclass(op, DirectoryCache):
+                    if issubclass(op, DirectoryCache) and op is not FlashInfer:
                         op.relocate(dest, private / "cache" / key, files)
 
                 # Each kernel directory is independent. Bound concurrency on NAS
@@ -288,6 +288,9 @@ def restore_entries(store: Path, private: Path, op=DeepGEMM) -> dict:
                 else:
                     for key in entries:
                         unpack(key)
+                if op is FlashInfer:
+                    # Choose one workspace for the whole verified snapshot.
+                    op.prepare_workspace(staged, private, entries)
                 staged.rename(private / "cache")
             return entries
         except OSError:

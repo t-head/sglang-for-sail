@@ -7,6 +7,8 @@ import json
 import os
 import re
 import stat
+import struct
+import time
 from pathlib import Path
 
 # Filenames and relative key components are supplied by both workers and
@@ -152,6 +154,94 @@ class FlashInfer(DirectoryCache):
         return parts[4] == "cached_ops" and (
             "build.ninja" in files or any(name.endswith(".so") for name in files)
         )
+
+    @staticmethod
+    def object_times(data, target, files):
+        """Read Ninja v4 output mtimes. Never use a recorded path as a write target."""
+        if not data.startswith(b"# ninjadeps\n\x04\x00\x00\x00"):
+            return {}
+        expected = {os.fsencode(target / f): f for f in files if f.endswith(".o")}
+        names = {}
+        times = {}
+        pos = 16
+        path_id = 0
+        while pos < len(data):
+            if pos + 4 > len(data):
+                return {}
+            (tag,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            size = tag & 0x7FFFFFFF
+            if size < 8 or size % 4 or pos + size > len(data):
+                return {}
+            if tag & 0x80000000:
+                if size < 12:
+                    return {}
+                idx, stamp = struct.unpack_from("<IQ", data, pos)
+                if idx >= path_id:
+                    return {}
+                if idx in names:
+                    if not 0 < stamp <= time.time_ns():
+                        return {}
+                    times[names[idx]] = stamp
+            else:
+                name = data[pos : pos + size - 4].rstrip(b"\0")
+                # Ninja v4 numbers paths in order and appends the inverted ID.
+                (check,) = struct.unpack_from("<I", data, pos + size - 4)
+                if check != (path_id ^ 0xFFFFFFFF):
+                    return {}
+                if name in expected:
+                    names[path_id] = expected[name]
+                path_id += 1
+            pos += size
+        return times
+
+    @classmethod
+    def prepare_workspace(cls, staged, private, entries):
+        # Ninja keys both the compiler command and binary dependency records
+        # by absolute path. Retain them when the worker owns the original alias.
+        workspace = private / "cache"
+        root = os.environ.get("PPU_CI_FLASHINFER_ALIAS_ROOT")
+        if root:
+            alias = Path(root) / "native/flashinfer"
+            prefix = os.fsencode(str(alias) + "/.cache/flashinfer/")
+            if any(
+                "build.ninja" in files
+                and ".ninja_deps" in files
+                and prefix in (staged / key / ".ninja_deps").read_bytes()
+                for key, files in entries.items()
+            ):
+                # The only entry in Pod-local /tmp is an exclusive symlink.
+                # Never follow, replace or remove another worker's directory.
+                try:
+                    local = private / "alias"
+                    local.mkdir(mode=0o700)
+                    (local / "native").mkdir(mode=0o700)
+                    (local / "native/flashinfer").symlink_to(workspace)
+                    Path(root).symlink_to(local)
+                    (private / "USE_BUILD_PATH").touch()
+                except OSError:
+                    pass  # Use normal relocation if this path is occupied.
+                else:
+                    workspace = alias
+        for key, files in entries.items():
+            folder = staged / key
+            target = workspace / key
+            cls.relocate(folder, target, files)
+            if ".ninja_deps" not in files or "build.ninja" not in files:
+                continue
+            # Offline copies can lose nanosecond timestamps. Repair only the
+            # private object files, leaving all headers, sources and flags to Ninja.
+            try:
+                times = cls.object_times(
+                    (folder / ".ninja_deps").read_bytes(), target, files
+                )
+                for name, stamp in times.items():
+                    path = folder / name
+                    if path.stat().st_mtime_ns != stamp:
+                        os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+            except (OSError, struct.error, OverflowError):
+                # Unsupported metadata or filesystem. Let Ninja rebuild normally.
+                continue
 
     @staticmethod
     def relocate(folder, target, files):
