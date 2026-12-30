@@ -215,6 +215,35 @@ def test_sail_verify_meta_helpers_require_sail_sm89(op):
     assert not spec.is_available(_HIP)
 
 
+@pytest.mark.parametrize(
+    "module,fn,backend",
+    [
+        ("sparse_prefill_kernels", "compact_paged_swa_indices", KernelBackend.TRITON),
+        ("source_topk_sail", "prepare_source_topk", KernelBackend.JIT),
+        ("sampled_topk_sail", "topk_transform_sampled", KernelBackend.JIT),
+        ("ordered_block_topk_sail", "select_ordered_blocks", KernelBackend.JIT),
+        ("physical_union_sail", "prepare_physical_union", KernelBackend.DEEPGEMM),
+        ("physical_union_sail", "physical_union_logits", KernelBackend.DEEPGEMM),
+        ("physical_union_sail", "physical_union_topk", KernelBackend.DEEPGEMM),
+    ],
+)
+def test_candidate_kernels_require_sail_sm89(module, fn, backend):
+    spec = K.registry.get_backend(f"attention.{fn}", backend)
+    assert spec.target == f"sglang.kernels.ops.attention.dsv4.{module}:{fn}"
+    assert _module_defines(*spec.target.split(":", 1))
+    assert spec.is_available(_SM89_SAIL)
+    for platform in (
+        _SM89,
+        _SM90,
+        _CPU,
+        _HIP,
+        PlatformInfo(
+            device_type="cuda", cuda_arch_major=9, cuda_arch_minor=0, is_sail=True
+        ),
+    ):
+        assert not spec.is_available(platform)
+
+
 def test_shuffle_weighted_sum_has_one_native_primary_backend():
     specs = K.registry.get("moe.shuffle_weighted_sum")
     assert len(specs) == 1

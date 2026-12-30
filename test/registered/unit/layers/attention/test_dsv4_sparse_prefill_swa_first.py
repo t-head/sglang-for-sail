@@ -82,6 +82,36 @@ class TestSwaFirstCombine(CustomTestCase):
                 with self.subTest(is_sail=is_sail, is_mega=is_mega):
                     cache = _build_cache_via_backend(is_sail, is_mega)
                     self.assertIs(cache["swa_first"], is_sail and is_mega)
+                    self.assertFalse(cache["compact_paged_swa"])
+                    tail = _build_cache_via_backend(is_sail, is_mega, tail=True)
+                    self.assertIs(tail["swa_first"], is_sail and is_mega)
+                    self.assertIs(tail["compact_paged_swa"], is_sail)
+
+    def test_offsets_follow_runtime_context(self):
+        from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import _cached_zeros
+        from sglang.srt.runtime_context import (
+            reset_context,
+            restore_context,
+            snapshot_context,
+        )
+
+        self.addCleanup(restore_context, snapshot_context())
+        reset_context()
+        device = torch.device("cpu")
+        offsets = _cached_zeros(device)
+        self.assertIs(_cached_zeros(device), offsets)
+        self.assertEqual(_cached_zeros(torch.device("meta")).device.type, "meta")
+        self.assertEqual(offsets.dtype, torch.int32)
+        self.assertEqual(offsets.tolist(), [0, 0])
+        reset_context()
+        self.assertIsNot(_cached_zeros(device), offsets)
+
+    def test_only_dense_tail_compacts(self):
+        for kw in (dict(pad=1), dict(cp=object()), dict(scatter=torch.arange(4))):
+            with self.subTest(**kw):
+                cache = _build_cache_via_backend(True, True, tail=True, **kw)
+                self.assertTrue(cache["swa_first"])
+                self.assertFalse(cache["compact_paged_swa"])
 
 
 def _build_small_cache(*, swa_first):
@@ -105,7 +135,9 @@ def _build_small_cache(*, swa_first):
     )
 
 
-def _build_cache_via_backend(is_sail, is_mega):
+def _build_cache_via_backend(
+    is_sail, is_mega, *, tail=False, pad=0, cp=None, scatter=None
+):
     cls = DeepseekV4MegaAttnBackend if is_mega else backend.DeepseekV4AttnBackend
     obj = object.__new__(cls)
     obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(torch.device("cpu"))
@@ -126,6 +158,15 @@ def _build_cache_via_backend(is_sail, is_mega):
         request_window_layout=None,
         seq_lens_casual=torch.tensor([5, 6, 7, 8], dtype=torch.int32),
     )
+    if tail:
+        obj.forward_metadata.late_layer_tail = SimpleNamespace(
+            extend_seq_lens=batch.extend_seq_lens,
+            extend_seq_lens_cpu=batch.extend_seq_lens_cpu,
+            cp_metadata=cp,
+            scatter_indices=scatter,
+        )
+        core.swa_page_indices = torch.zeros((4, WINDOW), dtype=torch.int32)
+        core.swa_topk_lengths = batch.extend_seq_lens.expand(4)
     captured = {}
 
     def fake_build(**kwargs):
@@ -145,7 +186,7 @@ def _build_cache_via_backend(is_sail, is_mega):
             SimpleNamespace(build=fake_build),
         ),
     ):
-        obj._build_sparse_prefill_chunk_cache(batch, core, num_qo_tokens=4)
+        obj._build_sparse_prefill_chunk_cache(batch, core, num_qo_tokens=4 + pad)
     return captured
 
 

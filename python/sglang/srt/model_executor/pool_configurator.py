@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     get_swa_ring_size,
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
+    uses_native_fp8_uniform_kv,
 )
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -1233,6 +1234,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         )
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             dsv4_unified_row_bytes,
+            select_dsv4_kv_layout,
         )
 
         # Resolve the unified-kv gate before any sizing so the two cannot drift.
@@ -1250,7 +1252,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self._unified:
             # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
             self.kv_bytes = self._unified_row_bytes
-        elif get_exec().kernel.dsv4_attn_backend == "trtllm":
+        elif (
+            get_exec().kernel.dsv4_attn_backend == "trtllm"
+            or uses_native_fp8_uniform_kv()
+        ):
             self.kv_bytes = self.attn_head_dim
         else:
             # One FlashMLA-layout latent slot, in bytes.
@@ -1351,7 +1356,14 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
         self.encoder_replay = get_exec().features.enable_encoder_swa_bounded_replay
         draft_layers = 0
-        if self.encoder_replay and kvc.spec_algorithm.is_dspark():
+        native_target = (
+            not self._unified
+            and uses_native_fp8_uniform_kv()
+            and not kvc.is_draft_worker
+        )
+        if (
+            self.encoder_replay or (native_target and self.is_speculative)
+        ) and kvc.spec_algorithm.is_dspark():
             aux = kvc.spec_aux_config
             draft_layers = int(
                 aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
@@ -1360,6 +1372,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # A draft SWA ring is budgeted with the request windows, not per SWA token.
         draft_ring_layers = draft_layers if uses_draft_swa_ring() else 0
         self.paged_draft_layers = draft_layers - draft_ring_layers
+        draft_page_bytes = self.page_size * self.kv_bytes
+        if native_target and draft_layers:
+            # Both paged SWA and the replay ring use the draft writer's layout.
+            draft_layout, _ = select_dsv4_kv_layout(is_dspark_draft=True)
+            draft_page_bytes = draft_layout.page_bytes(self.page_size)
         self.request_window_bytes = 0
         if self.encoder_replay:
             slots = self.requested_max_running_requests_per_worker + 1
@@ -1385,15 +1402,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 (slots * capacity + self.page_size) * layers * (self.kv_bytes + 16)
                 + 4 * scratch * (self.kv_bytes + 16)
                 + slots * 3 * 16 * self.attn_head_dim * 8
-                + (slots * draft_ring_size + self.page_size)
+                + (slots * (draft_ring_size // self.page_size) + 1)
                 * draft_ring_layers
-                * self.kv_bytes
+                * draft_page_bytes
             )
             # Keep the separate metadata/scratch reserve, but bound the budget
             # below by the exact packed pages, tags and capture workspace.
-            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                select_dsv4_kv_layout,
-            )
             from sglang.srt.mem_cache.dsv41_request_window import (
                 RequestWindowSpec,
                 request_window_workspace_rows,
@@ -1417,9 +1431,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 kv_layout=window_layout,
             )
             draft_ring_bytes = (
-                (request_slots * draft_ring_size + self.page_size)
+                (request_slots * (draft_ring_size // self.page_size) + 1)
                 * draft_ring_layers
-                * self.kv_bytes
+                * draft_page_bytes
             )
             self.request_window_bytes = max(
                 self.request_window_bytes, window_spec.nbytes + draft_ring_bytes
@@ -1433,6 +1447,17 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             else self._resolve_swa_cap_tokens()
         )
         self.bytes_per_swa_token = self._get_bytes_per_swa_token()
+        if native_target and not self.encoder_replay:
+            # Each SWA layer owns a reserved page, even for shared compressed KV.
+            self.request_window_bytes += (
+                self.page_size * self.kv_bytes * self.num_swa_layers
+            )
+            if self.paged_draft_layers:
+                # Draft allocates paged SWA only, not another compressed pool.
+                draft_page = draft_page_bytes * self.paged_draft_layers
+                self.bytes_per_swa_token += draft_page / self.page_size
+                self.request_window_bytes += draft_page
+                self._draft_kv_priced_exactly = True
         self.bytes_per_full_token = self._get_bytes_per_full_token()
         if (
             self.is_speculative
@@ -1544,7 +1569,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
-        if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
+        if (
+            self._unified
+            or _is_npu
+            or get_exec().kernel.dsv4_attn_backend == "trtllm"
+            or uses_native_fp8_uniform_kv()
+        ):
             return self.kv_bytes
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             resolve_compressed_kv_layout,

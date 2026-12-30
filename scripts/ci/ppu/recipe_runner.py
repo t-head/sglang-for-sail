@@ -1771,11 +1771,52 @@ def _pd_validate_router(pd, endpoints):
     return args
 
 
-def _pd_health(url, workers=None):
+def _pd_router_command(config, endpoints):
+    pd = config["pd_config"]
+    router = pd["router"]
+    if router.get("dp_aware"):
+        # sgl-router resolves the bootstrap port and attention DP width from
+        # each endpoint. Keep chat templating on the workers.
+        timeout = str(pd["request_timeout_s"])
+        return [
+            "sgl-router",
+            "--model-id",
+            MODEL,
+            "--tokenizer-path",
+            str(Path(config["resolved_tokenizer"]) / "tokenizer.json"),
+            "--disable-input-ids-forwarding",
+            "--worker-urls",
+            *endpoints.values(),
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(router["port"]),
+            "--chat-routing",
+            "reorg",
+            "--policy",
+            router["policy"],
+            "--dp-aware",
+            "--request-timeout-secs",
+            timeout,
+            "--stale-request-timeout-secs",
+            timeout,
+            "--shutdown-drain-secs",
+            "0",
+        ]
+    return [
+        sys.executable,
+        "-I",
+        "-B",
+        "-m",
+        "sglang_router.launch_router",
+        *_pd_validate_router(pd, endpoints),
+    ]
+
+
+def _pd_health(url, workers=None, *, readyz=False):
+    path = "/readyz" if readyz else ("/health" if workers is None else "/readiness")
     try:
-        with urlopen(
-            url + ("/health" if workers is None else "/readiness"), timeout=3
-        ) as response:
+        with urlopen(url + path, timeout=3) as response:
             if response.status != 200:
                 return False
             if (
@@ -2537,7 +2578,7 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
             for name, cfg in launch_configs:
                 launch(stack, name, cfg)
             if rank == 0:
-                router_args = _pd_validate_router(pd, endpoints)
+                router_command = _pd_router_command(config, endpoints)
             write(f"pd-launched-{rank}.json", parser_checked=True)
             if rank == 0:
                 launched = wait(lambda: records("pd-launched", ranks), ready_deadline)
@@ -2549,22 +2590,19 @@ def _run_pd(config, queue_s, rank, barrier, rendezvous, *, poll_s=1.0):
                     stack,
                     "router",
                     {
-                        "argv": [
-                            sys.executable,
-                            "-I",
-                            "-B",
-                            "-m",
-                            "sglang_router.launch_router",
-                            *router_args,
-                        ],
+                        "argv": router_command,
                         "server_env": {},
                     },
                 )
                 base_url = f"http://{addresses[0]}:{pd['router']['port']}"
-                # MiniLB serves /health and /health_generate only. The Rust
-                # router also reports registration of each role via /readiness.
-                router_workers = None if "--mini-lb" in router_args else len(endpoints)
-                wait(lambda: _pd_health(base_url, router_workers), ready_deadline)
+                if pd["router"].get("dp_aware"):
+                    # /readyz is status-only; /health_generate probes both roles.
+                    wait(lambda: _pd_health(base_url, readyz=True), ready_deadline)
+                else:
+                    router_workers = (
+                        None if "--mini-lb" in router_command else len(endpoints)
+                    )
+                    wait(lambda: _pd_health(base_url, router_workers), ready_deadline)
                 for url in endpoints.values():
                     wait(lambda url=url: _pd_health(url), ready_deadline)
                 result["cold_start_s"] = round(time.monotonic() - start, 3)

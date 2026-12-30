@@ -52,7 +52,7 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
-from sglang.srt.runtime_context import get_exec, get_platform, get_spec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_platform, get_spec
 from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
 from sglang.srt.utils.device import is_sail
 
@@ -199,6 +199,9 @@ def resolve_compressed_kv_layout(
         ), f"unknown compressed KV layout {option!r}"
         if option == "auto":
             option = None
+    if kv_layout is KVLayout.UNIFORM_FP8:
+        assert option in (None, "fp8"), "uniform FP8 caches cannot store FP4 rows"
+        return KVLayout.UNIFORM_FP8
     if kv_layout is KVLayout.V4:
         assert option in (None, "fp8"), "the V4 main cache only pairs with V4 caches"
         return KVLayout.V4
@@ -242,12 +245,46 @@ def flashmla_supports_v41_kv_layouts() -> bool:
     return advertises(flash_mla_with_kvcache)
 
 
-def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
+def uses_native_fp8_uniform_kv() -> bool:
+    """Keep sizing and allocation consistent for explicitly packed Prefill."""
+    if not envs.SGLANG_OPT_DSV41_MEGA_FP8.get():
+        return False
+    mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
+    packed = mode == "v41_new" or (
+        mode == "auto" and envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower() == "fp4"
+    )
+    return not (packed and get_disagg().disaggregation_mode == "prefill")
+
+
+def select_dsv4_kv_layout(
+    *, is_dspark_draft: bool = False
+) -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
     family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
     AITER attention."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
+    if envs.SGLANG_OPT_DSV41_MEGA_FP8.get():
+        if not is_sail() or get_platform().device_sm != 89:
+            raise ValueError("native FP8 MegaAttention requires PPU sm89")
+        if get_exec().kernel.dsv4_attn_backend != "flashmla_mega":
+            raise ValueError(
+                "native FP8 MegaAttention requires --dsv4-attn-backend flashmla_mega"
+            )
+        if uses_native_fp8_uniform_kv():
+            if mode not in ("auto", "v4", "uniform_fp8") or option not in (
+                "auto",
+                "fp8",
+            ):
+                raise ValueError(
+                    "native FP8 MegaAttention uses uniform FP8 in both KV pools"
+                )
+            if not is_dspark_draft:
+                return KVLayout.UNIFORM_FP8, "fp8"
+            # Draft skips uncommitted slots and uses the ordinary FlashMLA
+            # writer. Explicit uniform FP8 applies to the target only.
+            if mode == "uniform_fp8":
+                mode = "auto"
     # The PPU MegaAttention reads the interleaved V4.1 rows that SAIL's "auto"
     # already selects; only CUDA MegaAttention needs the block-split layout.
     if (
@@ -311,14 +348,14 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
 
 
 def dsv4_swa_layout_interleaved() -> bool:
-    """Whether the pool will select the token-interleaved V4.1 SWA rows.
+    """Whether the DSpark draft pool selects token-interleaved V4.1 SWA rows.
 
     The fused DSpark MegaAttention decode only reads interleaved rows, so the
     load-time derived-weight setup must agree with the forward gate on this
     choice. An unresolvable layout selects no Mega.
     """
     try:
-        layout, _ = select_dsv4_kv_layout()
+        layout, _ = select_dsv4_kv_layout(is_dspark_draft=True)
     except (AssertionError, AttributeError, RuntimeError, ValueError):
         return False
     return bool(layout.is_interleaved)
@@ -1324,6 +1361,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             KVLayout.V4,
             KVLayout.V41,
             KVLayout.V41_NEW,
+            KVLayout.UNIFORM_FP8,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
         c4_logical_size = c128_size * 32
@@ -1356,12 +1394,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 "SGLANG_DSV4_UNIFIED_KV_FP8 is on; this pool stays bf16 "
                 "(unified_fp8=False)"
             )
-        # Uniform 512-dim e4m3 layout for the trtllm attention backend
-        self.uniform_fp8 = (
-            not self._unified_kv
-        ) and get_exec().kernel.dsv4_attn_backend == "trtllm"
+        # TRT and native FP8 MegaAttention share the unit-scale 512-byte format.
+        self.uniform_fp8 = (not self._unified_kv) and (
+            get_exec().kernel.dsv4_attn_backend == "trtllm"
+            or self.kv_layout is KVLayout.UNIFORM_FP8
+        )
         if self.uniform_fp8:
-            assert self.kv_layout is KVLayout.V4, (
+            assert self.kv_layout in (KVLayout.V4, KVLayout.UNIFORM_FP8), (
                 "--dsv4-attn-backend trtllm keeps its own uniform 512-byte pages; "
                 f"it cannot be combined with SGLANG_DSV4_KV_LAYOUT={self.kv_layout.value}"
             )
@@ -2473,7 +2512,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         kernel detects the SWA cache's format from."""
         if self.uniform_fp8:
             # The trtllm uniform-FP8 pool has no paged FlashMLA layout: 512 B/token.
-            return self.swa_kv_pool.kv_cache_total_dim
+            return KVLayout.UNIFORM_FP8.bytes_per_token
         return self.kv_layout.bytes_per_token
 
     def get_extra_key_buffer(self, layer_id: int) -> torch.Tensor | None:
@@ -2667,7 +2706,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 freqs_cis,
                 positions,
                 swa_loc,
-                self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id)),
+                self.get_swa_raw_buffer(layer_id).view(torch.float8_e4m3fn),
             )
             return
         fused_k_norm_rope_flashmla(

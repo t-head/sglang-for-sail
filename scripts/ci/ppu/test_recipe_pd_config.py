@@ -276,6 +276,23 @@ class RecipePDConfigTest(unittest.TestCase):
                     resolved["config_digest"] == original["config_digest"], port == 8008
                 )
 
+    def test_dp_aware_router_requires_cache_aware_without_legacy_options(self):
+        recipe = recipes._load_yaml(RECIPE)
+        deployment = recipe["deployments"]["2p1d"]
+        router = dict(deployment["router"], policy="cache_aware", dp_aware=True)
+        deployment["router"] = router
+        self.assertEqual(self.resolve(recipe=recipe)["pd_config"]["router"], router)
+        for invalid in (
+            {"dp_aware": "true"},
+            {"policy": "random"},
+            {"metrics_port": 18010},
+            {"worker_startup_timeout_s": 100},
+        ):
+            with self.subTest(invalid=invalid):
+                deployment["router"] = {**router, **invalid}
+                with self.assertRaisesRegex(ValueError, "invalid DP-aware router"):
+                    self.resolve(recipe=recipe)
+
     def test_router_metrics_port_is_configurable_and_checked_for_collisions(self):
         recipe = recipes._load_yaml(RECIPE)
         deployment = recipe["deployments"]["2p1d"]

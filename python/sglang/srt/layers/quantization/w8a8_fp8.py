@@ -9,6 +9,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
     per_token_group_quant_fp8,
+    sglang_per_token_quant_fp8,
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
@@ -178,12 +179,50 @@ class W8A8Fp8LinearMethod(LinearMethodBase):
         else:
             layer.weight_scale = None
 
+    def project_mega_q(self, layer, x, positions=None, angles=None):
+        prequantized = isinstance(x, tuple)
+        data = x[0] if prequantized else x
+        output_dtype = data.dtype
+        if prequantized:
+            output_dtype = (x[2] if len(x) > 2 else None) or torch.bfloat16
+        rotated = positions is not None
+        output_shape = (*data.shape[:-1], layer.weight.shape[1])
+        if data.numel() == 0:
+            return data.new_empty(
+                output_shape, dtype=torch.float8_e4m3fn if rotated else output_dtype
+            )
+
+        data = data.reshape(-1, data.shape[-1]).contiguous()
+        if prequantized:
+            scales = x[1]
+        else:
+            data, scales = sglang_per_token_quant_fp8(data)
+        rows = data.shape[0]
+        if scales.numel() == 1 and rows != 1:
+            scales = scales.reshape(1, 1).expand(rows, 1).contiguous()
+        out = data.new_empty(
+            (rows, output_shape[-1]),
+            dtype=torch.float8_e4m3fn if rotated else torch.bfloat16,
+        )
+        layer.mega_q_b_project(
+            (data, scales.reshape(rows, 1).contiguous()),
+            (layer.weight.t(), layer.weight_scale),
+            out,
+            positions,
+            angles,
+        )
+        result = out.view(output_shape)
+        return result if rotated else result.to(output_dtype)
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ):
+        if getattr(layer, "mega_q_b_project", None) is not None:
+            assert bias is None
+            return self.project_mega_q(layer, x)
         if isinstance(x, tuple):
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
             # x = (fp8_input, per_token_input_scale[, orig_dtype]).

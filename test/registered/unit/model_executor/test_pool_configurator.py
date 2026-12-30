@@ -1915,6 +1915,7 @@ class TestSWAPoolFloor(CustomTestCase):
             kv_cache_dtype_str="fp8_e4m3",
             model_config=cfg,
             layer_info=SimpleNamespace(start_layer=0, end_layer=40),
+            is_draft_worker=False,
             pp_size=1,
             attn_dp_size=1,
             sliding_window_size=128,
@@ -1942,6 +1943,30 @@ class TestSWAPoolFloor(CustomTestCase):
         )
         sizes = planner.calculate_pool_sizes(256 * 1024 * 1024, 256)
         self.assertEqual(sizes.swa_max_total_num_tokens, 0)
+
+    def test_native_fp8_replay_uses_draft_layout_for_ring(self):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.srt.environ import envs
+
+        with (
+            envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True),
+            patch(
+                "sglang.srt.mem_cache.deepseek_v4_memory_pool.select_dsv4_kv_layout",
+                side_effect=lambda *, is_dspark_draft=False: (
+                    (KVLayout.V41_NEW, "auto")
+                    if is_dspark_draft
+                    else (KVLayout.UNIFORM_FP8, "fp8")
+                ),
+            ),
+        ):
+            ring = self._dspark_replay_planner(draft_ring=True)
+            paged = self._dspark_replay_planner(draft_ring=False)
+        self.assertEqual(ring.kv_bytes, 512)
+        self.assertEqual(ring.bytes_per_swa_token, 0)
+        self.assertEqual(
+            ring.request_window_bytes - paged.request_window_bytes,
+            (3 + 1) * 3 * KVLayout.V41_NEW.page_bytes(256),
+        )
 
     def test_dsv4_paged_dspark_budget_reserves_window_and_draft_layers(self):
         planner = self._dspark_replay_planner(draft_ring=False)
@@ -2185,7 +2210,15 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
     @contextlib.contextmanager
     def _planner(
-        self, layout, option, page_size, index_page_size, ratios, sources, stage=None
+        self,
+        layout,
+        option,
+        page_size,
+        index_page_size,
+        ratios,
+        sources,
+        stage=None,
+        dspark_stages=0,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
@@ -2199,12 +2232,14 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         )
         _publish_config(
             self,
-            dsv4_attn_backend="flashmla",
+            dsv4_attn_backend="flashmla_mega"
+            if layout == "uniform_fp8"
+            else "flashmla",
             enable_encoder_swa_bounded_replay=False,
             page_size=page_size,
             max_running_requests=2,
-            speculative_algorithm=None,
-            speculative_num_draft_tokens=None,
+            speculative_algorithm="DSPARK" if dspark_stages else None,
+            speculative_num_draft_tokens=6 if dspark_stages else None,
             disaggregation_mode="null",
             disaggregation_decode_extra_slots=0,
             chunked_prefill_size=None,
@@ -2215,6 +2250,8 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         mr.model_config.qk_nope_head_dim = 448
         mr.model_config.index_head_dim = 128
         mr.model_config.compress_ratios = ratios
+        mr.spec_algorithm.is_dspark.return_value = bool(dspark_stages)
+        mr.spec_aux_config.dspark_num_stages = dspark_stages
         mr.model_config.window_size = 128
         mr.model_config.hf_config.kv_source_layer_ids = sources
         if stage is not None:
@@ -2224,15 +2261,17 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         with (
             patch(
                 f"{module}.select_dsv4_kv_layout",
-                return_value=(KVLayout(layout), option),
+                side_effect=lambda *, is_dspark_draft=False: (
+                    (KVLayout.V41_NEW, "auto")
+                    if is_dspark_draft
+                    else (KVLayout(layout), option)
+                ),
             ),
             patch(f"{module}.DSV41_INDEX_PAGE_SIZE", index_page_size),
         ):
             planner = DSV4PoolConfigurator(mr)
-            # Isolate global KV and its request-scoped pair state. SWA's existing
-            # ratio/cap/replay tests above cover its separate budget contract.
+            # Exclude live SWA tokens, but keep the paged pool's dummy pages.
             planner.swa_cap_tokens = 0
-            planner.request_window_bytes = 0
             planner.bytes_per_full_token = planner._get_bytes_per_full_token()
             yield planner
 
@@ -2243,13 +2282,14 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DeepSeekV4SingleKVPool,
             DeepSeekV4TokenToKVPool,
+            DeepSeekV4UniformFP8KVPool,
         )
 
         # Run the production factories, including their page rounding and
         # dummy pages, without allocating unrelated SWA or model weights.
         pool = object.__new__(DeepSeekV4TokenToKVPool)
         pool._unified_kv = False
-        pool.uniform_fp8 = False
+        pool.uniform_fp8 = layout == "uniform_fp8"
         pool.compressed_pool_configs = {}
         pool.sources_by_ratio = planner.stage_owner_layers
         pool.full_size = full_tokens
@@ -2267,7 +2307,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             device="cpu",
             enable_memory_saver=False,
             enable_hisparse=False,
-            kv_pool_cls=DeepSeekV4SingleKVPool,
+            kv_pool_cls=DeepSeekV4UniformFP8KVPool
+            if pool.uniform_fp8
+            else DeepSeekV4SingleKVPool,
         )
         main = sum(b.nbytes for p in pool.kv_pools.values() for b in p.kv_buffer)
         index = sum(
@@ -2280,6 +2322,86 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             for _ in pool.sources_by_ratio.get(2, ())
         )
         return main, index, state
+
+    def _allocated_swa_bytes(self, planner, tokens, stages):
+        import torch
+
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            DeepSeekV4SingleKVPool,
+            DeepSeekV4TokenToKVPool,
+            DeepSeekV4UniformFP8KVPool,
+        )
+
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
+        pool.stage_layer_ids = tuple(range(len(planner.stage_compress_ratios)))
+
+        def allocate(cls, layout, layers):
+            kv = pool._make_kv_pool(
+                size=tokens,
+                page_size=planner.page_size,
+                dtype=torch.float8_e4m3fn,
+                layer_num=layers,
+                device="cpu",
+                enable_memory_saver=False,
+                global_page_size=planner.page_size,
+                kv_layout=layout,
+                cls=cls,
+            )
+            return sum(buf.nbytes for buf in kv.kv_buffer)
+
+        total = allocate(
+            DeepSeekV4UniformFP8KVPool, KVLayout.UNIFORM_FP8, len(pool.swa_layer_ids())
+        )
+        if stages:
+            total += allocate(DeepSeekV4SingleKVPool, KVLayout.V41_NEW, stages)
+        return total
+
+    def test_native_fp8_charges_dspark_flashmla_pages(self):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True):
+            # A third target layer shares compressed KV but owns its SWA pages.
+            for ratios in ([1, 2], [1, 2, 2]):
+                args = ("uniform_fp8", "fp8", 256, 128, ratios, [0, 1])
+                with self._planner(*args) as target:
+                    swa = target.bytes_per_swa_token
+                    full = target.bytes_per_full_token
+                for stages in (0, 1, 3):
+                    with (
+                        self.subTest(ratios=ratios, stages=stages),
+                        self._planner(*args, dspark_stages=stages) as planner,
+                    ):
+                        page = stages * KVLayout.V41_NEW.page_bytes(256)
+                        self.assertEqual(planner.bytes_per_swa_token, swa + page / 256)
+                        self.assertEqual(planner.bytes_per_full_token, full)
+                        reserved = self._allocated_swa_bytes(planner, 0, stages)
+                        self.assertEqual(planner._get_swa_fixed_bytes(), reserved)
+                        planner.swa_cap_tokens = None
+                        self.assertEqual(planner._get_swa_fixed_bytes(), reserved)
+                        planner.swa_cap_tokens = 512
+                        actual = self._allocated_swa_bytes(planner, 512, stages)
+                        self.assertEqual(planner._get_swa_fixed_bytes(), actual)
+                        self.assertEqual(actual, reserved + swa * 512 + 2 * page)
+
+    def test_uniform_fp8_reserved_pages(self):
+        from sglang.srt.environ import envs
+
+        for index_page in (64, 128):
+            with (
+                self.subTest(index_page=index_page),
+                envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True),
+                self._planner(
+                    "uniform_fp8", "fp8", 256, index_page, [1, 2], [0, 1]
+                ) as planner,
+            ):
+                budget = sum(self._allocated_bytes(planner, 512, "uniform_fp8", "fp8"))
+                budget += self._allocated_swa_bytes(planner, 0, 0)
+                for available, tokens in ((budget, 512), (budget - 1, 256)):
+                    config = planner.calculate_pool_sizes(available, 256)
+                    self.assertEqual(config.max_total_num_tokens, tokens)
 
     def test_low_ratio_coefficient_matches_allocated_growth(self):
         for layout, option in (("v4", None), ("v41", "fp8"), ("v41", None)):

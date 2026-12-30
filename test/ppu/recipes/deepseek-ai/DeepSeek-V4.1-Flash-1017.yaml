@@ -44,6 +44,19 @@ features:
       SGLANG_ENABLE_CACHELINK: "0"
       SGLANG_JIT_DEEPGEMM_PRECOMPILE: "1"
       SGLANG_HOST_IP: "{kv_ip}"
+  ep4_mega_fp8:
+    args:
+      - --tp-size
+      - "4"
+      - --ep-size
+      - "4"
+      - --attn-dp-size
+      - "4"
+      - --enable-dp-lm-head
+      - --dsv4-attn-backend
+      - flashmla_mega
+    env:
+      SGLANG_OPT_DSV41_MEGA_FP8: "1"
 variants:
   # Doc 3.1.1 Prefill (M890 MXFP4-FP8, single-node TP8 + CP8 + EP8, Engram cpu/per_node)
   default:
@@ -407,13 +420,9 @@ presets:
     variants: [default]
     topology: {kind: pd_disagg, nodes: 1, devices_per_node: 4, role: prefill}
     select:
-      features: {pd_serving: true}
-    remove_args: [--engram-config, --ep-size, --cuda-graph-backend-prefill, --cuda-graph-max-bs-decode]
+      features: {pd_serving: true, ep4_mega_fp8: true}
+    remove_args: [--engram-config, --enable-prefill-cp, --cp-strategy, --attn-cp-size, --cuda-graph-backend-prefill, --cuda-graph-max-bs-decode]
     args:
-      - --tp-size
-      - "4"
-      - --attn-cp-size
-      - "4"
       - --engram-config
       - '{"placement":"cpu"}'
       - --warmups
@@ -438,8 +447,6 @@ presets:
       - "0.70"
       - --chunked-prefill-size
       - "39936"
-      - --dsv4-prefill-backend
-      - flashmla_sparse_q8
       - --hicache-write-policy
       - write_through
       - --max-running-requests
@@ -461,7 +468,7 @@ presets:
     variants: [default]
     topology: {kind: pd_disagg, nodes: 1, devices_per_node: 4, role: decode}
     select:
-      features: {pd_serving: true}
+      features: {pd_serving: true, ep4_mega_fp8: true}
     remove_args:
       - --enable-prefill-cp
       - --cp-strategy
@@ -471,17 +478,10 @@ presets:
       - --disable-custom-all-reduce
       - --disable-shared-experts-fusion
     args:
-      - --tp-size
-      - "4"
-      - --ep-size
-      - "4"
-      - --attn-dp-size
-      - "4"
       - --reasoning-parser
       - deepseek-v41
       - --tool-call-parser
       - deepseekv41
-      - --enable-dp-lm-head
       - --decode-log-interval
       - "20"
       - --disaggregation-mode
@@ -495,13 +495,13 @@ presets:
       - --cuda-graph-max-bs-decode
       - "32"
     env:
+      SGLANG_OPT_DSV41_INDEX_TOPK_FROM_BLOCKS: "1"
       SGLANG_OPT_PPU_DSV41_MEGAMOE: "1"
       SGLANG_JIT_DEEPGEMM_FAST_WARMUP: "1"
     remove_env:
       - SGLANG_RAGGED_VERIFY_MODE
       - SGLANG_OPT_DSV41_MEGA_MHC_DECODE
       - SGLANG_OPT_DEEPGEMM_MEGA_GATE
-      - SGLANG_OPT_DSV41_BF16_INDEX_LOGITS
       - SGLANG_OPT_DEEPGEMM_HC_PRENORM
       - SGLANG_OPT_FUSE_MHC_POST_PRE
       - SGLANG_OPT_FLASHMLA_SPARSE_PREFILL
@@ -555,11 +555,11 @@ deployments:
         port: 2256
         nccl_port: 2276
         bootstrap_port: 2286
-    router: {node: pd-0, port: 8080, policy: round_robin}
+    router: {node: pd-0, port: 8080, policy: cache_aware, dp_aware: true}
     network: {host_network: true, rdma: true}
     ready_timeout_s: 3600
     request_timeout_s: 3600
 notes:
-  - The M890 1p1d deployment uses the best-practice role presets; 1p1d-chat uses independent CP4 prefill and EP4 decode presets. The 810E PD deployment is in DeepSeek-V4.1-Flash-1017-pd-w8a8.yaml.
+  - The M890 1p1d deployment uses the best-practice role presets; 1p1d-chat uses EP4 and attention DP4 with native FP8 MegaAttention for both Prefill and Decode. The 810E PD deployment is in DeepSeek-V4.1-Flash-1017-pd-w8a8.yaml.
   - Removed per schema; --disable-radix-cache, --enable-metrics, --host/--port/--model-path, the concrete hostname in --dist-init-addr, and cache-path/SGLANG_WARMUP_TIMEOUT/legacy Engram env vars; the MXFP4 hf_model_id keeps T-HEAD/DeepSeek-V4.1-Flash-1017-MXFP4-FP8-Engram-MXFP8 due to the HF repo name length limit.
   - pd_prefill sets SGLANG_LOG_MS=1 as in doc 3.1.3; pd_decode does not set SGLANG_LOG_MS, so it removes the default variant's SGLANG_LOG_MS=1.

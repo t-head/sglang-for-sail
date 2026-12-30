@@ -318,7 +318,9 @@ class Ernie5_5HcaAttention(Ernie5_5GatedQMixin, MQALayer):
             and not self.postmix.sharded
         )
 
-    def _compute_q_b(self, q, positions, q_out=None):
+    def _compute_q_b(
+        self, q, positions, q_out=None, forward_batch=None, attn_backend=None
+    ):
         return self._gated_q_norm_rope(q, positions, q_out)
 
     def _project_wo_a(self, o, *, positions, **kwargs):

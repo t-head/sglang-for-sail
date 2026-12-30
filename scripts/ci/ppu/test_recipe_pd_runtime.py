@@ -959,9 +959,12 @@ class PDRuntimeTest(unittest.TestCase):
             self.assertEqual(runner._pd_host_address(""), host)
             sock.bind.assert_called_once_with((host, 0))
 
-        for failing in (False, True):
-            with self.subTest(failing=failing):
-                barrier = self.root / f"collocated-{failing}"
+        for failing, dp_aware in ((False, False), (True, False), (False, True)):
+            with self.subTest(failing=failing, dp_aware=dp_aware):
+                if dp_aware:
+                    pd["router"].update(policy="cache_aware", dp_aware=True)
+                    pd["router"].pop("metrics_port", None)
+                barrier = self.root / f"collocated-{failing}-{dp_aware}"
                 barrier.mkdir(mode=0o700)
                 probed, launched, stopped = [], {}, []
 
@@ -1007,7 +1010,31 @@ class PDRuntimeTest(unittest.TestCase):
                     else:
                         result = runner._run_pd(config, 2, 0, barrier, "", poll_s=0.001)
                         self.assertEqual(result["outcome"], "pass")
-                health.assert_any_call(f"http://{host}:{pd['router']['port']}", 2)
+                url = f"http://{host}:{pd['router']['port']}"
+                if dp_aware:
+                    health.assert_any_call(url, readyz=True)
+                    argv = launched["router"]["argv"]
+                    self.assertEqual(argv[0], "sgl-router")
+                    self.assertIn("--dp-aware", argv)
+                    self.assertIn("--disable-input-ids-forwarding", argv)
+                    self.assertNotIn("--pd-disaggregation", argv)
+                    self.assertEqual(
+                        runner._flag_value(argv, "--policy"), "cache_aware"
+                    )
+                    self.assertEqual(
+                        runner._flag_value(argv, "--tokenizer-path"),
+                        str(Path(config["resolved_tokenizer"]) / "tokenizer.json"),
+                    )
+                    start = argv.index("--worker-urls") + 1
+                    self.assertCountEqual(
+                        argv[start : start + 2],
+                        [
+                            f"http://{host}:{role['port']}"
+                            for role in pd["roles"].values()
+                        ],
+                    )
+                else:
+                    health.assert_any_call(url, 2)
                 for name, role in pd["roles"].items():
                     env = launched[name]["server_env"]
                     self.assertEqual(
