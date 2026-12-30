@@ -92,7 +92,7 @@ class NightlyCacheTest(unittest.TestCase):
                     if s.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
                 ]
                 self.assertEqual(
-                    component["with"]["ref"], "ec8e74a1aba16fcd83668be4cc4f91c3920d0d32"
+                    component["with"]["ref"], "d9eea87ac93df12176e4206bf3167ced7362d40f"
                 )
                 self.assertIn("env.TIER == 'model_sanity'", component["if"])
                 self.assertIn("env.TIER == 'e2e_perf'", component["if"])
@@ -179,7 +179,7 @@ class NightlyCacheTest(unittest.TestCase):
             [x["ref"] for x in checkouts],
             [
                 "${{ job.workflow_sha }}",
-                "ec8e74a1aba16fcd83668be4cc4f91c3920d0d32",
+                "d9eea87ac93df12176e4206bf3167ced7362d40f",
                 BACKEND_SHA,
             ],
         )

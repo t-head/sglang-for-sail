@@ -8,6 +8,7 @@ import os
 import re
 import select
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ COUNTS = set(
     """
 phase board_id borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
+ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
 audit_before_ms audit_after_ms split_mounts restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
 fallback_roots jit_groups jit_tp0 complete_groups warmup_s objects_before objects_after ninja_logs_before ninja_logs_after graph_max_cs
@@ -166,6 +168,43 @@ def inventory(snap, paths, name):
         if filename:
             files[key] = private / op.folder(key) / filename
     return groups, files
+
+
+def ninja_readiness(base, groups):
+    # Only dry-run the imported build graphs, before installing file watchers.
+    root = Path(os.environ.get("FLASHINFER_WORKSPACE_BASE", base))
+    result = dict(
+        build_alias=int(root != base and root.samefile(base)),
+        ninja_valid=0,
+        ninja_stale=0,
+        ninja_unchanged=0,
+        ninja_changed=0,
+        ninja_check_errors=0,
+    )
+    for key, files in groups.items():
+        if not {"build.ninja", ".ninja_deps"} <= set(files):
+            continue
+        try:
+
+            def query(*args):
+                return subprocess.check_output(
+                    ["ninja", *args],
+                    cwd=root / key,
+                    timeout=8,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                )
+
+            deps = query("-t", "deps")
+            result["ninja_valid"] += deps.count("(VALID)")
+            result["ninja_stale"] += deps.count("(STALE)")
+            out = query("-n")
+            bucket = "ninja_unchanged" if "no work to do" in out else "ninja_changed"
+            result[bucket] += 1
+        except (OSError, subprocess.SubprocessError):
+            result["ninja_check_errors"] += 1
+    return result
 
 
 def inspect_ninja(snap, paths, groups, stage):
@@ -424,6 +463,7 @@ def observe():
                 row["build_sha"] = signature(build.read_text())
             groups, files = inventory(snap, paths, name)
             if name == "flashinfer":
+                row.update(ninja_readiness(paths[name] / "cache", groups))
                 row.update(inspect_ninja(snap, paths, groups, "before"))
             before = fingerprints(snap, files)
             row.update(
