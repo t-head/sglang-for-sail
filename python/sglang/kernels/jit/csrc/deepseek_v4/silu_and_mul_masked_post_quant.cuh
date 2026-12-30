@@ -435,7 +435,6 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   using InputVec = AlignedVector<bf16x2_t, 4>;
   using OutputVec = AlignedVector<fp8x2_e4m3_t, 4>;
   static_assert(kGroupSize == 32 || kGroupSize == 128, "unsupported group_size");
-  static_assert(!(kTransposed && !kScaleUE8M0), "transposed layout only supports ue8m0");
 
   const auto token_id = blockIdx.x;
   const auto work_id = threadIdx.x / kWorkThreads;
@@ -445,14 +444,18 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   [[maybe_unused]]
   const auto output_scale = [&] {
     const auto num_groups = params.hidden_dim / kGroupSize;
-    if constexpr (kTransposed) {
+    if constexpr (kTransposed && kScaleUE8M0) {
       // Physical layout is (G//4_pad, M_pad) int32; each int32 packs 4
       // consecutive UE8M0 exponents for the same token. Byte address:
       //   (work_id / 4) * M_pad * 4  +  token * 4  +  (work_id % 4).
       const auto base = reinterpret_cast<uint8_t*>(params.output_scale);
       return base + (work_id / 4u) * (params.scale_row_stride_int32 * 4u) + token_id * 4u + (work_id % 4u);
+    } else if constexpr (kTransposed) {
+      // Physical layout is (G, M_pad) fp32; logical view is (M, G) with
+      // col-major strides (1, M_pad).
+      return params.output_scale + static_cast<size_t>(work_id) * params.scale_row_stride_int32 + token_id;
     } else {
-      return params.output_scale + token_id * num_groups + work_id;
+      return params.output_scale + static_cast<size_t>(token_id) * num_groups + work_id;
     }
   }();
 
@@ -498,16 +501,24 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   for (uint32_t i = 0; i < 4; ++i) {
     const float scaled_val0 = results[2 * i + 0] * inv_scale;
     const float scaled_val1 = results[2 * i + 1] * inv_scale;
-    out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    if constexpr (!kScaleUE8M0 && !kApplySwigluLimit) {
+      // Match unfused BF16 quantization: direct SATFINITE conversion preserves
+      // NaNs instead of clamping them to +448 via pack_fp8.
+      out_vec[i] = fp8x2_e4m3_t{fp32x2_t{scaled_val0, scaled_val1}};
+    } else {
+      out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    }
   }
 
   PDLTriggerSecondary<kUsePDL>();
 
   out_vec.store(output, threadIdx.x);
-  if constexpr (kTransposed) {
-    *output_scale = ue8m0_exp;
-  } else {
-    *output_scale = scale;
+  if (threadIdx.x % kWorkThreads == 0) {
+    if constexpr (kTransposed && kScaleUE8M0) {
+      *output_scale = static_cast<uint8_t>(ue8m0_exp);
+    } else {
+      *output_scale = scale;
+    }
   }
 }
 
@@ -517,7 +528,7 @@ struct SiluAndMulContigPostQuantKernel {
   static constexpr auto kernel_normal =
       silu_mul_quant_contig_kernel<kGroupSize, kScaleUE8M0, false, kSwizzle, kUsePDL, kApplySwigluLimit>;
   static constexpr auto kernel_transposed =
-      silu_mul_quant_contig_kernel<kGroupSize, true, true, kSwizzle, kUsePDL, kApplySwigluLimit>;
+      silu_mul_quant_contig_kernel<kGroupSize, kScaleUE8M0, true, kSwizzle, kUsePDL, kApplySwigluLimit>;
 
   static void
   run(const tvm::ffi::TensorView input,
@@ -555,8 +566,7 @@ struct SiluAndMulContigPostQuantKernel {
           .with_dtype<fp32_t>()
           .with_device(device)
           .verify(output_scale);
-    } else {
-      RuntimeCheck(kScaleUE8M0, "transposed layout only supports scale_ue8m0=true");
+    } else if constexpr (kScaleUE8M0) {
       RuntimeCheck(num_groups % 4 == 0, "transposed layout requires num_groups % 4 == 0");
       auto G_ = SymbolicSize{"G // 4"};
       G_.set_value(num_groups / 4);
@@ -567,9 +577,20 @@ struct SiluAndMulContigPostQuantKernel {
           .with_device(device)
           .verify(output_scale);
       scale_row_stride_int32 = static_cast<uint32_t>(M_pad.unwrap());
+    } else {
+      G.set_value(num_groups);
+      auto M_pad = SymbolicSize{"M padded"};
+      TensorMatcher({M, G})  // `.transpose(-1,-2)[:M,:]` view of (G, M_pad) fp32
+          .with_strides({int64_t{1}, M_pad})
+          .with_dtype<fp32_t>()
+          .with_device(device)
+          .verify(output_scale);
+      RuntimeCheck(M_pad.unwrap() >= M.unwrap(), "col-major scale stride must be >= num_tokens");
+      scale_row_stride_int32 = static_cast<uint32_t>(M_pad.unwrap());
     }
 
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
+    if (num_tokens == 0) return;
 
     const auto params = SiluMulQuantContigParams{
         .input = static_cast<const bf16_t*>(input.data_ptr()),

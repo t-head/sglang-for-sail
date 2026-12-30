@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <cuda_fp8.h>
+#include <type_traits>
 
 namespace sglang {
 
@@ -50,11 +51,11 @@ SGL_DEVICE float GroupReduceMax(float val) {
   return device::warp::reduce_max<THREADS_PER_SUBWARP>(val, mask);
 }
 
-template <typename T>
+template <typename T, bool kScaleUE8M0 = true>
 SGL_DEVICE void QuantizeWoAGroup(
     const T* input_vec,
     fp8_e4m3_t* output_q,
-    int32_t* output_s,
+    std::conditional_t<kScaleUE8M0, int32_t, float>* output_s,
     int64_t group_id,
     int64_t token_idx,
     int outer_idx,
@@ -74,44 +75,66 @@ SGL_DEVICE void QuantizeWoAGroup(
   local_absmax = GroupReduceMax<THREADS_PER_GROUP>(local_absmax);
 
   constexpr float kFp8MaxInv = 1.0f / kFP8E4M3Max;
-  const int32_t scale_ue8m0 = cast_to_ue8m0(local_absmax * kFp8MaxInv);
-  const float y_scale = inv_scale_ue8m0(scale_ue8m0);
+  float y_scale;
+  [[maybe_unused]] int32_t scale_ue8m0 = 0;
+  [[maybe_unused]] float scale_fp32 = 0.0f;
+  if constexpr (kScaleUE8M0) {
+    scale_ue8m0 = cast_to_ue8m0(local_absmax * kFp8MaxInv);
+    y_scale = inv_scale_ue8m0(scale_ue8m0);
+  } else {
+    scale_fp32 = local_absmax * kFp8MaxInv;
+    y_scale = kFP8E4M3Max / local_absmax;
+  }
 
   int4 output_buf;
   auto* output_buf_ptr = reinterpret_cast<fp8x2_e4m3_t*>(&output_buf);
 #pragma unroll
   for (uint32_t j = 0; j < INPUT_VEC_SIZE; j += 2) {
-    output_buf_ptr[j / 2] =
-        pack_fp8(static_cast<float>(input_vec[j]) * y_scale, static_cast<float>(input_vec[j + 1]) * y_scale);
+    const float v0 = static_cast<float>(input_vec[j]) * y_scale;
+    const float v1 = static_cast<float>(input_vec[j + 1]) * y_scale;
+    if constexpr (!kScaleUE8M0 && std::is_same_v<T, bf16_t>) {
+      // Match per_token_group_quant BF16 FP32-scale semantics: SATFINITE
+      // saturates finite/inf out-of-range values while preserving NaNs.
+      output_buf_ptr[j / 2] = fp8x2_e4m3_t{fp32x2_t{v0, v1}};
+    } else {
+      output_buf_ptr[j / 2] = pack_fp8(v0, v1);
+    }
   }
 
   *reinterpret_cast<int4*>(output_q + group_id * GROUP_SIZE + lane_id * INPUT_VEC_SIZE) = output_buf;
 
   if (lane_id == 0) {
-    const int hidden_pack_idx = hidden_group / UE8M0_SCALES_PER_PACK;
-    const int pack_byte_idx = hidden_group % UE8M0_SCALES_PER_PACK;
-    const int64_t scale_word_offset =
-        (static_cast<int64_t>(outer_idx) * packed_hidden_dim_groups + hidden_pack_idx) * aligned_num_tokens + token_idx;
-    auto* scale_output =
-        reinterpret_cast<uint8_t*>(output_s) + scale_word_offset * UE8M0_SCALES_PER_PACK + pack_byte_idx;
-    *scale_output = static_cast<uint8_t>(scale_ue8m0);
+    if constexpr (kScaleUE8M0) {
+      const int hidden_pack_idx = hidden_group / UE8M0_SCALES_PER_PACK;
+      const int pack_byte_idx = hidden_group % UE8M0_SCALES_PER_PACK;
+      const int64_t scale_word_offset =
+          (static_cast<int64_t>(outer_idx) * packed_hidden_dim_groups + hidden_pack_idx) * aligned_num_tokens +
+          token_idx;
+      auto* scale_output =
+          reinterpret_cast<uint8_t*>(output_s) + scale_word_offset * UE8M0_SCALES_PER_PACK + pack_byte_idx;
+      *scale_output = static_cast<uint8_t>(scale_ue8m0);
 
-    // DeepGEMM consumes complete int32 packs. Zero bytes without a matching
-    // hidden group so allocator garbage cannot become an activation scale.
-    if (hidden_group == hidden_dim_groups - 1) {
+      // DeepGEMM consumes complete int32 packs. Zero bytes without a matching
+      // hidden group so allocator garbage cannot become an activation scale.
+      if (hidden_group == hidden_dim_groups - 1) {
 #pragma unroll
-      for (int byte_idx = pack_byte_idx + 1; byte_idx < UE8M0_SCALES_PER_PACK; ++byte_idx) {
-        scale_output[byte_idx - pack_byte_idx] = 0;
+        for (int byte_idx = pack_byte_idx + 1; byte_idx < UE8M0_SCALES_PER_PACK; ++byte_idx) {
+          scale_output[byte_idx - pack_byte_idx] = 0;
+        }
       }
+    } else {
+      const int64_t scale_offset =
+          (static_cast<int64_t>(outer_idx) * hidden_dim_groups + hidden_group) * aligned_num_tokens + token_idx;
+      output_s[scale_offset] = scale_fp32;
     }
   }
 }
 
-template <typename T, bool kUsePDL>
+template <typename T, bool kUsePDL, bool kScaleUE8M0 = true>
 __global__ void fp8_wo_a_group_major_quant_ue8m0_kernel(
     const T* __restrict__ input,
     fp8_e4m3_t* __restrict__ output_q,
-    int32_t* __restrict__ output_s,
+    std::conditional_t<kScaleUE8M0, int32_t, float>* __restrict__ output_s,
     int64_t total_scale_groups,
     int hidden_dim_groups,
     int packed_hidden_dim_groups,
@@ -143,7 +166,7 @@ __global__ void fp8_wo_a_group_major_quant_ue8m0_kernel(
       input_int4[j] = reinterpret_cast<const int4*>(input + input_group_start_offset + lane_id * INPUT_VEC_SIZE)[j];
     }
 
-    QuantizeWoAGroup(
+    QuantizeWoAGroup<T, kScaleUE8M0>(
         input_vec,
         output_q,
         output_s,
@@ -160,7 +183,7 @@ __global__ void fp8_wo_a_group_major_quant_ue8m0_kernel(
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
-template <typename T>
+template <typename T, bool kScaleUE8M0 = true>
 struct FP8WoAQuantParams {
   host::SymbolicDevice device;
   int64_t num_tokens, num_outer_groups, hidden_dim, hidden_dim_groups;
@@ -168,6 +191,7 @@ struct FP8WoAQuantParams {
 
   FP8WoAQuantParams(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
     using namespace host;
+    using ScaleStorageT = std::conditional_t<kScaleUE8M0, int32_t, float>;
 
     device.set_options<kDLGPU>();
     auto TSize = SymbolicSize{"num_tokens"};
@@ -178,7 +202,7 @@ struct FP8WoAQuantParams {
 
     TensorMatcher({TSize, GSize, DSize}).with_strides({-1, DSize, 1}).with_dtype<T>().with_device(device).verify(input);
     TensorMatcher({TSize, GSize, DSize}).with_dtype<fp8_e4m3_t>().with_device(device).verify(output_q);
-    TensorMatcher({GSize, PSize, ASize}).with_dtype<int32_t>().with_device(device).verify(output_s);
+    TensorMatcher({GSize, PSize, ASize}).with_dtype<ScaleStorageT>().with_device(device).verify(output_s);
 
     num_tokens = TSize.unwrap();
     num_outer_groups = GSize.unwrap();
@@ -190,22 +214,28 @@ struct FP8WoAQuantParams {
 
     RuntimeCheck(hidden_dim % GROUP_SIZE == 0, "hidden_dim must be divisible by 128");
     hidden_dim_groups = hidden_dim / GROUP_SIZE;
-    RuntimeCheck(
-        packed_hidden_dim_groups == (hidden_dim_groups + UE8M0_SCALES_PER_PACK - 1) / UE8M0_SCALES_PER_PACK,
-        "packed output_s hidden dim mismatch");
-    RuntimeCheck(
-        aligned_num_tokens == (num_tokens + UE8M0_SCALES_PER_PACK - 1) / UE8M0_SCALES_PER_PACK * UE8M0_SCALES_PER_PACK,
-        "output_s token dim must be TMA-aligned");
+    if constexpr (kScaleUE8M0) {
+      RuntimeCheck(
+          packed_hidden_dim_groups == (hidden_dim_groups + UE8M0_SCALES_PER_PACK - 1) / UE8M0_SCALES_PER_PACK,
+          "packed output_s hidden dim mismatch");
+      RuntimeCheck(
+          aligned_num_tokens ==
+              (num_tokens + UE8M0_SCALES_PER_PACK - 1) / UE8M0_SCALES_PER_PACK * UE8M0_SCALES_PER_PACK,
+          "output_s token dim must be TMA-aligned");
+      RuntimeCheck(
+          reinterpret_cast<uintptr_t>(output_s.data_ptr()) % sizeof(int4) == 0,
+          "output_s base pointer must be 16-byte aligned");
+    } else {
+      RuntimeCheck(packed_hidden_dim_groups == hidden_dim_groups, "fp32 output_s hidden dim mismatch");
+      RuntimeCheck(aligned_num_tokens >= num_tokens, "fp32 output_s token stride must be >= num_tokens");
+    }
     RuntimeCheck(
         output_s.stride(0) == packed_hidden_dim_groups * aligned_num_tokens &&
             output_s.stride(1) == aligned_num_tokens && output_s.stride(2) == 1,
-        "output_s must use contiguous [group, packed_hidden, aligned_token] storage");
+        "output_s must use contiguous [group, hidden_group, token] storage");
     RuntimeCheck(
         reinterpret_cast<uintptr_t>(input.data_ptr()) % sizeof(int4) == 0,
         "input base pointer must be 16-byte aligned");
-    RuntimeCheck(
-        reinterpret_cast<uintptr_t>(output_s.data_ptr()) % sizeof(int4) == 0,
-        "output_s base pointer must be 16-byte aligned");
     RuntimeCheck(
         num_tokens <= 1 || input_stride_t % kInputAlignElements == 0,
         "input token stride must preserve 16-byte vector-load alignment");
@@ -216,10 +246,11 @@ struct FP8WoAQuantParams {
   }
 };
 
-template <typename T, bool kUsePDL>
-struct FP8WoAGroupMajorQuantUE8M0Kernel {
+template <typename T, bool kUsePDL, bool kScaleUE8M0 = true>
+struct FP8WoAGroupMajorQuantKernel {
   static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView output_q, tvm::ffi::TensorView output_s) {
-    auto params = FP8WoAQuantParams<T>{input, output_q, output_s};
+    using ScaleStorageT = std::conditional_t<kScaleUE8M0, int32_t, float>;
+    auto params = FP8WoAQuantParams<T, kScaleUE8M0>{input, output_q, output_s};
     const auto total_scale_groups = params.total_scale_groups();
     if (total_scale_groups == 0) return;
 
@@ -227,10 +258,10 @@ struct FP8WoAGroupMajorQuantUE8M0Kernel {
     const auto block = dim3(SUBWARPS_PER_BLOCK * THREADS_PER_GROUP);
     host::LaunchKernel(grid, block, params.device.unwrap())
         .enable_pdl(kUsePDL)(
-            fp8_wo_a_group_major_quant_ue8m0_kernel<T, kUsePDL>,
+            fp8_wo_a_group_major_quant_ue8m0_kernel<T, kUsePDL, kScaleUE8M0>,
             static_cast<const T*>(input.data_ptr()),
             static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
-            static_cast<int32_t*>(output_s.data_ptr()),
+            static_cast<ScaleStorageT*>(output_s.data_ptr()),
             total_scale_groups,
             static_cast<int>(params.hidden_dim_groups),
             static_cast<int>(params.packed_hidden_dim_groups),
@@ -240,6 +271,12 @@ struct FP8WoAGroupMajorQuantUE8M0Kernel {
   }
 };
 
+template <typename T, bool kUsePDL>
+using FP8WoAGroupMajorQuantUE8M0Kernel = FP8WoAGroupMajorQuantKernel<T, kUsePDL, true>;
+
+template <typename T, bool kUsePDL>
+using FP8WoAGroupMajorQuantFP32Kernel = FP8WoAGroupMajorQuantKernel<T, kUsePDL, false>;
+
 // Fused inverse RoPE with vectorized frequency loads and early dependency loads.
 template <
     typename T,
@@ -248,12 +285,13 @@ template <
     uint32_t kSubwarps,
     bool kStreamLoad,
     bool kPrefetchRope,
-    uint32_t kMinBlocks>
+    uint32_t kMinBlocks,
+    bool kScaleUE8M0 = true>
 __global__ void __launch_bounds__(kSubwarps* THREADS_PER_GROUP, kMinBlocks)
     fp8_wo_a_group_major_quant_ue8m0_rope_kernel(
         const T* __restrict__ input,
         fp8_e4m3_t* __restrict__ output_q,
-        int32_t* __restrict__ output_s,
+        std::conditional_t<kScaleUE8M0, int32_t, float>* __restrict__ output_s,
         uint32_t total_scale_groups,
         uint32_t num_tokens,
         uint32_t hidden_dim_groups,
@@ -352,7 +390,7 @@ __global__ void __launch_bounds__(kSubwarps* THREADS_PER_GROUP, kMinBlocks)
     }
 
     const int64_t group_id = block_base + k * kSubwarps;
-    QuantizeWoAGroup(
+    QuantizeWoAGroup<T, kScaleUE8M0>(
         input_vec,
         output_q,
         output_s,
@@ -369,8 +407,8 @@ __global__ void __launch_bounds__(kSubwarps* THREADS_PER_GROUP, kMinBlocks)
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
-template <typename T, bool kUsePDL>
-struct FP8WoAGroupMajorQuantUE8M0RopeKernel {
+template <typename T, bool kUsePDL, bool kScaleUE8M0 = true>
+struct FP8WoAGroupMajorQuantRopeKernel {
   static void
   run(tvm::ffi::TensorView input,
       tvm::ffi::TensorView freqs_cis,
@@ -378,7 +416,8 @@ struct FP8WoAGroupMajorQuantUE8M0RopeKernel {
       tvm::ffi::TensorView output_q,
       tvm::ffi::TensorView output_s) {
     using namespace host;
-    auto params = FP8WoAQuantParams<T>{input, output_q, output_s};
+    using ScaleStorageT = std::conditional_t<kScaleUE8M0, int32_t, float>;
+    auto params = FP8WoAQuantParams<T, kScaleUE8M0>{input, output_q, output_s};
     auto FSize = SymbolicSize{"num_freqs"};
     TensorMatcher({FSize, 64}).with_dtype<float>().with_device(params.device).verify(freqs_cis);
     TensorMatcher({params.num_tokens}).with_dtype<int64_t>().with_device(params.device).verify(positions);
@@ -393,10 +432,10 @@ struct FP8WoAGroupMajorQuantUE8M0RopeKernel {
     const auto block = dim3(SUBWARPS_PER_BLOCK * THREADS_PER_GROUP);
     host::LaunchKernel(grid, block, params.device.unwrap())
         .enable_pdl(kUsePDL)(
-            fp8_wo_a_group_major_quant_ue8m0_rope_kernel<T, kUsePDL, 1, 16, false, true, 16>,
+            fp8_wo_a_group_major_quant_ue8m0_rope_kernel<T, kUsePDL, 1, 16, false, true, 16, kScaleUE8M0>,
             static_cast<const T*>(input.data_ptr()),
             static_cast<fp8_e4m3_t*>(output_q.data_ptr()),
-            static_cast<int32_t*>(output_s.data_ptr()),
+            static_cast<ScaleStorageT*>(output_s.data_ptr()),
             static_cast<uint32_t>(total_scale_groups),
             static_cast<uint32_t>(params.num_tokens),
             static_cast<int>(params.hidden_dim_groups),
@@ -408,5 +447,11 @@ struct FP8WoAGroupMajorQuantUE8M0RopeKernel {
             static_cast<const int64_t*>(positions.data_ptr()));
   }
 };
+
+template <typename T, bool kUsePDL>
+using FP8WoAGroupMajorQuantUE8M0RopeKernel = FP8WoAGroupMajorQuantRopeKernel<T, kUsePDL, true>;
+
+template <typename T, bool kUsePDL>
+using FP8WoAGroupMajorQuantFP32RopeKernel = FP8WoAGroupMajorQuantRopeKernel<T, kUsePDL, false>;
 
 }  // namespace sglang
