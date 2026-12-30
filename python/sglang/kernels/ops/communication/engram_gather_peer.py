@@ -109,3 +109,95 @@ def engram_gather_peer(
             num_warps=4,
         )
     return out
+
+
+@triton.jit
+def _load_mxfp8_peer_rows(
+    ids, w_bias, s_bias, cols, starts: tl.constexpr, e8m0_zero: tl.constexpr
+):
+    idx = tl.load(ids + cols).to(tl.int64)
+    owner = tl.zeros([8], dtype=tl.int32)
+    for r in tl.static_range(1, 8):
+        owner += (idx >= starts[r]).to(tl.int32)
+
+    weights = tl.load(w_bias + owner)[:, None].to(tl.pointer_type(tl.uint8))
+    payload = weights + idx[:, None] * 256 + tl.arange(0, 256)[None, :]
+    payload = tl.max_contiguous(tl.multiple_of(payload, (1, 16)), (1, 16))
+    raw = tl.load(payload, eviction_policy="evict_first")
+    values = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+
+    scales = tl.load(s_bias + owner)[:, None].to(tl.pointer_type(tl.uint8))
+    ptrs = scales + idx[:, None] * 8 + tl.arange(0, 8)[None, :]
+    ptrs = tl.max_contiguous(tl.multiple_of(ptrs, (1, 8)), (1, 8))
+    exps = tl.load(ptrs, eviction_policy="evict_first").to(tl.int32)
+    scale = (exps << 23).to(tl.float32, bitcast=True)
+    scale = tl.where(exps == 0, e8m0_zero, scale)
+    scale = tl.where(exps == 255, float("nan"), scale)
+    rows = tl.reshape(tl.reshape(values, (8, 8, 32)) * scale[:, :, None], (8, 256))
+    # Match the BF16 rounding boundary and canonical zero of the unfused lookup.
+    return tl.where(rows == 0.0, 0.0, rows).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _engram_gather_peer_fp8_24x256_kernel(
+    ids_ptr,
+    ids_stride,
+    q_ptr,
+    sf_ptr,
+    w_bias,
+    s_bias,
+    STARTS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    ids = ids_ptr + tok * ids_stride
+    cols = tl.arange(0, 8)
+    x0 = _load_mxfp8_peer_rows(ids, w_bias, s_bias, cols, STARTS, E8M0_ZERO)
+    x1 = _load_mxfp8_peer_rows(ids, w_bias, s_bias, cols + 8, STARTS, E8M0_ZERO)
+    x2 = _load_mxfp8_peer_rows(ids, w_bias, s_bias, cols + 16, STARTS, E8M0_ZERO)
+
+    # WKV consumes one scale across all 24 hash columns, not one per tile.
+    amax = tl.maximum(
+        tl.max(tl.abs(x0)), tl.maximum(tl.max(tl.abs(x1)), tl.max(tl.abs(x2)))
+    )
+    scale = amax / 448.0
+    inv = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+    out = q_ptr + tok * 6144 + cols[:, None] * 256 + tl.arange(0, 256)[None, :]
+    tl.store(out, tl.clamp(x0 * inv, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(out + 2048, tl.clamp(x1 * inv, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(out + 4096, tl.clamp(x2 * inv, -448.0, 448.0).to(tl.float8e4nv))
+    tl.store(sf_ptr + tok, scale)
+
+
+def engram_gather_peer_fp8(
+    ids: torch.Tensor,
+    w_bias: torch.Tensor,
+    s_bias: torch.Tensor,
+    starts: tuple[int, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SAIL SM89: [T, 24] ids into eight aligned MXFP8 shards (256 cols, block 32).
+    The caller certifies 16-byte payload and 8-byte scale alignment at shard setup.
+    Returns [T, 6144] E4M3 and [T, 1] FP32 scales.
+    """
+    assert ids.ndim == 2 and ids.shape[1] == 24 and ids.stride(1) == 1
+    assert ids.dtype in (torch.int32, torch.int64)
+    assert len(starts) == 8 and w_bias.shape == s_bias.shape == (8,)
+    assert w_bias.dtype == s_bias.dtype == torch.int64
+    assert w_bias.is_contiguous() and s_bias.is_contiguous()
+    assert ids.device == w_bias.device == s_bias.device
+    tokens = ids.shape[0]
+    q = torch.empty((tokens, 6144), dtype=torch.float8_e4m3fn, device=ids.device)
+    sf = torch.empty((tokens, 1), dtype=torch.float32, device=ids.device)
+    if tokens:
+        _engram_gather_peer_fp8_24x256_kernel[(tokens,)](
+            ids,
+            ids.stride(0),
+            q,
+            sf,
+            w_bias,
+            s_bias,
+            starts,
+            _E8M0_ZERO,
+            num_warps=4,
+        )
+    return q, sf

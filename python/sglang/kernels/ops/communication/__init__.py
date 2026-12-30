@@ -72,6 +72,21 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="communication.engram_gather_peer_fp8",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.communication.engram_gather_peer:engram_gather_peer_fp8",
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), require_sail=True
+                )
+            }
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="communication.beam_all_reduce_norm",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.communication.beam_all_reduce:beam_all_reduce_norm",
