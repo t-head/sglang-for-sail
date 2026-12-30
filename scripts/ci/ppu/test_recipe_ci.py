@@ -13026,13 +13026,19 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], "shared_update")
             *scratch, evidence = fields["host_volumes"].split(",")
             names = env["PPU_CI_OPERATOR_CACHES"].split(",")
-            self.assertEqual(
-                scratch,
-                [
-                    f"{store.parent}/{name}/.ci-runs/{run_id}-1/fast_sanity/ZW-M890P/glm-5.3:/recipe-jit/{name}:rw"
-                    for name in names
-                ],
-            )
+            # The shared component can also bind a child of this case's
+            # FlashInfer workspace at the offline compiler's original path.
+            # Neither layout may expose any extra host directory to the worker.
+            case = f"{run_id}-1/fast_sanity/ZW-M890P/glm-5.3"
+            expected = [
+                f"{store.parent}/{name}/.ci-runs/{case}:/recipe-jit/{name}:rw"
+                for name in names
+            ]
+            if len(scratch) == len(names) + 1:
+                expected.append(
+                    f"{store.parent}/flashinfer/.ci-runs/{case}/offline:/tmp/axmerged:rw"
+                )
+            self.assertCountEqual(scratch, expected)
             self.assertEqual(
                 (ws / ".ppu-deepgemm-seed/POD").read_text().strip(), "operator-mounts"
             )

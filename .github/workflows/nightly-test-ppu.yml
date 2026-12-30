@@ -138,10 +138,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/cache-sanity-sail-101' &&
-      inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
-      inputs.model_filter == 'qwen3.8-27b-810e-bf16' && inputs.hardware_filter == 'zhenwu_810e' &&
+      inputs.collection == 'ptg' && (inputs.tier == 'model_sanity' || inputs.tier == 'fast_sanity') &&
+      inputs.model_filter == 'glm-5.3-flash,qwen3.8-flash-next-tp4' && inputs.hardware_filter == 'zhenwu_m890' &&
       inputs.target_ref == 'sail/v1.0.1' && inputs.skip_wheel_build &&
-      inputs.wheel_artifact_run_id == '52807304361' &&
+      inputs.wheel_artifact_run_id == '52789151561' &&
       inputs.image_tag == '' && inputs.image_digest == '' &&
       github.repository == 't-head/sglang-for-sail' &&
       (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
@@ -170,10 +170,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/cache-sanity-sail-101' &&
-      inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
-      inputs.model_filter == 'qwen3.8-27b-810e-bf16' && inputs.hardware_filter == 'zhenwu_810e' &&
+      inputs.collection == 'ptg' && (inputs.tier == 'model_sanity' || inputs.tier == 'fast_sanity') &&
+      inputs.model_filter == 'glm-5.3-flash,qwen3.8-flash-next-tp4' && inputs.hardware_filter == 'zhenwu_m890' &&
       inputs.target_ref == 'sail/v1.0.1' && inputs.skip_wheel_build &&
-      inputs.wheel_artifact_run_id == '52807304361' &&
+      inputs.wheel_artifact_run_id == '52789151561' &&
       inputs.image_tag == '' && inputs.image_digest == '' &&
       github.repository == 't-head/sglang-for-sail' &&
       inputs.tier != 'cluster_preflight' && (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test')
@@ -368,8 +368,8 @@ jobs:
           else
             all_models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           fi
-          jq -e '.include | length == 1 and .[0].model == "qwen3.8-27b-810e-bf16" and
-            .[0].ppu_count == 1 and (.[0].nnodes // 1) == 1 and .[0].board == "OAM-810E"' <<< "$all_models" >/dev/null
+          jq -e '.include | (map(.model) | sort) == ["glm-5.3-flash","qwen3.8-flash-next-tp4"] and
+            all(.[]; (.nnodes // 1) == 1 and (.board // "ZW-M890P") == "ZW-M890P")' <<< "$all_models" >/dev/null
           rm -f "${changed_files_tmp:-}"
           models=$(jq -c '{include: [.include[] | select((.nnodes // 1) == 1)]}' <<< "$all_models")
           multinode_models=$(jq -c '{include: [.include[] | select((.nnodes // 1) > 1)]}' <<< "$all_models")
@@ -486,7 +486,7 @@ jobs:
                 jq -er --arg prefix "ppu-wheels-$WHEEL_RUN-" \
                   '[.[].artifacts[] | select(.expired | not) | select(.name | startswith($prefix))] |
                     max_by(.id).id')
-              [[ "$WHEEL_ID" == 18266890923 ]] || exit 1
+              [[ "$WHEEL_ID" == 18257952647 ]] || exit 1
             else
               if [[ -n "$INPUT_TARGET_REF" && ( "$TIER" == light_perf || "$TIER" == unit_test ) ]]; then
                 echo "::error::Testing target_ref requires building its wheel or supplying its wheel artifact" >&2
@@ -806,7 +806,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1064,7 +1064,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1315,7 +1315,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1486,7 +1486,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false

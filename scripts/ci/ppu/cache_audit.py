@@ -24,7 +24,7 @@ delta_restored delta_hits delta_read delta_rewritten delta_removed restored_matc
 readback_error readback_ms
 phase board_id scratch_rw borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
-ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
+ninja_valid ninja_stale resolved_mount build_alias ninja_unchanged ninja_changed ninja_check_errors
 audit_before_ms audit_after_ms split_mounts restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
 fallback_roots jit_groups jit_tp0 complete_groups warmup_s objects_before objects_after ninja_logs_before ninja_logs_after graph_max_cs
@@ -111,12 +111,12 @@ def record_path(name):
 # Compare only snapshots from the exact SDK, package and board that restored.
 # Keep key names inside the isolated scratch directory, never in public metrics.
 READBACK_BASES = {
-    "OAM-810E": {
-        "deepgemm": "v000000000000",
-        "rtc": "v000000000000",
-        "triton": "v000000000000",
-        "flashinfer": "v000000000000",
-        "tilelang": "v000000000000",
+    "ZW-M890P": {
+        "deepgemm": "v000000000001",
+        "rtc": "v000000000001",
+        "triton": "v000000000001",
+        "flashinfer": "v000000000001",
+        "tilelang": "v000000000001",
     }
 }
 
@@ -143,10 +143,7 @@ def _remember_readback(load, file_sha, selected, target, op, row):
     if base and base <= revision:
         row["baseline_revision"] = int(base[1:])
         try:
-            if base == "v000000000000":
-                previous = {}
-                row["baseline_manifest_sha"] = "0" * 64
-            elif base == revision:
+            if base == revision:
                 previous = entries
                 row["baseline_manifest_sha"] = row["manifest_sha"]
             else:
@@ -274,9 +271,25 @@ def binary(name, files):
             return matches[0]
 
 
+def active_cache(paths, name):
+    # Resolve the data path without adding a symlink or changing the build.
+    if name == "flashinfer":
+        flash = paths[name]
+        if (flash / "USE_BUILD_PATH").is_file():
+            sibling = flash.parent / "offline/native/flashinfer"
+            workspace = Path(os.environ["FLASHINFER_WORKSPACE_BASE"])
+            if (
+                workspace == Path("/tmp/axmerged/native/flashinfer")
+                and workspace.resolve() == workspace
+                and sibling.samefile(workspace)
+            ):
+                return sibling
+    return paths[name] / "cache"
+
+
 def inventory(snap, paths, name):
     op = snap.OPERATORS[name]
-    private = paths[name] / "cache"
+    private = active_cache(paths, name)
     groups = {}
     files = {}
     if private.is_dir():
@@ -369,6 +382,11 @@ def ninja_readiness(base, groups, facts):
     root = Path(os.environ.get("FLASHINFER_WORKSPACE_BASE", base))
     result = dict(
         build_alias=int(root != base and root.samefile(base)),
+        resolved_mount=int(
+            root == Path("/tmp/axmerged/native/flashinfer")
+            and root.resolve() == root
+            and root.samefile(base)
+        ),
         ninja_valid=0,
         ninja_stale=0,
         ninja_unchanged=0,
@@ -407,7 +425,7 @@ def ninja_readiness(base, groups, facts):
 def inspect_ninja(snap, paths, groups, stage):
     # Read only build metadata and object files. Never open a restored library
     # while the access probes are running.
-    base = paths["flashinfer"] / "cache"
+    base = active_cache(paths, "flashinfer")
     objects = {}
     metadata = {}
     stamps = {}
@@ -676,7 +694,7 @@ def observe():
                 row["build_sha"] = signature(build.read_text())
             groups, files = inventory(snap, paths, name)
             if name == "flashinfer":
-                row.update(ninja_readiness(paths[name] / "cache", groups, facts))
+                row.update(ninja_readiness(active_cache(paths, name), groups, facts))
                 row.update(inspect_ninja(snap, paths, groups, "before"))
             before = fingerprints(snap, files)
             row.update(
@@ -767,16 +785,16 @@ def observe():
                 if name == "flashinfer":
                     row.update(
                         explain_rewrites(
-                            paths[name] / "cache", facts, rewritten, before, after
+                            active_cache(paths, name), facts, rewritten, before, after
                         )
                     )
                 _readback_hits(
                     delta_keys.get(name), row, before, after, observer, hits, rewritten
                 )
                 if name == "rtc":
-                    sdk = sdk_logs(out, paths[name] / "cache", added)
+                    sdk = sdk_logs(out, active_cache(paths, name), added)
                     row.update({k: v for k, v in sdk.items() if k in COUNTS})
-                folder = paths[name] / "cache"
+                folder = active_cache(paths, name)
                 suffixes = (".bin",) if name == "rtc" else (".cubin", ".hgbin", ".so")
                 known = set(files.values())
                 row["untracked"] = sum(
