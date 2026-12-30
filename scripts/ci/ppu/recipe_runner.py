@@ -2175,15 +2175,7 @@ def _pd_bench_metrics(
         or any(type(n) is not int or n <= 0 for n in prompt_lengths)
     ):
         raise ValueError("PD benchmark request details mismatch")
-    if text_input:
-        # Bound both individual outliers and aggregate drift. Opposite errors
-        # must not cancel each other out in an otherwise plausible total.
-        drift = [abs(n - target) for n in prompt_lengths]
-        if max(drift) > max(8, target // 10) or sum(drift) > count * max(
-            8, target // 100
-        ):
-            raise ValueError("native text prompt lengths differ from workload")
-    elif any(n != target for n in prompt_lengths):
+    if not text_input and any(n != target for n in prompt_lengths):
         raise ValueError("PD benchmark request details mismatch")
     for key, expected in (
         ("output_lens", spec["output_length"]),

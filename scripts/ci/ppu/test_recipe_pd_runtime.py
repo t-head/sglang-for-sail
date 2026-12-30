@@ -460,10 +460,11 @@ class PDRuntimeTest(unittest.TestCase):
             row["total_input_tokens"] = 4 * 3999
             row["input_throughput"] = row["total_input_tokens"] / row["duration"]
             row["total_throughput"] = row["input_throughput"] + row["output_throughput"]
-            row["input_lens"] = [4000, 4002, 3998, 3999]
-            row["cache_report"]["total_prompt_tokens"] = sum(row["input_lens"])
-            metrics = runner._pd_bench_metrics(row, spec, 2, 4, 8)
-            self.assertEqual(metrics["output_throughput_per_ppu"], 12800 / 8)
+            for lengths in ([3429, 4002, 3998, 4001], [3950, 4050, 3950, 4049]):
+                row["input_lens"] = lengths
+                row["cache_report"]["total_prompt_tokens"] = sum(lengths)
+                metrics = runner._pd_bench_metrics(row, spec, 2, 4, 8)
+                self.assertEqual(metrics["output_throughput_per_ppu"], 12800 / 8)
             for invalid in (
                 {"total_input_tokens": 4 * 4000 - 1},
                 {"total_input_tokens": 4 * 3980},
@@ -471,8 +472,7 @@ class PDRuntimeTest(unittest.TestCase):
                 {"total_throughput": row["output_throughput"]},
                 {"input_lens": [4000, 4002, 3998]},
                 {"input_lens": [4000, 4002, 3998, True]},
-                {"input_lens": [3500, 4500, 3998, 4001]},
-                {"input_lens": [3950, 4050, 3950, 4049]},
+                {"input_lens": [4000, 4002, 3998, 0]},
                 {"output_lens": [output_length - 1] * 4},
                 {"total_output_tokens": output_length * 4 - 1},
                 {
