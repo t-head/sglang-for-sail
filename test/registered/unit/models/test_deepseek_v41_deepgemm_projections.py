@@ -72,6 +72,82 @@ class TestDeepseekV41DeepGemmProjections(CustomTestCase):
                     self.assertEqual(output.device, q.device)
                     self.assertTrue(output.is_contiguous())
 
+    def test_small_output_projection_is_opt_in_after_parent_native_path(self):
+        from sglang.srt.layers import ppu_dsv41_output_projection as small
+
+        rows = 8
+        context = torch.empty((rows, 8, 4096), dtype=torch.float8_e4m3fn)
+        scale = torch.empty((rows, 8), dtype=torch.float32)
+        q = torch.empty((rows, 64, 512), dtype=torch.float8_e4m3fn)
+        backend = SimpleNamespace(forward=mock.Mock(return_value=(context, scale)))
+        packed = (object(), object())
+        fallback = torch.empty(rows, 8, 1024)
+        small_output = small.ProjectedOutput(torch.empty(rows, 5120))
+        for enabled, native, mode, eligible, use_small in (
+            (False, False, ForwardMode.DECODE, True, False),
+            (True, True, ForwardMode.TARGET_VERIFY, True, False),
+            (True, False, ForwardMode.DECODE, True, True),
+            (True, False, ForwardMode.TARGET_VERIFY, True, True),
+            (True, False, ForwardMode.TARGET_VERIFY, False, True),
+            (True, False, ForwardMode.EXTEND, True, False),
+        ):
+            layer = SimpleNamespace(
+                attn_mqa=None,
+                compress_ratio=0,
+                mega_cos_sin_cache=None,
+                n_local_groups=8,
+                attn_tp_size=1,
+                mega_wo_a=packed,
+                mega_wo_a_recipe=(1, 1, 4096),
+                _v41f_o_weight=object() if native else None,
+                _mega_mxfp8_output=lambda _: False,
+                _log_v41f_projection=mock.Mock(),
+            )
+            parent = mock.Mock()
+            with (
+                self.subTest(
+                    enabled=enabled, native=native, mode=mode, eligible=eligible
+                ),
+                deepseek_v4.envs.SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION.override(
+                    enabled
+                ),
+                mock.patch.object(deepseek_v4, "_is_sail", True),
+                mock.patch.object(deepseek_v4.mhc, "run_deferred_attn_stats_fork"),
+                mock.patch.object(
+                    deepseek_v4, "_fp8_wo_a_einsum", return_value=fallback
+                ) as split,
+                mock.patch.object(
+                    small,
+                    "try_project",
+                    return_value=small_output if eligible else None,
+                ) as project,
+                mock.patch.dict(sys.modules, deep_gemm=_fake_deep_gemm(parent)),
+            ):
+                output = MQALayer._mega_core(
+                    layer,
+                    q,
+                    None,
+                    SimpleNamespace(forward_mode=mode),
+                    backend,
+                    allow_mxfp8_output=True,
+                )
+                if native:
+                    parent.assert_called_once()
+                    self.assertIs(parent.call_args.args[-1], output)
+                    self.assertEqual(output.dtype, torch.bfloat16)
+                else:
+                    parent.assert_not_called()
+                self.assertEqual(project.call_count, int(use_small))
+                if use_small and eligible:
+                    self.assertIs(
+                        MQALayer._project_wo_b(layer, output), small_output.tensor
+                    )
+                elif not native:
+                    self.assertIs(output, fallback)
+                self.assertEqual(
+                    split.call_count, int(not (native or use_small and eligible))
+                )
+
     def test_projection_flags_default_on_sail(self):
         for name in ("SGLANG_OPT_V41F_QKV_LORA", "SGLANG_OPT_V41F_WV_O"):
             flag = getattr(deepseek_v4.envs, name)

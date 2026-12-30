@@ -2283,6 +2283,10 @@ class Envs:
     # Fuse the MegaMHC boundary on the actual SAIL interleave CP prefill batch.
     # The static cp_prefill exclusion still applies to decode and other strategies.
     SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL = EnvBool(_default_sail)
+    SGLANG_OPT_PPU_DSV41_FUSED_OUTPUT_PROJECTION = EnvBool(False)
+    # Experimental: quantize BF16 DSpark Draft context before fused Wv/O.
+    SGLANG_OPT_PPU_DSV41_DRAFT_DEEPGEMM_WV_O = EnvBool(False)
+    SGLANG_OPT_PPU_DSV41_DRAFT_MEGA_WV_O = EnvBool(False)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)

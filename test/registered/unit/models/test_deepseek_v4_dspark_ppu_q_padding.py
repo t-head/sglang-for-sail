@@ -26,7 +26,7 @@ import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import MethodType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -163,7 +163,8 @@ def _make_fake_dspark_attn():
         n_local_groups * o_lora_rank, n_local_heads * head_dim // n_local_groups
     )
 
-    def _compute_q(x, positions, q_out=None, *, mega=False):
+    def _compute_q(x, positions, q_out=None, *, mega=False, mega_fp8=False):
+        assert not mega_fp8
         if q_out is not None:
             return q_out
         return torch.zeros(x.shape[0], n_local_heads, head_dim)
@@ -182,6 +183,8 @@ def _make_fake_dspark_attn():
         ),
         attn=SimpleNamespace(),
         wo_a=SimpleNamespace(weight=wo_a_weight),
+        draft_mega_wv=None,
+        draft_wv_fp8=None,
         wo_b=lambda x, **kwargs: (x, None),
         attn_sink=torch.zeros(64),
         attn_tp_size=8,
@@ -289,6 +292,96 @@ class TestDSparkAttentionQPadding(CustomTestCase):
         padded_sink = DSparkAttention._local_attn_sink(fake)
         self.assertEqual(padded_sink.shape[0], dspark._PAD_NUM_HEADS)
         self.assertTrue(torch.equal(padded_sink[:n_local_heads], full_sink[24:32]))
+
+
+class TestDraftWvOMegaDispatch(CustomTestCase):
+    def test_draft_mega_bf16_and_native_fp8_are_independent(self):
+        from sglang.srt.layers import ppu_dspark_wv_o
+
+        rows = 48
+        hidden = torch.zeros((rows, 5120), dtype=torch.bfloat16)
+        q = torch.zeros((rows, 64, 512), dtype=torch.bfloat16)
+        context = torch.zeros((rows, 8, 4096), dtype=torch.bfloat16)
+        direct_out = torch.zeros((rows, 5120), dtype=torch.bfloat16)
+        positions = torch.arange(rows)
+        batch = SimpleNamespace(
+            batch_size=16,
+            forward_mode=SimpleNamespace(
+                is_idle=lambda: False,
+                is_decode=lambda: False,
+                is_target_verify=lambda: True,
+            ),
+        )
+        for uniform, native_hit in ((False, False), (True, True), (True, False)):
+            with self.subTest(uniform=uniform, native_hit=native_hit):
+                attn = _make_fake_dspark_attn()
+                attn.n_local_heads = 64
+                attn.n_local_groups = 8
+                attn.head_dim = 512
+                attn.o_lora_rank = 1
+                attn.attn_tp_size = 1
+                attn.draft_mega_wv = object()
+                attn.draft_mega_q_b = object()
+                attn.draft_wv_fp8 = object()
+                attn._draft_mega_rows = (rows,)
+                attn.draft_mega_rope = object()
+                attn._compute_q = Mock(return_value=q)
+                attn._mega_decode_active = lambda: True
+                attn.mega_wo_a = torch.ones((8, 1, 4096))
+                attn.mega_cos_sin_cache = object()
+                attn.wo_a.weight = torch.ones((8, 4096))
+                # The native FlashMLA fallback returns an unpacked context.
+                backend = SimpleNamespace(
+                    mega_attn=True,
+                    forward=Mock(return_value=context if not uniform else q),
+                )
+                pool = SimpleNamespace(
+                    uniform_fp8=uniform,
+                    get_swa_key_layout=lambda: SimpleNamespace(
+                        is_interleaved=not uniform
+                    ),
+                )
+                with (
+                    _dspark_runtime(is_sail=True),
+                    patch.object(dspark, "_resolve_dspark_pool", return_value=pool),
+                    patch.object(
+                        forward_context, "get_attn_backend", return_value=backend
+                    ),
+                    patch.object(
+                        ppu_dspark_wv_o,
+                        "try_draft_mega_wv_o",
+                        return_value=direct_out if native_hit else None,
+                    ) as native,
+                    patch.object(
+                        ppu_dspark_wv_o, "try_draft_wv_o", return_value=None
+                    ) as split,
+                    patch.object(dspark, "fused_q_norm_rope") as repack,
+                ):
+                    out = DSparkAttention.forward(attn, positions, hidden, batch)
+                args = attn._compute_q.call_args.kwargs
+                self.assertEqual(args["mega"], not uniform)
+                self.assertEqual(args["mega_fp8"], uniform)
+                if uniform:
+                    native.assert_called_once()
+                    if native_hit:
+                        self.assertIs(out, direct_out)
+                        backend.forward.assert_not_called()
+                        split.assert_not_called()
+                        repack.assert_not_called()
+                    else:
+                        repack.assert_called_once()
+                        self.assertIs(
+                            backend.forward.call_args.kwargs["q"], args["q_out"]
+                        )
+                        split.assert_called_once()
+                else:
+                    backend.forward.assert_called_once()
+                    self.assertTrue(
+                        backend.forward.call_args.kwargs["mega_bf16_output"]
+                    )
+                    native.assert_not_called()
+                    split.assert_not_called()
+                    repack.assert_not_called()
 
 
 _MEGA_HEADS, _MEGA_GROUPS, _MEGA_HEAD_DIM = 8, 1, 512
