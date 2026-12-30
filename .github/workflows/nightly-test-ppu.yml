@@ -7,10 +7,6 @@ on:
     types: [labeled, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
-      repair_import:
-        description: One-time initial snapshot link repair with full verification
-        type: boolean
-        default: false
       collection:
         description: Recipe collection (performance uses tier e2e_perf)
         type: choice
@@ -141,8 +137,6 @@ jobs:
   pr-gate:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      (!inputs.repair_import || (!inputs.skip_wheel_build && github.actor_id == '339927058' &&
-        github.triggering_actor == github.actor && github.run_attempt == '1')) &&
       github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
       inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
       inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
@@ -214,133 +208,11 @@ jobs:
           PPU_CI_MODEL_FILTER: ${{ inputs.model_filter || '' }}
         run: python3 -I -B scripts/ci/ppu/recipe_cluster_config.py --check
 
-  repair-operator-import:
-    name: Restore missing initial snapshot links only
-    needs: pr-gate
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.repair_import && !inputs.skip_wheel_build &&
-      github.actor_id == '339927058' && github.triggering_actor == github.actor && github.run_attempt == '1' &&
-      github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
-      inputs.wheel_artifact_run_id == '' && needs.pr-gate.outputs.approved == 'true' &&
-      needs.pr-gate.outputs.protected_sha != '' && needs.pr-gate.outputs.protected_sha == needs.pr-gate.outputs.sha
-    runs-on: k8s-runner-group-cpu-thead
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 65
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      # Never check out candidate code in the maintenance job.
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout: scripts/ci/ppu
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: t-head/sglang-for-sail
-          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
-          path: .cache-component
-          sparse-checkout: scripts/ci/ppu/deepgemm
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: t-head/ci-infra
-          ref: 497f428746aa63fa29d2035c2f2063a7c64aad6a
-          sparse-checkout: cluster-run
-          path: .ppu-infra
-          persist-credentials: false
-      - name: Use the configured snapshot store in read-only mode
-        run: python3 -IB scripts/ci/ppu/cache_audit.py readonly
-      - name: Resolve the trusted maintenance runtime and attempt
-        id: store
-        env:
-          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
-          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
-          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -I -B scripts/ci/ppu/prepare_deepgemm_maintenance.py
-          python3 -IB scripts/ci/ppu/cache_visibility.py stage
-      - name: Validate original import on a read-only mount
-        id: preflight
-        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
-        with:
-          launch_mode: each-node
-          nnodes: '0'
-          nproc_per_node: '1'
-          namespace: ppu-sched
-          node_selector: board-type=ZW-M890P
-          job_suffix: seed-preflight
-          image: ${{ steps.store.outputs.image }}
-          source_dir: /workspace/source
-          command: cd /workspace/source && python3 -IB scripts/ci/ppu/repair_import.py preflight
-          timeout_minutes: '20'
-          dmesg_policy: never
-          log_dir: ${{ steps.store.outputs.logs }}
-
-      - name: Validate the five exact board paths against pinned digests
-        id: checked
-        env:
-          AUDIT_JOB: ${{ steps.preflight.outputs.job_name }}
-          AUDIT_LOGS: ${{ steps.store.outputs.logs }}
-        run: python3 -IB scripts/ci/ppu/repair_import.py mounts "$AUDIT_LOGS" "$AUDIT_JOB"
-      - name: Create only missing relative links under the five locks
-        id: apply
-        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
-        with:
-          launch_mode: each-node
-          nnodes: '0'
-          nproc_per_node: '1'
-          namespace: ppu-sched
-          node_selector: board-type=ZW-M890P
-          job_suffix: seed-apply
-          image: ${{ steps.store.outputs.image }}
-          host_volumes: ${{ steps.checked.outputs.volumes }}
-          source_dir: /workspace/source
-          command: cd /workspace/source && python3 -IB scripts/ci/ppu/repair_import.py apply
-          timeout_minutes: '20'
-          dmesg_policy: never
-          log_dir: ${{ steps.store.outputs.logs }}
-
-      - name: Report aggregate counts for apply
-        if: always() && steps.apply.outputs.job_name != ''
-        env:
-          AUDIT_JOB: ${{ steps.apply.outputs.job_name }}
-          AUDIT_LOGS: ${{ steps.store.outputs.logs }}
-        run: python3 -IB scripts/ci/ppu/repair_import.py report "$AUDIT_LOGS" "$AUDIT_JOB" apply
-      - name: Verify the result from an independent read-only worker
-        id: verify
-        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
-        with:
-          launch_mode: each-node
-          nnodes: '0'
-          nproc_per_node: '1'
-          namespace: ppu-sched
-          node_selector: board-type=ZW-M890P
-          job_suffix: seed-verify
-          image: ${{ steps.store.outputs.image }}
-          source_dir: /workspace/source
-          command: cd /workspace/source && python3 -IB scripts/ci/ppu/repair_import.py verify
-          timeout_minutes: '20'
-          dmesg_policy: never
-          log_dir: ${{ steps.store.outputs.logs }}
-
-      - name: Report aggregate counts for verify
-        if: always() && steps.verify.outputs.job_name != ''
-        env:
-          AUDIT_JOB: ${{ steps.verify.outputs.job_name }}
-          AUDIT_LOGS: ${{ steps.store.outputs.logs }}
-        run: python3 -IB scripts/ci/ppu/repair_import.py report "$AUDIT_LOGS" "$AUDIT_JOB" verify
-
   inspect-operator-store:
     name: Check cache directory levels without running a model
     needs: pr-gate
     if: >-
-      github.event_name == 'workflow_dispatch' && !inputs.repair_import && !inputs.skip_wheel_build &&
+      github.event_name == 'workflow_dispatch' && !inputs.skip_wheel_build &&
       inputs.wheel_artifact_run_id == '' && needs.pr-gate.outputs.approved == 'true' &&
       needs.pr-gate.outputs.protected_sha != '' && needs.pr-gate.outputs.protected_sha == needs.pr-gate.outputs.sha
     runs-on: k8s-runner-group-cpu-thead
