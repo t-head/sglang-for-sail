@@ -393,10 +393,13 @@ may appear in logs.
 
 The CPU runner only prepares mounts and validates evidence. Compute Pods read
 snapshots from the read-only NAS root. They write to separate private
-directories under `deepgemm/.ci-runs` for each attempt, tier, model, rank and
-Light Perf case. A trusted publisher Pod has write access to the `v1/`
+directories under `<operator>/.ci-runs/<run>-<attempt>/<tier>/<board>/<model>/`.
+The five siblings are `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
+`tilelang/`. Each mounts its own scratch at `/recipe-jit/<operator>`.
+Ranks and Light Perf cases have distinct worker directories. Exports stay
+in their operator's mount until publication. A trusted publisher Pod has write access to the `v1/`
 directory under each enabled operator. A separate cleanup Pod removes this
-attempt's scratch for the tier, including failed and cancelled cases.
+attempt's scratch for the tier in every selected library, including failed and cancelled cases.
 
 For privileged workers that require host networking, enforce read-only
 snapshot access at the storage layer. A read-only bind mount alone cannot
