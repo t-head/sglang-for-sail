@@ -185,19 +185,15 @@ class NightlyCacheTest(unittest.TestCase):
         )
         self.assertTrue(all(x["persist-credentials"] == "false" for x in checkouts))
         steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
-        self.assertIn("steps.store.outputs.eligible == 'true'", steps["approve"]["if"])
-        self.assertIn("steps.approve.outputs.publish == 'true'", steps["publish"]["if"])
-        self.assertIn("!cancelled()", steps["publish"]["if"])
+        self.assertNotIn("approve", steps)
+        self.assertNotIn("publish", steps)
         self.assertEqual(
             steps["clean"]["if"], "always() && steps.store.outcome == 'success'"
         )
-        for role, mount in (("publish", "publish_mount"), ("clean", "cleanup_mount")):
-            self.assertEqual(steps[role]["uses"], action)
-            spec = steps[role]["with"]
-            self.assertEqual(
-                spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"
-            )
-            self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
-            script = "cache_audit.py" if role == "publish" else "snapshot_pod.py"
-            self.assertTrue(spec["command"].endswith(script + " " + role))
-            self.assertNotIn("model_filter", spec["command"])
+        self.assertEqual(steps["clean"]["uses"], action)
+        spec = steps["clean"]["with"]
+        self.assertEqual(
+            spec["host_volumes"], "${{ steps.store.outputs.cleanup_mount }}"
+        )
+        self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
+        self.assertTrue(spec["command"].endswith("snapshot_pod.py clean"))
