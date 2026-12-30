@@ -802,10 +802,10 @@ PY
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
-        if [[ ( "$mode" == fast_sanity || "$mode" == model_sanity ) &&
+        if [[ "$mode" == fast_sanity &&
               "${GITHUB_REF:-}" == refs/heads/Soda4542/cache-sanity-sail-101 ]]; then
-            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared &&
-               -z "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" &&
+            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared_update &&
+               "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" == "1b25261bd638441284b647099398c12ebb8f68f3" &&
                "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" == "$PPU_CI_OPERATOR_CACHE_ROOT/deepgemm" ]]
             runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
             # Stage the reviewed cache entry in the private checkout only.
@@ -1235,7 +1235,7 @@ if [[ "$mode" == legacy ]]; then
     exit "$rc"
 fi
 
-if [[ ( "$mode" == fast_sanity || "$mode" == model_sanity ) &&
+if [[ "$mode" == fast_sanity &&
       "${GITHUB_REF:-}" == refs/heads/Soda4542/cache-sanity-sail-101 ]]; then
     python3 -IB "$SCRIPT_DIR/cache_audit.py" worker-report "$raw" >&3 || echo 'Cache metrics unavailable' >&3
 fi

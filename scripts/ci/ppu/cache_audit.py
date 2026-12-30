@@ -19,9 +19,6 @@ HERE = Path(__file__).resolve().parent
 NAMES = ("deepgemm", "rtc", "triton", "flashinfer", "tilelang")
 COUNTS = set(
     """
-baseline_ok baseline_revision baseline_bins baseline_lost baseline_changed
-delta_restored delta_hits delta_read delta_rewritten delta_removed restored_match
-readback_error readback_ms
 phase board_id scratch_rw borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
 ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
@@ -32,11 +29,6 @@ weights_max_cs bars new_groups log_count measure_error binaries_after
 """.split()
 )
 HASHES = {
-    "manifest_bins_sha",
-    "baseline_manifest_sha",
-    "baseline_bins_sha",
-    "delta_manifest_sha",
-    "delta_hit_sha",
     "before_sha",
     "manifest_sha",
     "after_sha",
@@ -53,7 +45,16 @@ HASHES = {
 }
 
 
-def readonly():
+def protected():
+    if (
+        os.environ.get("PPU_CI_DEEPGEMM_PROTECTED_SHA")
+        != "1b25261bd638441284b647099398c12ebb8f68f3"
+        or os.environ.get("PPU_CI_SOURCE_SHA")
+        != "1b25261bd638441284b647099398c12ebb8f68f3"
+        or os.environ.get("PPU_CI_EXTERNAL_WHEEL")
+        or os.environ.get("TIER") != "fast_sanity"
+    ):
+        raise ValueError("Expected approved target and local wheel")
     root = os.environ.get("PPU_CI_OPERATOR_CACHE_ROOT")
     if not root:
         legacy = Path(os.environ["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"])
@@ -67,8 +68,6 @@ def readonly():
         raise ValueError("Unexpected operator root")
     print(f"::add-mask::{target}")
     with open(os.environ["GITHUB_ENV"], "a") as stream:
-        # Only read existing snapshots, including on reruns.
-        print("PPU_CI_DEEPGEMM_PROTECTED_SHA=", file=stream)
         print(f"PPU_CI_OPERATOR_CACHE_ROOT={target}", file=stream)
         print(f"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT={target}/deepgemm", file=stream)
 
@@ -108,96 +107,6 @@ def record_path(name):
     return target_dir() / f"cache-ab-{phase}-{name}.json"
 
 
-# Compare only snapshots from the exact SDK, package and board that restored.
-# Keep key names inside the isolated scratch directory, never in public metrics.
-READBACK_BASES = {
-    "ZW-M890P": {
-        "deepgemm": "v000000000001",
-        "rtc": "v000000000001",
-        "triton": "v000000000001",
-        "flashinfer": "v000000000001",
-        "tilelang": "v000000000001",
-    }
-}
-
-
-def _manifest_binaries(name, entries):
-    return {
-        key: files[filename]
-        for key, files in entries.items()
-        if (filename := binary(name, files))
-    }
-
-
-def _remember_readback(load, file_sha, selected, target, op, row):
-    row.update(baseline_ok=0, revision=0)
-    if selected is None:
-        # Successful cold prepare with no current revision.
-        return
-    store, revision, entries = selected
-    row["revision"] = int(revision[1:])
-    current = _manifest_binaries(op.name, entries)
-    row["manifest_bins_sha"] = signature(current)
-    data = {"sha": row["manifest_bins_sha"]}
-    base = READBACK_BASES.get(store.name, {}).get(op.name)
-    if base and base <= revision:
-        row["baseline_revision"] = int(base[1:])
-        try:
-            if base == revision:
-                previous = entries
-                row["baseline_manifest_sha"] = row["manifest_sha"]
-            else:
-                cache, previous = load(store, base, op)
-                row["baseline_manifest_sha"] = file_sha(cache.parent / "manifest.json")
-            old = _manifest_binaries(op.name, previous)
-            row["baseline_bins_sha"] = signature(old)
-            row["baseline_bins"] = len(old)
-            row["baseline_lost"] = len(old.keys() - current.keys())
-            row["baseline_changed"] = sum(
-                current[k] != old[k] for k in old.keys() & current.keys()
-            )
-            # A key overwritten in place is not a new kernel.
-            delta = {k: current[k] for k in current.keys() - previous.keys()}
-            row["delta_manifest_sha"] = signature(delta)
-            data["delta"] = sorted(delta)
-            row["baseline_ok"] = 1
-        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
-            # Retention may already have collected the specified baseline.
-            row["baseline_ok"] = 0
-    with (target / ".cache-readback.json").open("x") as stream:
-        json.dump(data, stream)
-
-
-def _readback_keys(snap, path, row, before):
-    try:
-        data = json.loads(snap.regular(path / ".cache-readback.json").read_bytes())
-        row["restored_match"] = int(data["sha"] == row["before_sha"])
-        if row["restored_match"] and "delta" in data:
-            keys = set(data["delta"])
-            if not keys.issubset(before):
-                raise ValueError("readback keys missing")
-            row["delta_restored"] = len(keys)
-            return keys
-    except FileNotFoundError:
-        pass
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
-        row["readback_error"] = 1
-    return None
-
-
-def _readback_hits(keys, row, before, after, observer, hits, rewritten):
-    if keys is None or not observer.ok:
-        return
-    used = keys & hits
-    row.update(
-        delta_hits=len(used),
-        delta_read=len(used & observer.read),
-        delta_hit_sha=signature({k: before[k] for k in used}),
-        delta_rewritten=len(keys & rewritten),
-        delta_removed=len(keys - after.keys()),
-    )
-
-
 def timed_cache():
     # Time the pinned component's original restore and delta collection functions.
     sys.path.insert(0, str(HERE))
@@ -208,7 +117,6 @@ def timed_cache():
     original = getattr(impl, field)
     rows = {}
 
-    selected = {}
     if action == "prepare" and hasattr(impl, "snapshot"):
         load = impl.snapshot.manifest
 
@@ -219,7 +127,6 @@ def timed_cache():
                 value[0].parent / "manifest.json"
             )
             rows[op.name]["manifest_ok"] = 1
-            selected[op.name] = (store, revision, value[1])
             return value
 
         impl.snapshot.manifest = checked_manifest
@@ -229,25 +136,11 @@ def timed_cache():
         row = rows[args[-1].name] = {}
         try:
             value = original(*args)
+            if action == "export":
+                row["export_ok"] = 1
+            return value
         finally:
             row["restore_ms" if action == "prepare" else "export_ms"] = ms(start)
-        if action == "export":
-            row["export_ok"] = 1
-        elif hasattr(impl, "snapshot"):
-            probe = time.monotonic()
-            try:
-                _remember_readback(
-                    load,
-                    impl.snapshot.digest,
-                    selected.pop(args[-1].name, None),
-                    args[1],
-                    args[-1],
-                    row,
-                )
-            except (OSError, KeyError, TypeError, ValueError, RuntimeError):
-                row["readback_error"] = 1
-            row["readback_ms"] = ms(probe)
-        return value
 
     setattr(impl, field, measured)
     try:
@@ -285,83 +178,7 @@ def inventory(snap, paths, name):
     return groups, files
 
 
-NINJA_REASONS = ("unchanged", "missing", "command", "generated", "input", "unknown")
-COUNTS.update("dirty_" + k for k in NINJA_REASONS)
-COUNTS.update("rebuilt_" + k for k in NINJA_REASONS)
-COUNTS.update(
-    (
-        "rebuilt_norm",
-        "rebuilt_build_changed",
-        "rebuilt_objects_changed",
-        "rebuilt_link_only",
-        "rebuilt_same_binary",
-        "rebuilt_cmd_changed",
-        "rebuilt_source_changed",
-        "rebuilt_flags_changed",
-    )
-)
-
-
-def build_facts(folder):
-    # Do not publish compiler output, build commands or paths.
-    try:
-        spec = (folder / "build.ninja").read_text()
-        flags = [s for s in spec.splitlines() if "flags =" in s or "command =" in s]
-        objects = {f.name: f.stat().st_mtime_ns for f in folder.glob("*.o")}
-        src = folder.parent.parent / "generated" / folder.name
-        inputs = {
-            f.name: hashlib.sha256(f.read_bytes()).hexdigest()
-            for f in src.glob("*")
-            if f.is_file() and not f.is_symlink()
-        }
-        return signature(spec), signature(flags), signature(objects), signature(inputs)
-    except (OSError, UnicodeError):
-        return None
-
-
-def ninja_reason(out):
-    if "no work to do" in out:
-        return "unchanged"
-    lines = [line for line in out.splitlines() if "ninja explain:" in line]
-    if any(
-        "command line changed" in line or "command line not found" in line
-        for line in lines
-    ):
-        return "command"
-    if any(
-        "missing" in line or "doesn't exist" in line or "has no in-edge" in line
-        for line in lines
-    ):
-        return "missing"
-    for line in lines:
-        if "older than" in line or "newer than" in line:
-            return "generated" if "/generated/" in line else "input"
-    return "unknown"
-
-
-def explain_rewrites(base, facts, rewritten, before, after):
-    result = {"rebuilt_" + k: 0 for k in NINJA_REASONS}
-    for key in rewritten:
-        reason, prior = facts.get(key, ("unknown", None))
-        result["rebuilt_" + reason] += 1
-        folder = base / key
-        current = build_facts(folder)
-
-        def count(name, condition):
-            result[name] = result.get(name, 0) + int(condition)
-
-        count("rebuilt_norm", folder.name == "norm")
-        count("rebuilt_same_binary", before[key] == after[key])
-        if current and prior:
-            count("rebuilt_build_changed", prior[0] != current[0])
-            count("rebuilt_flags_changed", prior[1] != current[1])
-            count("rebuilt_objects_changed", prior[2] != current[2])
-            count("rebuilt_link_only", prior[2] == current[2])
-            count("rebuilt_source_changed", prior[3] != current[3])
-    return result
-
-
-def ninja_readiness(base, groups, facts):
+def ninja_readiness(base, groups):
     # Only dry-run the imported build graphs, before installing file watchers.
     root = Path(os.environ.get("FLASHINFER_WORKSPACE_BASE", base))
     result = dict(
@@ -390,10 +207,7 @@ def ninja_readiness(base, groups, facts):
             deps = query("-t", "deps")
             result["ninja_valid"] += deps.count("(VALID)")
             result["ninja_stale"] += deps.count("(STALE)")
-            out = query("-d", "explain", "-n")
-            reason = ninja_reason(out)
-            result["dirty_" + reason] = result.get("dirty_" + reason, 0) + 1
-            facts[key] = (reason, build_facts(base / key))
+            out = query("-n")
             bucket = "ninja_unchanged" if "no work to do" in out else "ninja_changed"
             result[bucket] += 1
         except (OSError, subprocess.SubprocessError):
@@ -660,8 +474,6 @@ def observe():
     out = target_dir()
     result = {}
     states = {}
-    delta_keys = {}
-    facts = {}
     for name in NAMES:
         build = impl.baseline_dir(work, name) / "BUILD"
         row = result[name] = {
@@ -673,7 +485,7 @@ def observe():
                 row["build_sha"] = signature(build.read_text())
             groups, files = inventory(snap, paths, name)
             if name == "flashinfer":
-                row.update(ninja_readiness(paths[name] / "cache", groups, facts))
+                row.update(ninja_readiness(paths[name] / "cache", groups))
                 row.update(inspect_ninja(snap, paths, groups, "before"))
             before = fingerprints(snap, files)
             row.update(
@@ -681,7 +493,6 @@ def observe():
                 restored=len(files),
                 before_sha=signature(before),
             )
-            delta_keys[name] = _readback_keys(snap, paths[name], row, before)
             states[name] = (groups, before, stamps(files), Watch(files))
         except Exception:
             row["measure_error"] = 1
@@ -761,15 +572,6 @@ def observe():
                     row.update(
                         hits=len(hits), hit_sha=signature({k: before[k] for k in hits})
                     )
-                if name == "flashinfer":
-                    row.update(
-                        explain_rewrites(
-                            paths[name] / "cache", facts, rewritten, before, after
-                        )
-                    )
-                _readback_hits(
-                    delta_keys.get(name), row, before, after, observer, hits, rewritten
-                )
                 if name == "rtc":
                     sdk = sdk_logs(out, paths[name] / "cache", added)
                     row.update({k: v for k, v in sdk.items() if k in COUNTS})
@@ -808,6 +610,229 @@ def worker_report(raw):
             emit(key, row)
 
 
+def _publication_fields():
+    # Only these aggregate counters and set fingerprints can leave the Pod.
+    numbers = set(
+        "old_revision revision old_total old_bins exported verified_export "
+        "added_groups added_bins published_total published_bins publish_ms "
+        "submitted exported_bins".split()
+    )
+    hashes = set(
+        "build_sha before_sha old_manifest_sha manifest_sha published_sha export_sha".split()
+    )
+    service = {"publisher_ms", "approved_cases", "commits"}
+    COUNTS.update(numbers | service)
+    HASHES.update(hashes)
+    return numbers, hashes, service
+
+
+def _check_publication(rows):
+    numbers, hashes, service = _publication_fields()
+    if set(rows) != {*NAMES, "service"}:
+        raise ValueError("incomplete publisher audit")
+    for name, row in rows.items():
+        fields = service if name == "service" else numbers | hashes
+        if not isinstance(row, dict) or set(row) != fields:
+            raise ValueError("invalid publisher audit fields")
+        for field, value in row.items():
+            if field in hashes:
+                if not isinstance(value, str) or not re.fullmatch(
+                    "[0-9a-f]{64}", value
+                ):
+                    raise ValueError("invalid publisher fingerprint")
+            elif type(value) is not int or not 0 <= value <= 86400000:
+                raise ValueError("invalid publisher count")
+    if not (
+        1 <= rows["service"]["approved_cases"] <= 2
+        and rows["service"]["commits"] == sum(bool(rows[n]["exported"]) for n in NAMES)
+    ):
+        raise ValueError("unexpected publication count")
+    for name in NAMES:
+        r = rows[name]
+        if not (
+            r["submitted"] >= r["exported"] >= r["added_groups"] >= r["added_bins"]
+            and r["added_bins"] <= r["exported_bins"] <= r["exported"]
+            and r["verified_export"] == r["added_groups"]
+            and r["old_bins"] <= r["old_total"]
+            and r["published_total"] == r["old_total"] + r["added_groups"]
+            and r["published_bins"] == r["old_bins"] + r["added_bins"]
+            and r["revision"] >= r["old_revision"]
+            and (r["revision"] != r["old_revision"]) == bool(r["added_groups"])
+            and bool(r["revision"]) == bool(r["published_total"])
+            and bool(r["old_revision"]) == bool(r["old_total"])
+        ):
+            raise ValueError("inconsistent publication evidence")
+
+
+def publisher():
+    from contextlib import contextmanager
+
+    sys.path.insert(0, str(Path(".cache-component/scripts/ci/ppu/deepgemm").resolve()))
+    import operator_cache as cache
+    import operator_snapshot as snap
+    import publish_operator_snapshot as writer
+    import snapshot_pod as pod
+
+    plan = json.loads(snap.regular(pod.PLAN).read_bytes())
+    board = "OAM-810E"
+    allowed = {"qwen3.8-27b-810e-bf16"}
+    cases = plan["cases"]
+    if (
+        plan["eligible"] is not True
+        or plan["tier"] != "fast_sanity"
+        or plan["source"] != "1b25261bd638441284b647099398c12ebb8f68f3"
+        or plan["operators"] != ",".join(NAMES)
+        or not isinstance(cases, list)
+        or not 1 <= len(cases) <= len(allowed)
+        or any(
+            b != board
+            or model not in allowed
+            or type(rank) is not int
+            or rank != 0
+            or suffix != ""
+            for b, model, rank, suffix in cases
+        )
+        or len({case[1] for case in cases}) != len(cases)
+    ):
+        raise ValueError("unexpected approved cache experiment")
+    started = time.monotonic()
+    roots = pod.stores(plan)
+    bases = pod.scratch_paths(plan)
+    builds = {op: cache.runtime_build(op) for op in roots}
+    stores = {
+        op: cache.store_for(root, builds[op], board, op) for op, root in roots.items()
+    }
+    # This experiment uses the default pinned image for both compute and
+    # maintenance. Reject a different runtime before starting any commits.
+    expected = {}
+    for op, root in roots.items():
+        for _, model, _, _ in cases:
+            delta = (
+                pod.case_path(bases[op], board, model) / "exports" / "rank-0" / op.name
+            )
+            if os.path.lexists(delta / "BUILD"):
+                if (
+                    os.access(delta, os.W_OK)
+                    or cache.export_store(delta, root, board, op) != stores[op]
+                ):
+                    raise ValueError("unexpected export namespace")
+                expected[delta] = op
+
+    def binaries(op, entries):
+        return {k: v[f] for k, v in entries.items() if (f := binary(op.name, v))}
+
+    def read(op):
+        store = stores[op]
+        if not os.path.lexists(store / "current"):
+            return 0, {}, "0" * 64
+        head = snap.current(store)
+        folder, entries = snap.manifest(store, head, op)
+        return int(head[1:]), entries, snap.digest(folder.parent / "manifest.json")
+
+    rows = {}
+    incoming = {op: {} for op in roots}
+    submitted = {op: 0 for op in roots}
+    inspect_input, original_writer = writer.inspect_input, writer.writer
+
+    def checked_input(source, op):
+        if expected.pop(source, None) is not op:
+            raise ValueError("export outside approved cases")
+        entries = inspect_input(source, op)
+        submitted[op] += len(entries)
+        for key, files in entries.items():
+            incoming[op].setdefault(key, files)
+        return entries
+
+    def verify(op, before, duration):
+        old_revision, old, old_sha = before
+        revision, current, manifest_sha = read(op)
+        delta = incoming[op]
+        added = {k: v for k, v in delta.items() if k not in old}
+        if current != old | added or (not added and revision != old_revision):
+            raise ValueError("published snapshot does not preserve the approved union")
+        if revision:
+            folder = stores[op] / "snapshots" / f"v{revision:012d}" / "cache"
+            writer.verify(snap.directory(folder), current, op)
+        previous, published = binaries(op, old), binaries(op, current)
+        new_bins = binaries(op, added)
+        rows[op.name] = dict(
+            old_revision=old_revision,
+            revision=revision,
+            old_total=len(old),
+            old_bins=len(previous),
+            submitted=submitted[op],
+            exported=len(delta),
+            exported_bins=len(binaries(op, delta)),
+            verified_export=sum(current.get(k) == v for k, v in added.items()),
+            added_groups=len(added),
+            added_bins=len(new_bins),
+            published_total=len(current),
+            published_bins=len(published),
+            before_sha=signature(previous),
+            build_sha=signature(builds[op]),
+            old_manifest_sha=old_sha,
+            manifest_sha=manifest_sha,
+            published_sha=signature(published),
+            export_sha=signature(new_bins),
+            publish_ms=duration,
+        )
+
+    @contextmanager
+    def checked_writer(store):
+        (op,) = [op for op, path in stores.items() if path == store]
+        if op.name in rows or not incoming[op]:
+            raise ValueError("unexpected batch")
+        start = time.monotonic()
+        # Observe both sides under the production writer's existing lock.
+        with original_writer(store) as versions:
+            before = read(op)
+            yield versions
+            verify(op, before, ms(start))
+
+    try:
+        writer.inspect_input = checked_input
+        writer.writer = checked_writer
+        pod.publish(plan)
+    finally:
+        writer.inspect_input = inspect_input
+        writer.writer = original_writer
+    if expected:
+        raise ValueError("unconsumed approved exports")
+    commits = len(rows)
+    for op in roots:
+        if op.name not in rows:
+            if incoming[op]:
+                raise ValueError("missing commit")
+            # Read unchanged stores without creating a lock or a new revision.
+            verify(op, read(op), 0)
+    rows["service"] = dict(
+        publisher_ms=ms(started), approved_cases=len(cases), commits=commits
+    )
+    _check_publication(rows)
+    for name, row in rows.items():
+        emit(name, row)
+
+
+def report(logs, job):
+    if not re.fullmatch(r"[a-z0-9-]{1,253}", job):
+        raise ValueError("invalid publisher job")
+    path = logs / job / "monitor.log"
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError("invalid publisher log")
+    rows = {}
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            match = re.search(r"CACHE_AB ([a-z]+) (\{[^{}\r\n]{0,2048}\})", line)
+            if match:
+                name, data = match.groups()
+                row = json.loads(data)
+                if rows.setdefault(name, row) != row:
+                    raise ValueError("conflicting publisher audit records")
+    _check_publication(rows)
+    for name, row in rows.items():
+        emit(name, row)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "stage":
         stage(Path(sys.argv[2]))
@@ -815,7 +840,11 @@ if __name__ == "__main__":
         observe()
     elif Path(__file__).name == "operator_cache.py":
         timed_cache()
-    elif sys.argv[1] == "readonly":
-        readonly()
+    elif sys.argv[1] == "protected":
+        protected()
+    elif sys.argv[1] == "publish":
+        publisher()
+    elif sys.argv[1] == "report":
+        report(Path(sys.argv[2]), sys.argv[3])
     elif sys.argv[1] == "worker-report":
         worker_report(Path(sys.argv[2]))
