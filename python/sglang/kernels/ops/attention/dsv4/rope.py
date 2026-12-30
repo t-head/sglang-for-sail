@@ -10,8 +10,54 @@ import triton.language as tl
 # TileLang imports so discovery does not load TileLang's native CUDA stubs.
 
 
-@lru_cache(2)
+def _rope_cache_device_key() -> Optional[str]:
+    # Key on the device an allocation actually lands on, not on
+    # get_default_device(): the latter reports the set_default_device setting and
+    # ignores an ambient `with torch.device(...)`, which is how the presharded
+    # signature model builds its tables. Reading it would file a meta table under
+    # the CPU key, and the real model would then reuse a storage-less tensor.
+    # Meta builds bypass the cache entirely: they must neither populate nor read
+    # the real-device entries, or presharded export hashing has no bytes to read.
+    device = torch.empty((), dtype=torch.float32).device
+    return None if device.type == "meta" else str(device)
+
+
 def precompute_freqs_cis(
+    dim,
+    seqlen,
+    original_seq_len,
+    base,
+    factor,
+    beta_fast,
+    beta_slow,
+) -> torch.Tensor:
+    device_key = _rope_cache_device_key()
+    if device_key is None:
+        return _precompute_freqs_cis_impl(
+            dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
+        )
+    return _precompute_freqs_cis_cached(
+        device_key, dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
+    )
+
+
+@lru_cache(2)
+def _precompute_freqs_cis_cached(
+    device_key,
+    dim,
+    seqlen,
+    original_seq_len,
+    base,
+    factor,
+    beta_fast,
+    beta_slow,
+) -> torch.Tensor:
+    return _precompute_freqs_cis_impl(
+        dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
+    )
+
+
+def _precompute_freqs_cis_impl(
     dim,
     seqlen,
     original_seq_len,
@@ -54,8 +100,42 @@ def precompute_freqs_cis(
     return freqs_cis
 
 
-@lru_cache(2)
 def precompute_cos_sin_table(
+    dim,
+    seqlen,
+    original_seq_len,
+    base,
+    factor,
+    beta_fast,
+    beta_slow,
+) -> torch.Tensor:
+    device_key = _rope_cache_device_key()
+    if device_key is None:
+        return _precompute_cos_sin_table_impl(
+            dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
+        )
+    return _precompute_cos_sin_table_cached(
+        device_key, dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
+    )
+
+
+@lru_cache(2)
+def _precompute_cos_sin_table_cached(
+    device_key,
+    dim,
+    seqlen,
+    original_seq_len,
+    base,
+    factor,
+    beta_fast,
+    beta_slow,
+) -> torch.Tensor:
+    return _precompute_cos_sin_table_impl(
+        dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
+    )
+
+
+def _precompute_cos_sin_table_impl(
     dim,
     seqlen,
     original_seq_len,
