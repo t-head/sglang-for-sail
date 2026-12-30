@@ -12,6 +12,7 @@ from ppu_recipe import (
     _load_yaml,
     _resolve_recipe_from_doc,
     _run_git,
+    golden_path_for,
     resolve_recipe,
 )
 
@@ -45,6 +46,8 @@ FAMILIES = {
 # which also imports the shared utilities and weight loader.
 DEEPSEEK_V2_CONSUMERS = ("deepseek_v4", "glm5_next", "kimi_k25")
 SHARED_MODELS = {
+    MODELS + "qwen2_moe.py": ("qwen3_5",),
+    DEEPSEEK_COMMON + "cp_moe_fp8_transport.py": ("glm5_next",),
     MODELS + "deepseek_v2.py": DEEPSEEK_V2_CONSUMERS,
     OVERRIDES + "deepseek_v2.py": ("glm5_next", "kimi_k25"),
     DEEPSEEK_COMMON + "__init__.py": (*DEEPSEEK_V2_CONSUMERS, "minimax_m3"),
@@ -174,7 +177,10 @@ def rule_cases(changed, catalog, *, base_ref=None):
     check_env = ENVIRON in paths or any(
         p.startswith((RECIPES, POLICIES)) for p in paths
     )
-    if not (check_env or communication or families):
+    check_accuracy = any(
+        p.startswith("test/ppu/golden/accuracy_") and p.endswith(".json") for p in paths
+    )
+    if not (check_env or communication or families or check_accuracy):
         return {}
     aliases = (
         deprecated_names((REPO_ROOT / ENVIRON).read_text()) if check_env else set()
@@ -198,11 +204,15 @@ def rule_cases(changed, catalog, *, base_ref=None):
         recipe = (REPO_ROOT / doc["recipe"]).resolve().relative_to(REPO_ROOT).as_posix()
         recipe_changed = recipe in paths and key not in policies
         inspect_env = aliases and (ENVIRON in paths or key in policies)
-        if not (recipe_changed or inspect_env or communication or families):
+        if not (
+            recipe_changed or inspect_env or communication or families or check_accuracy
+        ):
             continue
         plan = resolve_recipe(
             REPO_ROOT / recipe, policy_path=policy_path, tier="model_sanity"
         )
+        if check_accuracy and golden_path_for(plan)[0] in paths:
+            policies.setdefault(key, "Model Sanity accuracy Golden changed")
         if recipe_changed:
             if recipe not in baselines:
                 baselines[recipe] = _base_recipe(base_ref, recipe)

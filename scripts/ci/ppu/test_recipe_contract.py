@@ -102,8 +102,14 @@ class BranchLocalEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 recipe_contract.contracts({"include": rows}, self.tier, self.sha)
 
-    def test_performance_uses_the_planned_workload_and_repeats(self):
+    def prepare_performance(self):
         self.tier = os.environ["TIER"] = "e2e_perf"
+        self.row.update(nnodes=4, ppu_count=8)
+        self.resolve.return_value.update(nodes=4, ppu_count=32)
+        os.environ.update(RECIPE_NNODES="4", RECIPE_PPU_COUNT="8")
+
+    def test_performance_uses_the_planned_workload_and_repeats(self):
+        self.prepare_performance()
         workload = {
             "engine": "sglang_bench",
             "cache": "enabled",
@@ -123,7 +129,25 @@ class BranchLocalEvidence(unittest.TestCase):
             "recipe: test/ppu/recipes/new-format.yaml\ntiers: {e2e_perf: {deployment: 1p1d, golden_profile: chat}}\n"
         )
         self.resolve.return_value["stages"] = [dict(workload, id="test", repeats=2)]
-        self.plan()
+        case = self.plan()
+        for nodes, width, board in (
+            (1, 8, "ZW-M890P"),
+            (4, 4, "ZW-M890P"),
+            (4, 8, "OAM-810E"),
+        ):
+            invalid = dict(case, nodes=nodes, width=width, board=board)
+            with (
+                self.subTest(case=invalid),
+                patch.dict(
+                    os.environ,
+                    RECIPE_NNODES=str(nodes),
+                    RECIPE_PPU_COUNT=str(width),
+                    PPU_CI_BOARD=board,
+                    PPU_CI_CASE_CONTRACT=json.dumps(invalid),
+                ),
+                self.assertRaisesRegex(ValueError, "four 8-device"),
+            ):
+                recipe_publish._policy_header(self.policy)
         reference = {"test": {"workload": workload, "metrics": {}}}
         golden = dict(
             schema_version=2, model="new_key", chip="890p", performance=reference
@@ -131,7 +155,7 @@ class BranchLocalEvidence(unittest.TestCase):
         path = self.golden / "performance_new_key_890p_chat.json"
         path.write_text(json.dumps(golden))
         allocation, samples, _, _ = recipe_publish._performance_contract(self.policy)
-        self.assertEqual(allocation, 4)
+        self.assertEqual(allocation, 32)
         self.assertEqual(samples, {("test", c, 8, r) for c in (1, 2) for r in (1, 2)})
         workload["seed"] = 43
         path.write_text(json.dumps(golden))
@@ -139,7 +163,7 @@ class BranchLocalEvidence(unittest.TestCase):
             recipe_publish._performance_contract(self.policy)
 
     def test_chat_metrics_use_the_checked_in_tolerances(self):
-        self.tier = os.environ["TIER"] = "e2e_perf"
+        self.prepare_performance()
         self.policy.write_text(
             "recipe: test/ppu/recipes/new-format.yaml\ntiers: {e2e_perf: {deployment: chat}}\n"
         )
@@ -162,7 +186,7 @@ class BranchLocalEvidence(unittest.TestCase):
         self.plan()
         metrics = dict(
             output_throughput=100,
-            output_throughput_per_ppu=25,
+            output_throughput_per_ppu=100 / 32,
             ttft_mean_ms=2,
             tpot_mean_ms=1,
         )
@@ -182,7 +206,7 @@ class BranchLocalEvidence(unittest.TestCase):
         path.write_text(json.dumps(golden))
         payload = dict(
             outcome="pass",
-            ppu_count=4,
+            ppu_count=32,
             deployment="chat",
             performance=[
                 dict(
@@ -197,17 +221,24 @@ class BranchLocalEvidence(unittest.TestCase):
             ],
         )
         recipe_publish._validate_performance(payload, self.policy)
-        metrics.update(output_throughput=80, output_throughput_per_ppu=20)
+        metrics.update(output_throughput=80, output_throughput_per_ppu=80 / 32)
         with self.assertRaisesRegex(ValueError, "golden gate"):
             recipe_publish._validate_performance(payload, self.policy)
 
     def test_tier_probe_rejects_invalid_inputs_even_after_match(self):
         root = self.policy.parents[1]
+        self.policy.write_text("stages: [{kind: server}]")
         self.assertFalse(recipe_select.has_cases("e2e_perf", root))
         self.policy.write_text("tiers: {e2e_perf: {}}")
         self.assertTrue(recipe_select.has_cases("e2e_perf", root))
         bad = self.policy.with_name("z.yaml")
         for text in (
+            "{}",
+            "teirs: {e2e_perf: {}}",
+            "stages: {}",
+            "stages: []",
+            "tiers: {}",
+            "tiers: {e2e_perf: null}",
             "tiers: []",
             "tiers: {}\ntiers: {}",
             "not a mapping",

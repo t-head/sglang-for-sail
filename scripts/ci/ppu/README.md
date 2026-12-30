@@ -43,6 +43,12 @@ PR approval pins a commit. The hosted planner runs that commit's
 merge base supplies comparison data only. Both PR and Nightly jobs build the
 wheel, select the matrix and run the workload from the tested commit.
 
+A scheduled or manual dispatch from the default branch must resolve the same
+revision as the reusable release workflow. During rollout, the existing
+dispatcher can resolve a newer release head after the workflow is pinned.
+Approval fails explicitly on this mismatch. Start a new dispatch to resolve
+both references again.
+
 The planner sends only per-case identity, allocation, Golden key and E2E
 workload fields to the cluster workflow. The trusted workflow checks that the
 case matches the requested SHA, tier, model, board and allocation. It checks

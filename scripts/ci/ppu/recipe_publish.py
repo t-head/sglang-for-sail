@@ -313,6 +313,8 @@ def _planned_case(policy_path):
     ):
         raise ValueError("evidence contract differs from the approved execution")
     if tier == "e2e_perf":
+        if case["board"] != "ZW-M890P" or case["nodes"] != 4 or case["width"] != 8:
+            raise ValueError("E2E requires four 8-device ZW-M890P hosts")
         if case["deployment"] is not None:
             validate_deployment_name(case["deployment"])
         profile = case["golden_profile"]

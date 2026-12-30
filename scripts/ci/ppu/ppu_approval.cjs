@@ -142,13 +142,17 @@ function isTrustedReleaseBranchName(branch) {
 }
 
 async function approvedRoutedTarget(github, repo, ref, workflowSha) {
-  // A default-branch dispatcher may route to a release workflow. Reject branch
-  // drift and nested calls that would test a different commit from that workflow.
-  if (isTrustedReleaseBranchName(ref)) {
-    const target = await approvedTargetBranch(github, repo, ref);
-    return target.approved && target.sha === workflowSha ? target : DENIED;
+  const target = isTrustedReleaseBranchName(ref)
+    ? await approvedTargetBranch(github, repo, ref)
+    : null;
+  if (target && !target.approved) return DENIED;
+  const sha = target ? target.sha : ref;
+  if (!isSha(sha)) return DENIED;
+  // A denial skips planning successfully. A routed revision mismatch must fail the run.
+  if (sha !== workflowSha) {
+    throw new Error("Routed PPU target differs from the workflow SHA. Start a new dispatch.");
   }
-  if (!isSha(ref) || ref !== workflowSha) return DENIED;
+  if (target) return target;
   const yuhe = await approvedTargetBranch(github, repo, "yuhe/v1.0.0");
   if (yuhe.approved && yuhe.sha === ref) return yuhe;
   if (await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {

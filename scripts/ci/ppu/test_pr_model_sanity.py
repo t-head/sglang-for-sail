@@ -705,11 +705,24 @@ class ChangedFileRulesTest(unittest.TestCase):
                 list(rule_cases(changed, self.catalog)), ["fixture-decode"]
             )
 
+    def test_accuracy_golden_selects_all_matching_policies_for_the_chip(self):
+        for path, expected in (
+            ("accuracy_shared_890p.json", {self.baseline, "fixture-tp8"}),
+            ("accuracy_shared_810e.json", {"fixture-alt"}),
+            ("performance_shared_890p.json", set()),
+            ("accuracy_unrelated_890p.json", set()),
+        ):
+            with self.subTest(path=path):
+                rules = rule_cases(["test/ppu/golden/" + path], self.catalog)
+                self.assertEqual(set(rules), expected)
+
     def test_shared_model_files_select_each_consumer_once(self):
         shared = {self.baseline, "fixture-glm", "fixture-kimi"}
         catalog = shared | {"fixture-minimax", "fixture-decode"}
         attention = "deepseek_common/attention_forward_methods/"
         for files, expected in (
+            (["qwen2_moe.py"], {"fixture-decode"}),
+            (["deepseek_common/cp_moe_fp8_transport.py"], {"fixture-glm"}),
             (["deepseek_v2.py"], shared),
             (["deepseek_common/__init__.py"], shared | {"fixture-minimax"}),
             (["deepseek_common/attention_backend_handler.py"], shared),

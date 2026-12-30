@@ -13,6 +13,7 @@ import yaml
 from ppu_recipe import (
     DEFAULT_POLICY_ROOT,
     MAX_DEFAULT_810E_FAST_SANITY,
+    POLICY_TIERS,
     REPO_ROOT,
     _load_yaml,
     golden_path_for,
@@ -530,9 +531,23 @@ def has_cases(tier: str, root: Path = DEFAULT_POLICY_ROOT) -> bool:
             doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_PolicyLoader)
         except yaml.YAMLError:
             raise ValueError(f"invalid policy YAML: {path.name}") from None
-        if not isinstance(doc, dict) or not isinstance(doc.get("tiers", {}), dict):
+        if isinstance(doc, dict) and "tiers" not in doc:
+            stages = doc.get("stages")
+            if (
+                isinstance(stages, list)
+                and stages
+                and all(isinstance(s, dict) for s in stages)
+            ):
+                continue
+        tiers = doc.get("tiers") if isinstance(doc, dict) else None
+        if (
+            not isinstance(tiers, dict)
+            or not tiers
+            or tiers.keys() - POLICY_TIERS
+            or any(not isinstance(config, dict) for config in tiers.values())
+        ):
             raise ValueError(f"invalid tiers: {path.name}")
-        found |= tier in doc.get("tiers", {})
+        found |= tier in tiers
     return found
 
 

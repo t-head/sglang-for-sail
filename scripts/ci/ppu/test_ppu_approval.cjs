@@ -244,8 +244,8 @@ test("a protected main schedule can call the protected release workflow", async 
   f.context.eventName = "schedule";
   process.env.GITHUB_REF_PROTECTED = "true";
   assert.equal(await approved({...f, ref: base, workflowSha: head}), true);
-  assert.equal(await approved({...f, ref: base, workflowSha: other}), false);
-  assert.equal(await approved({...f, ref: base}), false);
+  await assert.rejects(approved({...f, ref: base, workflowSha: other}), /Routed PPU target/);
+  await assert.rejects(approved({...f, ref: base}), /Routed PPU target/);
   assert.equal(await approved({...f, workflowSha: head}), false);
   assert.equal(await approved({...f, workflowSha: other}), true);
   assert.equal(await approved({...f, ref: "release/unprotected", workflowSha: head}), false);
@@ -274,7 +274,7 @@ test("default branch sail_ci_cd schedule can call yuhe/v1.0.0 and protected rele
   f.workflowSha = yuheSha;
   assert.equal(await approved({...f, ref: "yuhe/v1.0.0"}), true);
   assert.equal(await approved({...f, ref: "release/v1.0.0", workflowSha: head}), true);
-  assert.equal(await approved({...f, ref: "release/v1.0.0"}), false);
+  await assert.rejects(approved({...f, ref: "release/v1.0.0"}), /Routed PPU target/);
   assert.equal(await approved({...f, ref: "release/unprotected", workflowSha: head}), false);
   assert.equal(await approved({...f, ref: "feature/untrusted"}), false);
 
@@ -310,7 +310,7 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
   assert.deepEqual(nestedGate, {approved: true, sha: yuheSha});
 
   f.workflowSha = head;
-  assert.equal(await approved({...f, ref: parentGate.sha}), false);
+  await assert.rejects(approved({...f, ref: parentGate.sha}), /Routed PPU target/);
   const releaseGate = await approved.resolve({...f, ref: "release/v1.0.0"});
   assert.deepEqual(releaseGate, {approved: true, sha: head});
   const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
@@ -341,8 +341,8 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
     approved: true,
     sha: yuheSha,
   });
-  assert.equal(await approved({...f, ref: "release/v1.0.0"}), false);
-  assert.equal(await approved({...f, ref: head}), false);
+  await assert.rejects(approved({...f, ref: "release/v1.0.0"}), /Routed PPU target/);
+  await assert.rejects(approved({...f, ref: head}), /Routed PPU target/);
   assert.deepEqual(await approved.resolve({...f, ref: "release/v1.0.0", workflowSha: head}), {
     approved: true,
     sha: head,
@@ -351,10 +351,7 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
     approved: false,
     sha: "",
   });
-  assert.deepEqual(await approved.resolve({...f, ref: "d".repeat(40)}), {
-    approved: false,
-    sha: "",
-  });
+  await assert.rejects(approved.resolve({...f, ref: "d".repeat(40)}), /Routed PPU target/);
 
   // Non-default branch dispatch cannot cross-target yuhe/v1.0.0.
   f.repo.defaultBranch = "main";
@@ -445,7 +442,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
     await approved.resolve({...f, ref: "release/v1.0.0", workflowSha: head, allowedDispatchBots: allowlist}),
     {approved: true, sha: head},
   );
-  assert.equal(await approved({...f, ref: "release/v1.0.0", allowedDispatchBots: allowlist}), false);
+  await assert.rejects(approved({...f, ref: "release/v1.0.0", allowedDispatchBots: allowlist}), /Routed PPU target/);
   // Still denied for untrusted cross-branch target.
   assert.deepEqual(
     await approved.resolve({...f, ref: "feature/untrusted", allowedDispatchBots: allowlist}),
@@ -714,13 +711,20 @@ test("sail branch dispatch requires the protected v1.0.1 head, including for bot
   process.env.GITHUB_TRIGGERING_ACTOR = bot;
   Object.assign(f.context, {eventName: "workflow_dispatch", actor: bot, ref: "refs/heads/sail_ci_cd"});
   for (const ref of [branch, sha]) {
-    assert.equal(await approved({...f, ref, workflowSha: head}), false);
+    await assert.rejects(approved({...f, ref, workflowSha: head}), /Routed PPU target/);
     assert.deepEqual(await approved.resolve({...f, ref}), {approved: true, sha});
   }
-  for (const ref of ["sail/other", "sail/v1.0.10", "e".repeat(40)]) {
+  const unapproved = "e".repeat(40);
+  assert.equal(await approved({...f, ref: unapproved, workflowSha: unapproved}), false);
+  for (const ref of ["sail/other", "sail/v1.0.10"]) {
     assert.equal(await approved({...f, ref}), false);
   }
-  Object.assign(f.context, {ref: "refs/heads/" + branch, sha});
+  f.context.eventName = "schedule";
+  for (const ref of [branch, sha]) {
+    await assert.rejects(approved.resolve({...f, ref, workflowSha: head}), /Routed PPU target/);
+    assert.deepEqual(await approved.resolve({...f, ref}), {approved: true, sha});
+  }
+  Object.assign(f.context, {eventName: "workflow_dispatch", ref: "refs/heads/" + branch, sha});
   assert.equal(await approved(f), true);
   f.github.rest.repos.getBranch = async () => ({data: {name: branch, protected: false, commit: {sha}}});
   assert.equal(await approved(f), false);
