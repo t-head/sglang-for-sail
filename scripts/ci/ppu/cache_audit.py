@@ -21,7 +21,7 @@ COUNTS = set(
 phase board_id borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
 source_verified source_files source_readonly source_stable source_check_error
-ninja_newer ninja_command ninja_missing ninja_deps_issue ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
+norm_ready norm_stale norm_graph_change norm_recompiled ninja_newer ninja_command ninja_missing ninja_deps_issue ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
 audit_before_ms audit_after_ms split_mounts restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
 fallback_roots jit_groups jit_tp0 complete_groups warmup_s objects_before objects_after ninja_logs_before ninja_logs_after graph_max_cs
@@ -34,6 +34,8 @@ HASHES = {
     "final_manifest_sha",
     "after_sha",
     "hit_sha",
+    "norm_before_sha",
+    "norm_after_sha",
     "build_sha",
     "published_sha",
     "export_sha",
@@ -158,9 +160,15 @@ def binary(name, files):
             return matches[0]
 
 
+def payload(paths, name):
+    if name == "flashinfer" and "FLASHINFER_WORKSPACE_BASE" in os.environ:
+        return Path(os.environ["FLASHINFER_WORKSPACE_BASE"])
+    return paths[name] / "cache"
+
+
 def inventory(snap, paths, name):
     op = snap.OPERATORS[name]
-    private = paths[name] / "cache"
+    private = payload(paths, name)
     groups = {}
     files = {}
     if private.is_dir():
@@ -176,7 +184,13 @@ def ninja_readiness(base, groups):
     # Only dry-run the imported build graphs, before installing file watchers.
     root = Path(os.environ.get("FLASHINFER_WORKSPACE_BASE", base))
     result = dict(
-        build_alias=int(root != base and root.samefile(base)),
+        build_alias=int(
+            root.resolve() == root
+            and root.samefile(base.parent.parent / "offline/native/flashinfer")
+            and root != base
+        )
+        if root != base
+        else 0,
         ninja_valid=0,
         ninja_stale=0,
         ninja_unchanged=0,
@@ -212,6 +226,9 @@ def ninja_readiness(base, groups):
                     result[name] = result.get(name, 0) + 1
             bucket = "ninja_unchanged" if "no work to do" in out else "ninja_changed"
             result[bucket] += 1
+            if key.endswith("/norm"):
+                result["norm_ready"] = int(bucket == "ninja_unchanged")
+                result["norm_stale"] = deps.count("(STALE)")
         except (OSError, subprocess.SubprocessError):
             result["ninja_check_errors"] += 1
     return result
@@ -220,7 +237,7 @@ def ninja_readiness(base, groups):
 def inspect_ninja(snap, paths, groups, stage):
     # Read only build metadata and object files. Never open a restored library
     # while the access probes are running.
-    base = paths["flashinfer"] / "cache"
+    base = payload(paths, "flashinfer")
     objects = {}
     metadata = {}
     stamps = {}
@@ -235,7 +252,9 @@ def inspect_ninja(snap, paths, groups, stage):
             else:
                 continue
             stamps[rel] = path.stat().st_mtime_ns
+    norm = {k: v for k, v in metadata.items() if k.endswith("/norm/build.ninja")}
     return {
+        f"norm_{stage}_sha": signature(norm),
         f"objects_{stage}": len(objects),
         f"ninja_logs_{stage}": sum(x.endswith("/.ninja_log") for x in metadata),
         f"object_{stage}_sha": signature(objects),
@@ -570,6 +589,13 @@ def observe():
                     or before[k] != after[k]
                 }
                 hits = (observer.opened | observer.read) & (common - rewritten)
+                if name == "flashinfer":
+                    row["norm_graph_change"] = int(
+                        row["norm_before_sha"] != row["norm_after_sha"]
+                    )
+                    row["norm_recompiled"] = int(
+                        any(k.endswith("/norm") for k in rewritten)
+                    )
                 row.update(
                     groups_after=len(end_groups),
                     new_groups=len(end_groups.keys() - groups.keys()),
@@ -590,7 +616,7 @@ def observe():
                 if name == "rtc":
                     sdk = sdk_logs(out, paths[name] / "cache", added)
                     row.update({k: v for k, v in sdk.items() if k in COUNTS})
-                folder = paths[name] / "cache"
+                folder = payload(paths, name)
                 suffixes = (".bin",) if name == "rtc" else (".cubin", ".hgbin", ".so")
                 known = set(files.values())
                 row["untracked"] = sum(

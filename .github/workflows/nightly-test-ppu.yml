@@ -232,7 +232,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false
@@ -922,7 +922,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1189,7 +1189,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1446,7 +1446,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1619,7 +1619,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: d9eea87ac93df12176e4206bf3167ced7362d40f
+          ref: 2498bdf71b1ec57aa550bfe87234a3c14cca9bf6
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false
