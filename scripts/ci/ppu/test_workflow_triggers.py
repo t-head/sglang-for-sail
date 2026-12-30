@@ -1365,23 +1365,50 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
 
     def test_only_real_review_events_publish_the_gate_name(self):
         for change in (
-            {"action": "edited"},
             {"action": "opened", "draft": True},
             {"action": "converted_to_draft"},
-            {"action": "labeled", "label": "documentation"},
             {"event": "workflow_dispatch"},
             {"event": "workflow_call", "legacy_call": True},
         ):
             result = self.routing(**change)
             self.assertFalse(result["review"], change)
             self.assertEqual(result["review_name"], "ignored-copilot-review")
-        edit = self.routing(action="edited")
-        self.assertIn("ignored-edit", edit["group"])
-        self.assertFalse(edit["gate"])
-        self.assertEqual(edit["run_name"], "PR Test (PPU)")
         retarget = self.routing(action="edited", retarget=True)
         self.assertTrue(retarget["review"])
         self.assertTrue(retarget["gate"])
+
+    def test_metadata_events_recheck_review_without_dispatching_ppu(self):
+        for action, group in (
+            ("edited", "ignored-edit"),
+            ("labeled", "ignored-label"),
+            ("unlabeled", "ignored-label"),
+        ):
+            for fork in (False, True):
+                with self.subTest(action=action, fork=fork):
+                    result = self.routing(
+                        action=action,
+                        label="documentation",
+                        branch="sail/v1.0.1",
+                        fork=fork,
+                        approved="",
+                        push_id="",
+                    )
+                    self.assertTrue(result["review"])
+                    self.assertEqual(result["review_name"], "copilot-review-gate")
+                    self.assertIn(group, result["group"])
+                    self.assertEqual(result["run_name"], "PR Test (PPU)")
+                    for job in (
+                        "gate",
+                        "fork_request",
+                        "cancel",
+                        "selection",
+                        "plan",
+                        "v0523",
+                        "v100",
+                        "v101",
+                        "finish_if",
+                    ):
+                        self.assertFalse(result[job], job)
 
     def test_review_gate_blocks_all_executors_and_keeps_fork_requests_isolated(self):
         jobs = self.workflows["pr"]["jobs"]

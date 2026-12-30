@@ -181,21 +181,15 @@ jobs:
 
   copilot-review-gate:
     needs: pr-gate
-    # This check must exist even when the base branch has no PPU executor.
-    # Give skipped events a different name so they cannot satisfy a required review.
+    # GitHub evaluates the latest suite for this workflow on the PR head.
+    # Recheck reviews even when an edit or label event skips PPU dispatch.
     name: >-
       ${{ (github.event_name != 'pull_request_target' || inputs.legacy_call ||
-           github.event.pull_request.draft || github.event.action == 'converted_to_draft' ||
-           (github.event.action == 'edited' && github.event.changes.base == null) ||
-           (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-            !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))) &&
+           github.event.pull_request.draft || github.event.action == 'converted_to_draft') &&
           'ignored-copilot-review' || 'copilot-review-gate' }}
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' && !inputs.legacy_call &&
-      !github.event.pull_request.draft && github.event.action != 'converted_to_draft' &&
-      (github.event.action != 'edited' || github.event.changes.base != null) &&
-      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
-       contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
+      !github.event.pull_request.draft && github.event.action != 'converted_to_draft'
     runs-on: ubuntu-latest
     timeout-minutes: 22
     permissions:
