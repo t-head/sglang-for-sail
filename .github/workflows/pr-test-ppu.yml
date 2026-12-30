@@ -66,18 +66,22 @@ permissions:
   pull-requests: read
 
 concurrency:
+  # Coalesce edits and unrelated label changes for the same open PR head.
+  # Keep reruns and skipped events from cancelling a newer review or PPU run.
   group: >-
     pr-test-ppu-dispatch-${{ inputs.legacy_call && 'reusable' || (inputs.run_legacy_sanity && 'legacy' || (inputs.run_model_sanity && 'model-sanity' ||
       (github.event_name == 'pull_request_target' &&
        (github.event.action == 'converted_to_draft' && format('lifecycle-{0}', github.run_id) ||
         (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
          github.event.label.name == 'run-ci-ppu-e2e-perf' && 'e2e-perf' || 'fast_sanity')) || 'recipe'))) }}-${{
-      (github.event.action == 'edited' && github.event.changes.base == null &&
-       format('ignored-edit-{0}', github.run_id)) ||
-      (github.event_name == 'pull_request_target' &&
-       contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-       !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
-      format('ignored-label-{0}', github.run_id) ||
+      github.event_name == 'pull_request_target' &&
+      ((github.event.action == 'edited' && github.event.changes.base == null) ||
+       (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))) &&
+      (github.run_attempt == 1 && !inputs.legacy_call &&
+       github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
+       format('review-only-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
+       format('metadata-run-{0}', github.run_id)) ||
       github.event.pull_request.number || inputs.ref || github.ref
     }}
   cancel-in-progress: true
@@ -181,21 +185,17 @@ jobs:
 
   copilot-review-gate:
     needs: pr-gate
-    # This check must exist even when the base branch has no PPU executor.
-    # Give skipped events a different name so they cannot satisfy a required review.
+    # GitHub evaluates the latest suite for this workflow on the PR head.
+    # Recheck reviews even when an edit or label event skips PPU dispatch.
     name: >-
       ${{ (github.event_name != 'pull_request_target' || inputs.legacy_call ||
-           github.event.pull_request.draft || github.event.action == 'converted_to_draft' ||
-           (github.event.action == 'edited' && github.event.changes.base == null) ||
-           (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-            !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))) &&
+           github.event.pull_request.state != 'open' ||
+           github.event.pull_request.draft || github.event.action == 'converted_to_draft') &&
           'ignored-copilot-review' || 'copilot-review-gate' }}
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' && !inputs.legacy_call &&
-      !github.event.pull_request.draft && github.event.action != 'converted_to_draft' &&
-      (github.event.action != 'edited' || github.event.changes.base != null) &&
-      (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
-       contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))
+      github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
+      github.event.action != 'converted_to_draft'
     runs-on: ubuntu-latest
     timeout-minutes: 22
     permissions:
@@ -212,6 +212,20 @@ jobs:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: scripts/ci/ppu
           persist-credentials: false
+      - name: Record existing PPU approval for a review-only run
+        id: metadata_approval
+        if: needs.pr-gate.result == 'skipped'
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const {snapshotMetadataApproval} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
+            try {
+              return await snapshotMetadataApproval({github, context});
+            } catch {
+              core.warning('Could not verify PPU approval. A Copilot service timeout cannot be waived.');
+              return null;
+            }
       - name: Check the first three Copilot review rounds
         id: review
         env:
@@ -225,17 +239,23 @@ jobs:
         uses: actions/github-script@v8
         env:
           PR_GATE: ${{ toJSON(needs.pr-gate) }}
+          METADATA_APPROVAL: ${{ steps.metadata_approval.outputs.result }}
         with:
           retries: 3
           script: |
             const {acceptNoResponse} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
             const gate = JSON.parse(process.env.PR_GATE);
-            const sha = await acceptNoResponse({github, context, gate});
-            const message = 'Copilot service timeout after 15 minutes. No open blocking findings. Continuing PPU CI for the approved push.';
+            const snapshot = JSON.parse(process.env.METADATA_APPROVAL || 'null');
+            const sha = await acceptNoResponse({github, context, gate, snapshot});
+            const message = 'Copilot service timeout after 15 minutes. No open blocking findings. ' +
+              (gate.result === 'skipped' ? 'PPU approval is still valid. This review-only run does not dispatch PPU CI.' :
+                'Continuing PPU CI for the approved push.');
             core.warning(message);
             await core.summary.addRaw(message, true).write();
-            core.setOutput('sha', sha);
-            core.setOutput('push_id', gate.outputs.push_id);
+            if (gate.result === 'success') {
+              core.setOutput('sha', sha);
+              core.setOutput('push_id', gate.outputs.push_id);
+            }
 
   plan-model-sanity:
     name: Select required Model Sanity cases

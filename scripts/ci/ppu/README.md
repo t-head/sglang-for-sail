@@ -87,8 +87,11 @@ After 15 minutes, the gate distinguishes two cases.
 
 - **No review for this HEAD and no blocking threads.** The gate revalidates
   the original PPU approval for this push. If still valid, it records a
-  Copilot service timeout warning and starts PPU CI immediately. The finish
-  check accepts the same missing review for this SHA. A late review can
+  Copilot service timeout warning. On title, description or ordinary label
+  changes, the gate checks that the same PPU lane, target branch, HEAD and
+  push activity ID were approved before and after the wait. These events
+  never dispatch PPU CI. On dispatch runs, PPU CI starts immediately and the
+  finish check accepts the same missing review for this SHA. A late review can
   still add blocking findings or required cases before CI finishes. The
   timeout consumes no review round. Without a valid approval, the review
   remains required. Failed or incomplete API reads never qualify.
