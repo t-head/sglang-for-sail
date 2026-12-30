@@ -24,4 +24,4 @@ tiers:
         ignore_eos: true
         cache: disabled
         timeout_s: 1800
-        repeats: 1
+        repeats: 3

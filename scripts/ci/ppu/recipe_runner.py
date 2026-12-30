@@ -2313,6 +2313,7 @@ def _pd_performance(config, endpoints, base_url, check):
                             raise ValueError("PD cache flush rejected")
                     check()
                 label = f"{stage['id']}-c{concurrency}-r{repeat}"
+                print(f"PD warm {label} start={time.time():.3f}", flush=True)
                 if chat:
                     warm_row = _pd_chat_bench(
                         config,
@@ -2381,6 +2382,7 @@ def _pd_performance(config, endpoints, base_url, check):
                         label + "-warm",
                         **kwargs,
                     )
+                    print(f"PD measure {label} start={time.time():.3f}", flush=True)
                     row = bench(
                         stage,
                         config,
@@ -2392,8 +2394,15 @@ def _pd_performance(config, endpoints, base_url, check):
                 metrics = _pd_bench_metrics(
                     row, spec, concurrency, requests, config["ppu_count"], chat=chat
                 )
-                if not collecting and not performance_meets_golden(metrics, rules):
-                    raise ValueError("performance Golden gate failed")
+                verdict = (
+                    {"baseline_established": False}
+                    if collecting
+                    else {"golden_passed": performance_meets_golden(metrics, rules)}
+                )
+                print(
+                    f"PD measured {label} end={time.time():.3f} {metrics} {verdict}",
+                    flush=True,
+                )
                 check()
                 samples.append(
                     dict(
@@ -2403,13 +2412,12 @@ def _pd_performance(config, endpoints, base_url, check):
                         repeat=repeat,
                         workload=workload,
                         metrics=metrics,
-                        **(
-                            {"baseline_established": False}
-                            if collecting
-                            else {"golden_passed": True}
-                        ),
+                        **verdict,
                     )
                 )
+            # Keep the server alive through all repeats, even after a slow first run.
+            if not collecting and any(not s["golden_passed"] for s in samples):
+                raise ValueError("performance Golden gate failed")
     return samples
 
 
