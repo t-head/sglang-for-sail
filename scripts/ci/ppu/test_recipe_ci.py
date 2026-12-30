@@ -725,7 +725,11 @@ class TestLightPerf(unittest.TestCase):
                 self.assertIn(
                     f"inputs.tier == '{tier}'", inputs["allow_release_target"]
                 )
-        plan_checkout = nightly["jobs"]["plan"]["steps"][0]["with"]
+        plan_checkout = next(
+            step["with"]
+            for step in nightly["jobs"]["plan"]["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
         self.assertTrue(
             plan_checkout["ref"].startswith("${{ needs.pr-gate.outputs.sha ||")
         )
