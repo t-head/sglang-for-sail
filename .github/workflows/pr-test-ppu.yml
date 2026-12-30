@@ -108,26 +108,12 @@ env:
   GIT_CONFIG_NOSYSTEM: "1"
 
 jobs:
-  glm-cache-restore:
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.run_model_sanity &&
-      github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
-      inputs.model_filter == 'glm-5.3-flash'
-    uses: ./.github/workflows/nightly-test-ppu.yml
-    with:
-      target_ref: release/v1.0.0
-      skip_wheel_build: true
-      wheel_artifact_run_id: '52557329955'
-      tier: model_sanity
-      model_filter: glm-5.3-flash
-      hardware_filter: zhenwu_m890
-    secrets:
-      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
-      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
-      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
-
   lane-validation:
-    if: github.event_name != 'workflow_dispatch'
+    if: >-
+      github.repository == 't-head/sglang-for-sail' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' && inputs.run_all_tests &&
+      inputs.run_unit_tests && inputs.run_light_perf && !inputs.run_model_sanity &&
+      !inputs.run_legacy_sanity && !inputs.preflight_only && inputs.model_filter == ''
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -210,7 +196,7 @@ jobs:
           APPROVED_SHA: ${{ needs.pr-gate.outputs.sha }}
         run: |
           sha="$(git rev-parse HEAD)"
-          [[ -z "${APPROVED_SHA:-}" || "$sha" == "$APPROVED_SHA" ]]
+          [[ "$sha" == "$APPROVED_SHA" && "$sha" == "${{ needs.pr-gate.outputs.protected_sha }}" ]]
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Determine run mode
@@ -266,7 +252,8 @@ jobs:
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
-      ref: ${{ inputs.ref || '' }}
+      ref: release/v1.0.0
+      allow_release_target: true
 
   # Performance approval is independent of fast PR and Nightly approvals. Only
   # this caller routes the performance label, so Nightly keeps its sanity tier.
@@ -600,25 +587,55 @@ jobs:
           path: ppu-public/legacy.json
           if-no-files-found: error
 
-  ppu-model-sanity:
-    needs: [lane-validation, check-changes, pr-gate, ppu-build, ppu-cluster-config]
+  start-round:
+    needs: [pr-gate, check-changes, ppu-build, ppu-cluster-config]
     if: >-
-      !cancelled() && github.event_name == 'pull_request_target' &&
-      inputs.run_legacy_sanity != true && inputs.ppu_lane != 'e2e-perf' &&
-      needs.lane-validation.result == 'success' && needs.lane-validation.outputs.model-requested == 'true' &&
-      needs.pr-gate.outputs.approved == 'true' && needs.check-changes.outputs.ppu == 'true' &&
-      needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha &&
-      needs.ppu-build.result == 'success' && needs.ppu-build.outputs.wheel-artifact-id != '' &&
-      needs.ppu-cluster-config.result == 'success'
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
+      needs.pr-gate.outputs.protected_sha != '' &&
+      needs.pr-gate.outputs.protected_sha == needs.check-changes.outputs.source-sha &&
+      needs.ppu-build.outputs.wheel-artifact-id != ''
+    runs-on: ubuntu-24.04
+    outputs:
+      fast_sanity: ${{ steps.select.outputs.fast_sanity }}
+      light_perf: ${{ steps.select.outputs.light_perf }}
+      model_sanity: ${{ steps.select.outputs.model_sanity }}
+      fast_hash: ${{ steps.select.outputs.fast_sanity_hash }}
+      perf_hash: ${{ steps.select.outputs.light_perf_hash }}
+      model_hash: ${{ steps.select.outputs.model_sanity_hash }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-changes.outputs.source-sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Freeze the three cache client matrices
+        id: select
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet PyYAML
+          for tier in fast_sanity light_perf model_sanity; do
+            case "$tier" in
+              fast_sanity) args=(--include-all-810e) ;;
+              light_perf) args=(--model-filter '') ;;
+              model_sanity) args=(--model-filter deepseek-v4-flash,qwen3.8-flash-next-tp4 --hardware zhenwu_m890) ;;
+            esac
+            cases=$(python3 -B scripts/ci/ppu/recipe_select.py "$tier" "${args[@]}")
+            jq -e '.include | length > 0 and all(.[]; (.nnodes // 1) == 1)' <<< "$cases" >/dev/null
+            printf '%s=%s\n' "$tier" "$cases" >> "$GITHUB_OUTPUT"
+            printf '%s_hash=%s\n' "$tier" "$(printf '%s' "$cases" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          done
+
+  ppu-model-sanity:
+    needs: [start-round, check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    if: needs.start-round.result == 'success'
     uses: ./.github/workflows/nightly-test-ppu.yml
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: model_sanity
-      pr_model_matrix: ${{ inputs.pr_model_matrix }}
+      matrix_hash: ${{ needs.start-round.outputs.model_hash }}
+      model_filter: deepseek-v4-flash,qwen3.8-flash-next-tp4
+      hardware_filter: zhenwu_m890
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
     secrets:
@@ -627,9 +644,9 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   ppu-fast-sanity:
-    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    needs: [start-round, check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
-      !cancelled() && inputs.run_legacy_sanity != true && needs.pr-gate.outputs.approved == 'true' &&
+      !cancelled() && needs.start-round.result == 'success' && inputs.run_legacy_sanity != true && needs.pr-gate.outputs.approved == 'true' &&
       needs.pr-gate.outputs.sha == needs.check-changes.outputs.source-sha &&
       (needs.ppu-build.result == 'success' || (inputs.preflight_only && needs.ppu-build.result == 'skipped')) &&
       needs.ppu-cluster-config.result == 'success' &&
@@ -643,6 +660,7 @@ jobs:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: ${{ inputs.preflight_only && 'cluster_preflight' || (github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && 'model_sanity' || 'fast_sanity') }}
       model_filter: ${{ github.event_name == 'workflow_dispatch' && inputs.model_filter || '' }}
+      matrix_hash: ${{ needs.start-round.outputs.fast_hash }}
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
     secrets:
@@ -673,9 +691,9 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   cpu-unit-test:
-    needs: [check-changes, pr-gate]
+    needs: [start-round, check-changes, pr-gate]
     if: >-
-      !cancelled() && needs.pr-gate.result == 'success' &&
+      !cancelled() && needs.start-round.result == 'success' && needs.pr-gate.result == 'success' &&
       (github.event_name == 'pull_request_target' ||
        (github.event_name == 'workflow_dispatch' && inputs.run_unit_tests == true)) &&
       inputs.preflight_only != true &&
@@ -687,9 +705,9 @@ jobs:
       ref: ${{ needs.check-changes.outputs.source-sha }}
 
   ppu-unit-test:
-    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    needs: [start-round, check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
-      !cancelled() && needs.pr-gate.result == 'success' &&
+      !cancelled() && needs.start-round.result == 'success' && needs.pr-gate.result == 'success' &&
       needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success' &&
       (github.event_name == 'pull_request_target' ||
        (github.event_name == 'workflow_dispatch' && inputs.run_unit_tests == true)) &&
@@ -709,9 +727,9 @@ jobs:
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
   ppu-light-perf:
-    needs: [check-changes, pr-gate, ppu-build, ppu-cluster-config]
+    needs: [start-round, check-changes, pr-gate, ppu-build, ppu-cluster-config]
     if: >-
-      !cancelled() && needs.pr-gate.result == 'success' &&
+      !cancelled() && needs.start-round.result == 'success' && needs.pr-gate.result == 'success' &&
       needs.ppu-build.result == 'success' && needs.ppu-cluster-config.result == 'success' &&
       (github.event_name == 'pull_request_target' ||
        (github.event_name == 'push' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/')) ||
@@ -724,6 +742,7 @@ jobs:
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
       tier: light_perf
+      matrix_hash: ${{ needs.start-round.outputs.perf_hash }}
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
     secrets:
@@ -731,15 +750,132 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  deepgemm-maintenance:
+    name: Verify snapshots and clean scratch (${{ matrix.tier }})
+    needs: [start-round, check-changes, pr-gate, ppu-build, ppu-fast-sanity, ppu-light-perf, ppu-model-sanity]
+    if: >-
+      always() && (vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '') &&
+      needs.start-round.result == 'success' && needs.ppu-build.result == 'success' &&
+      needs.pr-gate.outputs.protected_sha == needs.check-changes.outputs.source-sha
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        tier: [fast_sanity, light_perf, model_sanity]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TIER: ${{ matrix.tier }}
+      PPU_CI_OPERATOR_CACHES: 'deepgemm,rtc,triton,flashinfer,tilelang'
+      PPU_CI_OPERATOR_CACHE_ROOT: ${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}
+      PPU_CI_DEEPGEMM_SNAPSHOT_ROOT: ${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}
+      PPU_CI_SOURCE_SHA: ${{ needs.check-changes.outputs.source-sha }}
+      PPU_CI_DEEPGEMM_PROTECTED_SHA: ${{ needs.pr-gate.outputs.protected_sha }}
+      PPU_CI_EXTERNAL_WHEEL: ''
+    steps:
+      # Never check out candidate code in the maintenance job.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/sglang-for-sail
+          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
+          path: .cache-component
+          sparse-checkout: scripts/ci/ppu/deepgemm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: t-head/ci-infra
+          ref: 497f428746aa63fa29d2035c2f2063a7c64aad6a
+          sparse-checkout: cluster-run
+          path: .ppu-infra
+          persist-credentials: false
+      - name: Select this run's shared snapshot directory
+        run: python3 -IB scripts/ci/ppu/cache_audit.py isolate
+      - name: Resolve the trusted maintenance runtime and attempt
+        id: store
+        env:
+          PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+          PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+          PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/ci/ppu/prepare_deepgemm_maintenance.py
+          python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py setup
+      - name: Fetch checked recipe evidence for this attempt
+        if: "!cancelled() && steps.store.outputs.eligible == 'true'"
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.TIER }}-*-${{ github.run_attempt }}
+          path: evidence
+      - name: Select passing models, ranks and Light Perf cases
+        id: approve
+        if: "!cancelled() && steps.store.outputs.eligible == 'true' && steps.store.outcome == 'success'"
+        env:
+          DG_MODELS: ${{ needs.start-round.outputs[matrix.tier] }}
+        run: python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py approve
+      - name: Publish verified deltas from read-only worker output
+        id: publish
+        if: "!cancelled() && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true'"
+        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-publish-${{ env.TIER }}
+          image: ${{ steps.store.outputs.image }}
+          source_dir: /workspace/source
+          command: cd /workspace/source && python3 -IB scripts/ci/ppu/cache_audit.py publish
+          timeout_minutes: '40'
+          host_volumes: ${{ steps.store.outputs.publish_mount }}
+          dmesg_policy: never
+          log_dir: ${{ steps.store.outputs.logs }}
+      - name: Read back the five snapshot manifests after publication
+        if: always() && steps.publish.outputs.job_name != ''
+        env:
+          AUDIT_JOB: ${{ steps.publish.outputs.job_name }}
+          AUDIT_LOGS: ${{ steps.store.outputs.logs }}
+        run: python3 -IB scripts/ci/ppu/cache_audit.py report "$AUDIT_LOGS" "$AUDIT_JOB"
+      - name: Remove only this tier's private directories even after cancellation
+        id: clean
+        if: always() && steps.store.outcome == 'success'
+        uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
+        with:
+          launch_mode: each-node
+          nnodes: '0'
+          nproc_per_node: '1'
+          namespace: ppu-sched
+          node_selector: board-type=ZW-M890P
+          job_suffix: dg-clean-${{ env.TIER }}
+          image: ${{ steps.store.outputs.image }}
+          source_dir: /workspace/source
+          command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py clean
+          timeout_minutes: '40'
+          host_volumes: ${{ steps.store.outputs.cleanup_mount }}
+          dmesg_policy: never
+          log_dir: ${{ steps.store.outputs.logs }}
+
   pr-test-ppu-finish:
     name: >-
       ${{ inputs.run_legacy_sanity && 'legacy-only-pr-test-ppu-finish' ||
           ((github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
             !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
-    needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, cpu-unit-test, ppu-unit-test, ppu-light-perf]
+    needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, cpu-unit-test, ppu-unit-test, ppu-light-perf, ppu-model-sanity, start-round]
     if: >-
-      github.event_name != 'workflow_dispatch' && always() && inputs.run_legacy_sanity != true &&
+      always() && inputs.run_legacy_sanity != true &&
       !(inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
         github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
       (github.event_name != 'pull_request_target' || github.event.action != 'labeled' ||

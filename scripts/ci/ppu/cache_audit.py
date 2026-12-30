@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Temporary, aggregate-only telemetry for the approved GLM Fast Sanity run."""
+"""Temporary, aggregate-only telemetry for the approved Recipe test matrix."""
 
 import ctypes
 import hashlib
@@ -14,11 +14,11 @@ from pathlib import Path
 from threading import Event, Thread
 
 HERE = Path(__file__).resolve().parent
-SCOPE = "glm-five-ab-1229-4b9ab2ab-ninja"
+SCOPE = "five-matrix-" + os.environ.get("GITHUB_RUN_ID", "")
 NAMES = ("deepgemm", "rtc", "triton", "flashinfer", "tilelang")
 COUNTS = set(
     """
-restored groups_before groups_after opened read rewritten hits new recompiled
+phase board_id borrowed restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
 restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
@@ -51,11 +51,14 @@ def isolate():
         root = str(legacy.parent)
     if not re.fullmatch(r"/[A-Za-z0-9_-][A-Za-z0-9._/-]*", root) or ".." in root:
         raise ValueError("Unexpected operator root")
+    if not re.fullmatch(r"five-matrix-[1-9][0-9]*", SCOPE):
+        raise ValueError("Missing run ID")
     target = Path(root) / SCOPE
     print(f"::add-mask::{target}")
     with open(os.environ["GITHUB_ENV"], "a") as stream:
-        # Exercise PR-style restore. Neither the worker nor maintenance can publish.
-        print("PPU_CI_DEEPGEMM_PROTECTED_SHA=", file=stream)
+        # Only the first attempt builds snapshots. Subsequent runs are read-only.
+        if os.environ["GITHUB_RUN_ATTEMPT"] != "1":
+            print("PPU_CI_DEEPGEMM_PROTECTED_SHA=", file=stream)
         print(f"PPU_CI_OPERATOR_CACHE_ROOT={target}", file=stream)
         print(f"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT={target}/deepgemm", file=stream)
 
@@ -88,6 +91,13 @@ def target_dir():
     return Path(os.environ.get("PPU_CI_ARTIFACT_DIR", "/artifacts"))
 
 
+def record_path(name):
+    phase = os.environ.get("CACHE_AB_PHASE", "0")
+    if phase not in ("0", "1", "2"):
+        raise ValueError("unexpected phase")
+    return target_dir() / f"cache-ab-{phase}-{name}.json"
+
+
 def timed_cache():
     # Time the pinned component's original restore and delta collection functions.
     sys.path.insert(0, str(HERE))
@@ -113,7 +123,7 @@ def timed_cache():
     try:
         impl.main()
     finally:
-        (target_dir() / f"cache-ab-{action}.json").write_text(json.dumps(rows))
+        record_path(action).write_text(json.dumps(rows))
 
 
 def binary(name, files):
@@ -363,6 +373,17 @@ def stage(runtime):
     wait "$audit_pid" || return 1
     (( worker_rc == 0 )) || return "$worker_rc" """.rstrip(),
     )
+    updated = updated.replace(
+        '    deepgemm_worker_prepare "$case_id"',
+        """    case "$case_id" in
+        *_prefill) export CACHE_AB_PHASE=1 ;;
+        *_decode) export CACHE_AB_PHASE=2 ;;
+        *) exit 2 ;;
+    esac
+    deepgemm_worker_prepare "$case_id" """.rstrip(),
+    )
+    if "export CACHE_AB_PHASE=2" not in updated:
+        raise ValueError("unexpected Light Perf entry")
     script.write_text(updated)
     (runtime / "operator_cache.py").rename(runtime / "real_operator_cache.py")
     for name in ("operator_cache.py", "cache_audit.py"):
@@ -395,7 +416,7 @@ def observe():
             states[name] = (groups, before, stamps(files), Watch(files))
         except Exception:
             row["measure_error"] = 1
-    report = out / "cache-ab-worker.json"
+    report = record_path("worker")
     report.write_text(json.dumps(result))
     parent = os.getppid()
     ready = work / "audit-ready"
@@ -427,6 +448,13 @@ def observe():
                 after = fingerprints(snap, files)
                 stat_after = stamps(files)
                 added = after.keys() - before.keys()
+                # The Light Perf bridge may link a private prefill binary into
+                # decode. These survive with two links until the worker exits.
+                borrowed = set()
+                if name == "deepgemm" and os.environ.get("CACHE_AB_PHASE") == "2":
+                    borrowed = {k for k in added if files[k].stat().st_nlink > 1}
+                    added -= borrowed
+                row["borrowed"] = len(borrowed)
                 common = before.keys() & after.keys()
                 rewritten = {
                     k
@@ -484,83 +512,70 @@ def publisher():
     import snapshot_pod as pod
 
     plan = json.loads(pod.PLAN.read_text())
+    scope = "five-matrix-" + plan["run"].split("-")[0]
     if (
         plan["operators"] != ",".join(NAMES)
-        or plan["cases"] != [["ZW-M890P", "glm-5.3-flash", 0, ""]]
-        or Path(plan["root"]).parent.name != SCOPE
+        or plan["tier"] not in ("fast_sanity", "light_perf", "model_sanity")
+        or not plan["cases"]
+        or not re.fullmatch(r"five-matrix-[1-9][0-9]*", scope)
+        or Path(plan["root"]).parent.name != scope
     ):
         raise ValueError("unexpected experiment plan")
-    base = pod.run_path(plan["root"], plan["run"], plan["tier"])
-    original = writer.commit
-    durations = {}
-
-    def timed_commit(batch):
-        start = time.monotonic()
-        try:
-            return original(batch)
-        finally:
-            durations[batch.op.name] = ms(start)
-
-    writer.commit = timed_commit
     start = time.monotonic()
     try:
         pod.publish(plan)
     finally:
         emit("service", dict(publisher_ms=ms(start)))
-        for op, root in pod.stores(plan).items():
-            name = op.name
-            try:
-                delta = base / "ZW-M890P/glm-5.3-flash/exports/rank-0" / name
-                incoming = (
-                    writer.inspect_input(delta, op)
-                    if (delta / "BUILD").is_file()
-                    else {}
-                )
-                stores = list(
-                    (root / "v1").glob(
-                        "*/ZW-M890P/current"
-                        if name == "rtc"
-                        else "*/*/ZW-M890P/current"
+        for board_id, board in enumerate(("ZW-M890P", "OAM-810E")):
+            if not any(row[0] == board for row in plan["cases"]):
+                continue
+            for op, root in pod.stores(plan).items():
+                name = op.name
+                try:
+                    pointers = list(
+                        (root / "v1").glob(
+                            f"*/{board}/current"
+                            if name == "rtc"
+                            else f"*/*/{board}/current"
+                        )
                     )
-                )
-                entries = {}
-                rev = 0
-                if stores:
-                    (pointer,) = stores
-                    store = pointer.parent
-                    head = snap.current(store)
-                    folder, entries = snap.manifest(store, head, op)
-                    writer.verify(folder, entries, op)
-                    rev = int(head[1:])
-                bins = {k: v[f] for k, v in entries.items() if (f := binary(name, v))}
-                count = sum(entries.get(k) == v for k, v in incoming.items())
-                emit(
-                    name,
-                    dict(
-                        publish_ms=durations.get(name, 0),
-                        revision=rev,
-                        exported=len(incoming),
-                        verified_export=count,
-                        published_total=len(entries),
-                        published_bins=len(bins),
-                        published_sha=signature(bins),
-                    ),
-                )
-                if count != len(incoming):
-                    raise ValueError("readback mismatch")
-            except Exception:
-                emit(name, dict(measure_error=1))
+                    entries = {}
+                    revision = 0
+                    if pointers:
+                        (pointer,) = pointers
+                        store = pointer.parent
+                        head = snap.current(store)
+                        folder, entries = snap.manifest(store, head, op)
+                        writer.verify(folder, entries, op)
+                        revision = int(head[1:])
+                    bins = {
+                        k: v[f] for k, v in entries.items() if (f := binary(name, v))
+                    }
+                    emit(
+                        name,
+                        dict(
+                            board_id=board_id,
+                            revision=revision,
+                            published_total=len(entries),
+                            published_bins=len(bins),
+                            published_sha=signature(bins),
+                        ),
+                    )
+                except Exception:
+                    emit(name, dict(board_id=board_id, measure_error=1))
 
 
 def worker_report(raw):
-    rows = {}
-    for action in ("prepare", "worker", "export"):
-        path = raw / f"cache-ab-{action}.json"
-        if not path.is_symlink() and path.is_file() and path.stat().st_size < 32768:
-            for key, row in json.loads(path.read_bytes()).items():
-                rows.setdefault(key, {}).update(row)
-    for key, row in rows.items():
-        emit(key, row)
+    for phase in (0, 1, 2):
+        rows = {}
+        for action in ("prepare", "worker", "export"):
+            path = raw / f"cache-ab-{phase}-{action}.json"
+            if not path.is_symlink() and path.is_file() and path.stat().st_size < 32768:
+                for key, row in json.loads(path.read_bytes()).items():
+                    rows.setdefault(key, {}).update(row)
+        for key, row in rows.items():
+            row["phase"] = phase
+            emit(key, row)
 
 
 def report(logs, job):

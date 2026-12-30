@@ -29,7 +29,7 @@ class NightlyCacheTest(unittest.TestCase):
             nightly["env"]["PPU_CI_OPERATOR_CACHE_ROOT"],
             "${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}",
         )
-        maintenance = nightly["jobs"]["deepgemm-maintenance"]
+        maintenance = workflow("pr-test-ppu.yml")["jobs"]["deepgemm-maintenance"]
         self.assertIn(
             "vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != ''",
             maintenance["if"],
@@ -107,7 +107,7 @@ class NightlyCacheTest(unittest.TestCase):
     def test_image_only_and_external_artifacts_cannot_authorize_publication(self):
         jobs = workflow("nightly-test-ppu.yml")["jobs"]
         gate = jobs["plan"]["outputs"]["protected-source-sha"]
-        maintenance = jobs["deepgemm-maintenance"]["env"]
+        maintenance = workflow("pr-test-ppu.yml")["jobs"]["deepgemm-maintenance"]["env"]
         sha = "a" * 40
         for skip, artifact, run, protected, expected in (
             ("false", "", "", sha, sha),
@@ -124,42 +124,33 @@ class NightlyCacheTest(unittest.TestCase):
                     "needs": {"pr-gate": {"outputs": {"protected_sha": protected}}},
                 }
                 self.assertEqual(rendered(gate, context), expected)
-                context["needs"]["plan"] = {
-                    "outputs": {
-                        "source-sha": sha,
-                        "skip-wheel-install": skip,
-                        "input-run-id": run,
-                        "input-artifact-id": artifact,
-                    }
-                }
-                self.assertEqual(
-                    rendered(maintenance["PPU_CI_SOURCE_SHA"], context),
-                    sha if skip == "false" else "",
-                )
-                self.assertEqual(
-                    rendered(maintenance["PPU_CI_EXTERNAL_WHEEL"], context),
-                    artifact if run == "41" else "",
-                )
+        self.assertEqual(
+            maintenance["PPU_CI_DEEPGEMM_PROTECTED_SHA"],
+            "${{ needs.pr-gate.outputs.protected_sha }}",
+        )
+        self.assertEqual(maintenance["PPU_CI_EXTERNAL_WHEEL"], "")
 
     def test_maintenance_is_separate_and_cleanup_does_not_depend_on_publication(self):
         from recipe_cluster_config import BACKEND_SHA
 
         nightly = workflow("nightly-test-ppu.yml")
         jobs = nightly["jobs"]
-        maintenance = jobs["deepgemm-maintenance"]
+        maintenance = workflow("pr-test-ppu.yml")["jobs"]["deepgemm-maintenance"]
         self.assertEqual(
             maintenance["permissions"], {"actions": "read", "contents": "read"}
         )
         self.assertIn("always()", maintenance["if"])
         self.assertNotIn("PPU_CI_DEEPGEMM_PODS", nightly["env"])
-        self.assertEqual(maintenance["continue-on-error"], "true")
+        self.assertNotIn("continue-on-error", maintenance)
+        for tier in ("ppu-fast-sanity", "ppu-model-sanity", "ppu-light-perf"):
+            self.assertIn(tier, maintenance["needs"])
+        self.assertEqual(maintenance["strategy"]["max-parallel"], "1")
         action = f"t-head/ci-infra/cluster-run@{BACKEND_SHA}"
         for job_name in (
             "recipe-sanity",
             "recipe-sanity-810e",
             "recipe-sanity-multinode",
         ):
-            self.assertIn(job_name, maintenance["needs"])
             job = jobs[job_name]
             self.assertEqual(job["env"]["PPU_CI_DEEPGEMM_PODS"], "true")
             backend = next(
