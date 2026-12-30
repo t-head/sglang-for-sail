@@ -12,6 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.utils import is_gfx95_supported
 
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _is_hip = is_hip_runtime()
+_is_sail = is_sail_runtime()
 
 # ROCm needs a wider grid to saturate mapped-host transfers; CUDA keeps the legacy quota.
 DEFAULT_BLOCK_QUOTA = 32 if _is_hip else 2
@@ -26,10 +28,16 @@ DEFAULT_BLOCK_QUOTA = 32 if _is_hip else 2
 # Logical copy-group width; this is not the hardware warp/wavefront size.
 COPY_GROUP_THREADS = 32
 
-# Copy-round widths, widest first. The narrow rounds admit element sizes 128
-# does not divide, such as MLA's 576 B fp8 row, but only pay off against the
-# ROCm quota above, so CUDA keeps the original 128 B requirement.
-GROUP_BYTES = (128, 64, 32, 16) if _is_hip else (128,)
+
+def _group_bytes(*, is_hip: bool, is_sail: bool) -> tuple[int, ...]:
+    # Copy-round widths, widest first. Narrower rounds (64/32/16 B) admit
+    # element sizes 128 does not divide, such as MLA's 576 B raw-FP8 row
+    # (9 x 64 B), on ROCm and SAIL while keeping 128 B first so 128 B-aligned
+    # rows generate identical code and CUDA keeps the legacy 128 B requirement.
+    return (128, 64, 32, 16) if (is_hip or is_sail) else (128,)
+
+
+GROUP_BYTES = _group_bytes(is_hip=_is_hip, is_sail=_is_sail)
 
 
 @cache_once
