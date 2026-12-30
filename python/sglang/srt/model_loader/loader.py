@@ -2879,6 +2879,9 @@ class PreshardedModelLoader(DefaultModelLoader):
 
             self._rebind_parameter_aliases(model)
             finalize_sail_12bit_model_weights(model)
+            post_presharded = getattr(model, "post_presharded_load", None)
+            if callable(post_presharded):
+                post_presharded()
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)

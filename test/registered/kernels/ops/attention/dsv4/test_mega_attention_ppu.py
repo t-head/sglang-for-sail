@@ -6,8 +6,10 @@ order, the per-token FP8 output of flash_mla_mega_prefill on both the generic
 as a per-token x per-channel FP8 einsum.
 """
 
+import functools
 import unittest
-from types import SimpleNamespace
+from contextlib import ExitStack
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -554,6 +556,642 @@ class TestMegaAttentionPpu(CustomTestCase):
                 layer.wo_a.weight = weight
                 layer.wo_a.weight_scale = scale
                 MQALayer.setup_mega_attention(layer)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and is_sail() and get_device_sm() == 89,
+    "MegaAttention requires SAIL SM89 with per-token FP32 output scales",
+)
+class TestDSparkAttentionMegaPpu(CustomTestCase):
+    """A whole per-channel FP8 ``DSparkAttention`` layer, driven through the real
+    model load hooks and ``forward()``.
+
+    The fused BF16 MegaAttention decode reads derived, non-parameter copies of
+    wq_b (kernel query order) and wo_a (kernel WV order); the parameters stay
+    canonical, so the legacy draft decode reads them directly. Both paths must
+    produce the same hidden states and track an fp32 reference of the full
+    projection chain.
+    """
+
+    HIDDEN = 2048
+    PAGE_SIZE = 256
+    PAGES_PER_REQ = 2
+    NUM_REQS = 16
+    SEQ_BASE = 300
+    # The per-channel FP8 projection and the BF16 fused reordering together
+    # measure up to ~1.25% against the canonical path. 2e-2 stays far tighter
+    # than any real layout or RoPE regression, which destroys correlation.
+    MAX_REL_MEGA = 2e-2
+    # Four cascaded dynamic-FP8 GEMMs (wq_a, wq_b, wkv, wo_b) plus the FP8 KV
+    # cache accumulate well past a single GEMM's error. This bound rejects
+    # layout mistakes, which destroy correlation outright, not FP8 rounding.
+    MIN_COS_CHAIN = 0.99
+    MAX_REL_CHAIN = 0.15
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import sglang.srt.platforms  # noqa: F401
+        from sglang.srt.plugins import load_plugins
+
+        load_plugins()
+
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        override = get_context().override_server_args(dsv4_attn_backend="flashmla_mega")
+        override.install()
+        stack.callback(override.restore)
+        stack.enter_context(
+            get_parallel().override(
+                tp_rank=0,
+                tp_size=1,
+                attn_tp_rank=0,
+                attn_tp_size=1,
+                attn_dp_rank=0,
+                attn_dp_size=1,
+                attn_cp_rank=0,
+                attn_cp_size=1,
+                enable_cp_decode_attn_tp=False,
+                # RowParallelLinear reads tp_group even when its symmetric-memory
+                # window is disabled; a single-rank layer has no group to build.
+                tp_group=None,
+            )
+        )
+        stack.enter_context(envs.SGLANG_SAIL_DSPARK_MEGA_ATTN.override(True))
+        # "v4" (the process default) keeps block-split SWA rows, which disable
+        # Mega in setup_mega_attention; SAIL's "auto" selects the interleaved
+        # V4.1 rows the fused kernel reads.
+        stack.enter_context(envs.SGLANG_DSV4_KV_LAYOUT.override("auto"))
+        stack.enter_context(envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True))
+        stack.enter_context(
+            patch.object(compile_utils, "_ENABLE_JIT_DEEPGEMM_PRECOMPILE", False)
+        )
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        stack.callback(torch.set_default_dtype, prev_dtype)
+
+    def _config(self):
+        from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
+
+        config = DeepSeekV4Config(
+            architectures=["DeepseekV4ForCausalLMDSpark"],
+            model_type="deepseek_v41",
+            hidden_size=self.HIDDEN,
+            num_attention_heads=HEADS,
+            num_key_value_heads=1,
+            q_lora_rank=Q_LORA_RANK,
+            o_lora_rank=O_LORA_RANK,
+            o_groups=GROUPS,
+            qk_rope_head_dim=ROPE_DIM,
+            q_head_norm=False,
+            window_size=SWA_WINDOW,
+            max_position_embeddings=MAX_POS,
+            rope_theta=10000,
+            rms_norm_eps=1e-6,
+            quantization_config={},
+            rope_scaling={},
+            compress_ratios=[],
+            kv_source_layer_ids=[],
+            index_source_layer_ids=[],
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
+        )
+        # MqaAttentionBase reads config.head_dim; the dataclass declares the
+        # split dims only, so the fused width is set as an extra attribute the
+        # way an HF config.json supplies it. It is not a constructor field.
+        config.head_dim = HEAD_DIM
+        return config
+
+    def _attention(self, config, quant_config, *, mega: bool):
+        from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+        from sglang.srt.runtime_context import get_exec
+
+        with torch.device("cuda"):
+            if mega:
+                return DSparkAttention(config, layer_id=0, quant_config=quant_config)
+            # A deployment on the legacy attention backend builds the same layer
+            # with the Mega gate off: no derived weights at all.
+            with get_exec().kernel.override(dsv4_attn_backend="flashmla"):
+                return DSparkAttention(config, layer_id=0, quant_config=quant_config)
+
+    def _fill_weights(self, attn):
+        gen = torch.Generator(device="cuda").manual_seed(20260101)
+
+        def fp8(linear):
+            rows, cols = linear.weight.shape
+            w = torch.randn(
+                rows, cols, device="cuda", generator=gen, dtype=torch.float32
+            ) / (cols**0.5)
+            scale = w.abs().amax(dim=1, keepdim=True) / 448.0
+            linear.weight.data.copy_((w / scale).to(torch.float8_e4m3fn))
+            linear.weight_scale.data.copy_(scale)
+
+        for linear in (attn.wq_a, attn.wkv, attn.wq_b, attn.wo_b):
+            fp8(linear)
+        rows, cols = attn.wo_a.weight.shape
+        attn.wo_a.weight.data.copy_(
+            torch.randn(rows, cols, device="cuda", generator=gen, dtype=torch.bfloat16)
+            / (cols**0.5)
+        )
+        for norm in (attn.q_norm, attn.kv_norm):
+            norm.weight.data.copy_(
+                1.0
+                + 0.05
+                * torch.randn(
+                    norm.weight.numel(), device="cuda", generator=gen
+                ).reshape(norm.weight.shape)
+            )
+        attn.attn_sink.data.copy_(
+            0.1 * torch.randn(HEADS, device="cuda", generator=gen)
+        )
+
+    def _activation_gen(self):
+        # The FP8 rounding error of a comparison depends on the activation, so
+        # an unseeded draw makes the tight bounds flaky rather than reproducible.
+        return torch.Generator(device="cuda").manual_seed(20260102)
+
+    def _copy_weights(self, src, dst):
+        src_params = dict(src.named_parameters())
+        for name, param in dst.named_parameters():
+            param.data.copy_(src_params[name].data)
+
+    def _process_fp8_weights(self, attn):
+        for linear in (attn.wq_a, attn.wkv, attn.wq_b, attn.wo_a, attn.wo_b):
+            linear.quant_method.process_weights_after_loading(linear)
+
+    def _load_hook(self, attn, hook):
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        # post_load_weights / post_presharded_load walk the decoder stages; one
+        # stage is enough to drive the real entry point over a single layer.
+        # post_presharded_load delegates to self.post_load_weights, so the holder
+        # needs the real bound method, not just the stage list.
+        stage = SimpleNamespace(
+            self_attn=attn, refresh_mhc_norm_weight_cache=lambda: None
+        )
+        holder = SimpleNamespace(stages=[stage])
+        holder.post_load_weights = MethodType(
+            DeepseekV4ForCausalLMDSpark.post_load_weights, holder
+        )
+        hook(holder)
+
+    def _scenario(self, steps):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.kernels.ops.attention.dsv4.norm_rope import (
+            fused_k_norm_rope_flashmla,
+        )
+        from sglang.srt.layers.attention import deepseek_v4_backend as backend
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            DeepSeekV4TokenToKVPool,
+        )
+        from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
+
+        device = torch.device("cuda")
+        gen = torch.Generator(device=device).manual_seed(4242)
+        int32 = dict(device=device, dtype=torch.int32)
+        ps, nreq = self.PAGE_SIZE, self.NUM_REQS
+        npages = nreq * self.PAGES_PER_REQ
+        layout = KVLayout.V41_NEW
+        pages = torch.arange(npages, **int32).view(nreq, self.PAGES_PER_REQ)
+        req_to_token = (pages[:, :, None] * ps + torch.arange(ps, **int32)).flatten(1)
+        seq_lens = [self.SEQ_BASE + r for r in range(nreq)]
+        row_requests = torch.arange(nreq, **int32).repeat_interleave(steps)
+        positions = torch.cat(
+            [torch.arange(length - steps, length, **int32) for length in seq_lens]
+        )
+        out_cache_loc = req_to_token[row_requests.long(), positions.long()]
+        keys = (torch.randn(npages, ps, HEAD_DIM, device=device, generator=gen) / 4).to(
+            torch.bfloat16
+        )
+        swa_buf = tq.interleave_pages(
+            tq.quantize_k_cache_v41(keys), ps, layout.data_bytes, layout.scale_bytes
+        )
+        # Identity full->SWA map: the draft's SWA slots are the full-cache slots.
+        full_to_swa = torch.arange(npages * ps, device=device)
+        swa_page_indices = backend.BuildCausalSwaPageIndices.execute(
+            req_to_token=req_to_token,
+            full_to_swa_mapping=full_to_swa,
+            req_pool_indices_repeated=row_requests,
+            seq_lens_casual=positions + 1,
+            swa_window=SWA_WINDOW,
+            page_index_aligned_size=64,
+        )
+        core = backend.DSV4AttnMetadata(
+            page_size=ps,
+            page_table=pages[row_requests.long()],
+            raw_out_loc=out_cache_loc,
+            cuda_int32_kwargs=int32,
+            seq_lens_casual=positions + 1,
+            positions_casual=positions,
+            swa_page_indices=swa_page_indices,
+            swa_topk_lengths=torch.clamp(positions + 1, max=SWA_WINDOW),
+            swa_out_cache_loc=out_cache_loc.to(torch.int32),
+            index_topk=INDEX_TOPK,
+            present_ratios=(),
+        )
+        core.init_flashmla_related()
+
+        def store(
+            *, layer_id, swa_loc, kv, kv_weight, eps, freqs_cis, positions, q=None
+        ):
+            fused_k_norm_rope_flashmla(
+                kv=kv,
+                kv_weight=kv_weight,
+                eps=eps,
+                freqs_cis=freqs_cis,
+                positions=positions,
+                out_loc=swa_loc,
+                kvcache=swa_buf,
+                page_size=ps,
+                layout=layout,
+                q=q,
+            )
+
+        pool = Mock(spec=DeepSeekV4TokenToKVPool, request_window=None)
+        pool.uniform_fp8 = False
+        pool.full_to_swa_index_mapping = full_to_swa
+        pool.get_swa_key_buffer_radix.return_value = swa_buf
+        pool.get_swa_key_page_size.return_value = ps
+        pool.get_swa_key_bytes_per_token.return_value = layout.bytes_per_token
+        pool.get_swa_key_layout.return_value = layout
+        pool.translate_loc_from_full_to_swa.side_effect = lambda loc: full_to_swa[loc]
+        pool.set_swa_key_buffer_radix_fused_norm_rope.side_effect = store
+        return SimpleNamespace(
+            req_to_token=req_to_token,
+            positions=positions,
+            out_cache_loc=out_cache_loc,
+            swa_buf=swa_buf,
+            swa_page_indices=swa_page_indices,
+            swa_topk_lengths=torch.clamp(positions + 1, max=SWA_WINDOW),
+            core=core,
+            pool=pool,
+            layout=layout,
+        )
+
+    def _backend(self, cls, sc):
+        from sglang.kernels.ops.attention import flash_mla_interface
+        from sglang.srt.layers.attention import deepseek_v4_backend as backend
+
+        obj = object.__new__(cls)
+        obj.mtp_enabled = obj.trtllm_attn = False
+        obj.is_dsv41 = obj._swa_interleaved = True
+        obj.is_dspark_draft = True
+        obj.dsv4_prefill_backend = "auto"
+        obj.softmax_scale = HEAD_DIM**-0.5
+        obj.head_dim_v = HEAD_DIM
+        obj.req_to_token = sc.req_to_token
+        obj.token_to_kv_pool = sc.pool
+        obj.pre_kv_store_hook = None
+        obj.forward_metadata = backend.DSV4Metadata(sc.core, indexer_metadata=None)
+        obj._flash_mla_with_kvcache = functools.partial(
+            flash_mla_interface.flash_mla_with_kvcache, use_legacy=False
+        )
+        obj._flashmla_split_kv_min_topk = flash_mla_interface.SPLIT_KV_MIN_TOPK
+        return obj
+
+    def _run(self, attn, obj, sc, mode, x):
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            out_cache_loc=sc.out_cache_loc,
+            attn_cp_metadata=None,
+        )
+        with forward_context(ForwardContext(attn_backend=obj)):
+            return attn.forward(sc.positions, x, batch)
+
+    def _chain_reference(self, attn, sc, x):
+        from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
+
+        def deq(linear):
+            # process_weights_after_loading leaves the FP8 weight as [K, N] and
+            # the per-output-channel scale as [N, 1].
+            return (
+                linear.weight.float().t() * linear.weight_scale.float().reshape(-1, 1)
+            ).cpu()
+
+        q = x.float().cpu() @ deq(attn.wq_a).T
+        q = q / (q.pow(2).mean(-1, keepdim=True) + attn.eps).sqrt()
+        q = q * attn.q_norm.weight.float().cpu()
+        q = (q @ deq(attn.wq_b).T).view(-1, HEADS, HEAD_DIM)
+        # Read the KV the layer actually stored, so the reference shares the
+        # kernel's RMSNorm + RoPE + per-32 FP8 quantization bit for bit.
+        keys = tq.dequantize_k_cache_v41(
+            tq.deinterleave_pages(
+                sc.swa_buf,
+                self.PAGE_SIZE,
+                sc.layout.data_bytes,
+                sc.layout.scale_bytes,
+            ),
+            self.PAGE_SIZE,
+        ).reshape(-1, HEAD_DIM)
+        o = _attention_cpu(
+            q,
+            keys.unsqueeze(1),
+            sc.swa_page_indices.unsqueeze(1),
+            sc.swa_topk_lengths,
+            sc.positions,
+            attn.attn_sink,
+            attn.freqs_cis,
+            HEAD_DIM**-0.5,
+        )
+        wo_a = attn.wo_a.weight.float().cpu().view(GROUPS, O_LORA_RANK, -1)
+        y = torch.einsum(
+            "tgd,grd->tgr", o.view(-1, GROUPS, HEADS * HEAD_DIM // GROUPS), wo_a
+        )
+        return y.reshape(y.shape[0], -1) @ deq(attn.wo_b).T
+
+    def _require_mega_support(self):
+        from sglang.srt.hardware_backend.sail.attention.flash_mla import (
+            flash_mla_mega_supports_bf16_output,
+        )
+        from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            dsv4_swa_layout_interleaved,
+        )
+
+        # A runner expected to carry the fused path must not report a green
+        # suite by skipping its coverage.
+        require = bool(envs.SGLANG_TEST_REQUIRE_FLASHMLA_MEGA_BF16.get())
+
+        def check(supported, message):
+            if supported:
+                return
+            if require:
+                self.fail(message)
+            self.skipTest(message)
+
+        check(ENABLE_JIT_DEEPGEMM, "PPU channelwise FP8 projection requires DeepGEMM")
+        check(
+            dsv4_swa_layout_interleaved(),
+            "installed flash_mla does not read interleaved V4.1 rows",
+        )
+        check(
+            flash_mla_mega_supports_bf16_output(),
+            "Installed flash_mla wheel does not support BF16 MegaAttention output",
+        )
+
+    def _build_pair(self):
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        config = self._config()
+        quant_config = W8A8Fp8Config(is_checkpoint_fp8_serialized=True)
+        mega = self._attention(config, quant_config, mega=True)
+        self.assertTrue(mega.mega_decode_enabled)
+        self._fill_weights(mega)
+        canonical = self._attention(config, quant_config, mega=False)
+        self.assertFalse(canonical.mega_decode_enabled)
+        self._copy_weights(mega, canonical)
+        # The loader quantizes first and calls post_load_weights afterwards, so
+        # setup sees the transposed (in, out) weight the quant method stores.
+        self._process_fp8_weights(mega)
+        self._process_fp8_weights(canonical)
+        self._load_hook(mega, DeepseekV4ForCausalLMDSpark.post_load_weights)
+        return mega, canonical
+
+    def _assert_derived(self, mega, canonical):
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_output_columns,
+            interleave_query_rows,
+        )
+
+        self.assertTrue(mega.mega_decode_enabled)
+        self.assertTrue(mega._mega_decode_active())
+        # Every parameter keeps the checkpoint layout: the derived copies are
+        # plain attributes, so exports and remote transfers stay canonical.
+        for name, param in mega.named_parameters():
+            self.assertTrue(
+                torch.equal(
+                    param.data.view(torch.uint8),
+                    dict(canonical.named_parameters())[name].data.view(torch.uint8),
+                ),
+                f"{name} was modified in place",
+            )
+        self.assertNotIn("mega_wq_b", dict(mega.named_parameters()))
+        self.assertNotIn("mega_wo_a", dict(mega.named_buffers()))
+        self.assertNotIn("mega_wo_a", mega.state_dict())
+        weight, scale = mega.mega_wq_b
+        rows = HEADS * HEAD_DIM
+        self.assertEqual(tuple(weight.shape), (Q_LORA_RANK, rows))
+        # The layout W8A8Fp8LinearMethod.apply hands to apply_fp8_linear.
+        self.assertEqual(weight.stride(), (1, Q_LORA_RANK))
+        canonical_w = canonical.wq_b.weight.data
+        if canonical_w.shape == (Q_LORA_RANK, rows):
+            canonical_w = canonical_w.t().contiguous()
+        self.assertTrue(
+            torch.equal(
+                weight.t().contiguous().view(torch.uint8),
+                interleave_query_rows(canonical_w, HEADS)
+                .contiguous()
+                .view(torch.uint8),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                scale,
+                interleave_query_rows(canonical.wq_b.weight_scale.data, HEADS),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                mega.mega_wo_a,
+                interleave_output_columns(
+                    canonical.wo_a.weight.data.view(GROUPS, O_LORA_RANK, -1)
+                ),
+            )
+        )
+
+    def _spy_mega_decode(self, obj):
+        """Pass the real fused decode through, recording what it returned.
+
+        The numerical comparisons accept a legacy-attention output too, so the
+        fused call itself must be observed, not inferred from the numbers.
+        """
+        calls = []
+        original = obj._forward_mega_decode
+
+        def spy(**kwargs):
+            out = original(**kwargs)
+            calls.append(out)
+            return out
+
+        obj._forward_mega_decode = spy
+        return calls
+
+    def _assert_fused_bf16_decode(self, calls):
+        self.assertGreaterEqual(len(calls), 1, "the fused Mega decode never ran")
+        for out in calls:
+            self.assertIsInstance(out, torch.Tensor)
+            self.assertEqual(out.dtype, torch.bfloat16)
+
+    def test_per_channel_fp8_forward_matches_canonical_and_fp32(self):
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+        )
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            DeepseekV4MegaAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        self._require_mega_support()
+        mega, canonical = self._build_pair()
+        self._assert_derived(mega, canonical)
+
+        for mode, steps in ((ForwardMode.DECODE, 1), (ForwardMode.TARGET_VERIFY, 4)):
+            with self.subTest(mode=mode.name):
+                sc = self._scenario(steps)
+                x = torch.randn(
+                    sc.positions.numel(),
+                    self.HIDDEN,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=self._activation_gen(),
+                )
+                mega_obj = self._backend(DeepseekV4MegaAttnBackend, sc)
+                decode_calls = self._spy_mega_decode(mega_obj)
+                fused = self._run(mega, mega_obj, sc, mode, x)
+                self._assert_fused_bf16_decode(decode_calls)
+                # The same layer on a non-Mega backend reads the canonical
+                # parameters directly, with no un-permutation anywhere.
+                fallback = self._run(
+                    mega, self._backend(DeepseekV4AttnBackend, sc), sc, mode, x
+                )
+                reference = self._run(
+                    canonical, self._backend(DeepseekV4AttnBackend, sc), sc, mode, x
+                )
+                expected = self._chain_reference(canonical, sc, x)
+                for name, out in (
+                    ("fused", fused),
+                    ("fallback", fallback),
+                    ("canonical", reference),
+                ):
+                    with self.subTest(path=name):
+                        actual = out.float().cpu()
+                        self.assertEqual(tuple(actual.shape), (x.shape[0], self.HIDDEN))
+                        self.assertLess(
+                            _rel(actual, reference.float().cpu()), self.MAX_REL_MEGA
+                        )
+                        self.assertGreater(_cos(actual, expected), self.MIN_COS_CHAIN)
+                        self.assertLess(_rel(actual, expected), self.MAX_REL_CHAIN)
+
+    def test_setup_is_idempotent_and_keeps_captured_addresses(self):
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_query_rows,
+        )
+
+        self._require_mega_support()
+        mega, canonical = self._build_pair()
+        pointers = (mega.mega_wo_a.data_ptr(), *(t.data_ptr() for t in mega.mega_wq_b))
+        graph = torch.cuda.CUDAGraph()
+        q = torch.randn(4, Q_LORA_RANK, device="cuda", dtype=torch.bfloat16)
+        out = torch.empty(4, HEADS * HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+
+        def project():
+            from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
+
+            out.copy_(
+                apply_fp8_linear(
+                    q,
+                    *mega.mega_wq_b,
+                    cutlass_fp8_supported=mega.wq_b.quant_method.cutlass_fp8_supported,
+                )
+            )
+
+        project()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            project()
+        graph.replay()
+        torch.cuda.synchronize()
+        captured = out.clone()
+
+        # A weight reload writes new canonical rows and calls setup again. The
+        # scale factor must not compensate the halved weights, or the effective
+        # projection would be unchanged and replay could not observe a refresh.
+        rows = HEADS * HEAD_DIM
+        canonical.wq_b.weight.data.copy_(
+            canonical.wq_b.weight.data.float().mul(0.5).to(torch.float8_e4m3fn)
+        )
+        canonical.wq_b.weight_scale.data.mul_(1.5)
+        self._copy_weights(canonical, mega)
+        mega.setup_mega_attention()
+        self.assertEqual(
+            pointers,
+            (mega.mega_wo_a.data_ptr(), *(t.data_ptr() for t in mega.mega_wq_b)),
+        )
+        weight, scale = mega.mega_wq_b
+        canonical_w = canonical.wq_b.weight.data
+        if canonical_w.shape == (Q_LORA_RANK, rows):
+            canonical_w = canonical_w.t().contiguous()
+        self.assertTrue(
+            torch.equal(
+                weight.t().contiguous().view(torch.uint8),
+                interleave_query_rows(canonical_w, HEADS)
+                .contiguous()
+                .view(torch.uint8),
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                scale, interleave_query_rows(canonical.wq_b.weight_scale.data, HEADS)
+            )
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertFalse(torch.equal(out, captured))
+
+    def test_presharded_restore_rebuilds_the_derived_weights(self):
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
+        )
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            DeepseekV4MegaAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        self._require_mega_support()
+        mega, canonical = self._build_pair()
+        restored = self._attention(self._config(), mega.quant_config, mega=True)
+        # Quantize the destination first, as the real presharded loader does, so
+        # both layers carry the transposed (in, out) weight before the copy.
+        self._process_fp8_weights(restored)
+        self._copy_weights(canonical, restored)
+        self.assertIsNone(restored.mega_wo_a)
+        self.assertIsNone(restored.mega_wq_b)
+        self.assertFalse(restored._mega_decode_active())
+        self._load_hook(restored, DeepseekV4ForCausalLMDSpark.post_presharded_load)
+        self._assert_derived(restored, canonical)
+
+        sc = self._scenario(1)
+        x = torch.randn(
+            sc.positions.numel(),
+            self.HIDDEN,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=self._activation_gen(),
+        )
+        obj = self._backend(DeepseekV4AttnBackend, sc)
+        expected = self._run(canonical, obj, sc, ForwardMode.DECODE, x).float().cpu()
+        actual = self._run(restored, obj, sc, ForwardMode.DECODE, x).float().cpu()
+        self.assertLess(_rel(actual, expected), self.MAX_REL_MEGA)
+        mega_obj = self._backend(DeepseekV4MegaAttnBackend, sc)
+        decode_calls = self._spy_mega_decode(mega_obj)
+        fused = self._run(restored, mega_obj, sc, ForwardMode.DECODE, x).float().cpu()
+        self._assert_fused_bf16_decode(decode_calls)
+        self.assertLess(_rel(fused, expected), self.MAX_REL_MEGA)
+        chain = self._chain_reference(canonical, sc, x)
+        self.assertGreater(_cos(fused, chain), self.MIN_COS_CHAIN)
+        self.assertLess(_rel(fused, chain), self.MAX_REL_CHAIN)
 
 
 if __name__ == "__main__":
