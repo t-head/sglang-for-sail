@@ -71,6 +71,7 @@ def test_joint_q_feed_preserves_attention_layout(monkeypatch, use_mega):
     backend = SimpleNamespace(mega_attn=use_mega, forward=Mock(return_value=q))
     attn = SimpleNamespace(
         _mega_decode_active=lambda: use_mega,
+        _use_draft_fp8_projection_tiles=lambda *_: False,
         mega_cos_sin_cache=object(),
         mega_wo_a=torch.empty(2, 2, 4),
         alt_streams=None,
@@ -103,7 +104,7 @@ def test_joint_q_feed_preserves_attention_layout(monkeypatch, use_mega):
 
     assert ds.DSparkAttention.forward(attn, pos, x, batch) is out
     attn._compute_q.assert_called_once_with(
-        x, pos, q_out=None, mega=use_mega, projected_q=q_a
+        x, pos, q_out=None, mega=use_mega, projected_q=q_a, tune_gemms=False
     )
     attn.kv_proj_only.assert_not_called()
     assert attn._store_block_kv.call_args.kwargs["kv"] is kv
