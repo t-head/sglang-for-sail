@@ -260,7 +260,7 @@ jobs:
       push_id: ${{ needs.pr-gate.outputs.push_id }}
       attempt: ${{ github.run_attempt }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      advice_catalog: ${{ steps.plan.outputs.advice_catalog }}
+      advice_catalog: ${{ steps.declarations.outputs.advice_catalog }}
       count: ${{ steps.plan.outputs.count }}
       multinode_reasons: ${{ steps.plan.outputs.multinode_reasons }}
     env:
@@ -323,6 +323,20 @@ jobs:
             | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
           gh api --paginate --slurp "$api/comments?per_page=100" \
             | jq 'add // []' > "$RUNNER_TEMP/comments.json"
+      - name: Check out the trusted declaration reader
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: trusted-dispatch
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/ppu_declarations.py
+      - name: Derive eligible recommendations before running the planner
+        id: declarations
+        run: |
+          python3 -I -B trusted-dispatch/scripts/ci/ppu/ppu_declarations.py \
+            --changed-files "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
       - name: Freeze the required policies for this approved head
         id: plan
         env:
@@ -398,7 +412,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      has_cases: ${{ steps.cases.outputs.has_cases }}
+      has_cases: ${{ steps.declarations.outputs.has_cases }}
     steps:
       - name: Check out only the approved test revision
         uses: actions/checkout@v4
@@ -416,8 +430,17 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -I -m pip install --quiet PyYAML
-      - name: Ask the approved selector whether E2E is configured
-        id: cases
+      - name: Check out the trusted declaration reader
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: trusted-dispatch
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/ppu_declarations.py
+      - name: Verify the approved policy declarations
+        id: declarations
         env:
           APPROVED_SHA: ${{ needs.pr-gate.outputs.sha }}
           TARGET_BRANCH: ${{ needs.pr-gate.outputs.target_branch }}
@@ -431,13 +454,23 @@ jobs:
           fi
           # The legacy workflow has no E2E lane.
           if [[ "$TARGET_BRANCH" == release/v0.5.23 ]]; then
-            result=false
+            echo 'has_cases=false' >> "$GITHUB_OUTPUT"
           else
-            result=$(env -i PATH="$PATH" HOME="$RUNNER_TEMP" \
-              python3 -B scripts/ci/ppu/recipe_select.py e2e_perf --has-cases)
+            python3 -I -B trusted-dispatch/scripts/ci/ppu/ppu_declarations.py >> "$GITHUB_OUTPUT"
           fi
-          [[ "$result" == true || "$result" == false ]]
-          printf 'has_cases=%s\n' "$result" >> "$GITHUB_OUTPUT"
+      - name: Require the approved selector to agree with the declarations
+        if: needs.pr-gate.outputs.target_branch != 'release/v0.5.23'
+        env:
+          DECLARED: ${{ steps.declarations.outputs.has_cases }}
+        run: |
+          set -euo pipefail
+          result=$(env -i PATH="$PATH" HOME="$RUNNER_TEMP" \
+            python3 -B scripts/ci/ppu/recipe_select.py e2e_perf --has-cases)
+          [[ "$DECLARED" == true || "$DECLARED" == false ]]
+          if [[ "$result" != "$DECLARED" ]]; then
+            echo '::error::E2E selector disagrees with the approved policy declarations.'
+            exit 1
+          fi
 
   release-v0523:
     needs: [pr-gate, copilot-review-gate]

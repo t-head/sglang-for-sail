@@ -16,8 +16,11 @@ A read-only GitHub-hosted job runs the approved head's selection rules, resolver
 and policies together. The merge base supplies comparison data only. There is
 no fallback to another branch if the planner is missing. Rebase older PRs onto
 a release containing the planner before approving them. E2E discovery also
-calls the approved revision's selector. The trusted dispatcher retains approval,
-notification and verification of the executed matrix.
+calls the approved revision's selector. Before running candidate code the
+dispatcher independently reads policy tier names and the full Git delta. It
+derives the catalog used for late review checks, grants the recipe-only
+exception from changed paths, and requires E2E discovery to match the declared
+tiers. Approval and execution checks stay with the trusted dispatcher.
 
 The branch-local planner keeps every distinct match from
 the following rules in priority order.

@@ -23,6 +23,7 @@ on:
       - 'scripts/ci/ppu/test_workflow_triggers.py'
       - 'scripts/ci/ppu/pr_model_sanity.cjs'
       - 'scripts/ci/ppu/ppu_pr_result.cjs'
+      - 'scripts/ci/ppu/ppu_declarations.py'
       - 'scripts/ci/ppu/ppu_targets.cjs'
       - 'scripts/ci/ppu/test_ppu_approval.cjs'
 

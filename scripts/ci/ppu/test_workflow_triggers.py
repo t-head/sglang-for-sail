@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
+from ppu_declarations import advice_catalog, declared_models
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "deepgemm"))
 import cleanup_deepgemm_branch as branch_cleanup
@@ -1202,6 +1203,36 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
         )
 
+    def test_declared_tiers_and_recipe_only_exemption_are_independent_of_the_planner(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            models = root / "test/ppu/policy/models"
+            models.mkdir(parents=True)
+            policy = models / "model-a.yaml"
+            policy.write_text("tiers: {model_sanity: {}, e2e_perf: {}}\n")
+            recipe = b"test/ppu/recipes/model.yaml\0"
+            self.assertEqual(advice_catalog(root, recipe + b"README.md\0"), [])
+            self.assertEqual(advice_catalog(root, recipe + b"model.py\0"), ["model-a"])
+            self.assertEqual(declared_models(root, "e2e_perf"), ["model-a"])
+            with self.assertRaises(ValueError):
+                advice_catalog(root, recipe + b"model.py")
+            policy.write_text("tiers: {model_sanity: {}}\n")
+            self.assertEqual(declared_models(root, "e2e_perf"), [])
+            for malformed in (
+                "{}",
+                "tieres: {e2e_perf: {}}",
+                "tiers: {e2e_perf: null}",
+                "tiers: {e2e_perf: {}}\ntiers: {model_sanity: {}}",
+            ):
+                policy.write_text(malformed)
+                with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                    declared_models(root, "e2e_perf")
+            policy.unlink()
+            with self.assertRaises(ValueError):
+                declared_models(root, "e2e_perf")
+
     def test_only_the_approved_head_supplies_policy_code(self):
         selection = yaml.load(
             (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
@@ -1228,11 +1259,25 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 self.assertNotIn("secrets.", str(job))
                 self.assertIn("120000|160000", str(job))
                 self.assertNotIn("PYTHONPATH", str(job))
-                (checkout,) = [
+                checkout, trusted = [
                     step["with"]
                     for step in job["steps"]
                     if step.get("uses", "").startswith("actions/checkout@")
                 ]
+                self.assertEqual(
+                    trusted["repository"], "${{ job.workflow_repository }}"
+                )
+                self.assertEqual(trusted["ref"], "${{ job.workflow_sha }}")
+                self.assertEqual(trusted["persist-credentials"], "false")
+                self.assertEqual(
+                    trusted["sparse-checkout"], "/scripts/ci/ppu/ppu_declarations.py"
+                )
+                declarations = job["steps"][-2]
+                self.assertEqual(declarations["id"], "declarations")
+                self.assertIn(
+                    "python3 -I -B " + trusted["path"] + trusted["sparse-checkout"],
+                    declarations["run"],
+                )
                 self.assertEqual(checkout["ref"], "${{ needs.pr-gate.outputs.sha }}")
                 self.assertEqual(checkout["persist-credentials"], "false")
                 for path in ("scripts/ci/ppu", "test/ppu"):
@@ -1241,6 +1286,15 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 self.assertIn("env -i", invoke["run"])
                 self.assertIn("scripts/ci/ppu/" + entrypoint, invoke["run"])
                 self.assertNotIn("GH_TOKEN", str(invoke))
+                if name == "plan-performance":
+                    self.assertEqual(
+                        job["outputs"]["has_cases"],
+                        "${{ steps.declarations.outputs.has_cases }}",
+                    )
+                    self.assertEqual(
+                        invoke["env"]["DECLARED"], job["outputs"]["has_cases"]
+                    )
+                    self.assertIn('[[ "$result" != "$DECLARED" ]]', invoke["run"])
         planner = self.workflows["pr"]["jobs"]["plan-model-sanity"]
         self.assertEqual(
             planner["outputs"]["source"], "${{ needs.pr-gate.outputs.sha }}"
@@ -1511,7 +1565,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         planner = jobs["plan-model-sanity"]
         self.assertEqual(
             planner["outputs"]["advice_catalog"],
-            "${{ steps.plan.outputs.advice_catalog }}",
+            "${{ steps.declarations.outputs.advice_catalog }}",
         )
         steps = jobs["pr-test-ppu-finish"]["steps"]
         install, recheck = steps[-2:]
