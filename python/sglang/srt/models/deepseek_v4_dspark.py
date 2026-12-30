@@ -697,6 +697,11 @@ class DSparkAttention(MqaAttentionBase):
     def accepts_deepgemm_mxfp8_input():
         return False
 
+    @staticmethod
+    def accepts_ppu_mhc_token_fp8_input() -> bool:
+        # DSpark projects the dense hidden states without an mHC FP8 operand.
+        return False
+
 
 def _resolve_dspark_pool() -> DeepSeekV4TokenToKVPool:
     pool = get_token_to_kv_pool()

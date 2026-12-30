@@ -18,6 +18,26 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestHcConsumer(unittest.TestCase):
+    def test_dspark_boundary_declines_prequantized_token_fp8(self):
+        from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+
+        layer = SimpleNamespace(
+            boundary_mhc_fusions=True,
+            engram=None,
+            attn_hc=None,
+            self_attn=object.__new__(DSparkAttention),
+            input_layernorm=SimpleNamespace(
+                cast_x_before_out_mul=False,
+                variance_size_override=None,
+                weight=torch.ones(5120, dtype=torch.bfloat16),
+            ),
+        )
+        read = boundary.HcRead(layer, attention=True).bind(None, boundary.LayerCall())
+        target = read.next_boundary
+        self.assertTrue(target.norm_fusable)
+        self.assertFalse(target.accepts_token_fp8)
+        self.assertIsNone(target.accepts_v41f_mhc_token_fp8)
+
     def test_dspark_tap_hands_materialized_stream_to_next_layer(self):
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
