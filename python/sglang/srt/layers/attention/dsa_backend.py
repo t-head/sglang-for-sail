@@ -2169,6 +2169,8 @@ class DeepseekSparseAttnBackend(
                 if can_dsa_prefill_cp_interleave(forward_batch)
                 else None
             )
+            full_cu_seqlens_k = cu_seqlens_k
+            bs_idx = None
             if strategy is not None:
                 seqlens_expanded = strategy.shard_local_tokens(seqlens_expanded)
                 extend_seq_lens_cpu, extend_seq_lens, bs_idx_cpu, bs_idx = (
@@ -2250,8 +2252,18 @@ class DeepseekSparseAttnBackend(
                     )
 
             if topk_transform_method == TopkTransformMethod.RAGGED:
+                # Without prefix sharing, forward_extend builds ragged KV from
+                # the full CP-gathered (k, k_rope) across all requests, so
+                # requests dropped from bs_idx still occupy earlier KV rows.
+                # With prefix sharing, KV is gathered from page_table_1_flattened
+                # (already filtered by bs_idx), so compacted cu_seqlens_k[:-1] applies.
+                kv_request_offsets = (
+                    full_cu_seqlens_k[bs_idx]
+                    if bs_idx is not None and not has_prefix_sharing
+                    else cu_seqlens_k[:-1]
+                )
                 topk_indices_offset = torch.repeat_interleave(
-                    cu_seqlens_k[:-1],
+                    kv_request_offsets,
                     extend_seq_lens,
                     output_size=int(sum(extend_seq_lens_cpu)),
                 )
@@ -3352,10 +3364,13 @@ class DeepseekSparseAttnBackend(
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
         else:
             if topk_transform_method == TopkTransformMethod.RAGGED:
-                if topk_indices is not None:
-                    topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
                 topk_indices_offset = metadata.topk_indices_offset
                 assert topk_indices_offset is not None
+                # Offsets describe real query rows, never CP padding rows.
+                assert topk_indices is not None
+                real_topk_rows = topk_indices_offset.shape[0]
+                assert real_topk_rows <= topk_indices.shape[0] <= q_nope.shape[0]
+                topk_indices = topk_indices[:real_topk_rows]
                 mask = topk_indices != -1
                 topk_indices_offset = (
                     topk_indices_offset.unsqueeze(1)
@@ -3365,6 +3380,7 @@ class DeepseekSparseAttnBackend(
                 topk_indices = torch.where(
                     mask, topk_indices + topk_indices_offset, topk_indices
                 )
+                topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
             elif topk_transform_method == TopkTransformMethod.PAGED:
                 assert metadata.dsa_extend_seq_lens_list is not None
                 page_table_1 = transform_index_page_table_prefill(
