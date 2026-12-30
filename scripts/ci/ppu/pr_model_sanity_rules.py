@@ -47,6 +47,7 @@ FAMILIES = {
 DEEPSEEK_V2_CONSUMERS = ("deepseek_v4", "glm5_next", "kimi_k25")
 SHARED_MODELS = {
     MODELS + "qwen2_moe.py": ("qwen3_5",),
+    MODELS + "deepseek_v41_vit.py": ("deepseek_v4",),
     DEEPSEEK_COMMON + "cp_moe_fp8_transport.py": ("glm5_next",),
     MODELS + "deepseek_v2.py": DEEPSEEK_V2_CONSUMERS,
     OVERRIDES + "deepseek_v2.py": ("glm5_next", "kimi_k25"),

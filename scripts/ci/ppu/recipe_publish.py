@@ -18,10 +18,11 @@ from recipe_performance import (  # noqa: E402
     BENCH_METRICS,
     BENCH_WORKLOAD_FIELDS,
     load_performance_golden,
-    performance_meets_golden,
+    performance_limits,
     validate_deployment_name,
     validate_performance_golden_metrics,
     validate_performance_workload,
+    within_limits,
 )
 from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES, TEST_CASE  # noqa: E402
 
@@ -278,38 +279,42 @@ def _extract_golden_model_key(recipe_text: str, variant: str) -> str | None:
     return var_golden or top_golden or var_asset or top_asset
 
 
-def _planned_case(policy_path):
+def _planned_case(policy_path, environ=os.environ):
     """Consume data only. Never import the tested checkout on privileged runners."""
-    raw = os.environ.get("PPU_CI_CASE_CONTRACT")
+    raw = environ.get("PPU_CI_CASE_CONTRACT")
     if raw is None:
         # Standalone publishing and offline fixture validation use their own tree.
         return None
     if len(raw) > 65536:
         raise ValueError("oversized evidence contract")
     case = json.loads(raw)
-    tier = os.environ["TIER"]
-    keys = {"model", "board", "source", "tier", "nodes", "width"}
+    tier = environ["TIER"]
+    keys = {"checkpoint_repo", "model", "board", "source", "tier", "nodes", "width"}
     if tier in {"model_sanity", "e2e_perf"}:
         keys.add("golden_model_key")
     if tier == "e2e_perf":
-        keys.update(("stages", "deployment", "golden_profile"))
+        keys.update(("stages", "deployment", "golden_profile", "limits"))
+    if tier == "model_sanity":
+        keys.add("accuracy")
+    if tier == "light_perf":
+        keys.add("light")
     if (
         type(case) is not dict
         or set(case) != keys
         or tier not in {"model_sanity", "e2e_perf", "fast_sanity", "light_perf"}
         or case["tier"] != tier
         or case["model"] != policy_path.stem
-        or case["model"] != os.environ["MODEL_KEY"]
-        or case["source"] != os.environ["PPU_CI_SOURCE_SHA"]
+        or case["model"] != environ["MODEL_KEY"]
+        or case["source"] != environ["PPU_CI_SOURCE_SHA"]
         or not re.fullmatch("[0-9a-f]{40}", case["source"])
         or case["board"] not in {"ZW-M890P", "OAM-810E"}
-        or case["board"] != os.environ["PPU_CI_BOARD"]
+        or case["board"] != environ["PPU_CI_BOARD"]
         or type(case["nodes"]) is not int
         or type(case["width"]) is not int
         or case["nodes"] < 1
         or case["width"] < 1
-        or str(case["nodes"]) != os.environ["RECIPE_NNODES"]
-        or str(case["width"]) != os.environ["RECIPE_PPU_COUNT"]
+        or str(case["nodes"]) != environ["RECIPE_NNODES"]
+        or str(case["width"]) != environ["RECIPE_PPU_COUNT"]
     ):
         raise ValueError("evidence contract differs from the approved execution")
     if tier == "e2e_perf":
@@ -322,6 +327,8 @@ def _planned_case(policy_path):
             r"[a-z0-9][a-z0-9_-]{0,63}", profile
         ):
             raise ValueError("invalid performance profile")
+    if tier == "light_perf":
+        _check_light_plan(case["light"], environ)
     key = case.get("golden_model_key")
     if key is not None and (
         not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", key)
@@ -350,6 +357,7 @@ def _policy_header(policy_path: Path) -> dict[str, str]:
             "chip": "810e" if is_810e else "890p",
             "variant": "",
             "golden_model_key": planned.get("golden_model_key") or "",
+            "accuracy": planned.get("accuracy"),
         }
     scalars = _extract_top_scalars(policy_path.read_text(encoding="utf-8"))
     hardware = scalars.get("hardware", "")
@@ -400,10 +408,10 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
         if candidate.is_symlink():
             raise ValueError("symlink golden file is forbidden")
         if candidate.exists():
-            if not candidate.is_file():
+            if not candidate.is_file() or candidate.stat().st_size > 65536:
                 raise ValueError("invalid golden file")
             doc = json.loads(candidate.read_text(encoding="utf-8"))
-            score = doc.get("score")
+            score = doc.get("score") if isinstance(doc, dict) else None
             if (
                 not isinstance(doc, dict)
                 or doc.get("schema_version") != 2
@@ -416,7 +424,27 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
                 raise ValueError("invalid checked-in golden file")
             golden_path = candidate
             expected_golden_score = float(score)
-
+    # A tested revision can tighten its accuracy band, never widen it.
+    band = 0.02
+    if os.environ.get("TIER") == "model_sanity" and "accuracy" in header:
+        gate = header["accuracy"]
+        if expected_golden_score is None:
+            if chip != "810e" or not golden_key or gate is not None:
+                raise ValueError(
+                    "planned Model Sanity requires a checked-in accuracy golden"
+                )
+        elif (
+            type(gate) is not dict
+            or set(gate) != {"score", "band"}
+            or type(gate["score"]) not in (int, float)
+            or not math.isclose(gate["score"], expected_golden_score, rel_tol=1e-12)
+            or type(gate["band"]) not in (int, float)
+            or not 0 <= gate["band"] <= band
+            or doc.get("tolerance") != {"mode": "band", "abs": gate["band"]}
+        ):
+            raise ValueError("accuracy gate differs from checked-in golden")
+        else:
+            band = gate["band"]
     return {
         "hardware": header["hardware"],
         "expected_board": header["expected_board"],
@@ -425,6 +453,7 @@ def _policy_contract(policy_path: Path) -> dict[str, object]:
         "golden_model_key": golden_key,
         "golden_path": golden_path,
         "expected_golden_score": expected_golden_score,
+        "accuracy_band": band,
     }
 
 
@@ -596,12 +625,40 @@ def _performance_contract(policy_path):
     golden = load_performance_golden(path, model=key, chip=contract["chip"])
     if set(golden["performance"]) != set(workloads):
         raise ValueError("invalid checked-in performance golden")
+    if planned is not None and (
+        type(planned["limits"]) is not dict
+        or planned["limits"].keys() != workloads.keys()
+    ):
+        raise ValueError("invalid planned performance limits")
     for stage_id, reference in golden["performance"].items():
         if type(reference) is not dict or set(reference) != {"workload", "metrics"}:
             raise ValueError("invalid performance golden stage fields")
         validate_performance_workload(reference["workload"])
         if reference["workload"] != workloads[stage_id]:
             raise ValueError("performance Golden workload does not match policy")
+        validate_performance_golden_metrics(
+            reference["metrics"], workloads[stage_id]["engine"]
+        )
+        if planned is not None:
+            approved = performance_limits(reference["metrics"])
+            limits = planned["limits"][stage_id]
+            if (
+                type(limits) is not dict
+                or limits.keys() != approved.keys()
+                or any(
+                    type(x) not in (int, float) or not 0 < x < math.inf
+                    for x in limits.values()
+                )
+                or not within_limits(
+                    limits,
+                    {
+                        name: bound
+                        for name, bound in approved.items()
+                        if not math.isclose(limits[name], bound, rel_tol=1e-12)
+                    },
+                )
+            ):
+                raise ValueError("invalid or weaker planned performance limits")
     return allocation, expected, golden["performance"], workloads
 
 
@@ -616,6 +673,7 @@ def _validate_performance(payload, policy_path):
     samples = payload.get("performance", [])
     if type(samples) is not list or len(samples) > 32:
         raise ValueError("invalid performance samples")
+    plan = _planned_case(policy_path)
     allocation, expected, golden, workloads = (
         _performance_contract(policy_path)
         if passing or samples
@@ -686,8 +744,11 @@ def _validate_performance(payload, policy_path):
             raise ValueError("incorrect total PPU normalization")
         if passing or sample["golden_passed"]:
             rules = golden[sample["id"]]["metrics"]
-            validate_performance_golden_metrics(rules, sample["workload"]["engine"])
-            if not performance_meets_golden(metrics, rules):
+            # The Actions JSON transport can round a planned bound. Enforce both.
+            if not within_limits(metrics, performance_limits(rules)) or (
+                plan is not None
+                and not within_limits(metrics, plan["limits"][sample["id"]])
+            ):
                 raise ValueError("performance golden gate failed")
             if not sample["golden_passed"]:
                 raise ValueError("performance sample did not meet gate")
@@ -721,11 +782,14 @@ def validate(payload):
     if tier == "e2e_perf" and "deployment" in payload:
         validate_deployment_name(payload["deployment"])
         meta.add("deployment")
+    planned_light = tier == "light_perf" and "PPU_CI_CASE_CONTRACT" in os.environ
     tier_fields = {
         "fast_sanity": FAST,
         "model_sanity": NIGHTLY,
         "e2e_perf": PERFORMANCE,
-        "light_perf": {"case_status"},
+        "light_perf": {"case_status", "throughput"}
+        if planned_light
+        else {"case_status"},
         "unit_test": {"failed_tests"},
     }.get(tier)
     base_fields = BASE - {"sse_verified"} if tier == "e2e_perf" else BASE
@@ -849,6 +913,8 @@ def validate(payload):
             )
         ):
             raise ValueError("invalid light performance evidence")
+    if planned_light:
+        _check_light_results(payload, _planned_case(policy_path)["light"])
     if payload["outcome"] == "pass" and tier in {"light_perf", "unit_test"}:
         required = (meta - {"failure_phase", "runtime_versions"}) | {
             "queue_s",
@@ -958,7 +1024,8 @@ def validate(payload):
                 rel_tol=0.0,
                 abs_tol=1e-9,
             )
-            or abs(payload["gsm8k_score"] - expected_golden_score) > 0.02
+            or abs(payload["gsm8k_score"] - expected_golden_score)
+            > contract["accuracy_band"]
         ):
             raise ValueError("passing nightly result did not meet golden gate")
 
@@ -975,6 +1042,66 @@ def write_light_perf_throughput(output, throughput):
                 f"{row['output_len']} | `{result['metric']}` | {row['tokens_per_s']:.2f} |\n"
             )
     output.write("\n")
+
+
+def _check_light_plan(cases, environ):
+    selected = environ.get("PPU_CI_LIGHT_PERF_CASE_IDS", "").split()
+    if (
+        type(cases) is not dict
+        or not cases
+        or (selected and set(selected) != cases.keys())
+    ):
+        raise ValueError("Light Perf cases differ from selection")
+    for name, gate in cases.items():
+        if (
+            not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", name)
+            or type(gate) is not dict
+            or set(gate) != {"metric", "batch_size", "output_len", "minimum"}
+            or gate["metric"] not in LIGHT_PERF_THROUGHPUT_METRICS
+            or any(
+                type(gate[k]) is not int or gate[k] <= 0
+                for k in ("batch_size", "output_len")
+            )
+            or type(gate["minimum"]) is not dict
+            or not gate["minimum"]
+            or any(
+                not re.fullmatch(r"[1-9][0-9]*", length)
+                or type(bound) not in (int, float)
+                or not 0 < bound < math.inf
+                for length, bound in gate["minimum"].items()
+            )
+        ):
+            raise ValueError("invalid planned Light Perf threshold")
+
+
+def _check_light_results(payload, cases):
+    measured = payload.get("throughput", {})
+    status = payload.get("case_status", {})
+    if "throughput" in payload:
+        validate_light_perf_throughput(measured, status)
+    if status.keys() - cases.keys() or (
+        payload["outcome"] == "pass" and status.keys() != cases.keys()
+    ):
+        raise ValueError("Light Perf result differs from selection")
+    for name, passed in status.items():
+        if not passed:
+            continue
+        gate, result = cases[name], measured.get(name)
+        if (
+            not result
+            or result["metric"] != gate["metric"]
+            or "baseline_established" in result
+            or len(result["rows"]) != len(gate["minimum"])
+            or {str(row["input_len"]) for row in result["rows"]}
+            != gate["minimum"].keys()
+            or any(
+                row["batch_size"] != gate["batch_size"]
+                or row["output_len"] != gate["output_len"]
+                or row["tokens_per_s"] < gate["minimum"][str(row["input_len"])]
+                for row in result["rows"]
+            )
+        ):
+            raise ValueError("missing or below-threshold Light Perf measurements")
 
 
 def validate_light_perf_throughput(throughput, case_status):
@@ -1009,12 +1136,13 @@ def validate_light_perf_throughput(throughput, case_status):
 
 def publish(payload, artifact, summary, console):
     payload = payload.copy()
-    throughput = (
-        payload.pop("throughput", None) if payload.get("tier") == "light_perf" else None
-    )
+    throughput = None
+    if payload.get("tier") == "light_perf":
+        throughput = payload.get("throughput")
+        if "PPU_CI_CASE_CONTRACT" not in os.environ and throughput is not None:
+            validate_light_perf_throughput(throughput, payload.get("case_status", {}))
+            payload.pop("throughput")
     validate(payload)
-    if throughput is not None:
-        validate_light_perf_throughput(throughput, payload.get("case_status", {}))
     canonical = json.dumps(payload, sort_keys=True, allow_nan=False)
     artifact.parent.mkdir(parents=True, exist_ok=True)
     with artifact.open("x", encoding="utf-8") as output:
@@ -1060,12 +1188,19 @@ def main():
                 "OAM-810E",
             }:
                 raise ValueError("invalid board check arguments")
-            contract = _policy_header(_model_policy_root() / f"{model_key}.yaml")
+            policy_path = _model_policy_root() / f"{model_key}.yaml"
+            if (
+                os.environ.get("TIER") == "model_sanity"
+                and "PPU_CI_CASE_CONTRACT" in os.environ
+            ):
+                contract = _policy_contract(policy_path)
+            else:
+                contract = _policy_header(policy_path)
             if (
                 os.environ.get("TIER") == "e2e_perf"
                 and "PPU_CI_CASE_CONTRACT" in os.environ
             ):
-                _performance_contract(_model_policy_root() / f"{model_key}.yaml")
+                _performance_contract(policy_path)
             if contract["expected_board"] != board:
                 raise ValueError("policy hardware mismatches requested board")
         except (ValueError, OSError, RecursionError, TypeError, KeyError):

@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path.cwd() / ".ppu-deepgemm-runtime"))
+sys.path.insert(0, str(Path.cwd() / "scripts/ci/ppu/deepgemm"))
 from recipe_deepgemm_cache import artifacts, keys, read_keys
 from recipe_deepgemm_usage import track_usage
 

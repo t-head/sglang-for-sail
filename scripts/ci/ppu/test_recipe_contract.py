@@ -12,6 +12,7 @@ import recipe_contract
 import recipe_publish
 import recipe_select
 import yaml
+from recipe_performance import BENCH_METRICS
 
 
 class BranchLocalEvidence(unittest.TestCase):
@@ -21,6 +22,16 @@ class BranchLocalEvidence(unittest.TestCase):
         self.policy.parent.mkdir(parents=True)
         self.golden = self.root / "test/ppu/golden"
         self.golden.mkdir()
+        self.accuracy = dict(
+            schema_version=2,
+            model="new_key",
+            chip="890p",
+            score=0.91,
+            tolerance={"mode": "band", "abs": 0.02},
+        )
+        (self.golden / "accuracy_new_key_890p.json").write_text(
+            json.dumps(self.accuracy)
+        )
         self.tier = "model_sanity"
         self.sha = "a" * 40
         self.row = {"model": "fixture", "ppu_count": 4}
@@ -47,6 +58,7 @@ class BranchLocalEvidence(unittest.TestCase):
             "nodes": 1,
             "ppu_count": 4,
             "golden_model_key": "new_key",
+            "hf_model_id": "org/model",
             "argv": ["do-not-publish"],
         }
 
@@ -64,11 +76,78 @@ class BranchLocalEvidence(unittest.TestCase):
     def test_accuracy_reads_only_planned_checked_in_golden(self):
         self.plan()
         path = self.golden / "accuracy_new_key_890p.json"
-        doc = dict(schema_version=2, model="new_key", chip="890p", score=0.91)
+        doc = self.accuracy
         path.write_text(json.dumps(doc))
         contract = recipe_publish._policy_contract(self.policy)
         self.assertEqual(contract["expected_golden_score"], 0.91)
         path.write_text(json.dumps({**doc, "chip": "810e"}))
+        with self.assertRaises(ValueError):
+            recipe_publish._policy_contract(self.policy)
+
+    def test_accuracy_plan_cannot_replace_or_relax_golden(self):
+        case = self.plan()
+        for gate in (None, {"score": 0.9, "band": 0.02}, {"score": 0.91, "band": 0.5}):
+            os.environ["PPU_CI_CASE_CONTRACT"] = json.dumps({**case, "accuracy": gate})
+            with self.subTest(gate=gate), self.assertRaises(ValueError):
+                recipe_publish._policy_contract(self.policy)
+
+    def test_light_perf_requires_the_selected_measurements(self):
+        self.tier = os.environ["TIER"] = "light_perf"
+        self.row["light_perf_case_ids"] = "decode"
+        case = dict(
+            id="decode",
+            input=dict(batch_size=8, input_len=[32, 64], output_len=16),
+            threshold=dict(
+                metric="output_throughput",
+                min_tokens_per_s={32: 10, 64: 20},
+                allowed_drop_ratio=0.1,
+            ),
+        )
+        policy = {"recipe": "fixture", "tiers": {self.tier: {"cases": [case]}}}
+        self.policy.write_text(yaml.safe_dump(policy))
+        self.plan()
+        recipe_publish._planned_case(self.policy)
+        rows = [
+            dict(batch_size=8, input_len=n, output_len=16, tokens_per_s=s)
+            for n, s in ((32, 9), (64, 18))
+        ]
+        result = dict(metric="output_throughput", rows=rows)
+        payload = dict(
+            outcome="pass", case_status={"decode": True}, throughput={"decode": result}
+        )
+        payload.update(
+            schema="ppu-sanity/v1",
+            model="fixture",
+            tier=self.tier,
+            source_sha=self.sha,
+            route="native-build + sglang-release-runtime",
+            runtime_image="@sha256:" + "b" * 64,
+            recipe_tree_sha256="c" * 64,
+            private_retention=True,
+            queue_s=0,
+        )
+        os.environ["PPU_CI_POLICY_ROOT"] = str(self.policy.parent)
+        recipe_publish.validate(payload)
+        for bad in (
+            {},
+            {"decode": dict(result, rows=rows[:1])},
+            {"decode": dict(result, rows=rows[:1] * 2)},
+            {"decode": dict(result, rows=[rows[0], dict(rows[1], tokens_per_s=17)])},
+            {"decode": dict(result, metric="prefill_throughput")},
+        ):
+            with self.subTest(measurements=bad), self.assertRaises(ValueError):
+                recipe_publish.validate(dict(payload, throughput=bad))
+
+    def test_810e_collects_only_without_a_checked_in_baseline(self):
+        self.row["board"] = os.environ["PPU_CI_BOARD"] = "OAM-810E"
+        self.resolve.return_value["hardware"] = "zhenwu_810e"
+        self.assertIsNone(self.plan()["accuracy"])
+        self.assertIsNone(
+            recipe_publish._policy_contract(self.policy)["expected_golden_score"]
+        )
+        (self.golden / "accuracy_new_key_810e.json").write_text(
+            json.dumps(dict(self.accuracy, chip="810e"))
+        )
         with self.assertRaises(ValueError):
             recipe_publish._policy_contract(self.policy)
 
@@ -129,6 +208,13 @@ class BranchLocalEvidence(unittest.TestCase):
             "recipe: test/ppu/recipes/new-format.yaml\ntiers: {e2e_perf: {deployment: 1p1d, golden_profile: chat}}\n"
         )
         self.resolve.return_value["stages"] = [dict(workload, id="test", repeats=2)]
+        rules = {
+            name: dict(direction=direction, unit=unit, value=1, tolerance_pct=10)
+            for name, (direction, unit) in BENCH_METRICS.items()
+        }
+        self.resolve.return_value["golden"] = {
+            "performance": {"test": {"metrics": rules}}
+        }
         case = self.plan()
         for nodes, width, board in (
             (1, 8, "ZW-M890P"),
@@ -148,7 +234,7 @@ class BranchLocalEvidence(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "four 8-device"),
             ):
                 recipe_publish._policy_header(self.policy)
-        reference = {"test": {"workload": workload, "metrics": {}}}
+        reference = {"test": {"workload": workload, "metrics": rules}}
         golden = dict(
             schema_version=2, model="new_key", chip="890p", performance=reference
         )
@@ -183,7 +269,6 @@ class BranchLocalEvidence(unittest.TestCase):
             "seed": 42,
         }
         self.resolve.return_value["stages"] = [dict(workload, id="test", repeats=1)]
-        self.plan()
         metrics = dict(
             output_throughput=100,
             output_throughput_per_ppu=100 / 32,
@@ -196,6 +281,10 @@ class BranchLocalEvidence(unittest.TestCase):
             if direction == "higher":
                 rule["tolerance_pct"] = 10
             rules[k] = rule
+        self.resolve.return_value["golden"] = {
+            "performance": {"test": {"metrics": rules}}
+        }
+        case = self.plan()
         path = self.golden / "performance_new_key_890p.json"
         golden = dict(
             schema_version=2,
@@ -221,6 +310,14 @@ class BranchLocalEvidence(unittest.TestCase):
             ],
         )
         recipe_publish._validate_performance(payload, self.policy)
+        with patch.dict(
+            os.environ,
+            PPU_CI_CASE_CONTRACT=json.dumps(
+                dict(case, limits={"test": {"output_throughput": 1}})
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                recipe_publish._validate_performance(payload, self.policy)
         metrics.update(output_throughput=80, output_throughput_per_ppu=80 / 32)
         with self.assertRaisesRegex(ValueError, "golden gate"):
             recipe_publish._validate_performance(payload, self.policy)

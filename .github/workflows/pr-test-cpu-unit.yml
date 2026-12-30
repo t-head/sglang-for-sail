@@ -22,16 +22,46 @@ jobs:
       label: run-ci-ppu
       ref: ${{ inputs.ref || '' }}
 
+  cpu-unit-plan:
+    needs: cpu-unit-approval
+    if: needs.cpu-unit-approval.outputs.approved == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ needs.cpu-unit-approval.outputs.sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
+          sparse-checkout: scripts/ci/ppu
+      - id: plan
+        shell: python3 -I -B {0}
+        run: |
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("scripts/ci/ppu/cpu_unit_shard_count")
+          count = path.read_text().strip() if path.exists() else "16"
+          if not re.fullmatch(r"[1-9]|1[0-6]", count):
+              raise ValueError("Expected 1 to 16 CPU unit shards")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("shards=" + json.dumps(list(range(int(count)))), file=output)
+
   cpu-unit-shard:
     name: CPU Unit Tests (shard ${{ matrix.shard }})
-    needs: cpu-unit-approval
+    needs: [cpu-unit-approval, cpu-unit-plan]
     if: needs.cpu-unit-approval.outputs.approved == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        shard: ${{ fromJSON(needs.cpu-unit-plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v4
         with:

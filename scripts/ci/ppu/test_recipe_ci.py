@@ -520,7 +520,7 @@ class TestLightPerf(unittest.TestCase):
         )
         self.assertEqual(
             cpu_shard["strategy"]["matrix"]["shard"],
-            [str(shard) for shard in range(16)],
+            "${{ fromJSON(needs.cpu-unit-plan.outputs.shards) }}",
         )
         self.assertEqual(
             cpu_shard["steps"][-1]["env"]["UNIT_TEST_SHARD_COUNT"],
@@ -926,14 +926,16 @@ class TestLightPerf(unittest.TestCase):
                                         "bash",
                                         str(
                                             REPO_ROOT
-                                            / ".ppu-deepgemm-runtime/worker.sh"
+                                            / "scripts/ci/ppu/deepgemm/worker.sh"
                                         ),
                                         case_id,
                                     ],
                                 )
                             else:
                                 self.assertNotIn(
-                                    str(REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"),
+                                    str(
+                                        REPO_ROOT / "scripts/ci/ppu/deepgemm/worker.sh"
+                                    ),
                                     argv,
                                 )
 
@@ -941,7 +943,7 @@ class TestLightPerf(unittest.TestCase):
         return subprocess.check_output(
             [
                 "bash",
-                str(root / ".ppu-deepgemm-runtime/worker.sh"),
+                str(root / "scripts/ci/ppu/deepgemm/worker.sh"),
                 case,
                 sys.executable,
                 "-I",
@@ -968,7 +970,7 @@ class TestLightPerf(unittest.TestCase):
     def test_decode_borrows_only_missing_prefill_kernels_and_exports_only_hits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            runtime = root / ".ppu-deepgemm-runtime"
+            runtime = root / "scripts/ci/ppu/deepgemm"
             shutil.copytree(DEEPGEMM_COMPONENT, runtime)
             stage = root / ".ppu-deepgemm-seed"
             publishing = sys.platform == "linux"
@@ -1018,7 +1020,7 @@ assert (cache / "kernel.needed/kernel.cubin").read_text() == "prefill"
     def test_incomplete_decode_report_preserves_snapshot_and_benchmark_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            runtime = root / ".ppu-deepgemm-runtime"
+            runtime = root / "scripts/ci/ppu/deepgemm"
             shutil.copytree(DEEPGEMM_COMPONENT, runtime)
             # Keep the outer worker's trace valid. Vary just the borrowed-kernel report.
             (runtime / "recipe_deepgemm_usage.py").write_text(
@@ -4946,7 +4948,7 @@ exit 1
             "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
         )
         self.assertIn(
-            "inputs.tier == 'fast_sanity' && 135 || 360",
+            "inputs.tier == 'fast_sanity' && 180 || 360",
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
         )
         self.assertEqual(
@@ -12607,7 +12609,10 @@ const policy = req('./ppu_approval.cjs');
                 proc, output = exec_plan(hardware, tier="unit_test")
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 unit_jobs = json.loads(output["all_models"])["include"]
-                self.assertEqual(output["ppu_unit_shard_count"], "4")
+                shard_count = int(
+                    (REPO_ROOT / "scripts/ci/ppu/ppu_unit_shard_count").read_text()
+                )
+                self.assertEqual(int(output["ppu_unit_shard_count"]), shard_count)
                 prefixes = {"ZW-M890P": "ppu-unit", "OAM-810E": "ppu-unit-810e"}
                 self.assertCountEqual(
                     [
@@ -12617,7 +12622,7 @@ const policy = req('./ppu_approval.cjs');
                     [
                         (board, f"{prefixes[board]}-{shard}", 1)
                         for board in expected_boards
-                        for shard in range(4)
+                        for shard in range(shard_count)
                     ],
                 )
 

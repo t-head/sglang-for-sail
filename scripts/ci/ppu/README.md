@@ -40,8 +40,14 @@ The reusable workflow accepts the same boolean input and a candidate `ref`.
 
 PR approval pins a commit. The hosted planner runs that commit's
 `pr_model_sanity.py`, `recipe_select.py` and policy resolver together. The PR
-merge base supplies comparison data only. Both PR and Nightly jobs build the
-wheel, select the matrix and run the workload from the tested commit.
+merge base supplies comparison data only. By default, PR and Nightly jobs build
+the wheel, select the matrix and run the workload from the tested commit.
+
+Manual image-only runs are an exception. Where supported, a blank `target_ref`
+with `skip_wheel_build=true`, an explicit image and no wheel artifact runs the
+SGLang version installed in the image. The tests come from the selected commit,
+but the image's SGLang source SHA is unverified. Build or supply the matching
+wheel when validating a serving change.
 
 A scheduled or manual dispatch from the default branch must resolve the same
 revision as the reusable release workflow. During rollout, the existing
@@ -49,8 +55,8 @@ dispatcher can resolve a newer release head after the workflow is pinned.
 Approval fails explicitly on this mismatch. Start a new dispatch to resolve
 both references again.
 
-The planner sends only per-case identity, allocation, Golden key and E2E
-workload fields to the cluster workflow. The trusted workflow checks that the
+The plan describes the case, checkpoint, allocation, measurement limits and
+expected workloads. The trusted workflow checks that the
 case matches the requested SHA, tier, model, board and allocation. It checks
 metrics against the tested commit's Golden files without importing its scripts
 or parsing its Recipe and Policy YAML. Approval, private image settings, job
@@ -58,6 +64,27 @@ submission and public evidence validation stay in the trusted workflow.
 
 A PR opened before these entry points were introduced must rebase to include
 them. A missing planner fails the run. No other version supplies a fallback.
+
+### What follows the tested commit
+
+Files in `scripts/ci/ppu/` control CPU and PPU test partitioning
+(`cpu_unit_shard_count`, `ppu_unit_shard_count`), offline packages
+(`ppu_unit_requirements.txt`, `evalscope_version`) and test budgets in minutes
+(`job_timeouts.json`). Each tier can set `execution` and, for sanity jobs,
+`queue`. A `models` map can override these values by policy key. The cluster
+runner enforces the approved resource ceilings. Each release has its own
+Nightly concurrency group per hardware pool.
+
+The protected workflow owns cluster admission, image validation and the
+private configuration digest. To validate a new private configuration before
+merging, an administrator can set the repository variable
+`PPU_CI_CONFIG_V101_<HEAD_SHA>` to the exact 64-character digest of a
+provisioned configuration. Replace `<HEAD_SHA>` with the full PR commit ID.
+Start a new PR run and remove the variable after testing. Both the PR
+preflight and the nested Nightly executor use this pin. New commits, pushes
+and scheduled runs use the release default unless separately authorized.
+The PR cannot supply a private path, grant itself access, or disable checksum
+verification.
 
 ## Model Sanity execution interface for approved PRs
 
@@ -82,11 +109,17 @@ required group cannot produce a successful `model-sanity-result` output.
 The caller owns case selection, the empty-plan decision and the required
 merge check. Manual dispatch and full Nightly keep their existing inputs.
 
+The dispatcher verifies `execution-result`, `execution-sha`, `wheel-artifact-id`,
+`wheel-build-attempt` and `executed-model-matrix` from the protected release.
+It checks the artifact ID against the Actions run. Renaming display labels
+does not change this interface. A preflight or a deduplicated skip cannot
+attest to execution.
+
 ## Registered Unit Tests
 
 In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
 select the workflow branch, and set `tier` to `cpu_unit_test` or
-`ppu_unit_test`. The CPU suite starts 16 shards on hosted Linux runners.
+`ppu_unit_test`. By default, the CPU suite starts 16 shards on hosted Linux runners.
 PPU CI starts four single-card shards on each board. Both boards use
 `extra-test-1-gpu-ppu`. In a test file's `register_ppu_ci` call, use a single
 `est_time` in seconds when the boards share an estimate, or a mapping such as
@@ -321,10 +354,9 @@ Use a runner configured for reviewed public PR revisions with public-safe runner
 
 ### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
 
-DeepGEMM cache code lives in `scripts/ci/ppu/deepgemm/` alongside the cluster
-runner. Both come from the same trusted workflow commit. The runner stages
-the worker files in the Pod source bundle and publishes snapshots only after
-result validation. PR selftests exercise the copy in the tested commit.
+DeepGEMM workers use `scripts/ci/ppu/deepgemm/` from the tested commit.
+Only the trusted runner can restore shared snapshots and publish new ones
+after validating the results.
 Release workflow triggers accept `release/**`; protected
 pushes publish only for their own ref.
 
