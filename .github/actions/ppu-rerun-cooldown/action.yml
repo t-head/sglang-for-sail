@@ -7,10 +7,15 @@ inputs:
   require-multinode:
     description: Also verify the separate multi-node approval
     default: 'false'
+outputs:
+  denial-reason:
+    description: Explicit policy denial (cooldown or approval), empty on success or API failure
+    value: ${{ steps.guard.outputs.denial-reason }}
 runs:
   using: composite
   steps:
     - uses: actions/github-script@v8
+      id: guard
       env:
         COOLDOWN_ACTION_PATH: ${{ github.action_path }}
         APPROVAL_LABEL: ${{ inputs.approval-label }}
@@ -19,8 +24,11 @@ runs:
         retries: 3
         script: |
           const {guardAttempt} = require(process.env.COOLDOWN_ACTION_PATH + '/cooldown.cjs');
-          const message = await guardAttempt({
+          const denial = await guardAttempt({
             github, context, attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
             label: process.env.APPROVAL_LABEL, requireMultinode: process.env.REQUIRE_MULTINODE === 'true',
           });
-          if (message) core.setFailed(message);
+          if (denial) {
+            core.setOutput('denial-reason', denial.reason);
+            core.setFailed(denial.message);
+          }

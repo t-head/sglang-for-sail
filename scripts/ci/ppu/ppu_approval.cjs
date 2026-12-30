@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // This module runs on a GitHub-hosted runner from the trusted workflow revision.
 const {execFileSync} = require("node:child_process");
-const {hasSlashApproval, stillCurrent} = require("./ppu_slash_approval.cjs");
+const {slashApprover, stillCurrent} = require("./ppu_slash_approval.cjs");
 
 const DENIED = Object.freeze({approved: false, sha: ""});
 const BOT_LOGIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\[bot\]$/;
@@ -187,13 +187,14 @@ function isDocumentationOnly(git, base, head) {
   return stats.length > 0 && !/^-\t/m.test(stats);
 }
 
-async function approvedPullRequest(github, context, label, ref) {
+async function approvedPullRequest(github, context, label, ref, requireMultinode) {
   const current = await currentPullRequest(github, context, ref);
   if (!current.pr) return current;
   const {pr, targetBranch} = current;
   if (pr.draft) return deny("draft_pr");
-  if (!hasLabel(pr.labels, label)) {
-    return label === "run-ci-ppu" && hasLabel(pr.labels, "run-ci")
+  const labels = requireMultinode ? [label, "run-ci-ppu-multinode"] : [label];
+  if (!labels.every(name => hasLabel(pr.labels, name))) {
+    return label === "run-ci-ppu" && !hasLabel(pr.labels, label) && hasLabel(pr.labels, "run-ci")
       ? deny("missing_label_has_run_ci")
       : deny("missing_label");
   }
@@ -210,11 +211,10 @@ async function approvedPullRequest(github, context, label, ref) {
   const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
     ...context.repo, issue_number: pr.number, per_page: 100,
   });
-  const lastLabel = timeline.findLast(item =>
-    (item.event === "labeled" || item.event === "unlabeled") &&
-    item.label?.name === label
-  );
-  if (lastLabel?.event !== "labeled") return deny("missing_label_event");
+  const events = labels.map(name => timeline.findLast(item =>
+    (item.event === "labeled" || item.event === "unlabeled") && item.label?.name === name
+  ));
+  if (events.some(item => item?.event !== "labeled")) return deny("missing_label_event");
 
   // Repository activity timestamps are server receipt times. Commit dates can
   // predate a push or stay unchanged when a branch is force-pushed back.
@@ -232,26 +232,27 @@ async function approvedPullRequest(github, context, label, ref) {
   const change = Array.isArray(changes) ? changes[0] : null;
   if (!change) return deny("head_activity_unavailable");
   if (change.ref !== branchRef || change.after !== pr.head.sha) return deny("head_activity_mismatch");
-  const labelTime = Date.parse(lastLabel.created_at);
   const pushTime = Date.parse(change.timestamp);
-  if (!Number.isFinite(labelTime) || !Number.isFinite(pushTime)) {
-    return deny("activity_timestamp_invalid");
+  const approvals = [];
+  for (const lastLabel of events) {
+    const labelTime = Date.parse(lastLabel.created_at);
+    if (!Number.isFinite(labelTime) || !Number.isFinite(pushTime)) return deny("activity_timestamp_invalid");
+    const actor = lastLabel.actor?.login;
+    const approver = labelTime > pushTime && await canWrite(github, context.repo, actor)
+      ? actor
+      : await slashApprover(github, context.repo, pr, lastLabel.label.name, timeline, lastLabel, pushTime, canWrite);
+    if (!approver) return deny(labelTime > pushTime ? "label_actor_not_authorized" : "stale_label");
+    approvals.push({lastLabel, approver});
   }
-  if ((labelTime > pushTime && await canWrite(github, context.repo, lastLabel.actor?.login)) ||
-      await hasSlashApproval(github, context.repo, pr, label, timeline, lastLabel, pushTime, canWrite)) {
-    if (["run-ci-ppu", "run-ci-ppu-e2e-perf", "run-ci-ppu-multinode"].includes(label) &&
-        !await stillCurrent(github, context.repo, pr, label, lastLabel, change)) {
-      return deny("pr_metadata_mismatch");
-    }
-    if (label === "run-ci-ppu" || label === "run-ci-ppu-e2e-perf") {
-      // A force-push can restore a previous SHA. Only this activity identifies
-      // the push for which the dispatcher may recover a run or reuse a plan.
-      if (!Number.isSafeInteger(change.id) || change.id <= 0) return deny("head_activity_unavailable");
-      return {approved: true, sha: pr.head.sha, targetBranch, pushId: String(change.id)};
-    }
-    return {approved: true, sha: pr.head.sha, targetBranch};
+  // Validate every required label against one final snapshot after all permission checks.
+  if (!await stillCurrent(github, context.repo, pr, approvals, change, canWrite)) return deny("pr_metadata_mismatch");
+  if (label === "run-ci-ppu" || label === "run-ci-ppu-e2e-perf") {
+    // A force-push can restore a previous SHA. Only this activity identifies
+    // the push for which the dispatcher may recover a run or reuse a plan.
+    if (!Number.isSafeInteger(change.id) || change.id <= 0) return deny("head_activity_unavailable");
+    return {approved: true, sha: pr.head.sha, targetBranch, pushId: String(change.id)};
   }
-  return deny(labelTime > pushTime ? "label_actor_not_authorized" : "stale_label");
+  return {approved: true, sha: pr.head.sha, targetBranch};
 }
 
 async function approvedTargetBranch(github, repo, branch) {
@@ -286,14 +287,16 @@ async function approvedCrossBranchTarget(github, repo, ref) {
     : DENIED;
 }
 
-async function resolveInternal({github, context, label, ref = "", workflowSha = "", allowedDispatchBots = ""}) {
+async function resolveInternal({
+  github, context, label, ref = "", workflowSha = "", allowedDispatchBots = "", requireMultinode = false,
+}) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
       !ALLOWED_LABELS.has(label)) return DENIED;
   if (label === "run-ci-ppu-e2e-perf" && context.eventName !== "pull_request_target") return DENIED;
 
   if (context.eventName === "pull_request_target") {
-    return approvedPullRequest(github, context, label, ref);
+    return approvedPullRequest(github, context, label, ref, requireMultinode);
   }
   if (!context.ref.startsWith("refs/heads/") || !isSha(context.sha)) return DENIED;
   const branch = context.ref.slice("refs/heads/".length);
