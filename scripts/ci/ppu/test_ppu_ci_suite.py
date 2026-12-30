@@ -382,7 +382,11 @@ class TestPPUCIWorkflow(unittest.TestCase):
                     "recipe-sanity-multinode",
                 ),
             ),
-            ("pr-test-cpu-unit", "cpu-unit-approval", ("cpu-unit-shard",)),
+            (
+                "pr-test-cpu-unit",
+                "cpu-unit-approval",
+                ("cpu-unit-plan", "cpu-unit-shard"),
+            ),
         ):
             workflow = yaml.safe_load((root / f"{name}.yml").read_text())
             jobs = workflow["jobs"]

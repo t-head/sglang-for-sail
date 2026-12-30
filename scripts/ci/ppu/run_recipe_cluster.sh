@@ -743,7 +743,7 @@ PY
                 fi
             fi
             if [[ "$mode" == e2e_perf ]]; then
-                EXEC_TIMEOUT_MINUTES=330
+                EXEC_TIMEOUT_MINUTES=${PPU_CI_E2E_PERF_EXEC_TIMEOUT_MINUTES:-330}
                 if [[ "$forward_exec_timeout" == true ]]; then
                     if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
                         phase runner_preflight
@@ -757,8 +757,8 @@ PY
                 export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
             fi
             # Allow cold prefill and decode server starts in the same allocation.
-            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=170
-            [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=100
+            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=${PPU_CI_LIGHT_PERF_EXEC_TIMEOUT_MINUTES:-170}
+            [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=${PPU_CI_UNIT_TEST_EXEC_TIMEOUT_MINUTES:-100}
             INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
             resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
                 --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
@@ -844,7 +844,7 @@ import sys
 from pathlib import PurePosixPath
 
 sys.path.insert(0, os.environ.get("SCRIPT_DIR") or "scripts/ci/ppu")
-from recipe_cluster_config import PINNED_MODEL_REVISION_SPECS
+from recipe_cluster_config import pinned_revision
 
 keys = ["TIER", "PPU_CI_SOURCE_SHA", "PPU_CI_WORKER_ARTIFACT_DIR"]
 if os.environ["TIER"] == "legacy":
@@ -886,7 +886,7 @@ if stop_grace is not None and stop_grace != "":
         raise ValueError("invalid worker input")
     values["PPU_CI_POD_STOP_GRACE_SECONDS"] = stop_grace
 if os.environ["TIER"] != "legacy":
-    spec = PINNED_MODEL_REVISION_SPECS.get(os.environ["MODEL_KEY"])
+    spec = pinned_revision(os.environ)
     if spec is not None:
         revision_key, pinned_repo = spec
         revision = os.environ[revision_key]

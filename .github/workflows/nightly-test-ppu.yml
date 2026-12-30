@@ -51,6 +51,11 @@ on:
         default: ''
   workflow_call:
     outputs:
+      executed:
+        description: True only after a nonempty plan runs and publishes verified results
+        value: >-
+          ${{ jobs.plan.result == 'success' && jobs.recipe-sanity-finish.result == 'success' &&
+            jobs.recipe-sanity-finish.outputs.result == 'success' && 'true' || 'false' }}
       sanity-result:
         value: ${{ inputs.tier == 'cluster_preflight' && jobs.cluster-preflight.outputs.result || (jobs.plan.outputs.deduped-noop == 'true' && 'success' || jobs.recipe-sanity-finish.outputs.result) }}
     inputs:
@@ -110,20 +115,23 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Serialize Nightly runs per hardware pool; omitted hardware_filter on Nightly
-  # defaults to zhenwu_m890 so legacy callers share sglang-ppu-nightly-m890.
+  # Serialize only runs of this release on the same hardware pool.
   group: ${{ inputs.collection != 'e2e_perf' && (inputs.tier || 'model_sanity') == 'model_sanity' &&
     (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
     (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@') ||
      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@')) &&
-    ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
-     ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890') ||
+    ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e-v100') ||
+     ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890-v100') ||
      format('sglang-ppu-nightly-invalid-{0}', github.run_id)) ||
     format('ppu-{0}-{1}-{2}', inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier || 'model_sanity', github.ref, github.run_id) }}
   queue: max
 
 env:
-  PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+  # Only a repository administrator can stage a different pin for this release and exact head.
+  PPU_CI_K8S_CONFIG_SHA256: >-
+    ${{ (github.event_name == 'pull_request_target' &&
+      vars[format('PPU_CI_CONFIG_V100_{0}', github.event.pull_request.head.sha)]) ||
+      '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7' }}
   GIT_CONFIG_NOSYSTEM: '1'
   TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
 
@@ -211,6 +219,7 @@ jobs:
       source-sha: ${{ steps.plan.outputs.source }}
       pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
       contracts: ${{ steps.contracts.outputs.cases }}
+      timeouts: ${{ steps.timeouts.outputs.json }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
       has-single-node: ${{ steps.plan.outputs.has_single_node }}
@@ -224,6 +233,7 @@ jobs:
       skip-wheel-install: ${{ steps.plan.outputs.skip_wheel_install }}
       deduped-noop: ${{ steps.plan.outputs.deduped_noop }}
       no-perf-cases: ${{ steps.plan.outputs.no_perf_cases }}
+      evalscope-version: ${{ steps.plan.outputs.evalscope_version }}
       unit-test-deps: ${{ steps.unit-test-deps.outputs.artifact-id }}
     steps:
       - name: Recheck PPU approval and cooldown on partial reruns
@@ -248,6 +258,11 @@ jobs:
       - name: Validate policies and public failure fixtures
         if: github.event_name != 'workflow_dispatch' || inputs.collection != 'e2e_perf'
         run: python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+      - name: Read test budgets from the selected commit
+        id: timeouts
+        run: |
+          limits=$(jq -ce -s 'if length == 1 then .[0] else error("Invalid budgets") end' scripts/ci/ppu/job_timeouts.json)
+          echo "json=$limits" >> "$GITHUB_OUTPUT"
       - name: Select models and candidate wheel inputs
         id: plan
         env:
@@ -361,6 +376,14 @@ jobs:
               --jq '.[].filename' > "$changed_files_tmp"
             select_args+=(--changed-files-file "$changed_files_tmp")
           fi
+          if [[ "$TIER" == model_sanity ]]; then
+            version=1.15.0
+            if [[ -f scripts/ci/ppu/evalscope_version ]]; then
+              version=$(<scripts/ci/ppu/evalscope_version)
+            fi
+            [[ "$version" =~ ^[0-9]+(\.[0-9]+){2}$ ]] || exit 2
+            printf 'evalscope_version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          fi
           if [[ "$TIER" == unit_test ]]; then
             if [[ ! -f scripts/ci/ppu/run_unit_suite.sh ]]; then
               echo "::error::The target revision must contain the PPU unit-test runner" >&2
@@ -369,9 +392,9 @@ jobs:
             # Older target revisions run two shards per board.
             shard_count=2
             if [[ -f scripts/ci/ppu/ppu_unit_shard_count ]]; then
-              read -r shard_count < scripts/ci/ppu/ppu_unit_shard_count
+              shard_count=$(<scripts/ci/ppu/ppu_unit_shard_count)
             fi
-            [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
+            [[ "$shard_count" =~ ^[1-4]$ ]] || exit 2
             all_models=$(jq -cn --argjson count "$shard_count" '{include: [
               ("ZW-M890P", "OAM-810E") as $board | range($count) as $shard |
               (if $board == "OAM-810E" then "ppu-unit-810e" else "ppu-unit" end) as $prefix |
@@ -585,9 +608,21 @@ jobs:
           printf 'cases=%s\n' "$(jq -c . <<< "$contracts")" >> "$GITHUB_OUTPUT"
       - name: Prepare offline test dependencies for PPU workers
         if: env.TIER == 'unit_test'
+        env:
+          SHARD_COUNT: ${{ steps.plan.outputs.ppu_unit_shard_count }}
         run: |
-          python3 -m pip wheel --only-binary=:all: --wheel-dir unit-test-deps pytest tabulate
-          echo "${{ steps.plan.outputs.ppu_unit_shard_count }}" > unit-test-deps/ppu_unit_shard_count
+          set -euo pipefail
+          [[ "$SHARD_COUNT" =~ ^[1-4]$ ]] || exit 2
+          packages=(pytest tabulate)
+          if [[ -f scripts/ci/ppu/ppu_unit_requirements.txt ]]; then
+            mapfile -t packages < scripts/ci/ppu/ppu_unit_requirements.txt
+          fi
+          (( ${#packages[@]} > 0 )) || exit 2
+          for package in "${packages[@]}"; do
+            [[ "$package" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(==[0-9]+(\.[0-9]+)*)?$ ]] || exit 2
+          done
+          python3 -m pip wheel --only-binary=:all: --wheel-dir unit-test-deps "${packages[@]}"
+          printf '%s\n' "$SHARD_COUNT" > unit-test-deps/ppu_unit_shard_count
       - name: Upload offline test dependencies
         if: env.TIER == 'unit_test'
         id: unit-test-deps
@@ -678,17 +713,20 @@ jobs:
         with:
           python-version: '3.12'
       - name: Prepare the isolated offline EvalScope wheelhouse
+        env:
+          VERSION: ${{ needs.plan.outputs.evalscope-version }}
         run: |
           set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){2}$ ]] || exit 2
           umask 077
           mkdir evalscope-wheels
           test_env="$RUNNER_TEMP/evalscope-check"
           if ! {
             python3 -m pip wheel --index-url https://pypi.org/simple \
-              --wheel-dir evalscope-wheels 'evalscope==1.15.0' &&
+              --wheel-dir evalscope-wheels "evalscope==$VERSION" &&
             python3 -m venv "$test_env" &&
             "$test_env/bin/python" -m pip install --no-index \
-              --find-links evalscope-wheels 'evalscope==1.15.0' &&
+              --find-links evalscope-wheels "evalscope==$VERSION" &&
             "$test_env/bin/python" -c 'from evalscope import TaskConfig, run_task'
           } > "$RUNNER_TEMP/evalscope-wheelhouse.log" 2>&1; then
             echo "::error::Offline EvalScope wheelhouse validation failed"
@@ -731,6 +769,7 @@ jobs:
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || (needs.plan.outputs.tier != 'e2e_perf' && '8' || '') }}
+      PPU_CI_JOB_TIMEOUTS: ${{ needs.plan.outputs.timeouts || 'invalid' }}
       PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
@@ -983,6 +1022,7 @@ jobs:
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      PPU_CI_JOB_TIMEOUTS: ${{ needs.plan.outputs.timeouts || 'invalid' }}
       PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
@@ -1235,6 +1275,7 @@ jobs:
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
       RECIPE_NNODES: ${{ matrix.nnodes }}
+      PPU_CI_JOB_TIMEOUTS: ${{ needs.plan.outputs.timeouts || 'invalid' }}
       PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}

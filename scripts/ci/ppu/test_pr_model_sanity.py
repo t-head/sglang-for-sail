@@ -722,6 +722,7 @@ class ChangedFileRulesTest(unittest.TestCase):
         attention = "deepseek_common/attention_forward_methods/"
         for files, expected in (
             (["qwen2_moe.py"], {"fixture-decode"}),
+            (["deepseek_v41_vit.py"], {self.baseline}),
             (["deepseek_common/cp_moe_fp8_transport.py"], {"fixture-glm"}),
             (["deepseek_v2.py"], shared),
             (["deepseek_common/__init__.py"], shared | {"fixture-minimax"}),

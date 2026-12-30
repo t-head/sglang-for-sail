@@ -30,7 +30,7 @@ export TRANSFORMERS_OFFLINE=1 SGLANG_IS_IN_CI=1 PYTHONDONTWRITEBYTECODE=1
 export SGLANG_DG_CACHE_DIR="$jit_dir/sglang" DG_JIT_CACHE_DIR="$jit_dir/deepgemm"
 export DG_CACHE_DIR="$jit_dir/deepgemm" TRITON_CACHE_DIR="$jit_dir/triton"
 if [[ "${2:-}" == fast_sanity && -n "${PPU_CI_DEEPGEMM_SEED_MODE:-}" ]]; then
-    source "$source_dir/.ppu-deepgemm-runtime/worker.sh"
+    source "$source_dir/scripts/ci/ppu/deepgemm/worker.sh"
     deepgemm_worker_prepare
 fi
 mkdir -p "$SGLANG_DG_CACHE_DIR" "$DG_JIT_CACHE_DIR" "$TRITON_CACHE_DIR"
@@ -56,15 +56,17 @@ if [[ "$skip_wheel_install" == false ]]; then
     python3 -I -B "$checker" check "$artifact_dir/dependencies-before.json" "$artifact_dir/dependencies-after.json"
 fi
 if [[ "${2:-}" == unit_test ]]; then
-    python3 -I -B -m pip install --no-index --find-links unit-test-deps pytest tabulate
+    python3 -I -B -m pip install --no-index --find-links unit-test-deps -r scripts/ci/ppu/ppu_unit_requirements.txt
 fi
 if [[ "${2:-}" == model_sanity && -n "${PPU_CI_EVAL_WHEEL_DIR:-}" ]]; then
     phase eval_environment
     (cd "$PPU_CI_EVAL_WHEEL_DIR" && sha256sum -- *.whl | cmp -s SHA256SUMS -)
+    version=$(<scripts/ci/ppu/evalscope_version)
+    [[ "$version" =~ ^[0-9]+(\.[0-9]+){2}$ ]] || exit 2
     eval_dir=$(mktemp -d)
     cleanup_dirs+=("$eval_dir")
     python3 -I -B -m pip install --no-index --ignore-installed --target "$eval_dir" \
-        --find-links "$PPU_CI_EVAL_WHEEL_DIR" 'evalscope==1.15.0'
+        --find-links "$PPU_CI_EVAL_WHEEL_DIR" "evalscope==$version"
     export PPU_CI_EVAL_SITE="$eval_dir"
     python3 -I -S -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from evalscope import TaskConfig, run_task' "$eval_dir"
 fi

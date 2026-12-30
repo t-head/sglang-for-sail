@@ -5,10 +5,44 @@ import json
 import os
 import re
 
-from ppu_recipe import DEFAULT_POLICY_ROOT
-from recipe_performance import BENCH_WORKLOAD_FIELDS
-from recipe_policy import resolve_test
+from ppu_recipe import DEFAULT_POLICY_ROOT, GSM8K_GOLDEN_BAND_ABS, golden_path_for
+from recipe_performance import BENCH_WORKLOAD_FIELDS, performance_limits
+from recipe_policy import load_policy, resolve_test
 from recipe_select import BOARD_BY_HARDWARE
+
+
+def _accuracy_gate(resolved):
+    relative, chip = golden_path_for(resolved)
+    path = DEFAULT_POLICY_ROOT.parents[2] / relative
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+        raise ValueError("missing checked-in accuracy golden")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        doc["model"] != resolved["golden_model_key"]
+        or doc["chip"] != chip
+        or doc["tolerance"] != {"mode": "band", "abs": GSM8K_GOLDEN_BAND_ABS}
+        or type(doc["score"]) not in (int, float)
+        or not 0 <= doc["score"] <= 1
+    ):
+        raise ValueError("invalid accuracy golden")
+    return {"score": doc["score"], "band": GSM8K_GOLDEN_BAND_ABS}
+
+
+def _light_gate(case):
+    shape, threshold = case["input"], case["threshold"]
+    collecting = threshold.get("baseline_established") is False
+    floor = 0 if collecting else threshold["min_tokens_per_s"]
+    ratio = 1 - threshold.get("allowed_drop_ratio", 0)
+    return {
+        **({"baseline_established": False} if collecting else {}),
+        "metric": threshold["metric"],
+        "batch_size": shape["batch_size"],
+        "output_len": shape["output_len"],
+        "minimum": {
+            str(length): (floor[length] if isinstance(floor, dict) else floor) * ratio
+            for length in shape["input_len"]
+        },
+    }
 
 
 def case_contract(row, tier, sha):
@@ -46,7 +80,19 @@ def case_contract(row, tier, sha):
     }
     if tier in {"model_sanity", "e2e_perf"}:
         result["golden_model_key"] = resolved.get("golden_model_key")
+    if tier == "model_sanity":
+        result["accuracy"] = _accuracy_gate(resolved)
+    if tier == "light_perf":
+        policy = load_policy(path, tier=tier)
+        selected = policy["tiers"][tier]["cases"]
+        if cases != [case["id"] for case in selected]:
+            raise ValueError("Light Perf selection differs from policy")
+        result["light"] = {case["id"]: _light_gate(case) for case in selected}
     if tier == "e2e_perf":
+        result["limits"] = {
+            name: performance_limits(stage["metrics"])
+            for name, stage in resolved["golden"]["performance"].items()
+        }
         result["deployment"] = resolved["deployment"]
         result["golden_profile"] = resolved.get("golden_profile")
         result["stages"] = [
