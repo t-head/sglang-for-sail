@@ -3,7 +3,7 @@ ppu:
   framework: sglang
   visibility: public
   assets: {model: qwen3.8-2.4t-a95b-810e-w8a8, tokenizer: qwen3.8-2.4t-a95b-810e-w8a8}
-  hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-W8A8-INT8
+  hf_model_id: T-HEAD/Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
   served_name: qwen3.8-2.4t-a95b-810e-w8a8
   topology: {kind: single_node, nodes: 1, devices_per_node: 16}
   external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]

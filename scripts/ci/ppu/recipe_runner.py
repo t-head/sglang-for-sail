@@ -248,6 +248,29 @@ def _pp_layer_indices(
     return start, start + base_layers
 
 
+def _optional_metadata(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        # SGLang owns format validation, including custom checkpoint layouts.
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _checkpoint_weight_map(snapshot: Path) -> dict[str, str]:
+    index = _optional_metadata(snapshot / "model.safetensors.index.json")
+    mapping = index.get("weight_map")
+    if not isinstance(mapping, dict):
+        return {}
+    for name in {v for v in mapping.values() if isinstance(v, str)}:
+        rel = Path(name)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"invalid shard path in safetensors index: {name}")
+    return mapping if all(isinstance(v, str) for v in mapping.values()) else {}
+
+
 def select_pp_stage_shards(
     snapshot: Path,
     *,
@@ -256,11 +279,10 @@ def select_pp_stage_shards(
     server_env: dict[str, str] | None = None,
 ) -> tuple[list[Path], tuple[int, int], int]:
     """Return the safetensors shards needed by this pipeline-parallel stage."""
-    config_path = snapshot / "config.json"
-    index_path = snapshot / "model.safetensors.index.json"
-    if not config_path.is_file() or not index_path.is_file():
+    weight_map = _checkpoint_weight_map(snapshot)
+    if not weight_map:
         return [], (0, 0), 0
-    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    cfg = _optional_metadata(snapshot / "config.json")
     num_layers = cfg.get("num_hidden_layers")
     if num_layers is None and isinstance(cfg.get("text_config"), dict):
         num_layers = cfg["text_config"].get("num_hidden_layers")
@@ -270,9 +292,6 @@ def select_pp_stage_shards(
         num_layers, pp_size=pp_size, pp_rank=pp_rank, server_env=server_env
     )
 
-    weight_map = json.loads(index_path.read_text(encoding="utf-8")).get(
-        "weight_map", {}
-    )
     all_files = set(weight_map.values())
     layer_re = re.compile(r"(?:^|\.)layers\.(\d+)\.")
     selected_names: set[str] = set()
@@ -296,10 +315,7 @@ def select_pp_stage_shards(
 
     paths: list[Path] = []
     for rel_file in sorted(selected_names):
-        rel = Path(rel_file)
-        if rel.is_absolute() or ".." in rel.parts:
-            raise ValueError(f"invalid shard path in safetensors index: {rel_file}")
-        candidate = snapshot / rel
+        candidate = snapshot / rel_file
         if candidate.is_file():
             paths.append(candidate)
     return paths, (start, end), len(all_files)
@@ -1371,7 +1387,7 @@ def _model_revision(repo_id):
 
 
 def _dataset_checkpoint(repo_id):
-    """Look only in the dataset's conventional owner[/version]/name layout."""
+    """Resolve a unique owner/[subdirectory/]name inside the dataset."""
     cache_root = os.environ.get("PPU_CI_HF_CACHE_ROOT")
     if not cache_root or repo_id.count("/") != 1:
         return None
@@ -1384,33 +1400,48 @@ def _dataset_checkpoint(repo_id):
         raise ValueError("out-of-tree dataset checkpoint owner")
     candidates = [parent / name]
     candidates.extend(
-        version / name
-        for version in parent.iterdir()
-        if re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*", version.name)
+        child / name
+        for child in parent.iterdir()
+        if not child.is_symlink() and child.is_dir()
     )
     matches = [path for path in candidates if path.is_dir()]
     if not matches:
         return None
-    if len(matches) != 1 or not matches[0].resolve().is_relative_to(root.resolve()):
+    if len(matches) != 1 or not matches[0].resolve().is_relative_to(parent.resolve()):
         raise ValueError("ambiguous or out-of-tree dataset checkpoint")
     return matches[0]
 
 
-def _local_checkpoint(path, *, require_weights):
-    if not path.is_absolute() or ".." in path.parts or not path.is_dir():
-        raise ValueError("local checkpoint directory is unavailable")
-    path = path.resolve(strict=True)
-    files = _validate_checkpoint(path, require_weights=require_weights)
-    # Track the metadata and shard inventory without reading entire model weights.
+def _checkpoint_directory(path):
+    if (
+        not path.is_absolute()
+        or ".." in path.parts
+        or not path.is_dir()
+        or not os.access(path, os.R_OK | os.X_OK)
+    ):
+        raise ValueError("checkpoint directory is unavailable")
+    return path.resolve(strict=True)
+
+
+def _local_checkpoint(path):
+    path = _checkpoint_directory(path)
+    # Compare the inventory across ranks without reading weight contents.
     digest = hashlib.sha256()
-    for name in sorted(files):
-        file = path / name
-        if not file.resolve(strict=True).is_relative_to(path):
-            raise ValueError("local checkpoint file outside model directory")
+    for file in sorted(path.rglob("*")):
+        name = file.relative_to(path).as_posix()
+        if file.is_symlink():
+            target = file.resolve()
+            if not target.is_relative_to(path):
+                raise ValueError("local checkpoint file outside model directory")
+            digest.update(json.dumps([name, str(target.relative_to(path))]).encode())
+            continue
         info = file.stat()
+        if not stat.S_ISREG(info.st_mode):
+            continue
         digest.update(json.dumps([name, info.st_size, info.st_mtime_ns]).encode())
         if name in {"config.json", "model.safetensors.index.json", "tokenizer.json"}:
             digest.update(file.read_bytes())
+    _checkpoint_weight_map(path)
     revision = "local:" + digest.hexdigest()
     print(f"Using local checkpoint {revision}", flush=True)
     return str(path), revision
@@ -1430,7 +1461,7 @@ def _offline_hf_revision(repo_id):
         return None
 
 
-def cached_model_path(repo_id, revision, *, require_weights=True):
+def cached_model_path(repo_id, revision):
     _validate_hf_model_id(repo_id, context="checkpoint")
     # The Hub limits the name component to 96 characters. Longer names
     # identify raw checkpoints only, even when the Hub cache is mounted.
@@ -1440,9 +1471,7 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
     if pinned and local_only:
         raise ValueError("a local-only checkpoint cannot use a pinned HF revision")
     if not pinned and os.environ.get("PPU_CI_CHECKPOINT_REPO") == repo_id:
-        return _local_checkpoint(
-            Path(os.environ["PPU_CI_CHECKPOINT_PATH"]), require_weights=require_weights
-        )
+        return _local_checkpoint(Path(os.environ["PPU_CI_CHECKPOINT_PATH"]))
     if not pinned and not local_only:
         revision = _offline_hf_revision(repo_id)
 
@@ -1451,7 +1480,7 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
         if local is not None:
             if revision is not None:
                 print("Invalid refs/main, trying dataset checkpoint", flush=True)
-            return _local_checkpoint(local, require_weights=require_weights)
+            return _local_checkpoint(local)
         if revision is not None:
             raise ValueError("expected a pinned model snapshot")
         source = (
@@ -1474,49 +1503,9 @@ def cached_model_path(repo_id, revision, *, require_weights=True):
     )
     if snapshot.name != revision:
         raise ValueError("expected a pinned model snapshot")
-    _validate_checkpoint(snapshot, require_weights=require_weights)
-    return str(snapshot.resolve(strict=True)), revision
-
-
-def _validate_checkpoint(snapshot, *, require_weights):
-    files = {"config.json", "tokenizer.json"}
-    config_path = snapshot / "config.json"
-    if not config_path.is_file() or not config_path.stat().st_size:
-        raise ValueError("offline model snapshot lacks config metadata")
-    tokenizer = snapshot / "tokenizer.json"
-    if not tokenizer.is_file() or not tokenizer.stat().st_size:
-        config = json.loads(config_path.read_text())
-        kimi_tokenizer_files = (
-            "tokenizer_config.json",
-            "tiktoken.model",
-            "tokenization_kimi.py",
-            "tool_declaration_ts.py",
-        )
-        if config.get("model_type") != "kimi_k25" or any(
-            not (snapshot / name).is_file() or (snapshot / name).stat().st_size == 0
-            for name in kimi_tokenizer_files
-        ):
-            raise ValueError("offline model snapshot lacks tokenizer metadata")
-        files.remove("tokenizer.json")
-        files.update(kimi_tokenizer_files)
-    if require_weights:
-        try:
-            index_text = (snapshot / "model.safetensors.index.json").read_text()
-        except FileNotFoundError:
-            shards = {"model.safetensors"}
-        else:
-            files.add("model.safetensors.index.json")
-            shards = set(json.loads(index_text)["weight_map"].values())
-        if not shards or any(
-            Path(name).is_absolute()
-            or ".." in Path(name).parts
-            or not (snapshot / name).is_file()
-            or (snapshot / name).stat().st_size == 0
-            for name in shards
-        ):
-            raise ValueError("offline model snapshot has missing shards")
-        files.update(shards)
-    return files
+    snapshot = _checkpoint_directory(snapshot)
+    _checkpoint_weight_map(snapshot)
+    return str(snapshot), revision
 
 
 def _resolve_gang_snapshot(
@@ -2917,17 +2906,9 @@ def run_light_perf(policy_path, assets_map, queue_s):
     snapshot_revision = None
     if assets_map is None:
         phase("model_cache_check")
-        # Cases share a checkpoint, but a dummy prefill may be paired with
-        # real-weight decode. Validate the snapshot before starting either.
-        configs = [
-            resolve_test(policy_path, tier="light_perf", case_id=case["id"])
-            for case in cases
-        ]
-        config = configs[0]
+        config = resolve_test(policy_path, tier="light_perf", case_id=cases[0]["id"])
         model_path, snapshot_revision = cached_model_path(
-            config["hf_model_id"],
-            _model_revision(config["hf_model_id"]),
-            require_weights=any(not plan["dummy_weights"] for plan in configs),
+            config["hf_model_id"], _model_revision(config["hf_model_id"])
         )
         assets_map = RESULTS.parent / "light-perf-assets.json"
         assets_map.write_text(

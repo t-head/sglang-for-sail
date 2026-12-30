@@ -168,10 +168,10 @@ variants:
   w4a16_prefill_810e:
     precision: int4_w4a16
     hardware: zhenwu_810e
-    requires_assets_map: true
     topology: {kind: multi_node, nodes: 2, devices_per_node: 16}
     allow_shared_fields: [assets, hf_model_id, served_name]
     assets: {model: kimi-k3-int4-w4a16, tokenizer: kimi-k3-int4-w4a16}
+    hf_model_id: T-HEAD/Kimi-K3-MoE-Quant-W-INT4-Group32-A-BF16
     served_name: kimi-k3-810e-w4a16
     extra_args:
       - --tp-size
@@ -198,10 +198,10 @@ variants:
   w4a16_810e:
     precision: int4_w4a16
     hardware: zhenwu_810e
-    requires_assets_map: true
     topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
     allow_shared_fields: [assets, hf_model_id, served_name]
     assets: {model: kimi-k3-int4-w4a16, tokenizer: kimi-k3-int4-w4a16}
+    hf_model_id: T-HEAD/Kimi-K3-MoE-Quant-W-INT4-Group32-A-BF16
     served_name: kimi-k3-810e-w4a16
     extra_args:
       - --tp-size
@@ -241,4 +241,4 @@ notes:
   - Best-practice doc 2.1.1/2.1.2 Zhenwu M890 MXFP4 Prefill/Decode (with DSpark variants) and 3.1.1/3.1.2 Zhenwu 810E INT4-W4A16 Prefill/Decode are synced as variants; PD disaggregation is in Kimi-K3-pd-mxfp4.yaml and Kimi-K3-pd-w4a16.yaml.
   - The launcher supplies GLOO_SOCKET_IFNAME and NCCL_SOCKET_IFNAME. The recipe sets the DeepEP peer limit for the documented TP layout.
   - The draft model path variable is written as the public HF repo RadixArk/Kimi-K3-DSpark; multi_node variants use multi_node topology (multi-node launch flags are injected by the runner), while other multi-node variants use multi_node_ep with --nnodes/--node-rank/--dist-init-addr kept.
-  - Zhenwu 810E serves the doc's standalone INT4-W4A16 checkpoint ($MODEL_PATH_INT4_W4A16, obtainable from the official mailbox); multi_node 810E layouts use 16 devices per node.
+  - Zhenwu 810E uses the internal INT4 Group32 checkpoint. Its T-HEAD ID identifies an offline checkpoint. Multi-node 810E layouts use 16 devices per node.

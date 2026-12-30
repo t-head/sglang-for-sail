@@ -155,13 +155,12 @@ hardware-specific quantized precisions:
   share top-level `assets`/`hf_model_id` with the `mxfp4` variants (via
   `allow_shared_fields: [assets, hf_model_id, ...]`) and select the W4A16 DeepGEMM path
   with `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1`. `int4_w4a16` variants instead use a
-  distinct INT4-W4A16 checkpoint (`requires_assets_map: true` when the checkpoint is not
-  publicly published) and do not set `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16`. Multi-node
+  distinct INT4-W4A16 checkpoint and do not set `SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16`. Multi-node
   810E jobs reserve whole 16-device hosts in the same segment.
-- A variant backed by a local-only quantized checkpoint that is not published yet (for
-  example, Kimi-K3 INT4-W4A16) must set `requires_assets_map: true`. Runtime
-  `resolve_recipe` then fails with a clear error unless every effective asset name is
-  provided through `--assets-map`; static catalog expansion still resolves without a map.
+- Set `hf_model_id` to the exact checkpoint ID for each quantization, including
+  local checkpoints with a stable `owner/name`. Keep `model.model_id` as the base
+  model identity. For a private checkpoint without a stable ID, set
+  `requires_assets_map: true` and supply its assets through `--assets-map` at runtime.
 - A single model recipe YAML can host `bf16` and multiple quantized variants across both
   hardware families. For multi-variant recipes, every non-default variant must explicitly
   declare distinct `assets`, `hf_model_id`, and `served_name` matching

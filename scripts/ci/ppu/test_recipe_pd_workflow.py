@@ -1513,7 +1513,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
         multi = jobs["recipe-sanity-multinode"]
         self.assertIn("'E2E Performance'", multi["name"])
         self.assertIn("${{ matrix.nnodes }}x${{ matrix.ppu_count }}", multi["name"])
-        self.assertEqual(multi["strategy"]["max-parallel"], "1")
+        self.assertNotIn("max-parallel", multi["strategy"])
         self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes }}")
         self.assertEqual(multi["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count }}")
         single = jobs["recipe-sanity"]["env"]

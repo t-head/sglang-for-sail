@@ -3,8 +3,8 @@
   "model": "kimi_k3_int4_w4a16",
   "chip": "810e",
   "precision": "int4_w4a16",
-  "checkpoint": "moonshotai/Kimi-K3",
-  "checkpoint_tail": "moonshotai/Kimi-K3",
+  "checkpoint": "T-HEAD/Kimi-K3-MoE-Quant-W-INT4-Group32-A-BF16",
+  "checkpoint_tail": "T-HEAD/Kimi-K3-MoE-Quant-W-INT4-Group32-A-BF16",
   "benchmark": "gsm8k",
   "evalscope_version": null,
   "dataset": {

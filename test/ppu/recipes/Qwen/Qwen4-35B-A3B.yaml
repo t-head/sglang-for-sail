@@ -2,8 +2,8 @@ schema_version: ppu-serving/v1
 ppu:
   framework: sglang
   visibility: public
-  assets: {model: qwen4-35b-a3b-mxfp4-fp8, tokenizer: qwen4-35b-a3b-mxfp4-fp8}
-  hf_model_id: Qwen/Qwen4-35B-A3B
+  assets: {model: qwen4-35b-a3b-mxfp4, tokenizer: qwen4-35b-a3b-mxfp4}
+  hf_model_id: T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-MXFP4-A-MXFP4
   external_env: [HGGC_EMBEDDED_COPY_THRESHOLD]
   topology: {kind: single_node, nodes: 1, devices_per_node: 2}
 model:
@@ -13,11 +13,10 @@ model:
     SGLANG_SAIL_PLA_CUDA: "1"
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN: "1"
 variants:
-  # Zhenwu M890 MXFP4-FP8 Decode TP1 (local checkpoint)
+  # Zhenwu M890 MXFP4 Decode TP1 (BF16 dense layers)
   default:
-    precision: mxfp4_fp8
+    precision: mxfp4
     hardware: zhenwu_m890
-    requires_assets_map: true
     topology: {kind: single_node, nodes: 1, devices_per_node: 1}
     extra_args:
       - --trust-remote-code
@@ -112,7 +111,6 @@ variants:
     precision: bf16
     hardware: zhenwu_810e
     topology: {kind: single_node, nodes: 1, devices_per_node: 2}
-    allow_shared_fields: [hf_model_id]
     assets: {model: qwen4-35b-a3b-810e-bf16, tokenizer: qwen4-35b-a3b-810e-bf16}
     hf_model_id: Qwen/Qwen4-35B-A3B
     served_name: qwen4-35b-a3b-810e-bf16
@@ -162,10 +160,8 @@ variants:
     precision: int8
     hardware: zhenwu_810e
     topology: {kind: single_node, nodes: 1, devices_per_node: 1}
-    requires_assets_map: true
-    allow_shared_fields: [hf_model_id]
     assets: {model: qwen4-35b-a3b-810e-int8, tokenizer: qwen4-35b-a3b-810e-int8}
-    hf_model_id: Qwen/Qwen4-35B-A3B
+    hf_model_id: T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
     served_name: qwen4-35b-a3b-810e-int8
     extra_args:
       - --trust-remote-code

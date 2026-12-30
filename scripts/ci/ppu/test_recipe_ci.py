@@ -369,7 +369,7 @@ class TestLightPerf(unittest.TestCase):
                 patch("recipe_runner._run_light_perf_cases") as run,
             ):
                 run_light_perf(path, None, 0)
-            self.assertTrue(cached.call_args.kwargs["require_weights"])
+            cached.assert_called_once()
             first, second = run.call_args.args[1]
             self.assertEqual(first["benchmark_engine"], "one_batch")
             self.assertTrue(first["dummy_weights"])
@@ -2102,13 +2102,7 @@ class RecipeContractTest(unittest.TestCase):
             checkpoint.mkdir()
             snapshot = root / ("a" * 40)
             snapshot.symlink_to(checkpoint, target_is_directory=True)
-            for name in ("config.json", "tokenizer.json"):
-                (checkpoint / name).write_text("{}")
-            (checkpoint / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": {"weight": "weight.safetensors"}})
-            )
-            shard = checkpoint / "weight.safetensors"
-            shard.write_bytes(b"fixture")
+            (checkpoint / "tokenizer.model").write_bytes(b"fixture")
             repo_id = "example/quantized-model"
             revision = "a" * 40
             download = Mock(return_value=str(snapshot))
@@ -2132,58 +2126,15 @@ class RecipeContractTest(unittest.TestCase):
                     cache_dir=root,
                     local_files_only=True,
                 )
-                shard.unlink()
-                with self.assertRaisesRegex(ValueError, "missing shards"):
+                index = checkpoint / "model.safetensors.index.json"
+                index.write_text(json.dumps({"weight_map": {"x": "../escape"}}))
+                with self.assertRaisesRegex(ValueError, "invalid shard path"):
                     cached_model_path(repo_id, revision)
-                (checkpoint / "model.safetensors.index.json").unlink()
-                self.assertEqual(
-                    cached_model_path(repo_id, revision, require_weights=False),
-                    (str(checkpoint.resolve()), revision),
-                )
-                with self.assertRaisesRegex(ValueError, "missing shards"):
+                download.return_value = str(root / ("b" * 40))
+                with self.assertRaisesRegex(ValueError, "pinned model snapshot"):
                     cached_model_path(repo_id, revision)
-                (checkpoint / "model.safetensors").write_bytes(b"single weight file")
-                self.assertEqual(
-                    cached_model_path(repo_id, revision),
-                    (str(checkpoint.resolve()), revision),
-                )
-
-    def test_kimi_snapshot_accepts_only_complete_tiktoken_metadata(self):
-        repo_id = "moonshotai/Kimi-K3"
-        revision = "d" * 40
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            snapshot = root / revision
-            snapshot.mkdir()
-            config = snapshot / "config.json"
-            config.write_text(json.dumps({"model_type": "kimi_k25"}))
-            for name in (
-                "tokenizer_config.json",
-                "tokenization_kimi.py",
-                "tool_declaration_ts.py",
-            ):
-                (snapshot / name).write_text("fixture")
-            (snapshot / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": {"weight": "weight.safetensors"}})
-            )
-            (snapshot / "weight.safetensors").write_bytes(b"fixture")
-            download = Mock(return_value=str(snapshot))
-            with (
-                patch.dict(os.environ, {"HF_HUB_CACHE": str(root)}),
-                patch.dict(
-                    sys.modules,
-                    {"huggingface_hub": SimpleNamespace(snapshot_download=download)},
-                ),
-            ):
-                with self.assertRaisesRegex(ValueError, "lacks tokenizer metadata"):
-                    cached_model_path(repo_id, revision)
-                (snapshot / "tiktoken.model").write_bytes(b"fixture")
-                self.assertEqual(
-                    cached_model_path(repo_id, revision),
-                    (str(snapshot.resolve()), revision),
-                )
-                config.write_text(json.dumps({"model_type": "qwen3"}))
-                with self.assertRaisesRegex(ValueError, "lacks tokenizer metadata"):
+                download.return_value = str(root / "missing" / revision)
+                with self.assertRaisesRegex(ValueError, "directory is unavailable"):
                     cached_model_path(repo_id, revision)
 
     def test_new_model_ref_is_resolved_to_a_concrete_revision(self):
@@ -2282,18 +2233,23 @@ class RecipeContractTest(unittest.TestCase):
                 cached_model_path(repo, revision), (str(snapshot), revision)
             )
             (raw / "part.safetensors").unlink()
-            with self.assertRaises(ValueError):
-                cached_model_path(repo, None)
-            self.assertEqual(
-                cached_model_path(repo, None, require_weights=False)[0], path
-            )
             (raw / "tokenizer.json").unlink()
-            with self.assertRaises(ValueError):
-                cached_model_path(repo, None, require_weights=False)
+            (raw / "config.json").unlink()
+            (raw / "tokenizer.model").write_bytes(b"fixture")
+            resolved, changed = cached_model_path(repo, None)
+            self.assertEqual(resolved, path)
+            self.assertNotEqual(version, changed)
+            link = raw / "tokenizer.json"
+            link.symlink_to("missing-tokenizer")
+            self.assertEqual(cached_model_path(repo, None)[0], path)
+            link.unlink()
+            link.symlink_to(ref)
+            with self.assertRaisesRegex(ValueError, "outside model directory"):
+                cached_model_path(repo, None)
             os.environ["PPU_CI_CHECKPOINT_REPO"] = "fixture/other"
             self.assertEqual(cached_model_path(repo, None), (str(snapshot), revision))
 
-    def test_malformed_offline_ref_uses_validated_local_checkpoint(self):
+    def test_malformed_offline_ref_uses_local_checkpoint(self):
         with self._local_checkpoint() as (repo, raw, ref, download):
             for value in (b"main", b"", b"a" * 39, b"\xff"):
                 with self.subTest(value=value):
@@ -2301,10 +2257,11 @@ class RecipeContractTest(unittest.TestCase):
                     path, revision = cached_model_path(repo, None)
                     self.assertEqual(path, str(raw))
                     self.assertRegex(revision, r"^local:[0-9a-f]{64}$")
-            ref.write_text("main")
-            (raw / "part.safetensors").unlink()
-            with self.assertRaisesRegex(ValueError, "missing shards"):
-                cached_model_path(repo, None)
+            raw.parent.rename(raw.parent.with_name("custom-release"))
+            self.assertEqual(
+                cached_model_path(repo, None)[0],
+                str(raw.parent.parent / "custom-release" / raw.name),
+            )
             download.assert_not_called()
 
     def test_local_checkpoint_does_not_override_pinned_or_valid_revision(self):
@@ -2347,8 +2304,7 @@ class RecipeContractTest(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     cached_model_path(repo + "x", None)
                 (raw / "part.safetensors").unlink()
-                with self.assertRaisesRegex(ValueError, "missing shards"):
-                    cached_model_path(repo, None)
+                self.assertNotEqual(cached_model_path(repo, None)[1], version)
                 lookup.assert_not_called()
             download.assert_not_called()
 
@@ -5183,7 +5139,7 @@ exit 1
                 self.assertNotIn(tag_key, job_env, f"{job_name}.env.{tag_key}")
                 self.assertIn(tag_key, prep_env)
 
-    def test_nightly_model_sanity_throttles_concurrency(self):
+    def test_nightly_matrices_use_available_runners(self):
         import yaml
 
         workflow = yaml.load(
@@ -5192,19 +5148,11 @@ exit 1
             ),
             Loader=yaml.BaseLoader,
         )
-        strategy = workflow["jobs"]["recipe-sanity"]["strategy"]
-        self.assertEqual(
-            strategy["max-parallel"],
-            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}",
-        )
+        for job in ("recipe-sanity", "recipe-sanity-810e", "recipe-sanity-multinode"):
+            self.assertNotIn("max-parallel", workflow["jobs"][job]["strategy"])
         self.assertIn(
             "(inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180",
             workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
-        )
-        strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
-        self.assertEqual(
-            strategy_810e["max-parallel"],
-            "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
         )
         self.assertIn(
             "(inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180",
@@ -5214,10 +5162,7 @@ exit 1
             workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],
             "${{ inputs.tier == 'fast_sanity' && 195 || 360 }}",
         )
-        conc_group = workflow["concurrency"]["group"]
-        self.assertIn("sglang-ppu-nightly-m890", conc_group)
-        self.assertIn("sglang-ppu-nightly-810e", conc_group)
-        self.assertIn("sglang-ppu-nightly-invalid-", conc_group)
+        self.assertNotIn("concurrency", workflow)
         self.assertNotIn(
             "recipe-sanity-810e", workflow["jobs"]["recipe-sanity-multinode"]["needs"]
         )
@@ -10656,7 +10601,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                     self.assertEqual(pub["outcome"], "fail")
                     self.assertEqual(pub["failure_phase"], "cleanup")
 
-    def test_nightly_workflow_declares_serial_multinode_slot_and_finish_gate(self):
+    def test_nightly_multinode_approval_and_finish_gate(self):
         import yaml
         from test_recipe_pd_workflow import caller_context, rendered
 
@@ -10738,12 +10683,11 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 cleanup_run,
             )
         self.assertEqual(multi["runs-on"], "k8s-runner-group-cpu-thead")
-        self.assertEqual(str(multi["strategy"]["max-parallel"]), "1")
+        self.assertNotIn("recipe-sanity", multi["needs"])
         self.assertIn("pr-gate-multinode", multi["needs"])
         self.assertIn("always() && !cancelled()", multi["if"])
         self.assertIn("needs.pr-gate-multinode.outputs.approved == 'true'", multi["if"])
-        self.assertIn("needs.recipe-sanity.result != 'cancelled'", multi["if"])
-        self.assertNotIn("needs.recipe-sanity.result == 'success'", multi["if"])
+        self.assertNotIn("needs.recipe-sanity.", multi["if"])
         self.assertEqual(multi["env"]["RECIPE_NNODES"], "${{ matrix.nnodes }}")
         self.assertEqual(multi["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count }}")
         self.assertEqual(multi["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "true")
@@ -13203,7 +13147,7 @@ const policy = req('./ppu_approval.cjs');
         self.assertEqual(m890_out["has_multi_node"], "true")
         self.assertEqual(json.loads(m890_out["models_810e"])["include"], [])
 
-        # Blank hardware_filter on Nightly defaults to zhenwu_m890 (matches concurrency group)
+        # Blank hardware_filter on Nightly defaults to zhenwu_m890.
         # and rejects an 810E-only model_filter rather than crossing pools.
         for ev in ("workflow_dispatch", "schedule"):
             for wref in nightly_refs:

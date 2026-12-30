@@ -13,7 +13,7 @@ tiers:
     request_count: 10
     warmup_count: 10
     seed: 42
-    # Historical reference with BF16 dense layers and different QSA settings.
+    # Same MXFP4 checkpoint. The reference used different QSA settings.
     golden_tps_per_ppu: 19163.12
     tolerance_pct: 15
     result_id: 610260

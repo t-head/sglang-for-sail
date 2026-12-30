@@ -109,19 +109,6 @@ permissions:
   contents: read
   pull-requests: read
 
-concurrency:
-  # Serialize Nightly runs per hardware pool; omitted hardware_filter on Nightly
-  # defaults to zhenwu_m890 so legacy callers share sglang-ppu-nightly-m890.
-  group: ${{ inputs.collection != 'e2e_perf' && (inputs.tier || 'model_sanity') == 'model_sanity' &&
-    (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-    (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@') ||
-     startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@')) &&
-    ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
-     ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890') ||
-     format('sglang-ppu-nightly-invalid-{0}', github.run_id)) ||
-    format('ppu-{0}-{1}-{2}', inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier || 'model_sanity', github.ref, github.run_id) }}
-  queue: max
-
 env:
   PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
   GIT_CONFIG_NOSYSTEM: '1'
@@ -762,7 +749,6 @@ jobs:
     timeout-minutes: ${{ needs.plan.outputs.tier == 'e2e_perf' && 360 || (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
@@ -1026,7 +1012,6 @@ jobs:
     timeout-minutes: ${{ (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
@@ -1271,14 +1256,13 @@ jobs:
     outputs:
       result: ${{ steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success' && steps.evidence.outcome == 'success' && steps.evidence.outputs.approved == 'true' && steps.evidence.outputs.passed == 'true' && 'success' || 'failure' }}
     name: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'E2E Performance' || needs.plan.outputs.tier == 'light_perf' && 'Light Performance' || (inputs.tier == 'fast_sanity' && 'Fast Sanity' || 'Model Sanity') }} (${{ matrix.model }}, ${{ matrix.nnodes }}x${{ matrix.ppu_count }})
-    needs: [pr-gate-multinode, plan, ppu-build, evalscope-wheels, recipe-sanity]
+    needs: [pr-gate-multinode, plan, ppu-build, evalscope-wheels]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.has-multi-node == 'true' &&
       (needs.plan.outputs.tier == 'e2e_perf' ||
        (needs.pr-gate-multinode.outputs.approved == 'true' &&
         needs.pr-gate-multinode.outputs.sha == needs.plan.outputs.source-sha)) &&
-      needs.recipe-sanity.result != 'cancelled' &&
       (needs.plan.outputs.tier == 'fast_sanity' ||
        (needs.plan.outputs.tier == 'e2e_perf' && needs.plan.outputs.has-pd-gsm8k != 'true') ||
        needs.plan.outputs.tier == 'light_perf' || needs.evalscope-wheels.result == 'success') &&
@@ -1291,7 +1275,6 @@ jobs:
     timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 195 || 360 }}
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix: ${{ fromJSON(needs.plan.outputs.multinode-models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}

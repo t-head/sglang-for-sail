@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
-  "model": "qwen4_35b_a3b_mxfp4_fp8",
+  "model": "qwen4_35b_a3b_mxfp4",
   "chip": "890p",
-  "precision": "mxfp4_fp8",
-  "checkpoint": "Qwen/Qwen4-35B-A3B",
-  "checkpoint_tail": "Qwen/Qwen4-35B-A3B",
+  "precision": "mxfp4",
+  "checkpoint": "T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-MXFP4-A-MXFP4",
+  "checkpoint_tail": "T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-MXFP4-A-MXFP4",
   "benchmark": "gsm8k",
   "evalscope_version": null,
   "dataset": {
@@ -35,12 +35,12 @@
     "presence_penalty": 0.0,
     "repetition_penalty": 1.0
   },
-  "score": 0.9735,
-  "score_num": 1284,
+  "score": 0.9704,
+  "score_num": 1280,
   "tolerance": {
     "mode": "band",
     "abs": 0.02
   },
   "measured_at": null,
-  "baseline_origin": "GSM8K reference borrowed from model-test-results #605092 (810E, BF16, TP2). The source correct count was inferred from the reported score. The checkpoint, precision, chip and serving fields describe the target CI configuration. Verify against an exact-match run."
+  "baseline_origin": "GSM8K from model-test-results #610600 (2026-12-24, SGLang 1.0.0, ZW-M890P, TP1, NEXTN). The recorded server command uses the MoE MXFP4 checkpoint with BF16 dense layers, despite the mxfp4-fp8 job label. The correct count is inferred from the reported score and 1,319 questions."
 }

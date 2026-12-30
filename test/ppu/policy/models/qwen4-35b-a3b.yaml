@@ -1,7 +1,7 @@
 schema_version: ppu-test-policy/v1
 scope: nightly
 recipe: test/ppu/recipes/Qwen/Qwen4-35B-A3B.yaml
-golden_model_key: qwen4_35b_a3b_mxfp4_fp8
+golden_model_key: qwen4_35b_a3b_mxfp4
 tiers:
   model_sanity:
     benchmark: decode
@@ -13,7 +13,7 @@ tiers:
     request_count: 160
     warmup_count: 160
     seed: 42
-    # Historical reference with BF16 dense layers and different QSA settings.
+    # Same MXFP4 checkpoint. The reference used different QSA settings.
     golden_tps_per_ppu: 1049.93
     tolerance_pct: 15
     result_id: 610264

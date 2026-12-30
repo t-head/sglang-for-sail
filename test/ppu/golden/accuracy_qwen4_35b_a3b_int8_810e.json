@@ -3,8 +3,8 @@
   "model": "qwen4_35b_a3b_int8",
   "chip": "810e",
   "precision": "int8",
-  "checkpoint": "Qwen/Qwen4-35B-A3B",
-  "checkpoint_tail": "Qwen/Qwen4-35B-A3B",
+  "checkpoint": "T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken",
+  "checkpoint_tail": "T-HEAD/Qwen4-35B-A3B-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken",
   "benchmark": "gsm8k",
   "evalscope_version": null,
   "dataset": {
