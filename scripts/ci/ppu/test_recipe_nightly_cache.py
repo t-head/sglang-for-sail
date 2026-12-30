@@ -91,7 +91,9 @@ class NightlyCacheTest(unittest.TestCase):
                     for s in job["steps"]
                     if s.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
                 ]
-                self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
+                self.assertEqual(
+                    component["with"]["ref"], "d9eea87ac93df12176e4206bf3167ced7362d40f"
+                )
                 self.assertIn("env.TIER == 'model_sanity'", component["if"])
                 self.assertIn("env.TIER == 'e2e_perf'", component["if"])
                 if name != "recipe-sanity-multinode":
@@ -175,22 +177,23 @@ class NightlyCacheTest(unittest.TestCase):
         ]
         self.assertEqual(
             [x["ref"] for x in checkouts],
-            ["${{ job.workflow_sha }}", "refs/heads/sail_ci_cd", BACKEND_SHA],
+            [
+                "${{ job.workflow_sha }}",
+                "d9eea87ac93df12176e4206bf3167ced7362d40f",
+                BACKEND_SHA,
+            ],
         )
         self.assertTrue(all(x["persist-credentials"] == "false" for x in checkouts))
         steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
-        self.assertIn("steps.store.outputs.eligible == 'true'", steps["approve"]["if"])
-        self.assertIn("steps.approve.outputs.publish == 'true'", steps["publish"]["if"])
-        self.assertIn("!cancelled()", steps["publish"]["if"])
+        self.assertNotIn("approve", steps)
+        self.assertNotIn("publish", steps)
         self.assertEqual(
             steps["clean"]["if"], "always() && steps.store.outcome == 'success'"
         )
-        for role, mount in (("publish", "publish_mount"), ("clean", "cleanup_mount")):
-            self.assertEqual(steps[role]["uses"], action)
-            spec = steps[role]["with"]
-            self.assertEqual(
-                spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"
-            )
-            self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
-            self.assertTrue(spec["command"].endswith("snapshot_pod.py " + role))
-            self.assertNotIn("model_filter", spec["command"])
+        self.assertEqual(steps["clean"]["uses"], action)
+        spec = steps["clean"]["with"]
+        self.assertEqual(
+            spec["host_volumes"], "${{ steps.store.outputs.cleanup_mount }}"
+        )
+        self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
+        self.assertTrue(spec["command"].endswith("snapshot_pod.py clean"))
