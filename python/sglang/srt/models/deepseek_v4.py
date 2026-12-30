@@ -1831,6 +1831,26 @@ class MQALayer(MqaAttentionBase):
             self._prepare_v41f_projections()
         if prepare_packet_q_b:
             self._prepare_native_q_projection()
+            if (
+                envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+                and self.fuse_wqa_wkv
+                and self.n_local_heads == 64
+                and self.attn_tp_size == 1
+                and not self.q_head_norm
+            ):
+                from sglang.srt.layers.ppu_dsv41_qkv import (
+                    get_uniform_qkv,
+                    pack_indexer_q_b,
+                )
+
+                if (
+                    get_uniform_qkv(
+                        packet_weights=getattr(self.wq_b, "mega_q_b_project", None)
+                        is not None
+                    )
+                    is not None
+                ):
+                    pack_indexer_q_b(self)
 
     @staticmethod
     def _v41f_channel_weight(linear, rows, cols):
@@ -2149,10 +2169,12 @@ class MQALayer(MqaAttentionBase):
         prepare = getattr(deep_gemm, "prepare_q_b_packet_weights", None)
         project = getattr(deep_gemm, "fp8_gemm_nt_q_b", None)
         if prepare is not None and project is not None:
-            # Both BF16 and rotated E4M3 projectors consume this one weight
-            # representation. Transposition during quant-method setup is a view.
             weight, scale = prepare(layer.weight.data, layer.weight_scale.data)
             self._preserve_v41f_q_b_weights()
+            if envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get() and self.fuse_wqa_wkv:
+                from sglang.srt.layers.ppu_dsv41_qkv import preserve_projected_q_b
+
+                preserve_projected_q_b(self)
             layer.weight.data.copy_(weight)
             layer.weight_scale.data.copy_(scale)
             layer.mega_q_b_project = project
@@ -3637,6 +3659,60 @@ class MQALayer(MqaAttentionBase):
                     positions=positions,
                     forward_batch=forward_batch,
                     projected_index_q=index_q,
+                )
+
+        qkv = None
+        if (
+            q is None
+            and _is_sail
+            and self.use_mega_attention
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and not envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get()
+            and not unified
+            and not is_cp_active(forward_batch)
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+                or (
+                    forward_batch.forward_mode.is_extend_without_speculative()
+                    and not forward_batch.encoder_swa_replay
+                    and x.shape[0] >= 4096
+                    and self.indexer is not None
+                    and envs.SGLANG_EXPERIMENT_PPU_DSV41_FUSED_QKV_Q8.get()
+                )
+            )
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.layers.ppu_dsv41_qkv import try_project
+
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+                or get_lora().enable_lora
+            ):
+                qkv = try_project(
+                    self,
+                    x,
+                    x_quant,
+                    positions,
+                    forward_batch,
+                    attn_backend,
+                    get_token_to_kv_pool(),
+                )
+
+        if qkv is not None:
+            q, projected_index_q = qkv
+            if self.compressor is not None or projected_index_q is not None:
+                attn_backend.forward_low_ratio_sources(
+                    layer=self,
+                    x=x,
+                    q_lora=None,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    run_indexer=projected_index_q is not None,
+                    projected_index_q=projected_index_q,
                 )
 
         if q is None and has_mhc_token_fp8:
@@ -5528,8 +5604,22 @@ class DeepseekV4Model(nn.Module):
             )
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
+        qkv_positions_scope = nullcontext()
+        if (
+            _is_sail
+            and forward_batch.forward_mode.is_target_verify()
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_VERIFY_POSITIONS_REUSE.get()
+            and envs.SGLANG_OPT_PPU_DSV41_DEEPGEMM_QKV.get()
+            and getattr(get_attn_backend(), "native_fp8", False)
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+        ):
+            from sglang.srt.layers.ppu_dsv41_qkv import verify_qkv_positions_scope
+
+            qkv_positions_scope = verify_qkv_positions_scope(forward_batch, positions)
+
         try:
-            with mega_gate_forward_scope(forward_batch):
+            with mega_gate_forward_scope(forward_batch), qkv_positions_scope:
                 return self._forward_impl(
                     input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
                 )

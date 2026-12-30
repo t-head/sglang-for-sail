@@ -225,7 +225,14 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         gather_tokens = int(forward_batch.seq_lens_cpu.sum()) // compress_ratio
         return gather_tokens >= max(32768, 192 * num_qo_tokens)
 
-    def native_q_projection_positions(self, batch, layer_id, ratio, rows):
+    def native_q_projection_positions(
+        self, batch, layer_id, ratio, rows, *, fused_qkv=False
+    ):
+        plan = self.q_projection_plan(batch, layer_id, ratio, rows, fused_qkv=fused_qkv)
+        return plan[0] if plan is not None and plan[1] == torch.float8_e4m3fn else None
+
+    def q_projection_plan(self, batch, layer_id, ratio, rows, *, fused_qkv=False):
+        """Select positions and Q dtype before a packet projection writes SWA."""
         if (
             batch is None
             or rows == 0
@@ -235,7 +242,19 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         ):
             return None
         prefill = batch.forward_mode.is_extend_without_speculative()
-        if not prefill and not (
+        if fused_qkv:
+            from sglang.srt.layers.ppu_dsv41_qkv import supports_packet_qkv
+
+            # The producer also writes SWA. Require a full batch layout and
+            # validate the attention consumer below before committing any KV.
+            if (
+                not self.native_fp8
+                or not supports_packet_qkv(batch.forward_mode, rows, ratio)
+                or batch.ragged_verify_layout is not None
+                or getattr(self.forward_metadata, "late_layer_tail", None) is not None
+            ):
+                return None
+        elif not prefill and not (
             batch.forward_mode.is_target_verify() and rows == 1024 and self.native_fp8
         ):
             return None
@@ -263,13 +282,16 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
                     return None
                 topk = raw.shape[-1]
             width = combined_topk_width(topk, SWA_WINDOW)
-            if (
+            if not (
                 self._can_use_native_fp8_prefill(64, width)
-                and flash_mla_interface.supports_native_fp8_rotated_prefill(width)
                 and self._use_sparse_prefill(batch, num_qo_tokens=rows)
             ):
-                return pos
-            return None
+                return None
+            if flash_mla_interface.supports_native_fp8_rotated_prefill(width):
+                return pos, torch.float8_e4m3fn
+            # Older native prefill kernels apply RoPE themselves. Request
+            # unrotated BF16 directly from Q-B, never cast a rotated FP8 Q.
+            return (pos, torch.bfloat16) if fused_qkv else None
 
         if not flash_mla_interface.supports_native_fp8_rotated_query():
             return None
@@ -292,7 +314,7 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             ):
                 return None
             width += (ids.shape[-1] + 63) // 64
-        return pos if width <= 12 else None
+        return (pos, torch.float8_e4m3fn) if width <= 12 else None
 
     def _native_verify_sparse_rows(
         self,
