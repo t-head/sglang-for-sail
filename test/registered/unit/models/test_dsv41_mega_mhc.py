@@ -122,6 +122,19 @@ class Tensor:
     def stride(self, dim):
         return 1
 
+    def data_ptr(self):
+        return getattr(self, "ptr", 0)
+
+    def add_(self, other):
+        self.adds = getattr(self, "adds", []) + [other]
+        return self
+
+    def __add__(self, other):
+        out = Tensor(self.shape, self.dtype, self.device, self.contiguous)
+        out.source = self
+        out.adds = [other]
+        return out
+
 
 def adapter_namespace():
     namespace = {
@@ -136,6 +149,7 @@ def adapter_namespace():
                 t.shape, kw.get("dtype", t.dtype), t.device
             ),
             empty=lambda shape, **kw: Tensor(shape, kw["dtype"], kw["device"]),
+            compiler=SimpleNamespace(is_compiling=lambda: False),
         ),
         "functools": functools,
         "inspect": inspect,
@@ -201,6 +215,7 @@ def new_wheel_mega_mhc(
     y_token_sf=None,
     y_fp4=None,
     y_fp4_sf=None,
+    shared_expert=None,
 ):
     """Strict copy of the DeepGEMM main ABI, so an extra keyword is a TypeError."""
 
@@ -239,9 +254,16 @@ def old_wheel_mega_mhc(
 
 
 class MegaMHCFixture:
+    CACHED_PROBES = (
+        "_mega_mhc_kernel",
+        "_mega_mhc_has_kwargs",
+        "mega_mhc_capabilities",
+        "mega_mhc_supports_shared_expert",
+    )
+
     def setUp(self):
         self.ns = adapter_namespace()
-        for cached in ("_mega_mhc_kernel", "mega_mhc_capabilities"):
+        for cached in self.CACHED_PROBES:
             self.ns[cached].cache_clear()
         self.backend = ModuleType("deep_gemm")
         self.backend.mega_mhc = Mock()
@@ -440,7 +462,7 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
 
     def _use_kernel(self, kernel):
         self.backend.mega_mhc = kernel
-        for name in ("_mega_mhc_kernel", "mega_mhc_capabilities"):
+        for name in self.CACHED_PROBES:
             self.ns[name].cache_clear()
 
     def test_capability_probe_new_old_sm80_and_signature_failure(self):
@@ -568,6 +590,131 @@ class TestMegaMHCDispatch(MegaMHCFixture, CustomTestCase):
                             *inputs(), 1e-6, 1e-6, 1e-6, 10, **kwargs
                         )
                     )
+
+    def test_shared_expert_capability_probe(self):
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            self._use_kernel(new_wheel_mega_mhc)
+            self.assertTrue(self.ns["mega_mhc_supports_shared_expert"]())
+            self.assertTrue(self.ns["_mega_mhc_has_kwargs"]("shared_expert"))
+            self._use_kernel(old_wheel_mega_mhc)
+            self.assertFalse(self.ns["mega_mhc_supports_shared_expert"]())
+            # 810E (SM80) and non-SAIL never expose the shared_expert kwarg.
+            self.ns["get_device_sm"] = lambda: 80
+            self._use_kernel(new_wheel_mega_mhc)
+            self.assertFalse(self.ns["mega_mhc_supports_shared_expert"]())
+            self.ns["get_device_sm"] = lambda: 89
+            self.ns["_is_sail"] = False
+            self._use_kernel(new_wheel_mega_mhc)
+            self.assertFalse(self.ns["mega_mhc_supports_shared_expert"]())
+
+    def test_shared_expert_probe_falls_back_to_docstring(self):
+        class DocKernel:
+            def __call__(self, **kwargs):
+                raise AssertionError("capability probe must not launch")
+
+        def raising_signature(_):
+            raise TypeError("no signature for builtin")
+
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            self.ns["inspect"] = SimpleNamespace(signature=raising_signature)
+            DocKernel.__doc__ = "mega_mhc(..., shared_expert: Optional[Tensor])"
+            self._use_kernel(DocKernel())
+            self.assertTrue(self.ns["mega_mhc_supports_shared_expert"]())
+            DocKernel.__doc__ = "mega_mhc(..., y_fp8: Optional[Tensor])"
+            self._use_kernel(DocKernel())
+            self.assertFalse(self.ns["mega_mhc_supports_shared_expert"]())
+
+    def test_shared_expert_fusion_contract(self):
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            self._use_kernel(new_wheel_mega_mhc)
+            can_fuse = self.ns["can_fuse_mega_mhc_shared_expert"]
+            x = Tensor((65, 5120))
+            good = Tensor((65, 5120))
+            self.assertTrue(can_fuse(x, good, 20))
+            misaligned = Tensor((65, 5120))
+            misaligned.ptr = 8
+            cases = [
+                (x, None, 20),
+                (x, good, 10),
+                (Tensor((65, 4096)), Tensor((65, 4096)), 20),
+                (x, Tensor((65, 5121)), 20),
+                (x, Tensor((65, 5120), "fp32"), 20),
+                (x, Tensor((65, 5120), device="cuda:1"), 20),
+                (x, Tensor((65, 5120), contiguous=False), 20),
+                (Tensor((65, 4, 5120)), Tensor((65, 4, 5120)), 20),
+                (x, misaligned, 20),
+            ]
+            for xx, shared, iters in cases:
+                with self.subTest(
+                    x=xx.shape, shared=None if shared is None else shared.shape
+                ):
+                    self.assertFalse(can_fuse(xx, shared, iters))
+            # An old wheel without the kwarg never fuses, even for valid tensors.
+            self._use_kernel(old_wheel_mega_mhc)
+            self.assertFalse(can_fuse(x, good, 20))
+
+    def test_shared_expert_fusion_declines_under_compile(self):
+        # Medium #1: data_ptr() is unsupported by Dynamo, so under torch.compile
+        # the contract declines before touching it and keeps the regular path.
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            self._use_kernel(new_wheel_mega_mhc)
+            can_fuse = self.ns["can_fuse_mega_mhc_shared_expert"]
+            x = Tensor((65, 5120))
+            shared = Tensor((65, 5120))
+            shared.data_ptr = Mock(
+                side_effect=AssertionError("data_ptr must not run under torch.compile")
+            )
+            compiler = self.ns["torch"].compiler
+            with patch.object(compiler, "is_compiling", return_value=True):
+                self.assertFalse(can_fuse(x, shared, 20))
+            shared.data_ptr.assert_not_called()
+            # Outside compile the same aligned contract fuses and reads data_ptr.
+            self.assertTrue(can_fuse(x, Tensor((65, 5120)), 20))
+
+    def test_try_boundary_forwards_and_guards_shared_expert(self):
+        with self.env.override(True):
+            self.ns["_is_sail"] = True
+            self.ns["get_device_sm"] = lambda: 89
+            calls = {}
+
+            def record(**kwargs):
+                calls.update(kwargs)
+
+            record.__signature__ = inspect.signature(new_wheel_mega_mhc)
+            self._use_kernel(record)
+            shared = Tensor((65, 5120))
+            result = self.ns["try_mhc_mega_boundary"](
+                *inputs(), 1e-6, 1e-6, 1e-6, 20, shared_expert=shared
+            )
+            self.assertIsNotNone(result)
+            self.assertIs(calls["shared_expert"], shared)
+            # iters != 20 declines before any launch.
+            calls.clear()
+            self.assertIsNone(
+                self.ns["try_mhc_mega_boundary"](
+                    *inputs(), 1e-6, 1e-6, 1e-6, 10, shared_expert=shared
+                )
+            )
+            self.assertEqual(calls, {})
+            # Old wheel: the guarded entry declines; the unguarded one would raise.
+            self._use_kernel(old_wheel_mega_mhc)
+            self.assertIsNone(
+                self.ns["try_mhc_mega_boundary"](
+                    *inputs(), 1e-6, 1e-6, 1e-6, 20, shared_expert=shared
+                )
+            )
+            with self.assertRaises(TypeError):
+                self.ns["mhc_mega_boundary"](
+                    *inputs(), 1e-6, 1e-6, 1e-6, 20, shared_expert=shared
+                )
 
 
 class StructStub:
@@ -1126,6 +1273,82 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
             self.assertIsNone(kwargs["y_fp4"])
             self.assertIs(state.input.rows, normalized)
             self.assertFalse(hasattr(normalized, "_ppu_mhc_shared_token_fp8"))
+
+    def _shared_boundary(self, shared, *, can_fuse, try_result, next_boundary=True):
+        self.ns["can_fuse_mega_mhc_shared_expert"] = lambda x, s, iters: can_fuse
+        self.ns["try_mhc_mega_boundary"] = Mock(return_value=try_result)
+        args = inputs()
+        state = self.ns["_post_fusion"](
+            self.hc,
+            args[0],
+            args[1],
+            tuple(args[2:5]),
+            self.next if next_boundary else None,
+            self.batch,
+            shared,
+        )
+        return args, state
+
+    def test_post_fusion_folds_shared_into_mega_boundary(self):
+        with self.env.override(True):
+            updated, normalized = Tensor((65, 4, 5120)), Tensor((65, 5120))
+            stats = tuple(Tensor((65, 4), "fp32") for _ in range(3))
+            shared = Tensor((65, 5120))
+            args, state = self._shared_boundary(
+                shared, can_fuse=True, try_result=(updated, normalized, stats)
+            )
+            kwargs = self.ns["try_mhc_mega_boundary"].call_args.kwargs
+            self.assertIs(kwargs["shared_expert"], shared)
+            # The kernel owns the add; the routed rows are never touched in place.
+            self.assertFalse(hasattr(args[0], "adds"))
+            self.assertIsInstance(state.input, self.ns["HcNormed"])
+            self.assertIs(state.residual, updated)
+
+    def test_shared_contract_failure_still_hits_mega_boundary(self):
+        # Regression: a failed shared contract must add non-inplace and STILL fuse
+        # the MegaMHC boundary, not demote the whole seam to the plain mHC post.
+        with self.env.override(True):
+            updated, normalized = Tensor((65, 4, 5120)), Tensor((65, 5120))
+            stats = tuple(Tensor((65, 4), "fp32") for _ in range(3))
+            shared = Tensor((65, 5120))
+            args, state = self._shared_boundary(
+                shared, can_fuse=False, try_result=(updated, normalized, stats)
+            )
+            # The producer's routed rows stay untouched; a fresh routed+shared
+            # tensor rides into the boundary so the seam still hits.
+            self.assertFalse(hasattr(args[0], "adds"))
+            fused_x = self.ns["try_mhc_mega_boundary"].call_args.args[0]
+            self.assertIs(fused_x.source, args[0])
+            self.assertEqual(fused_x.adds, [shared])
+            kwargs = self.ns["try_mhc_mega_boundary"].call_args.kwargs
+            self.assertIsNone(kwargs["shared_expert"])
+            self.assertIsNotNone(state.input)
+            self.assertIs(state.residual, updated)
+
+    def test_declined_or_closed_seam_adds_shared_exactly_once(self):
+        with self.env.override(True):
+            shared = Tensor((65, 5120))
+            args, state = self._shared_boundary(shared, can_fuse=True, try_result=None)
+            # Non-inplace: the routed rows are never mutated; the plain post sees
+            # a fresh routed+shared tensor added exactly once.
+            self.assertFalse(hasattr(args[0], "adds"))
+            posted = self.kernels.mhc_post.call_args.args[0]
+            self.assertIs(posted.source, args[0])
+            self.assertEqual(posted.adds, [shared])
+            self.assertIsNone(state.input)
+            self.kernels.mhc_post.assert_called_once()
+            # A closed seam (next=None) takes the same single explicit add.
+            self.kernels.mhc_post.reset_mock()
+            shared2 = Tensor((65, 5120))
+            args2, state2 = self._shared_boundary(
+                shared2, can_fuse=True, try_result=None, next_boundary=False
+            )
+            self.assertFalse(hasattr(args2[0], "adds"))
+            posted2 = self.kernels.mhc_post.call_args.args[0]
+            self.assertIs(posted2.source, args2[0])
+            self.assertEqual(posted2.adds, [shared2])
+            self.assertIsNone(state2.input)
+            self.kernels.mhc_post.assert_called_once()
 
     def test_tail_narrows_norm_and_stats_engram_drops_both(self):
         args = inputs()

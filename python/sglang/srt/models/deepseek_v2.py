@@ -1146,6 +1146,7 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 forward_batch,
                 input_ids_global=input_ids_global,
+                leave_output_sum=leave_output_sum,
             )
 
         use_vision_topk = (

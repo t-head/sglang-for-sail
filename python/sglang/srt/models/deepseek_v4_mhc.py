@@ -31,6 +31,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.kernels.ops.layernorm.mhc_mega import (
+    can_fuse_mega_mhc_shared_expert,
     can_use_mega_mhc_decode,
     can_use_mega_mhc_prefill,
     can_use_mega_mhc_token_fp8,
@@ -907,6 +908,7 @@ def _post_fusion(
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
     forward_batch: Optional[ForwardBatch] = None,
+    shared: Optional[torch.Tensor] = None,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
@@ -969,6 +971,15 @@ def _post_fusion(
                 # NV SM100 fp8xfp4: MegaMHC writes the MXFP8 pair itself.
                 assert y_fp8 is None
                 moe_input_views = moe_input.views()
+        if shared is not None and not can_fuse_mega_mhc_shared_expert(
+            y, shared, next_hc.cfg.sinkhorn_iters
+        ):
+            # The shared contract failed (e.g. iters != 20 or misaligned): add it
+            # here so the MegaMHC boundary fusion still hits instead of demoting
+            # the whole seam to the plain mHC post. Non-inplace so the producer's
+            # routed rows stay untouched for a possible consume=False re-read.
+            y = y + shared
+            shared = None
         result = try_mhc_mega_boundary(
             y,
             residual,
@@ -989,6 +1000,7 @@ def _post_fusion(
             y_token_sf=y_token_sf,
             y_fp4=y_fp4,
             y_fp4_sf=y_fp4_sf,
+            shared_expert=shared,
         )
         if result is not None:
             updated, normalized, stats = result
@@ -1012,6 +1024,12 @@ def _post_fusion(
                     stats,
                 )
             return HcState(updated, pre, HcNormed(normalized), stats)
+    if shared is not None:
+        # No MegaMHC seam took the shared add (closed seam, declined, or a
+        # non-mega post branch below); apply the explicit BF16 add exactly once.
+        # Non-inplace so a consume=False read leaves the pending routed rows
+        # unmodified and a later consume=True read adds shared only once.
+        y = y + shared
     if (
         next is not None
         and next.norm_fusable
@@ -1117,6 +1135,7 @@ def run_moe_post(
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
     forward_batch: Optional[ForwardBatch] = None,
+    shared: Optional[torch.Tensor] = None,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
@@ -1192,4 +1211,4 @@ def run_moe_post(
     coefficients = _compute_triplet(
         hc, residual, stats_stream, precomputed, forward_batch
     )
-    return _post_fusion(hc, out, residual, coefficients, next, forward_batch)
+    return _post_fusion(hc, out, residual, coefficients, next, forward_batch, shared)

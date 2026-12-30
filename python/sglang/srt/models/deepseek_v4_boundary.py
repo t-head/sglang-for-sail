@@ -27,6 +27,7 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     post_experts_output_is_complete,
 )
+from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
@@ -99,6 +100,14 @@ class HcUpdate:
                 precomputed=state.stats,
                 forward_batch=state.batch,
             )
+        shared = None
+        if (
+            isinstance(output, DeferredSharedOutput)
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            # Only the MegaMoE deferred add rides this seam; a TP MoEOutput (and
+            # the dual-stream MergedMoEOutput fallback) keeps its completion path.
+            output, shared = output.routed, output.shared
         return mhc.run_moe_post(
             hc,
             output,
@@ -108,6 +117,7 @@ class HcUpdate:
             world_size=self.layer.mlp.tp_size,
             precomputed=state.stats,
             forward_batch=state.batch,
+            shared=shared,
         )
 
     def update(self, output, state):
@@ -434,9 +444,14 @@ def materialize_engram(
     if not isinstance(residual, torch.Tensor):
         return None
     y = pending.value
+    shared = None
+    if isinstance(y, DeferredSharedOutput):
+        if not get_moe_a2a_backend().is_megamoe():
+            return None
+        y, shared = y.routed, y.shared
     if not isinstance(y, torch.Tensor):
         return None
-    if not engram_post_gate_available(residual, y, None):
+    if not engram_post_gate_available(residual, y, shared):
         return None
     # FP32 or misaligned gate weights would demote the fused op to its eager
     # post fallback; decline fusion so the regular path keeps the optimized
@@ -468,13 +483,18 @@ def materialize_engram(
         getattr(state, "stats", None),
         getattr(state, "batch", batch),
     )
+    # Past every decline check: hand the routed rows and the deferred shared add
+    # to the fused gate, which adds them in the same bf16 rounding as an explicit
+    # add. A decline above left y untouched so the regular materialize() path
+    # applies the add a single time instead. Neither tensor is copied or mutated
+    # here, so the pending routed rows stay clean for a re-read.
     new_residual = engram(
         residual,
         hash_ids,
         batch,
         input_ids=input_ids,
         cp_all_tokens=cp_all_tokens,
-        post_fusion=(y, None, post_mix, comb),
+        post_fusion=(y, shared, post_mix, comb),
     )
     result = mhc.HcState(new_residual, pre)
     stream.write(result)
@@ -635,9 +655,46 @@ class MoeTransport(MoeRowTransport):
             and not self._use_tp_moe_gather
             and not self._use_tp_attn_a2a_scatter
         )
+        # Carry the replicated shared add to the MegaMHC boundary seam instead of
+        # applying it here. rows.group is None short-circuits before the backend
+        # probe so non-EP transports never touch the a2a backend.
+        # An identity transport moves no rows and runs no collective, so CP is
+        # fine here: MegaMoE keeps the shared expert replicated, and its combine
+        # already keys on the local shard. mlp_reduce_scatter is not a blocker
+        # because every gather-side term behind it needs _use_tp_moe_gather,
+        # which is excluded below, leaving it equal to _use_cp.
+        self._defer_shared_add = (
+            layer.boundary_mhc_fusions
+            and layer.boundary_pre_from_prev
+            and call.allow_cross_layer_fusion
+            and not self.defers_sum
+            and rows.group is None
+            and rows.decode_group is None
+            and rows.source == rows.compute == rows.returned
+            and (not self._use_cp or mhc._mega_mhc_cp_prefill_batch(forward_batch))
+            and not self._use_tp_moe_gather
+            and not self._use_tp_attn_a2a_scatter
+            and not self.do_shared_local
+            and get_moe_a2a_backend().is_megamoe()
+        )
 
     def prepare_output(self, hidden_states):
         self.input = None
+        if (
+            isinstance(hidden_states, DeferredSharedOutput)
+            and self.rows.group is None
+            and get_moe_a2a_backend().is_megamoe()
+        ):
+            if self._defer_shared_add:
+                return hidden_states
+            # CP/TP/non-fusing paths own no MegaMHC seam: restore a plain tensor
+            # before return_output so the shared add is applied exactly once.
+            # These rows are not registered as a pending value yet, so adding
+            # in place is safe and avoids allocating a full-size temporary.
+            routed = hidden_states.routed
+            if hidden_states.shared is not None:
+                routed.add_(hidden_states.shared)
+            return routed
         if isinstance(hidden_states, MoEOutput):
             completion = MoeFinalize(hidden_states)
             # Without a declared group, only an a2a combine that already summed
@@ -655,6 +712,9 @@ class MoeTransport(MoeRowTransport):
         return hidden_states
 
     def return_output(self, hidden_states):
+        if isinstance(hidden_states, DeferredSharedOutput) and self._defer_shared_add:
+            assert hidden_states.routed.shape[0] == self.source_rows
+            return hidden_states
         if self.defers_sum:
             return hidden_states
         value = super().return_output(hidden_states)
