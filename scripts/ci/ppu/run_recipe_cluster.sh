@@ -229,6 +229,17 @@ finalize_local_cleanup() {
     return 1
 }
 
+valid_recipe_width() {
+    local board=$1 width=$2 tier=$3 nodes=$4
+    case "$board:$width" in
+        ZW-M890P:[248]|OAM-810E:[148]|OAM-810E:16) return 0 ;;
+        # Additional single-node allocations needed by recipe-backed policies.
+        ZW-M890P:1) [[ "$nodes" == 1 && ( "$tier" == fast_sanity || "$tier" == light_perf ) ]] ;;
+        OAM-810E:2) [[ "$nodes" == 1 && ( "$tier" == fast_sanity || "$tier" == model_sanity || "$tier" == light_perf ) ]] ;;
+        *) return 1 ;;
+    esac
+}
+
 verify_evalscope_wheels() {
     if [[ ! -d evalscope-wheels || -L evalscope-wheels ]]; then
         echo "evalscope-wheels directory is missing or is a symlink" >&2
@@ -650,11 +661,7 @@ PY
                    -d unit-test-deps && ! -L unit-test-deps ]]
             else
                 [[ "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && -f "test/ppu/policy/models/$MODEL_KEY.yaml" ]]
-                case "$PPU_CI_BOARD" in
-                    ZW-M890P) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(2|4|8)$ ]] ;;
-                    OAM-810E) [[ "${RECIPE_PPU_COUNT:?}" =~ ^(1|4|8|16)$ ]] ;;
-                    *) exit 2 ;;
-                esac
+                valid_recipe_width "$PPU_CI_BOARD" "${RECIPE_PPU_COUNT:?}" "$mode" "$RECIPE_NNODES" || exit 2
                 PPU_CI_POLICY_ROOT="$GITHUB_WORKSPACE/test/ppu/policy/models" \
                     python3 -I -B "$SCRIPT_DIR/recipe_publish.py" --check-board "$MODEL_KEY" "$PPU_CI_BOARD"
             fi
@@ -687,7 +694,7 @@ PY
                 INPUT_TIMEOUT_MINUTES=330
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
-                    EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-30}
+                    EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-75}
                 elif [[ "$mode" == model_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES:-210}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_MODEL_SANITY_EXEC_TIMEOUT_MINUTES:-120}
@@ -722,7 +729,8 @@ PY
             if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
                 export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
             fi
-            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=130
+            # Allow cold prefill and decode server starts in the same allocation.
+            [[ "$mode" != light_perf ]] || INPUT_TIMEOUT_MINUTES=170
             [[ "$mode" != unit_test ]] || INPUT_TIMEOUT_MINUTES=100
             INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
             resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \

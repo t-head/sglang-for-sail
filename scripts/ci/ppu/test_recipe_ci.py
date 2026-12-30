@@ -4920,7 +4920,7 @@ exit 1
             "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf') && 8 || 4 }}",
         )
         self.assertIn(
-            "inputs.tier == 'fast_sanity' && 135 || 360",
+            "(inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180",
             workflow["jobs"]["recipe-sanity"]["timeout-minutes"],
         )
         strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
@@ -4929,7 +4929,7 @@ exit 1
             "${{ (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') && 4 || 2 }}",
         )
         self.assertIn(
-            "inputs.tier == 'fast_sanity' && 135 || 360",
+            "(inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180",
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
         )
         self.assertEqual(
@@ -13440,8 +13440,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 "succeeded",
                 "success",
                 0,
-                "120",
-                "timeout --signal=TERM --kill-after=30s 1800s ",
+                "165",
+                "timeout --signal=TERM --kill-after=30s 4500s ",
             ),
             (
                 "single_fast_exec_timeout",
@@ -13449,8 +13449,8 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 "failed",
                 "failure",
                 1,
-                "120",
-                "timeout --signal=TERM --kill-after=30s 1800s ",
+                "165",
+                "timeout --signal=TERM --kill-after=30s 4500s ",
             ),
             (
                 "multi_fast",
@@ -14230,7 +14230,7 @@ exit 0
             pod_art = root / "pod-art"
             pod_art.mkdir()
             now_s = int(time.time())
-            # Queue took 110m of 120m total -> only 600s (<1800s) left: must abort immediately.
+            # Less than the requested execution budget remains after queueing.
             late_proc = subprocess.run(
                 ["bash", "-c", pod_cmd],
                 cwd=ws,
@@ -14251,13 +14251,13 @@ exit 0
                 (pod_art / "worker-phase.txt").read_text(encoding="utf-8").strip(),
                 "cluster_submit",
             )
-            # Queue took 80m of 120m total -> 2400s (>=1800s) left: must invoke pod entrypoint.
+            # The full execution budget still fits before the deadline.
             ok_proc = subprocess.run(
                 ["bash", "-c", pod_cmd],
                 cwd=ws,
                 env={
                     **env,
-                    "PPU_DEADLINE": str(now_s + 2400),
+                    "PPU_DEADLINE": str(now_s + 5100),
                     "PPU_CI_WORKER_ARTIFACT_DIR": str(pod_art),
                 },
                 capture_output=True,
@@ -14477,7 +14477,7 @@ exit 0
             )
             self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
             out1 = _parse_github_output(gh_out)
-            self.assertEqual(out1["timeout_minutes"], "120")
+            self.assertEqual(out1["timeout_minutes"], "165")
             self.assertEqual(out1["execution_timeout_minutes"], "")
 
             # Opting into execution_timeout_minutes against a pin without support must fail closed.
@@ -14502,7 +14502,7 @@ exit 0
                 "inputs:\n  timeout_minutes:\n    default: '60'\n  execution_timeout_minutes:\n    default: ''\n",
                 encoding="utf-8",
             )
-            # Without explicit opt-in, caller keeps shared 120m budget and empty execution_timeout_minutes.
+            # Without explicit opt-in, caller keeps shared 165m budget and empty execution_timeout_minutes.
             gh_out.write_text("", encoding="utf-8")
             p2 = subprocess.run(
                 ["bash", str(ws / "scripts/ci/ppu/run_recipe_cluster.sh"), "--prepare"],
@@ -14514,10 +14514,10 @@ exit 0
             )
             self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
             out2 = _parse_github_output(gh_out)
-            self.assertEqual(out2["timeout_minutes"], "120")
+            self.assertEqual(out2["timeout_minutes"], "165")
             self.assertEqual(out2["execution_timeout_minutes"], "")
 
-            # With explicit opt-in, prepare splits into 90m queue and 30m execution outputs.
+            # With explicit opt-in, prepare splits into 90m queue and 75m execution outputs.
             (ws / ".ppu-infra/cluster-run/scripts").mkdir(parents=True, exist_ok=True)
             (ws / ".ppu-infra/cluster-run/scripts/stage-source.sh").write_text(
                 f'STAGE_TARBALL="{staging}/${{GITHUB_RUN_ID}}-${{GITHUB_RUN_ATTEMPT}}/${{JOB_NAME}}/source.tar.gz"\n',
@@ -14539,7 +14539,7 @@ exit 0
             self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
             out3 = _parse_github_output(gh_out)
             self.assertEqual(out3["timeout_minutes"], "90")
-            self.assertEqual(out3["execution_timeout_minutes"], "30")
+            self.assertEqual(out3["execution_timeout_minutes"], "75")
 
             # model_sanity reuses the same split forwarding contract with single/multi-node budgets.
             import hashlib
