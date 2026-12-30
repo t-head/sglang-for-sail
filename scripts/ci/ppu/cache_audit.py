@@ -54,6 +54,8 @@ def isolate():
     target = Path(root) / SCOPE
     print(f"::add-mask::{target}")
     with open(os.environ["GITHUB_ENV"], "a") as stream:
+        # Exercise PR-style restore. Neither the worker nor maintenance can publish.
+        print("PPU_CI_DEEPGEMM_PROTECTED_SHA=", file=stream)
         print(f"PPU_CI_OPERATOR_CACHE_ROOT={target}", file=stream)
         print(f"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT={target}/deepgemm", file=stream)
 

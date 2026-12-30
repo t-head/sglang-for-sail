@@ -830,9 +830,9 @@ PY
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
-        if [[ "$mode" == fast_sanity && "$MODEL_KEY" == glm-5.3-flash &&
+        if [[ "$mode" == model_sanity && "$MODEL_KEY" == glm-5.3-flash &&
               "${GITHUB_REF:-}" == refs/heads/Soda4542/five-cache-glm-1229 ]]; then
-            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared_update &&
+            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared &&
                "$PPU_CI_OPERATOR_CACHE_ROOT" == */glm-five-ab-1229-* ]]
             runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
             python3 -IB "$SCRIPT_DIR/cache_audit.py" stage "$runtime"
@@ -1260,7 +1260,7 @@ if [[ "$mode" == legacy ]]; then
     exit "$rc"
 fi
 
-if [[ "$mode" == fast_sanity && "$MODEL_KEY" == glm-5.3-flash &&
+if [[ "$mode" == model_sanity && "$MODEL_KEY" == glm-5.3-flash &&
       "${GITHUB_REF:-}" == refs/heads/Soda4542/five-cache-glm-1229 ]]; then
     python3 -IB "$SCRIPT_DIR/cache_audit.py" worker-report "$raw" >&3 || echo 'Cache metrics unavailable' >&3
 fi

@@ -138,7 +138,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
-      inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
+      inputs.collection == 'ptg' && inputs.tier == 'model_sanity' &&
       inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
       inputs.target_ref == 'release/v1.0.0' && !inputs.skip_wheel_build &&
       inputs.wheel_artifact_run_id == '' && inputs.image_tag == '' && inputs.image_digest == '' &&
@@ -158,11 +158,11 @@ jobs:
     with:
       label: >-
         ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' ||
-          (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
+          (inputs.tier == 'model_sanity' || inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
            (github.event_name == 'pull_request_target' && inputs.tier == 'model_sanity' &&
             inputs.pr_model_matrix != '')) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && inputs.tier == 'fast_sanity' && inputs.target_ref == 'release/v1.0.0' }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && inputs.tier == 'model_sanity' && inputs.target_ref == 'release/v1.0.0' }}
 
   pr-gate-multinode:
     if: >-
@@ -282,6 +282,7 @@ jobs:
         run: |
           set -euo pipefail
           source=$(git rev-parse HEAD)
+          [[ "$source" == 4844cfe58ebd9718545275a52cf135df16576677 ]] || exit 1
           case "$TIER" in fast_sanity|model_sanity|e2e_perf|light_perf|unit_test) ;; *) exit 2 ;; esac
           [[ "${APPROVED_SHA:-}" == "$source" || ( "$TIER" != e2e_perf && -z "${APPROVED_SHA:-}" ) ]] || exit 1
           printf 'tier=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
@@ -851,15 +852,13 @@ jobs:
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Use the isolated GLM snapshot store
+      - name: Restore the previous GLM Fast Sanity snapshot without publishing
         run: python3 -IB .ppu-trusted-ci/scripts/ci/ppu/cache_audit.py isolate
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
           # Only trusted preparation for collocated PD can opt into host access here.
           PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'true' || 'false' }}
-          # This includes pulling the release image before the container starts.
-          PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES: '105'
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
@@ -1550,7 +1549,7 @@ jobs:
           sparse-checkout: cluster-run
           path: .ppu-infra
           persist-credentials: false
-      - name: Use the isolated GLM snapshot store
+      - name: Restore the previous GLM Fast Sanity snapshot without publishing
         run: python3 -IB scripts/ci/ppu/cache_audit.py isolate
       - name: Resolve the trusted maintenance runtime and attempt
         id: store
@@ -1577,7 +1576,7 @@ jobs:
         run: python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py approve
       - name: Publish verified deltas from read-only worker output
         id: publish
-        if: "!cancelled() && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true'"
+        if: "!cancelled() && inputs.tier != 'model_sanity' && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true'"
         uses: t-head/ci-infra/cluster-run@497f428746aa63fa29d2035c2f2063a7c64aad6a
         with:
           launch_mode: each-node
