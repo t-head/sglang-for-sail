@@ -20,6 +20,7 @@ COUNTS = set(
     """
 phase board_id borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
+source_verified source_files source_readonly source_stable source_check_error
 ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
 audit_before_ms audit_after_ms split_mounts restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
@@ -30,6 +31,7 @@ weights_max_cs bars new_groups log_count measure_error binaries_after
 HASHES = {
     "before_sha",
     "manifest_sha",
+    "final_manifest_sha",
     "after_sha",
     "hit_sha",
     "build_sha",
@@ -442,6 +444,33 @@ def stage(runtime):
         (runtime / name).write_bytes(Path(__file__).read_bytes())
 
 
+def verify_shared_flashinfer(snap, impl, work, row):
+    # Read the original store independently of the private workspace, after
+    # stopping the file watchers. Do not write into or follow artifact links.
+    try:
+        stage = HERE.parent / ".ppu-deepgemm-seed"
+        root = Path(snap.regular(stage / "ROOT").read_text().strip())
+        op = snap.FlashInfer
+        build = (impl.baseline_dir(work, op.name) / "BUILD").read_text()
+        store = impl.store_for(
+            impl.operator_root(root, op), build, os.environ["PPU_CI_BOARD"], op
+        )
+        revision = snap.current(store)
+        source, entries = snap.manifest(store, revision, op)
+        row["source_readonly"] = int(bool(os.statvfs(store).f_flag & os.ST_RDONLY))
+        row["final_manifest_sha"] = snap.digest(source.parent / "manifest.json")
+        row["source_files"] = sum(len(files) for files in entries.values())
+        row["source_verified"] = sum(
+            snap.artifact_digest(snap.entry_dir(source, op, key) / name, files, op)
+            == expected
+            for key, files in entries.items()
+            for name, expected in files.items()
+        )
+        row["source_stable"] = int(snap.current(store) == revision)
+    except Exception:
+        row["source_check_error"] = 1
+
+
 def observe():
     sys.path.insert(0, str(HERE))
     import operator_snapshot as snap
@@ -571,6 +600,7 @@ def observe():
                     service[key] = service.get(key, 0) + value
         except Exception:
             service["measure_error"] = 1
+        verify_shared_flashinfer(snap, impl, work, result["flashinfer"])
         service["audit_after_ms"] = ms(stop_audit)
         report.write_text(json.dumps(result))
 

@@ -138,12 +138,11 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
-      inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
+      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
+      inputs.tier == 'model_sanity' &&
       inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
-      inputs.target_ref == 'release/v1.0.0' &&
-      ((inputs.skip_wheel_build && inputs.wheel_artifact_run_id == '52742831634') ||
-       (!inputs.skip_wheel_build && inputs.wheel_artifact_run_id == '')) &&
-      inputs.image_tag == '' && inputs.image_digest == '' &&
+      inputs.target_ref == 'release/v1.0.0' && inputs.skip_wheel_build &&
+      inputs.wheel_artifact_run_id == '52742831634' && inputs.image_tag == '' && inputs.image_digest == '' &&
       github.repository == 't-head/sglang-for-sail' &&
       (inputs.collection == 'e2e_perf' || inputs.tier != 'cpu_unit_test') &&
       ((inputs.tier != 'light_perf' && inputs.tier != 'ppu_unit_test') ||
@@ -160,11 +159,11 @@ jobs:
     with:
       label: >-
         ${{ (inputs.tier == 'e2e_perf' || inputs.collection == 'e2e_perf') && 'run-ci-ppu-e2e-perf' ||
-          (inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
+          (inputs.tier == 'model_sanity' || inputs.tier == 'fast_sanity' || inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test' ||
            (github.event_name == 'pull_request_target' && inputs.tier == 'model_sanity' &&
             inputs.pr_model_matrix != '')) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && inputs.tier == 'fast_sanity' && inputs.target_ref == 'release/v1.0.0' }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && inputs.tier == 'model_sanity' && inputs.target_ref == 'release/v1.0.0' }}
 
   pr-gate-multinode:
     if: >-
@@ -1588,7 +1587,7 @@ jobs:
           if-no-files-found: error
 
   deepgemm-maintenance:
-    name: Clean private Fast Sanity workspaces for all five operators
+    name: Clean private Model Sanity workspaces for all five operators
     needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
     if: >-
       always() && (vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '') &&
