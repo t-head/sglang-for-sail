@@ -212,6 +212,20 @@ jobs:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: scripts/ci/ppu
           persist-credentials: false
+      - name: Record existing PPU approval for a review-only run
+        id: metadata_approval
+        if: needs.pr-gate.result == 'skipped'
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const {snapshotMetadataApproval} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
+            try {
+              return await snapshotMetadataApproval({github, context});
+            } catch {
+              core.warning('Could not verify PPU approval. A Copilot service timeout cannot be waived.');
+              return null;
+            }
       - name: Check the first three Copilot review rounds
         id: review
         env:
@@ -225,17 +239,23 @@ jobs:
         uses: actions/github-script@v8
         env:
           PR_GATE: ${{ toJSON(needs.pr-gate) }}
+          METADATA_APPROVAL: ${{ steps.metadata_approval.outputs.result }}
         with:
           retries: 3
           script: |
             const {acceptNoResponse} = require('./scripts/ci/ppu/ppu_review_recovery.cjs');
             const gate = JSON.parse(process.env.PR_GATE);
-            const sha = await acceptNoResponse({github, context, gate});
-            const message = 'Copilot service timeout after 15 minutes. No open blocking findings. Continuing PPU CI for the approved push.';
+            const snapshot = JSON.parse(process.env.METADATA_APPROVAL || 'null');
+            const sha = await acceptNoResponse({github, context, gate, snapshot});
+            const message = 'Copilot service timeout after 15 minutes. No open blocking findings. ' +
+              (gate.result === 'skipped' ? 'PPU approval is still valid. This review-only run does not dispatch PPU CI.' :
+                'Continuing PPU CI for the approved push.');
             core.warning(message);
             await core.summary.addRaw(message, true).write();
-            core.setOutput('sha', sha);
-            core.setOutput('push_id', gate.outputs.push_id);
+            if (gate.result === 'success') {
+              core.setOutput('sha', sha);
+              core.setOutput('push_id', gate.outputs.push_id);
+            }
 
   plan-model-sanity:
     name: Select required Model Sanity cases

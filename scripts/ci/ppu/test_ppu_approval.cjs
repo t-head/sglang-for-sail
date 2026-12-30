@@ -182,6 +182,95 @@ test("a missing review never waives a denied, stale or unsupported PPU gate", as
   }
 });
 
+function metadataFixture(action = "edited", branch = "sail/v1.0.1", perf = false) {
+  const f = recoveryFixture(branch, perf);
+  const event = f.context.payload;
+  event.action = action;
+  if (action === "edited") event.changes = {title: {from: "Old title"}};
+  else event.label = {name: "documentation"};
+  if (action === "labeled") f.pr.labels.push(event.label);
+  event.pull_request = structuredClone(f.pr);
+  return {...f, gate: {result: "skipped", outputs: {}}};
+}
+
+test("metadata review timeouts honor the same approved Fast Sanity or E2E push without dispatch", async () => {
+  for (const [action, branch, perf] of [
+    ["edited", "sail/v1.0.1", false], ["edited", base, false],
+    ["labeled", "release/v1.0.0", true], ["unlabeled", "sail/v1.0.1", true],
+  ]) {
+    const f = metadataFixture(action, branch, perf);
+    const snapshot = await recovery.snapshotMetadataApproval(f);
+    assert.deepEqual(snapshot, {label: f.label, sha: head, targetBranch: branch, pushId: "101"});
+    assert.equal(await recovery.acceptNoResponse({...f, snapshot}), head);
+    assert.deepEqual(f.restarts, []);
+  }
+  for (const f of [metadataFixture("edited", base, true), metadataFixture("edited", "sail/future")]) {
+    assert.equal(await recovery.snapshotMetadataApproval(f), null);
+    await assert.rejects(recovery.acceptNoResponse({...f, snapshot: null}), /approval/);
+  }
+});
+
+test("metadata review timeouts cannot follow a changed approval, push or lane", async () => {
+  for (const change of [
+    f => { f.pr.labels = []; },
+    f => { f.pr.head.sha = other; },
+    f => { f.pr.base.ref = "release/v1.0.0"; },
+    f => { f.github.rest.repos.getCollaboratorPermissionLevel = async () => ({data: {permission: "read"}}); },
+    f => {
+      // A fresh approval of a force-push back to the same SHA is a different push.
+      Object.assign(f.change, {id: 102, timestamp: "2026-11-20T10:02:00Z"});
+      f.timeline.push({...f.timeline[0], created_at: "2026-11-20T10:03:00Z"});
+    },
+    f => {
+      f.pr.labels = [{name: "run-ci-ppu-e2e-perf"}];
+      f.timeline.push({...f.timeline[0], label: f.pr.labels[0]});
+    },
+  ]) {
+    const f = metadataFixture();
+    const snapshot = await recovery.snapshotMetadataApproval(f);
+    change(f);
+    await assert.rejects(recovery.acceptNoResponse({...f, snapshot}), /approval/, String(change));
+  }
+});
+
+test("a fork approval during the metadata review wait only qualifies for a fresh check", async () => {
+  const f = metadataFixture();
+  f.pr.head.repo = {id: 456, owner: {login: "contributor"}, name: "sglang-fork"};
+  f.context.payload.pull_request = structuredClone(f.pr);
+  f.github.request = async (route, args) => {
+    assert.equal(route, "GET /repos/{owner}/{repo}/activity");
+    assert.equal(args.owner, "contributor");
+    return {data: [f.change]};
+  };
+  f.timeline[0].actor.login = "github-actions[bot]";
+  const snapshot = await recovery.snapshotMetadataApproval(f);
+  assert.equal(snapshot, null);
+  f.comments.push({node_id: "1", user: {login: "maintainer"}, body: "/approve-ci",
+    created_at: "2026-11-20T10:02:00Z"});
+  await assert.rejects(recovery.acceptNoResponse({...f, snapshot}), /approval/);
+  const fresh = await recovery.snapshotMetadataApproval(f);
+  assert.equal(await recovery.acceptNoResponse({...f, snapshot: fresh}), head);
+});
+
+test("metadata snapshots cannot override a failed gate or a PPU dispatch event", async () => {
+  const f = metadataFixture();
+  const snapshot = await recovery.snapshotMetadataApproval(f);
+  for (const stale of [{sha: other}, {pushId: ""}, {targetBranch: base}, {label: "run-ci"}]) {
+    await assert.rejects(recovery.acceptNoResponse({...f, snapshot: {...snapshot, ...stale}}), /approval/);
+  }
+  for (const result of ["failure", "cancelled", "success"]) {
+    await assert.rejects(recovery.acceptNoResponse({...f, snapshot, gate: {result, outputs: {}}}), /approval/);
+  }
+  for (const event of [
+    {action: "synchronize"}, {action: "edited", changes: {base: {ref: {from: base}}}},
+    {action: "labeled", label: {name: "run-ci-ppu"}}, {action: "unlabeled", label: {name: "run-ci-ppu-e2e-perf"}},
+  ]) {
+    f.context.payload = {...event, pull_request: structuredClone(f.pr)};
+    assert.equal(await recovery.snapshotMetadataApproval(f), null);
+    await assert.rejects(recovery.acceptNoResponse({...f, snapshot}), /approval/);
+  }
+});
+
 test("an approved timeout resumes the same run once after review clearance on each PPU lane", async () => {
   for (const [branch, perf] of [[base, false], ["release/v1.0.0", false], ["sail/v1.0.1", true]]) {
     const f = recoveryFixture(branch, perf);

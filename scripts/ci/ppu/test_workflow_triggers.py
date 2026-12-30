@@ -1413,6 +1413,49 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     ):
                         self.assertFalse(result[job], job)
 
+    def test_review_only_timeout_rechecks_approval_without_dispatch_outputs(self):
+        gate = self.workflows["pr"]["jobs"]["copilot-review-gate"]
+        steps = {s["id"]: s for s in gate["steps"] if "id" in s}
+        before = steps["metadata_approval"]
+        after = steps["no_response"]
+        self.assertLess(
+            list(steps).index("metadata_approval"), list(steps).index("review")
+        )
+        self.assertEqual(before["if"], "needs.pr-gate.result == 'skipped'")
+        self.assertEqual(
+            after["env"]["METADATA_APPROVAL"],
+            "${{ steps.metadata_approval.outputs.result }}",
+        )
+        result = run_node(
+            """
+const {before, after} = JSON.parse(require('fs').readFileSync(0));
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const outputs = {};
+const core = {
+  warning() {}, summary: {addRaw() {return this;}, async write() {}},
+  setOutput(key, value) {outputs[key] = value;},
+};
+const policy = {
+  async snapshotMetadataApproval() {return {pushId: '101'};},
+  async acceptNoResponse({snapshot, gate}) {
+    if (snapshot?.pushId !== '101' || gate.result !== 'skipped') throw Error('lost approval');
+    return 'sha';
+  },
+};
+const run = (script, env) => new AsyncFunction('require', 'core', 'github', 'context', 'process', script)(
+  () => policy, core, {}, {}, {env});
+(async () => {
+  const snapshot = await run(before);
+  await run(after, {PR_GATE: '{"result":"skipped","outputs":{}}', METADATA_APPROVAL: JSON.stringify(snapshot)});
+  policy.snapshotMetadataApproval = async () => {throw Error('API unavailable');};
+  console.log(JSON.stringify({outputs, unavailable: await run(before)}));
+})();
+""",
+            before=before["with"]["script"],
+            after=after["with"]["script"],
+        )
+        self.assertEqual(result, {"outputs": {}, "unavailable": None})
+
     def test_closed_and_merged_pr_metadata_cannot_publish_the_gate(self):
         for merged in (False, True):
             for action in ("edited", "labeled", "unlabeled"):

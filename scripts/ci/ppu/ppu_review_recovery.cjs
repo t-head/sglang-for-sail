@@ -8,16 +8,47 @@ const lanes = {
   "run-ci-ppu-e2e-perf": {title: "PPU Performance", finish: "pr-test-ppu-e2e-perf-finish"},
 };
 
-async function acceptNoResponse({github, context, gate}) {
+function isMetadataReview({eventName, payload}) {
+  const {action, changes, label, pull_request: pr} = payload;
+  if (eventName !== "pull_request_target" || pr?.state !== "open" || pr.draft) return false;
+  if (action === "edited") return changes?.base == null;
+  return (action === "labeled" || action === "unlabeled") && !!label?.name &&
+    !Object.hasOwn(lanes, label.name);
+}
+
+// Capture an existing approval before polling. Checking only after the wait
+// could transfer a timeout to a later push that restored the same SHA.
+async function snapshotMetadataApproval({github, context}) {
+  if (!isMetadataReview(context)) return null;
+  const pr = context.payload.pull_request;
+  const targetBranch = approval.resolveTargetBranch(pr);
+  if (!targetBranch) return null;
+  for (const label of Object.keys(lanes)) {
+    if (!pr.labels?.some(item => item.name === label)) continue;
+    if (label === "run-ci-ppu-e2e-perf" && !approval.supportsModelSanity(targetBranch)) continue;
+    const live = await approval.resolve({github, context, label, ref: pr.head.sha});
+    if (live.approved && live.targetBranch === targetBranch && live.sha === pr.head.sha && live.pushId) {
+      return {label, sha: live.sha, targetBranch, pushId: live.pushId};
+    }
+  }
+  return null;
+}
+
+async function acceptNoResponse({github, context, gate, snapshot}) {
   const sha = context.payload.pull_request.head.sha;
-  const label = context.payload.label?.name === "run-ci-ppu-e2e-perf" ? "run-ci-ppu-e2e-perf" : "run-ci-ppu";
-  const original = gate.outputs;
-  if (gate.result !== "success" || original?.approved !== "true" || !original.push_id ||
-      original.sha !== sha || (label === "run-ci-ppu-e2e-perf" && !approval.supportsModelSanity(original.target_branch))) {
+  let original;
+  if (gate.result === "success" && gate.outputs?.approved === "true") {
+    const label = context.payload.label?.name === "run-ci-ppu-e2e-perf" ? "run-ci-ppu-e2e-perf" : "run-ci-ppu";
+    original = {label, sha: gate.outputs.sha, pushId: gate.outputs.push_id, targetBranch: gate.outputs.target_branch};
+  } else if (gate.result === "skipped" && isMetadataReview(context)) {
+    original = snapshot;
+  }
+  if (!original?.pushId || original.sha !== sha || !Object.hasOwn(lanes, original.label) ||
+      (original.label === "run-ci-ppu-e2e-perf" && !approval.supportsModelSanity(original.targetBranch))) {
     throw new Error("Copilot did not respond. Request a review and rerun this check. Only a valid PPU approval permits a timeout.");
   }
-  const live = await approval.resolve({github, context, label, ref: sha});
-  if (!live.approved || live.sha !== sha || live.pushId !== original.push_id || live.targetBranch !== original.target_branch) {
+  const live = await approval.resolve({github, context, label: original.label, ref: sha});
+  if (!live.approved || live.sha !== sha || live.pushId !== original.pushId || live.targetBranch !== original.targetBranch) {
     throw new Error("The PPU approval changed while waiting for Copilot.");
   }
   return sha;
@@ -120,4 +151,4 @@ async function resume({github, context, candidate}) {
   await github.rest.actions.reRunWorkflow({...repo, run_id: id});
 }
 
-module.exports = {acceptNoResponse, pending, resume};
+module.exports = {snapshotMetadataApproval, acceptNoResponse, pending, resume};
