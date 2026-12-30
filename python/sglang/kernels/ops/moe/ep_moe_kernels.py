@@ -1844,6 +1844,7 @@ def _fwd_kernel_ep_scatter_1(
     num_experts: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_EXPERT_NUM: tl.constexpr,
+    FILL_BLOCK_M: tl.constexpr = 128,
 ):
     cur_expert = tl.program_id(0)
 
@@ -1863,13 +1864,17 @@ def _fwd_kernel_ep_scatter_1(
     cur_expert_valid_token_num = tl.load(num_valid_tokens_per_expert + cur_expert)
 
     m_indices_start_ptr = m_indices + cur_expert_start
-    off_expert = tl.arange(0, BLOCK_E)
+    # Decouple fill width from alignment granularity (BLOCK_E) so nopad callers
+    # (BLOCK_E=1) still write vectorized tiles with per-segment tail masking.
+    tl.static_assert(BLOCK_E >= 1)
+    off_expert = tl.arange(0, FILL_BLOCK_M)
 
-    for start_m in tl.range(0, cur_expert_padded_token_num, BLOCK_E, num_stages=4):
+    for start_m in tl.range(0, cur_expert_padded_token_num, FILL_BLOCK_M, num_stages=4):
         offsets = start_m + off_expert
         tl.store(
             m_indices_start_ptr + offsets,
             tl.where(offsets < cur_expert_valid_token_num, cur_expert, -1),
+            mask=offsets < cur_expert_padded_token_num,
         )
 
 
@@ -1885,6 +1890,7 @@ def _fwd_kernel_ep_scatter_1_sail(
     num_experts: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_EXPERT_NUM: tl.constexpr,
+    FILL_BLOCK_M: tl.constexpr = 128,
 ):
     cur_expert = tl.program_id(0)
 
@@ -1904,13 +1910,17 @@ def _fwd_kernel_ep_scatter_1_sail(
     cur_expert_valid_token_num = tl.load(num_valid_tokens_per_expert + cur_expert)
 
     m_indices_start_ptr = m_indices + cur_expert_start
-    off_expert = tl.arange(0, BLOCK_E)
+    # Decouple fill width from alignment granularity (BLOCK_E) so nopad callers
+    # (BLOCK_E=1) still write vectorized tiles with per-segment tail masking.
+    tl.static_assert(BLOCK_E >= 1)
+    off_expert = tl.arange(0, FILL_BLOCK_M)
 
-    for start_m in tl.range(0, cur_expert_padded_token_num, BLOCK_E, num_stages=4):
+    for start_m in tl.range(0, cur_expert_padded_token_num, FILL_BLOCK_M, num_stages=4):
         offsets = start_m + off_expert
         tl.store(
             m_indices_start_ptr + offsets,
             tl.where(offsets < cur_expert_valid_token_num, cur_expert, -1),
+            mask=offsets < cur_expert_padded_token_num,
         )
 
 
@@ -2167,9 +2177,11 @@ def ep_scatter(
         expert_start_loc,
         m_indices,
         num_experts=num_experts,
-        num_warps=num_warps,
+        # Match 4 warps (128 threads) to FILL_BLOCK_M=128.
+        num_warps=4,
         BLOCK_E=BLOCK_E,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
+        FILL_BLOCK_M=128,
     )
 
     grid = min(recv_topk.shape[0], 1024 * 8)
@@ -2228,7 +2240,6 @@ def ep_scatter_sail(
     num_valid_tokens_per_expert: Optional[torch.Tensor] = None,
 ):
 
-    num_warps = 8
     num_experts = num_recv_tokens_per_expert.shape[0]
     hidden_size = recv_x.shape[1]
     if recv_x.dtype == torch.int8:
@@ -2253,9 +2264,11 @@ def ep_scatter_sail(
         expert_start_loc,
         m_indices,
         num_experts=num_experts,
-        num_warps=num_warps,
+        # Match 4 warps (128 threads) to FILL_BLOCK_M=128.
+        num_warps=4,
         BLOCK_E=BLOCK_E,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
+        FILL_BLOCK_M=128,
     )
 
     grid = lambda meta: (recv_x.shape[0],)

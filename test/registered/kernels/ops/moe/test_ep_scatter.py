@@ -5,7 +5,13 @@ import unittest
 import torch
 import triton
 
-from sglang.kernels.ops.moe.ep_moe_kernels import _fwd_kernel_ep_scatter_1, ep_scatter
+from sglang.kernels.ops.moe.ep_moe_kernels import (
+    _fwd_kernel_ep_scatter_1,
+    _fwd_kernel_ep_scatter_1_sail,
+    ep_gather,
+    ep_scatter,
+    ep_scatter_sail,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -15,7 +21,16 @@ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd"
 
 @unittest.skipUnless(torch.cuda.is_available(), "ep_scatter needs CUDA")
 class TestEpScatter(CustomTestCase):
-    def _check_prefix(self, counts, padded, block_e, num_warps, use_graph=False):
+    def _check_prefix(
+        self,
+        counts,
+        padded,
+        block_e,
+        num_warps,
+        use_graph=False,
+        fill_block_m=None,
+        kernel=_fwd_kernel_ep_scatter_1,
+    ):
         starts = padded.cumsum(0) - padded
         total = padded.sum().item()
         # Build an independent reference for live rows and alignment/slack rows.
@@ -34,7 +49,8 @@ class TestEpScatter(CustomTestCase):
             # Poison the offsets every iteration, including inside graph replay.
             prefix_storage.fill_(poison)
             index_storage.fill_(poison)
-            _fwd_kernel_ep_scatter_1[(counts.numel(),)](
+            extra = {} if fill_block_m is None else {"FILL_BLOCK_M": fill_block_m}
+            kernel[(counts.numel(),)](
                 padded_gpu,
                 counts_gpu,
                 prefix_storage[guard:-guard],
@@ -43,6 +59,7 @@ class TestEpScatter(CustomTestCase):
                 BLOCK_E=block_e,
                 BLOCK_EXPERT_NUM=triton.next_power_of_2(counts.numel()),
                 num_warps=num_warps,
+                **extra,
             )
 
         launch()
@@ -101,6 +118,95 @@ class TestEpScatter(CustomTestCase):
             padded = triton.cdiv(counts, block_e) * block_e
             with self.subTest(block_e=block_e):
                 self._check_prefix(counts, padded, block_e, num_warps=8)
+
+    def test_nopad_vectorized_fill_boundaries(self):
+        # Segment lengths around FILL_BLOCK_M=64/128 boundaries under BLOCK_E=1,
+        # plus valid < padded slack to verify per-segment tail masking and -1 fill.
+        seg_lens = [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257]
+        padded_exact = torch.tensor(seg_lens, dtype=torch.int32)
+        valid_partial = torch.tensor(
+            [0, 0, 31, 64, 64, 63, 100, 128, 254, 128, 200], dtype=torch.int32
+        )
+        for kernel in (_fwd_kernel_ep_scatter_1, _fwd_kernel_ep_scatter_1_sail):
+            for fill_block_m in (64, 128):
+                for num_warps in (4, 8):
+                    with self.subTest(
+                        kernel=kernel.__name__,
+                        fill_block_m=fill_block_m,
+                        num_warps=num_warps,
+                        mode="exact",
+                    ):
+                        self._check_prefix(
+                            padded_exact,
+                            padded_exact,
+                            block_e=1,
+                            num_warps=num_warps,
+                            fill_block_m=fill_block_m,
+                            kernel=kernel,
+                        )
+                    with self.subTest(
+                        kernel=kernel.__name__,
+                        fill_block_m=fill_block_m,
+                        num_warps=num_warps,
+                        mode="valid_lt_padded",
+                    ):
+                        self._check_prefix(
+                            valid_partial,
+                            padded_exact,
+                            block_e=1,
+                            num_warps=num_warps,
+                            fill_block_m=fill_block_m,
+                            kernel=kernel,
+                        )
+
+    def test_scatter_sail_and_gather_nopad(self):
+        experts, num_tokens, topk, hidden = 256, 256, 8, 256
+        total = num_tokens * topk
+        counts = torch.zeros(experts, dtype=torch.int32)
+        counts[0] = int(total * 0.9)
+        rest = total - counts[0].item()
+        counts[1:] = rest // (experts - 1)
+        counts[1 : 1 + (rest % (experts - 1))] += 1
+        ids = torch.repeat_interleave(
+            torch.arange(experts, dtype=torch.int32), counts.to(torch.int64)
+        )
+        perm = torch.randperm(total, generator=torch.Generator().manual_seed(0))
+        routes = ids[perm].reshape(num_tokens, topk).contiguous().cuda()
+        x = torch.randn((num_tokens, hidden), device="cuda", dtype=torch.bfloat16)
+        weights = torch.softmax(
+            torch.randn((num_tokens, topk), device="cuda", dtype=torch.float32), dim=-1
+        )
+        counts_gpu = counts.cuda()
+        starts = (counts.cumsum(0) - counts).to(torch.int32)
+        expected_indices = torch.repeat_interleave(
+            torch.arange(experts, dtype=torch.int32), counts.to(torch.int64)
+        )
+
+        prefix = torch.full((experts,), 0x3F3F3F3F, device="cuda", dtype=torch.int32)
+        output = torch.empty((total, hidden), device="cuda", dtype=torch.bfloat16)
+        m_indices = torch.full((total,), 0x3F3F3F3F, device="cuda", dtype=torch.int32)
+        output_index = torch.empty((num_tokens, topk), device="cuda", dtype=torch.int32)
+        ep_scatter_sail(
+            recv_x=x,
+            recv_topk=routes,
+            num_recv_tokens_per_expert=counts_gpu,
+            expert_start_loc=prefix,
+            output_tensor=output,
+            m_indices=m_indices,
+            output_index=output_index,
+            recv_x_scale=None,
+            output_tensor_scale=None,
+            BLOCK_E=1,
+            BLOCK_D=128,
+            num_valid_tokens_per_expert=counts_gpu,
+        )
+        self.assertTrue(torch.equal(m_indices.cpu(), expected_indices))
+        self.assertTrue(torch.equal(prefix.cpu(), (starts + counts).to(torch.int32)))
+
+        gathered = torch.empty_like(x)
+        ep_gather(output, routes, weights, output_index, gathered)
+        ref = x * weights.sum(dim=-1, keepdim=True).to(x.dtype)
+        torch.testing.assert_close(gathered.float(), ref.float(), rtol=1e-2, atol=1e-2)
 
     def test_prefix_cuda_graph(self):
         block_e = 128
