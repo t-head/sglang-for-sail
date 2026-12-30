@@ -1304,7 +1304,18 @@ class ModelRunner:
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Warm the sampling path after graph initialization."""
+        from sglang.srt.sampling.sampling_prewarm import maybe_prewarm_sampling
+
         self.sampling_prewarm_result = SamplingPrewarmResult()
+        maybe_prewarm_sampling(
+            sampler=self.sampler,
+            is_generation=self.is_generation,
+            is_draft_worker=self.is_draft_worker,
+            is_last_rank=self.pp_group.is_last_rank,
+            backend=get_exec().kernel.sampling_backend,
+            vocab_size=self.model_config.vocab_size,
+            device=self.device,
+        )
         return self.sampling_prewarm_result
 
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
