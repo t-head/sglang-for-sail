@@ -331,9 +331,9 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
   assert.deepEqual(nestedGate, {approved: true, sha: yuheSha});
 
   const releaseGate = await approved.resolve({...f, ref: "release/v1.0.0"});
-  assert.deepEqual(releaseGate, {approved: true, sha: head});
+  assert.deepEqual(releaseGate, {approved: true, sha: head, protectedTarget: true});
   const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
-  assert.deepEqual(nestedReleaseGate, {approved: true, sha: head});
+  assert.deepEqual(nestedReleaseGate, {approved: true, sha: head, protectedTarget: true});
 
   // Unapproved 40-char SHA must fail closed.
   const unapprovedSha = "d".repeat(40);
@@ -361,6 +361,7 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
   assert.deepEqual(await approved.resolve({...f, ref: "release/v1.0.0"}), {
     approved: true,
     sha: head,
+    protectedTarget: true,
   });
   assert.deepEqual(await approved.resolve({...f, ref: "feature/untrusted"}), {
     approved: false,
@@ -456,6 +457,19 @@ test("manual E2E performance pins full SHAs from protected release history only"
   await assert.rejects(approved.resolve(request(head)), invalid);
 });
 
+async function checkCallerProtection(request, sha) {
+  const original = process.env.GITHUB_REF_PROTECTED;
+  try {
+    process.env.GITHUB_REF_PROTECTED = "false";
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha});
+    process.env.GITHUB_REF_PROTECTED = "true";
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha, protectedTarget: true});
+  } finally {
+    if (original === undefined) delete process.env.GITHUB_REF_PROTECTED;
+    else process.env.GITHUB_REF_PROTECTED = original;
+  }
+}
+
 test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
   const f = fixture();
   const original = process.env.GITHUB_TRIGGERING_ACTOR;
@@ -472,9 +486,12 @@ test("manual unit tests and light perf can pin an approved release from a workfl
   assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
   for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
     const request = {...f, label, allowReleaseTarget: true};
-    assert.deepEqual(await approved.resolve(request), {approved: true, sha: other});
+    await checkCallerProtection(request, other);
     for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
-      assert.deepEqual(await approved.resolve({...request, ref}), {approved: true, sha});
+      const result = await approved.resolve({...request, ref});
+      assert.equal(result.approved, true);
+      assert.equal(result.sha, sha);
+      assert.equal(result.protectedTarget === true, sha === head);
     }
     for (const ref of ["feature/untrusted", "release/unprotected", "d".repeat(40)]) {
       assert.deepEqual(await approved.resolve({...request, ref}), denied);
@@ -528,7 +545,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   );
   assert.deepEqual(
     await approved.resolve({...f, ref: "release/v1.0.0", allowedDispatchBots: allowlist}),
-    {approved: true, sha: head},
+    {approved: true, sha: head, protectedTarget: true},
   );
   // Still denied for untrusted cross-branch target.
   assert.deepEqual(
@@ -576,7 +593,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   f.context.sha = head;
   assert.deepEqual(
     await approved.resolve({...f, ref: "", allowedDispatchBots: allowlist}),
-    {approved: true, sha: head},
+    {approved: true, sha: head, protectedTarget: true},
   );
   f.context.ref = "refs/heads/feature/untrusted";
   f.context.sha = head;
@@ -796,7 +813,7 @@ test("sail branch dispatch requires the protected v1.0.1 head, including for bot
   process.env.GITHUB_TRIGGERING_ACTOR = bot;
   Object.assign(f.context, {eventName: "workflow_dispatch", actor: bot, ref: "refs/heads/sail_ci_cd"});
   for (const ref of [branch, sha]) {
-    assert.deepEqual(await approved.resolve({...f, ref}), {approved: true, sha});
+    assert.deepEqual(await approved.resolve({...f, ref}), {approved: true, sha, protectedTarget: true});
   }
   for (const ref of ["sail/other", "sail/v1.0.10", "e".repeat(40)]) {
     assert.equal(await approved({...f, ref}), false);

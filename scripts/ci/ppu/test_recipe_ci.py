@@ -13518,6 +13518,73 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             expected.append(f"{env['PPU_CI_JIT_ROOT']}:/recipe-jit")
         self.assertCountEqual(outputs["host_volumes"].split(","), expected)
 
+    def test_snapshot_backend_mounts_worker_scratch_without_a_runner_mount(self):
+        source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not source or not (Path(source) / "snapshot_pod.py").is_file():
+            self.skipTest("Snapshot Pod component checkout is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            staging = root / "staging"
+            staging.mkdir()
+            ws, _, _, output, env, run_id = self._setup_cluster_test_env(root, staging)
+            scripts = ws / "scripts/ci/ppu"
+            shutil.copytree(source, scripts / "deepgemm")
+            (scripts / "recipe_bundle.py").write_text('print("a"*64)\n')
+            store = root / "unmounted" / "deepgemm"
+            env.update(
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(root / "old/deepgemm"),
+                PPU_CI_OPERATOR_CACHE_ROOT=str(store.parent),
+                PPU_CI_OPERATOR_CACHES="deepgemm,rtc,triton,flashinfer,tilelang",
+                PPU_CI_DEEPGEMM_PODS="true",
+                PPU_CI_DEEPGEMM_PROTECTED_SHA=env["PPU_CI_SOURCE_SHA"],
+            )
+            result = subprocess.run(
+                ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            fields = _parse_github_output(output)
+            worker = _parse_extra_env(fields["extra_env"])
+            self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], "shared_update")
+            *scratch, evidence = fields["host_volumes"].split(",")
+            names = env["PPU_CI_OPERATOR_CACHES"].split(",")
+            self.assertEqual(
+                scratch,
+                [
+                    f"{store.parent}/{name}/.ci-runs/{run_id}-1/fast_sanity/ZW-M890P/glm-5.3:/recipe-jit/{name}:rw"
+                    for name in names
+                ],
+            )
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/POD").read_text().strip(), "operator-mounts"
+            )
+            self.assertTrue(
+                evidence.endswith(":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw")
+            )
+            self.assertFalse(store.parent.exists())
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/OPERATORS").read_text().strip(),
+                "deepgemm,rtc,triton,flashinfer,tilelang",
+            )
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/ROOT").read_text().strip(), str(store)
+            )
+            self.assertTrue((ws / ".ppu-deepgemm-runtime/operator_cache.py").is_file())
+            self.assertFalse(
+                (ws / ".ppu-deepgemm-runtime/publish_operator_snapshot.py").exists()
+            )
+            self.assertNotIn(str(store / "v1"), fields["host_volumes"])
+            self.assertTrue((ws / ".ppu-deepgemm-runtime/native_cache.py").is_file())
+            for name in names:
+                self.assertNotIn(
+                    str(store.parent / name / "v1"), fields["host_volumes"]
+                )
+
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
         if not source or not (Path(source) / "runner.sh").is_file():

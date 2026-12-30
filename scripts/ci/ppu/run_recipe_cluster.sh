@@ -651,7 +651,6 @@ PY
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/${raw##*/}"
     export PPU_CI_WORKER_ARTIFACT_DIR
     [[ "$raw" != *[,:[:cntrl:]]* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[,:[:cntrl:]]* ]] || exit 2
-    INPUT_HOST_VOLUMES="$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
     case "$mode" in
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
@@ -769,7 +768,7 @@ PY
             PPU_CI_RECIPE_IMAGE_KEY=$(jq -er '.image_key' <<< "$resolved_image_json")
             [[ "$PPU_CI_RECIPE_IMAGE_KEY" =~ ^[0-9a-f]{64}$ ]]
             [[ "${PPU_CI_JIT_ROOT:?}" == /* && "$PPU_CI_JIT_ROOT" != *[:,$'\r\n']* ]]
-            INPUT_HOST_VOLUMES+=",$PPU_CI_JIT_ROOT:/recipe-jit"
+            INPUT_HOST_VOLUMES="$PPU_CI_JIT_ROOT:/recipe-jit"
             export PPU_CI_RECIPE_IMAGE_KEY RECIPE_NNODES WORKER_POD_COUNT
             export EXPECTED_IMAGE_REPO EXPECTED_IMAGE_DIGEST
             phase wheel_verification
@@ -828,6 +827,10 @@ PY
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
     fi
+
+    # Cache preparation can replace the default JIT mount. Always append the
+    # validated per-job evidence mount after that replacement.
+    export INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
