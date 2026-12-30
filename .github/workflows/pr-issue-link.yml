@@ -1,0 +1,19 @@
+name: PR Issue Link Check (SAIL)
+
+on:
+  pull_request_target:
+    branches: ['sail/v*']
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: sail-issue-link-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  sail-issue-link:
+    uses: t-head/.github/.github/workflows/pr-issue-link.yml@main
