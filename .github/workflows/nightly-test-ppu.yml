@@ -138,7 +138,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/cache-sanity-sail-101' &&
-      inputs.collection == 'ptg' && (inputs.tier == 'model_sanity' || inputs.tier == 'fast_sanity') &&
+      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
+      inputs.tier == 'model_sanity' &&
       inputs.model_filter == 'glm-5.3-flash,qwen3.8-flash-next-tp4' && inputs.hardware_filter == 'zhenwu_m890' &&
       inputs.target_ref == 'sail/v1.0.1' && inputs.skip_wheel_build &&
       inputs.wheel_artifact_run_id == '52789151561' &&
@@ -170,7 +171,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/cache-sanity-sail-101' &&
-      inputs.collection == 'ptg' && (inputs.tier == 'model_sanity' || inputs.tier == 'fast_sanity') &&
+      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
+      inputs.tier == 'model_sanity' &&
       inputs.model_filter == 'glm-5.3-flash,qwen3.8-flash-next-tp4' && inputs.hardware_filter == 'zhenwu_m890' &&
       inputs.target_ref == 'sail/v1.0.1' && inputs.skip_wheel_build &&
       inputs.wheel_artifact_run_id == '52789151561' &&

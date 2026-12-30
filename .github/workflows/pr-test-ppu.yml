@@ -151,6 +151,33 @@ jobs:
             echo 'requested=false' >> "$GITHUB_OUTPUT"
           fi
 
+  cache-model-readback:
+    needs: [lane-validation, pr-gate]
+    if: >-
+      github.repository == 't-head/sglang-for-sail' &&
+      github.ref == 'refs/heads/Soda4542/cache-sanity-sail-101' &&
+      github.event_name == 'workflow_dispatch' && inputs.run_model_sanity &&
+      inputs.model_filter == 'glm-5.3-flash,qwen3.8-flash-next-tp4' &&
+      !inputs.preflight_only && !inputs.run_unit_tests && !inputs.run_light_perf && !inputs.run_legacy_sanity &&
+      needs.pr-gate.outputs.approved == 'true' &&
+      needs.pr-gate.outputs.protected_sha == '1b25261bd638441284b647099398c12ebb8f68f3'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      target_ref: sail/v1.0.1
+      tier: model_sanity
+      hardware_filter: zhenwu_m890
+      model_filter: glm-5.3-flash,qwen3.8-flash-next-tp4
+      skip_wheel_build: true
+      wheel_artifact_run_id: '52789151561'
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   check-changes:
     name: >-
       ${{ (github.event_name == 'pull_request_target' && github.event.action == 'labeled' &&
@@ -158,6 +185,7 @@ jobs:
           'ignored-label-check-changes' || 'check-changes' }}
     needs: [pr-gate, pr-gate-perf]
     if: >-
+      !(github.event_name == 'workflow_dispatch' && inputs.run_model_sanity) &&
       !cancelled() &&
       (needs.pr-gate.outputs.approved == 'true' || needs.pr-gate-perf.outputs.approved == 'true')
     runs-on: ubuntu-latest
@@ -247,7 +275,8 @@ jobs:
     uses: ./.github/workflows/ppu-approval.yml
     with:
       label: run-ci-ppu
-      ref: ${{ inputs.ref || '' }}
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && 'sail/v1.0.1' || inputs.ref || '' }}
+      allow_release_target: ${{ github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && github.ref == 'refs/heads/Soda4542/cache-sanity-sail-101' }}
 
   # Performance approval is independent of fast PR and Nightly approvals. Only
   # this caller routes the performance label, so Nightly keeps its sanity tier.
@@ -700,6 +729,18 @@ jobs:
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
       PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
 
+  require-cache-results:
+    needs: [cache-model-readback]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.run_model_sanity
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require successful results for the approved matrix
+        env:
+          JOB_STATUS: ${{ needs.cache-model-readback.result }}
+          MODEL_STATUS: ${{ needs.cache-model-readback.outputs.sanity-result }}
+        run: test "$JOB_STATUS" = success && test "$MODEL_STATUS" = success
+
   pr-test-ppu-finish:
     name: >-
       ${{ inputs.run_legacy_sanity && 'legacy-only-pr-test-ppu-finish' ||
@@ -708,6 +749,7 @@ jobs:
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
     needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, cpu-unit-test, ppu-unit-test, ppu-light-perf]
     if: >-
+      !(github.event_name == 'workflow_dispatch' && inputs.run_model_sanity) &&
       always() && inputs.run_legacy_sanity != true &&
       !(inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
         github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
