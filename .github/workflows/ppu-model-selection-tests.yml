@@ -1,0 +1,32 @@
+name: PPU Model Sanity selector tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ppu-model-selection-tests.yml'
+      - 'scripts/ci/ppu/pr_model_sanity*.py'
+      - 'scripts/ci/ppu/test_pr_model_sanity.py'
+      - 'scripts/ci/ppu/ppu_recipe.py'
+      - 'scripts/ci/ppu/recipe_select.py'
+
+permissions:
+  contents: read
+
+jobs:
+  test-selection:
+    name: Test Model Sanity selection
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_pr_model_sanity.py

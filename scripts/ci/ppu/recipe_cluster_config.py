@@ -140,6 +140,64 @@ def _verify_retention_root(retention_root_raw, retention_source, environ):
     return validated_root, status
 
 
+def pinned_revision(environ):
+    """Bind private snapshot pins to the resolved checkpoint even after a policy rename."""
+    if environ.get("TIER") == "unit_test":
+        return None
+    if "PPU_CI_CASE_CONTRACT" not in environ:
+        return PINNED_MODEL_REVISION_SPECS.get(environ["MODEL_KEY"])
+
+    from recipe_publish import _planned_case
+
+    policy = (
+        Path(environ["GITHUB_WORKSPACE"])
+        / "test/ppu/policy/models"
+        / (environ["MODEL_KEY"] + ".yaml")
+    )
+    case = _planned_case(policy, environ)
+    for key, repo in PINNED_MODEL_REVISION_SPECS.values():
+        if repo == case["checkpoint_repo"]:
+            return key, repo
+    return None
+
+
+def job_timeouts(environ):
+    """Map the selected test budgets to runner inputs within the authorized job envelope."""
+    tier = environ["TIER"]
+    limits = json.loads(environ["PPU_CI_JOB_TIMEOUTS"])
+    multi = int(environ["RECIPE_NNODES"]) > 1
+    key = "multinode_" + tier if multi and tier.endswith("_sanity") else tier
+    chosen = limits[key]
+    if not isinstance(chosen, dict):
+        raise ValueError("invalid timeout settings")
+    models = chosen.get("models", {})
+    if type(models) is not dict:
+        raise ValueError("invalid model timeouts")
+    override = models.get(environ["MODEL_KEY"], {})
+    if type(override) is not dict:
+        raise ValueError("invalid model timeout")
+    queue = override.get("queue", chosen.get("queue"))
+    execution = override.get("execution", chosen["execution"])
+    maximum = {
+        "fast_sanity": (165 if environ["PPU_CI_BOARD"] == "OAM-810E" else 120),
+        "multinode_fast_sanity": 180,
+        "model_sanity": 330,
+        "multinode_model_sanity": 330,
+        "light_perf": 130,
+        "unit_test": 100,
+        "e2e_perf": 330,
+    }[key]
+    if type(execution) is not int or not 1 <= execution <= maximum:
+        raise ValueError("invalid execution budget")
+    prefix = "PPU_CI_" + key.upper()
+    result = {prefix + "_EXEC_TIMEOUT_MINUTES": str(execution)}
+    if tier.endswith("_sanity"):
+        if type(queue) is not int or not 1 <= queue <= maximum - execution:
+            raise ValueError("invalid queue budget")
+        result[prefix + "_QUEUE_TIMEOUT_MINUTES"] = str(queue)
+    return result
+
+
 def main():
     backend = Path(os.environ["GITHUB_WORKSPACE"]) / ".ppu-infra"
     head = subprocess.check_output(
@@ -150,6 +208,8 @@ def main():
     directory = staging_root(backend) / CONFIG_NAME
     expected = os.environ["PPU_CI_K8S_CONFIG_SHA256"]
     values = load_settings(directory, expected)
+    if sys.argv[1:] == ["--prepare"] and "PPU_CI_JOB_TIMEOUTS" in os.environ:
+        values.update(job_timeouts(os.environ))
     retained = directory / "output/retained"
     retained.mkdir(mode=0o700, exist_ok=True)
     info = retained.lstat()

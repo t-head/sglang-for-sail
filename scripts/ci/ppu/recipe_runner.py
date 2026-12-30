@@ -2230,7 +2230,7 @@ def _run_light_perf_cases(cases, plans, queue_s, handoff):
             env.setdefault("SGLANG_BENCH_SERVER_STARTUP_TIMEOUT", "1800")
             argv.extend(["--dataset-name", "random-ids"])
         if os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE") == "per_case":
-            worker = REPO_ROOT / ".ppu-deepgemm-runtime/worker.sh"
+            worker = REPO_ROOT / "scripts/ci/ppu/deepgemm/worker.sh"
             bridge = REPO_ROOT / "scripts/ci/ppu/light_perf_deepgemm.py"
             is_prefill = case["threshold"]["metric"] in (
                 "prefill_throughput",
