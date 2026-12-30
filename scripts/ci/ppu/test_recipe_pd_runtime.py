@@ -15,6 +15,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
@@ -379,7 +380,7 @@ class PDRuntimeTest(unittest.TestCase):
                 stream_done=True,
                 stream_usage=usage,
             )
-            response = runner.SimpleNamespace(**{**fields, **changes})
+            response = SimpleNamespace(**{**fields, **changes})
             with self.subTest(changes=changes):
                 result = runner._pd_check_chat_response(response, 100, 8)
                 self.assertEqual(result.success, error is None)

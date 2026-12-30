@@ -262,7 +262,7 @@ def test_adapter_keeps_disabled_and_equivalent_combinations(
     output_norm = (x, x, 1e-6) if norm else None
     state, slots = object(), object()
     result = run(
-        None,
+        SimpleNamespace(supports_track_state_snapshot=False),
         x,
         x,
         x,
@@ -300,6 +300,7 @@ def test_adapter_preserves_graph_offset_contract(offsets):
         chunk_gated_delta_rule=native,
     )
     run = load_function(RUNTIME / "kernels/gdn_triton.py", "extend", context)
+    kernel = SimpleNamespace(supports_track_state_snapshot=False)
     x, chunks = TensorMeta(), object()
     args = dict(
         ssm_states=object(),
@@ -309,10 +310,10 @@ def test_adapter_preserves_graph_offset_contract(offsets):
     )
     if offsets is None:
         with pytest.raises(KeyError, match="chunk_offsets"):
-            run(None, x, x, x, x, x, **args)
+            run(kernel, x, x, x, x, x, **args)
         native.assert_not_called()
     else:
-        run(None, x, x, x, x, x, chunk_offsets=offsets, **args)
+        run(kernel, x, x, x, x, x, chunk_offsets=offsets, **args)
         assert native.call_args.kwargs["chunk_offsets"] == offsets
         assert native.call_args.kwargs["chunk_indices"] is chunks
         assert "g_is_cumsum" not in native.call_args.kwargs
@@ -324,6 +325,7 @@ def test_adapter_forwards_static_offsets_and_rejects_mapped_output(conv, wu, inv
     context = dict(is_cpu=lambda: False, is_npu=lambda: False, is_xpu=lambda: False)
     entry = Mock(wraps=load_chunk_entry(context))
     context["chunk_gated_delta_rule"] = entry
+    kernel = SimpleNamespace(supports_track_state_snapshot=False)
     x, gate = TensorMeta(), TensorMeta((1, 9, 2))
     apply = Mock(return_value=(x, "h"))
     context["ChunkGatedDeltaRuleFunction"].apply = apply
@@ -341,12 +343,12 @@ def test_adapter_forwards_static_offsets_and_rejects_mapped_output(conv, wu, inv
     else:
         args.update(out=x, output_indices=TensorMeta((9,), "int32"))
     if invalid == "graph":
-        assert run(None, x, x, x, gate, gate, **args) == (x, None, "h")
+        assert run(kernel, x, x, x, gate, gate, **args) == (x, None, "h")
         assert entry.call_args.kwargs["chunk_offsets"] is args["chunk_offsets"]
         assert apply.call_args.args[12] is args["chunk_offsets"]
     else:
         with pytest.raises(ValueError, match="without mapped output"):
-            run(None, x, x, x, gate, gate, **args)
+            run(kernel, x, x, x, gate, gate, **args)
         assert entry.call_args.kwargs["out"] is x
         apply.assert_not_called()
     entry.assert_called_once()
@@ -1246,6 +1248,7 @@ def test_static_extend_uses_fixed_tables_without_repeating_state_updates(
         causal_conv1d_fn_triton=native_call,
         gdn_track_conv_window=track_conv,
         gdn_track_ssm_state=track_ssm,
+        use_track_state_snapshot=lambda kernel: False,
     )
     run = load_function(RUNTIME / "gdn_backend.py", "_forward_extend_in_graph", context)
     backend = SimpleNamespace(

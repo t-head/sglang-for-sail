@@ -1269,10 +1269,11 @@ def _benchmark_graph_config(server_args, batch_sizes):
     graph_config = dict(explicit or {})
     decode = dict(graph_config.get(Phase.DECODE) or {})
     max_bs = max(batch_sizes)
-    if server_args.attn_cp_size > 1:
+    attn_cp_size = resolution_result(server_args, "attn_cp_size")
+    if attn_cp_size > 1:
         # A CP-aligned bucket must survive filtering, even for batch-one prefill.
         requested = decode.get("max_bs") or server_args.cuda_graph_max_bs_decode
-        max_bs = requested or ceil_align(max_bs, server_args.attn_cp_size)
+        max_bs = requested or ceil_align(max_bs, attn_cp_size)
     decode["max_bs"] = max_bs
     graph_config[Phase.DECODE] = decode
     if resolved:

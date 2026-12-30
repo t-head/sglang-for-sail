@@ -21,6 +21,8 @@ class TestKimiK3OnlineFp8Fusions(CustomTestCase):
             with self.subTest(fp8_gate_up=fp8_gate_up, fp8_down=fp8_down):
                 moe = SimpleNamespace(
                     use_latent_moe=True,
+                    _latent_dwdp=False,
+                    moe_a2a_backend=SimpleNamespace(is_none=lambda: True),
                     shared_experts=SimpleNamespace(
                         gate_up_proj=SimpleNamespace(
                             quant_method=SimpleNamespace(
@@ -45,10 +47,6 @@ class TestKimiK3OnlineFp8Fusions(CustomTestCase):
                 )
                 with (
                     override_platform(is_cuda=True, is_sail=True),
-                    patch(
-                        "sglang.srt.models.kimi_k3.get_moe_a2a_backend",
-                        return_value=SimpleNamespace(is_none=lambda: True),
-                    ),
                     patch(
                         "sglang.srt.models.kimi_k3._merge_weights_as_views"
                     ) as merge_mock,

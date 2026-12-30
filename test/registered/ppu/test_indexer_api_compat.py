@@ -1155,7 +1155,7 @@ class TestIndexerAPI(unittest.TestCase):
         core = SimpleNamespace(low_ratios=())
         model = SimpleNamespace(
             speculative_num_draft_tokens=4,
-            MAX_SEQ_LEN_FOR_CAPTURE=128,
+            max_kv_len=128,
             req_to_token=torch.zeros((16, 16), dtype=torch.int32),
             token_to_kv_pool=SimpleNamespace(),
             has_c4=False,
@@ -1480,7 +1480,7 @@ class TestSailBackendDispatch(unittest.TestCase):
 
         model = SimpleNamespace(
             speculative_num_draft_tokens=qo_len,
-            MAX_SEQ_LEN_FOR_CAPTURE=128,
+            max_kv_len=128,
             req_to_token=torch.zeros((32, 128), device=device, dtype=torch.int32),
             token_to_kv_pool=SimpleNamespace(),
             has_c4=True,

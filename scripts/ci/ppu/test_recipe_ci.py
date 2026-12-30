@@ -1856,7 +1856,8 @@ class RecipeContractTest(unittest.TestCase):
                 tempfile.TemporaryDirectory() as temp,
                 patch("recipe_runner.RESULTS", Path(temp) / "results") as results,
                 patch(
-                    "recipe_runner._chat_completion", side_effect=[*prior, failure]
+                    "recipe_runner._chat_completion",
+                    side_effect=[{"choices": [item]} for item in [*prior, failure]],
                 ) as chat,
             ):
                 results.mkdir()
@@ -12264,7 +12265,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                                 "conclusion": "success",
                             },
                             {
-                                "name": "sail-v101 / Model Sanity (glm-5.3)",
+                                "name": "sail-v101 / Model Sanity (single-m890)",
                                 "status": "in_progress",
                                 "conclusion": None,
                             },
@@ -12356,12 +12357,12 @@ class MultiNodeRecipeTest(unittest.TestCase):
                             {
                                 "jobs": [
                                     {
-                                        "name": "sail-v101 / Model Sanity (glm-5.3)",
+                                        "name": "sail-v101 / Model Sanity (single-m890)",
                                         "status": "completed",
                                         "conclusion": "success",
                                     },
                                     {
-                                        "name": "sail-v101 / Model Sanity (qwen3.8-2.4t-mxfp4, 2x8)",
+                                        "name": "sail-v101 / Model Sanity (multi-m890, 2x8)",
                                         "status": gang_status,
                                         "conclusion": gang_concl,
                                     },
