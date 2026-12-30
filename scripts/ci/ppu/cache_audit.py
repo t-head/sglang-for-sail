@@ -14,11 +14,10 @@ from pathlib import Path
 from threading import Event, Thread
 
 HERE = Path(__file__).resolve().parent
-SCOPE = "five-matrix-" + os.environ.get("GITHUB_RUN_ID", "")
 NAMES = ("deepgemm", "rtc", "triton", "flashinfer", "tilelang")
 COUNTS = set(
     """
-phase board_id borrowed restored groups_before groups_after opened read rewritten hits new recompiled
+phase board_id borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
 restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
@@ -28,6 +27,7 @@ weights_max_cs bars new_groups log_count measure_error binaries_after
 )
 HASHES = {
     "before_sha",
+    "manifest_sha",
     "after_sha",
     "hit_sha",
     "build_sha",
@@ -42,7 +42,7 @@ HASHES = {
 }
 
 
-def isolate():
+def readonly():
     root = os.environ.get("PPU_CI_OPERATOR_CACHE_ROOT")
     if not root:
         legacy = Path(os.environ["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"])
@@ -51,14 +51,13 @@ def isolate():
         root = str(legacy.parent)
     if not re.fullmatch(r"/[A-Za-z0-9_-][A-Za-z0-9._/-]*", root) or ".." in root:
         raise ValueError("Unexpected operator root")
-    if not re.fullmatch(r"five-matrix-[1-9][0-9]*", SCOPE):
-        raise ValueError("Missing run ID")
-    target = Path(root) / SCOPE
+    target = Path(root)
+    if str(target) != root or target == Path("/"):
+        raise ValueError("Unexpected operator root")
     print(f"::add-mask::{target}")
     with open(os.environ["GITHUB_ENV"], "a") as stream:
-        # Only the first attempt builds snapshots. Subsequent runs are read-only.
-        if os.environ["GITHUB_RUN_ATTEMPT"] != "1":
-            print("PPU_CI_DEEPGEMM_PROTECTED_SHA=", file=stream)
+        # Only read existing snapshots, including on reruns.
+        print("PPU_CI_DEEPGEMM_PROTECTED_SHA=", file=stream)
         print(f"PPU_CI_OPERATOR_CACHE_ROOT={target}", file=stream)
         print(f"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT={target}/deepgemm", file=stream)
 
@@ -107,6 +106,20 @@ def timed_cache():
     field = "seed_shared" if action == "prepare" else "export_delta"
     original = getattr(impl, field)
     rows = {}
+
+    if action == "prepare" and hasattr(impl, "snapshot"):
+        load = impl.snapshot.manifest
+
+        def checked_manifest(store, revision, op):
+            value = load(store, revision, op)
+            # Bind the actually selected snapshot to the offline manifest.
+            rows[op.name]["manifest_sha"] = impl.snapshot.digest(
+                value[0].parent / "manifest.json"
+            )
+            rows[op.name]["manifest_ok"] = 1
+            return value
+
+        impl.snapshot.manifest = checked_manifest
 
     def measured(*args):
         start = time.monotonic()
@@ -356,7 +369,7 @@ def stage(runtime):
             "            return 0",
             """            python3 -IB "$_deepgemm_component/cache_audit.py" observe &
             audit_pid=$!
-            for ((n=0; n<1200; n++)); do
+            for ((n=0; n<18000; n++)); do
                 [[ ! -f "$operator_work/audit-ready" ]] || return 0
                 kill -0 "$audit_pid" || return 1
                 sleep 0.1
@@ -505,66 +518,6 @@ def observe():
         report.write_text(json.dumps(result))
 
 
-def publisher():
-    sys.path.insert(0, str(Path(".cache-component/scripts/ci/ppu/deepgemm").resolve()))
-    import operator_snapshot as snap
-    import publish_operator_snapshot as writer
-    import snapshot_pod as pod
-
-    plan = json.loads(pod.PLAN.read_text())
-    scope = "five-matrix-" + plan["run"].split("-")[0]
-    if (
-        plan["operators"] != ",".join(NAMES)
-        or plan["tier"] not in ("fast_sanity", "light_perf", "model_sanity")
-        or not plan["cases"]
-        or not re.fullmatch(r"five-matrix-[1-9][0-9]*", scope)
-        or Path(plan["root"]).parent.name != scope
-    ):
-        raise ValueError("unexpected experiment plan")
-    start = time.monotonic()
-    try:
-        pod.publish(plan)
-    finally:
-        emit("service", dict(publisher_ms=ms(start)))
-        for board_id, board in enumerate(("ZW-M890P", "OAM-810E")):
-            if not any(row[0] == board for row in plan["cases"]):
-                continue
-            for op, root in pod.stores(plan).items():
-                name = op.name
-                try:
-                    pointers = list(
-                        (root / "v1").glob(
-                            f"*/{board}/current"
-                            if name == "rtc"
-                            else f"*/*/{board}/current"
-                        )
-                    )
-                    entries = {}
-                    revision = 0
-                    if pointers:
-                        (pointer,) = pointers
-                        store = pointer.parent
-                        head = snap.current(store)
-                        folder, entries = snap.manifest(store, head, op)
-                        writer.verify(folder, entries, op)
-                        revision = int(head[1:])
-                    bins = {
-                        k: v[f] for k, v in entries.items() if (f := binary(name, v))
-                    }
-                    emit(
-                        name,
-                        dict(
-                            board_id=board_id,
-                            revision=revision,
-                            published_total=len(entries),
-                            published_bins=len(bins),
-                            published_sha=signature(bins),
-                        ),
-                    )
-                except Exception:
-                    emit(name, dict(board_id=board_id, measure_error=1))
-
-
 def worker_report(raw):
     for phase in (0, 1, 2):
         rows = {}
@@ -578,16 +531,6 @@ def worker_report(raw):
             emit(key, row)
 
 
-def report(logs, job):
-    if not re.fullmatch("[a-z0-9-]+", job):
-        raise ValueError("invalid job")
-    text = (logs / job / "monitor.log").read_text(errors="replace")
-    for name, record in sorted(
-        set(re.findall(r"CACHE_AB ([a-z]+) (\{[^\r\n]{1,2048}?\})", text))
-    ):
-        emit(name, json.loads(record))
-
-
 if __name__ == "__main__":
     if sys.argv[1] == "stage":
         stage(Path(sys.argv[2]))
@@ -595,11 +538,7 @@ if __name__ == "__main__":
         observe()
     elif Path(__file__).name == "operator_cache.py":
         timed_cache()
-    elif sys.argv[1] == "isolate":
-        isolate()
-    elif sys.argv[1] == "publish":
-        publisher()
+    elif sys.argv[1] == "readonly":
+        readonly()
     elif sys.argv[1] == "worker-report":
         worker_report(Path(sys.argv[2]))
-    elif sys.argv[1] == "report":
-        report(Path(sys.argv[2]), sys.argv[3])

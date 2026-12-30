@@ -29,7 +29,7 @@ class NightlyCacheTest(unittest.TestCase):
             nightly["env"]["PPU_CI_OPERATOR_CACHE_ROOT"],
             "${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}",
         )
-        maintenance = workflow("pr-test-ppu.yml")["jobs"]["deepgemm-maintenance"]
+        maintenance = nightly["jobs"]["deepgemm-maintenance"]
         self.assertIn(
             "vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != ''",
             maintenance["if"],
@@ -107,7 +107,7 @@ class NightlyCacheTest(unittest.TestCase):
     def test_image_only_and_external_artifacts_cannot_authorize_publication(self):
         jobs = workflow("nightly-test-ppu.yml")["jobs"]
         gate = jobs["plan"]["outputs"]["protected-source-sha"]
-        maintenance = workflow("pr-test-ppu.yml")["jobs"]["deepgemm-maintenance"]["env"]
+        maintenance = jobs["deepgemm-maintenance"]["env"]
         sha = "a" * 40
         for skip, artifact, run, protected, expected in (
             ("false", "", "", sha, sha),
@@ -124,33 +124,42 @@ class NightlyCacheTest(unittest.TestCase):
                     "needs": {"pr-gate": {"outputs": {"protected_sha": protected}}},
                 }
                 self.assertEqual(rendered(gate, context), expected)
-        self.assertEqual(
-            maintenance["PPU_CI_DEEPGEMM_PROTECTED_SHA"],
-            "${{ needs.pr-gate.outputs.protected_sha }}",
-        )
-        self.assertEqual(maintenance["PPU_CI_EXTERNAL_WHEEL"], "")
+                context["needs"]["plan"] = {
+                    "outputs": {
+                        "source-sha": sha,
+                        "skip-wheel-install": skip,
+                        "input-run-id": run,
+                        "input-artifact-id": artifact,
+                    }
+                }
+                self.assertEqual(
+                    rendered(maintenance["PPU_CI_SOURCE_SHA"], context),
+                    sha if skip == "false" else "",
+                )
+                self.assertEqual(
+                    rendered(maintenance["PPU_CI_EXTERNAL_WHEEL"], context),
+                    artifact if run == "41" else "",
+                )
 
     def test_maintenance_is_separate_and_cleanup_does_not_depend_on_publication(self):
         from recipe_cluster_config import BACKEND_SHA
 
         nightly = workflow("nightly-test-ppu.yml")
         jobs = nightly["jobs"]
-        maintenance = workflow("pr-test-ppu.yml")["jobs"]["deepgemm-maintenance"]
+        maintenance = jobs["deepgemm-maintenance"]
         self.assertEqual(
             maintenance["permissions"], {"actions": "read", "contents": "read"}
         )
         self.assertIn("always()", maintenance["if"])
         self.assertNotIn("PPU_CI_DEEPGEMM_PODS", nightly["env"])
-        self.assertNotIn("continue-on-error", maintenance)
-        for tier in ("ppu-fast-sanity", "ppu-model-sanity", "ppu-light-perf"):
-            self.assertIn(tier, maintenance["needs"])
-        self.assertEqual(maintenance["strategy"]["max-parallel"], "1")
+        self.assertEqual(maintenance["continue-on-error"], "true")
         action = f"t-head/ci-infra/cluster-run@{BACKEND_SHA}"
         for job_name in (
             "recipe-sanity",
             "recipe-sanity-810e",
             "recipe-sanity-multinode",
         ):
+            self.assertIn(job_name, maintenance["needs"])
             job = jobs[job_name]
             self.assertEqual(job["env"]["PPU_CI_DEEPGEMM_PODS"], "true")
             backend = next(
@@ -176,19 +185,15 @@ class NightlyCacheTest(unittest.TestCase):
         )
         self.assertTrue(all(x["persist-credentials"] == "false" for x in checkouts))
         steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
-        self.assertIn("steps.store.outputs.eligible == 'true'", steps["approve"]["if"])
-        self.assertIn("steps.approve.outputs.publish == 'true'", steps["publish"]["if"])
-        self.assertIn("!cancelled()", steps["publish"]["if"])
+        self.assertNotIn("approve", steps)
+        self.assertNotIn("publish", steps)
         self.assertEqual(
             steps["clean"]["if"], "always() && steps.store.outcome == 'success'"
         )
-        for role, mount in (("publish", "publish_mount"), ("clean", "cleanup_mount")):
-            self.assertEqual(steps[role]["uses"], action)
-            spec = steps[role]["with"]
-            self.assertEqual(
-                spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"
-            )
-            self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
-            script = "cache_audit.py" if role == "publish" else "snapshot_pod.py"
-            self.assertTrue(spec["command"].endswith(script + " " + role))
-            self.assertNotIn("model_filter", spec["command"])
+        self.assertEqual(steps["clean"]["uses"], action)
+        spec = steps["clean"]["with"]
+        self.assertEqual(
+            spec["host_volumes"], "${{ steps.store.outputs.cleanup_mount }}"
+        )
+        self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
+        self.assertTrue(spec["command"].endswith("snapshot_pod.py clean"))
