@@ -310,6 +310,20 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     return (KVLayout.V41_NEW if interleaved else KVLayout.V41), option
 
 
+def dsv4_swa_layout_interleaved() -> bool:
+    """Whether the pool will select the token-interleaved V4.1 SWA rows.
+
+    The fused DSpark MegaAttention decode only reads interleaved rows, so the
+    load-time derived-weight setup must agree with the forward gate on this
+    choice. An unresolvable layout selects no Mega.
+    """
+    try:
+        layout, _ = select_dsv4_kv_layout()
+    except (AssertionError, AttributeError, RuntimeError, ValueError):
+        return False
+    return bool(layout.is_interleaved)
+
+
 class DeepSeekV4SingleKVPool(KVCache):
     # Paged FlashMLA main-KV format of this pool's rows.
     kv_layout: KVLayout = KVLayout.V4
