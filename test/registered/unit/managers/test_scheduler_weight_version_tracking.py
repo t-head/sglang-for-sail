@@ -259,6 +259,8 @@ class TestEPLBWeightUpdateOrdering(_WeightUpdaterManagerTestBase):
                 self.assertEqual(
                     [name for name, _, _ in target.mock_calls],
                     [
+                        "weight_updater.load_rejection",
+                        "weight_updater.get_model",
                         "eplb_manager.drain_for_weight_update",
                         f"weight_updater.{method}",
                     ],
@@ -276,10 +278,15 @@ class TestEPLBWeightUpdateOrdering(_WeightUpdaterManagerTestBase):
         self.assertEqual(
             [name for name, _, _ in target.mock_calls],
             [
+                "weight_updater.load_rejection",
                 "weight_updater.get_model",
                 "eplb_manager.suspend_for_weight_update",
                 "weight_updater.begin_weight_update",
+                "weight_updater.load_rejection",
+                "weight_updater.get_model",
                 "weight_updater.update_weights_from_tensor",
+                "weight_updater.load_rejection",
+                "weight_updater.get_model",
                 "weight_updater.receive_weights_from_distributed",
                 "weight_updater.load_weights_from_distributed",
                 "weight_updater.end_weight_update",
@@ -515,7 +522,7 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
             self.assertTrue(draft_begin.success)
 
             updater = SimpleNamespace(
-                _assert_weight_cache_inactive=Mock(),
+                weight_scope=nullcontext,
                 get_model=lambda: target_model,
             )
             self.assertEqual(
@@ -847,8 +854,8 @@ class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
         with (
             patch("torch.distributed.all_reduce"),
             patch("torch.get_device_module"),
-            patch.object(
-                SchedulerWeightUpdaterManager, "_assert_weight_cache_inactive"
+            patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.assert_weight_cache_inactive"
             ),
         ):
             target.eplb_manager.drain_for_weight_update.side_effect = TimeoutError

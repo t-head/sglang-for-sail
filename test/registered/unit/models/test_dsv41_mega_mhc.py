@@ -869,7 +869,9 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
     def test_cp_prefill_batch_reopens_mega_only_on_sail_interleave_megamoe(self):
         cp_cfg = self.cfg._replace(cp_prefill=True)
         env = self.ns["envs"].SGLANG_OPT_DSV41_MEGA_MHC_CP_PREFILL
-        sail = lambda: SimpleNamespace(is_blackwell=False, is_sm90=False, is_sail=True)
+        sail = lambda: SimpleNamespace(
+            device_sm=89, is_blackwell=False, is_sm90=False, is_sail=True
+        )
         self.ns["get_platform"] = sail
         self.hc = self.hc._replace(cfg=cp_cfg)
         self.next = self.next._replace(hc=self.hc)
@@ -894,7 +896,7 @@ class TestMegaMHCState(MegaMHCFixture, CustomTestCase):
                 self.assertIsNone(self.boundary().input)
                 self.ns[disabled] = lambda *args: enabled
             self.ns["get_platform"] = lambda: SimpleNamespace(
-                is_blackwell=False, is_sm90=False, is_sail=False
+                device_sm=89, is_blackwell=False, is_sm90=False, is_sail=False
             )
             self.assertFalse(self.ns["_can_use_mega_mhc"](cp_cfg, self.batch))
             self.assertIsNone(self.boundary().input)

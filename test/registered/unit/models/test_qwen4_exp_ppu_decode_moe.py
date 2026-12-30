@@ -247,6 +247,7 @@ def test_hc_mega_checks_device_before_preparing_gate(monkeypatch):
         hidden_size=2560,
         block_inject_weight=NS(weight=torch.empty(4, 10240)),
         _gate_stream=None,
+        _fused_hc_ok=False,
         _scattered_comm=None,
         combine=lambda *_: combined,
     )

@@ -232,7 +232,9 @@ def mega_moe_namespace():
         "get_moe_a2a_backend": lambda: SimpleNamespace(is_megamoe=lambda: True),
         "get_parallel": lambda: SimpleNamespace(attn_tp_size=1),
         "_mega_moe_global_tokens_hint": lambda buf: None,
-        "_configure_mega_moe_deep_gemm_num_sms": lambda deep_gemm: nullcontext(),
+        "_configure_mega_moe_deep_gemm_num_sms": lambda deep_gemm, min_reserved_num_sms=0: (
+            nullcontext()
+        ),
         "_ppu_mega_moe_mma_type": lambda mma_type: (
             "fp4xfp4" if mma_type == "mxf4xmxf4" else mma_type
         ),
@@ -276,6 +278,7 @@ class TestMegaMoeDirectWrite(CustomTestCase):
             routed_scaling_factor=1.0,
             routed_scaling_factor_fused_in_topk=False,
         )
+        self.moe.moe_a2a_backend = self.ns["get_moe_a2a_backend"]()
         self.moe.experts.moe_runner_config = SimpleNamespace(swiglu_limit=None)
 
     def _target(self, rows=8, capabilities=True, capacity=16, tag=None):
@@ -314,9 +317,7 @@ class TestMegaMoeDirectWrite(CustomTestCase):
     def test_target_rejects_foreign_backend_before_probing_mma(self):
         probe = Mock()
         self.ns["_mega_moe_mma_type"] = probe
-        self.ns["get_moe_a2a_backend"] = lambda: SimpleNamespace(
-            is_megamoe=lambda: False
-        )
+        self.moe.moe_a2a_backend = SimpleNamespace(is_megamoe=lambda: False)
         # Packed-only experts expose no w13_weight, so any probe would raise.
         self.moe.experts = SimpleNamespace()
         target = self.ns["mega_moe_input_target"](

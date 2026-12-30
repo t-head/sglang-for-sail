@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.benchmark import model_batch, server_batch
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -307,6 +308,17 @@ class TestModelBatchBenchmark(CustomTestCase):
         self.assertEqual(
             model_batch._benchmark_graph_config(cfg, [1])["decode"]["max_bs"], 1
         )
+
+    def test_decode_bucket_uses_resolved_cp_size(self):
+        cfg = SimpleNamespace(
+            attn_cp_size=1,
+            cuda_graph_config=None,
+            cuda_graph_max_bs_decode=None,
+            _resolution_finished=True,
+        )
+        declare_resolution(cfg, "validate_deepseek_v4_cp", attn_cp_size=8)
+        graph = model_batch._benchmark_graph_config(cfg, [1])
+        self.assertEqual(graph.decode.max_bs, 8)
 
     def test_tp_failure_stops_blocked_peer(self):
         workers = [
