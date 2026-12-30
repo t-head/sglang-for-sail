@@ -801,7 +801,7 @@ def _extend_build(
     backend,
     q,
     idx_q,
-    forward_batch,
+    req_pool_indices,
     seq_lens,
     extend_seq_lens,
     extend_seq_lens_cpu,
@@ -851,7 +851,7 @@ def _extend_build(
     _pack_len_meta_into(
         kv_indices,
         backend.req_to_token,
-        forward_batch.req_pool_indices,
+        req_pool_indices,
         seq_lens,
         kv_lens_dev,
         npages,
@@ -1003,12 +1003,16 @@ def _extend_layer_triton(
     prefix_lens,
     max_seqlen_q,
     forward_batch,
+    *,
+    req_pool_indices=None,
 ) -> torch.Tensor:
     """Attend=Triton tier for prefill (budget overflow or ATTEND=0)."""
     from sglang.kernels.ops.attention.minimax_sparse.prefill.topk_sparse import (
         flash_prefill_with_gqa_share_sparse,
     )
 
+    if req_pool_indices is None:
+        req_pool_indices = forward_batch.req_pool_indices
     topk_h = topk_buf.permute(1, 0, 2).contiguous()
     return flash_prefill_with_gqa_share_sparse(
         q=q,
@@ -1016,7 +1020,7 @@ def _extend_layer_triton(
         v_cache=v_cache,
         sink=None,
         req_to_token=backend.req_to_token,
-        slot_ids=forward_batch.req_pool_indices[: seq_lens.shape[0]],
+        slot_ids=req_pool_indices[: seq_lens.shape[0]],
         topk_idx=topk_h,
         block_size_q=backend.block_size_q,
         block_size_k=backend.block_size_k,
@@ -1060,6 +1064,8 @@ def msa_ppu_forward_extend(
     extend_seq_lens_cpu,
     max_seqlen_q: int,
     layer_id: int,
+    *,
+    req_pool_indices=None,
 ):
     """SAIL MSA prefill entry. Returns (None, out)."""
     from msa_for_sail import fmha_sail, sparse_topk_select
@@ -1086,6 +1092,8 @@ def msa_ppu_forward_extend(
     )
     idx_q = idx_q[:total_q]
 
+    if req_pool_indices is None:
+        req_pool_indices = forward_batch.req_pool_indices
     key = _extend_reuse_key(forward_batch, extend_seq_lens_cpu, total_q)
     state = backend._ppu_msa_state
     if state is None or state["key"] != key:
@@ -1093,7 +1101,7 @@ def msa_ppu_forward_extend(
             backend,
             q,
             idx_q,
-            forward_batch,
+            req_pool_indices,
             seq_lens,
             extend_seq_lens,
             extend_seq_lens_cpu,
@@ -1145,6 +1153,7 @@ def msa_ppu_forward_extend(
             prefix_lens,
             max_seqlen_q,
             forward_batch,
+            req_pool_indices=req_pool_indices,
         )
 
     attend_q = q

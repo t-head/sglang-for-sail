@@ -19,6 +19,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    prepare_mm_inputs,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -90,31 +91,10 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         if self.num_fused_shared_experts:
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
-        vision_config_raw = config.vision_config
-        assert vision_config_raw is not None, "vision_config is required"
-        if hasattr(vision_config_raw, "to_dict"):
-            vision_config_dict = vision_config_raw.to_dict()
-        else:
-            vision_config_dict = vision_config_raw
-        vision_config = CLIPVisionConfig.from_dict(vision_config_dict)
-        self.vision_config = vision_config
-
-        text_hidden_size = getattr(config.text_config, "hidden_size", None)
-        assert text_hidden_size is not None, "text_hidden_size is required"
-        projector_hidden_size = getattr(config, "projector_hidden_size", None)
-
-        # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
-        # compatible with MXFP8 kernel alignment requirements (128).
-        self.vision_tower = MiniMaxVLVisionModel(
-            config=vision_config,
-            text_hidden_size=text_hidden_size,
-            projector_hidden_size=projector_hidden_size,
-            quant_config=None,
-            prefix=add_prefix("vision_tower", prefix),
-            multimodal_projector_bias=getattr(
-                config, "multimodal_projector_bias", True
-            ),
-            patch_merge_bias=getattr(config, "patch_merge_bias", True),
+        self.vision_tower = (
+            None
+            if getattr(config, "language_model_only", False)
+            else self._build_vision_tower(config, prefix)
         )
 
         self.encoder_processor = None
@@ -154,6 +134,34 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
         # For EAGLE3 auxiliary hidden-state capture.
         self.capture_aux_hidden_states = False
+
+    def _build_vision_tower(self, config, prefix: str):
+        vision_config_raw = config.vision_config
+        assert vision_config_raw is not None, "vision_config is required"
+        if hasattr(vision_config_raw, "to_dict"):
+            vision_config_dict = vision_config_raw.to_dict()
+        else:
+            vision_config_dict = vision_config_raw
+        vision_config = CLIPVisionConfig.from_dict(vision_config_dict)
+        self.vision_config = vision_config
+
+        text_hidden_size = getattr(config.text_config, "hidden_size", None)
+        assert text_hidden_size is not None, "text_hidden_size is required"
+        projector_hidden_size = getattr(config, "projector_hidden_size", None)
+
+        # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
+        # compatible with MXFP8 kernel alignment requirements (128).
+        return MiniMaxVLVisionModel(
+            config=vision_config,
+            text_hidden_size=text_hidden_size,
+            projector_hidden_size=projector_hidden_size,
+            quant_config=None,
+            prefix=add_prefix("vision_tower", prefix),
+            multimodal_projector_bias=getattr(
+                config, "multimodal_projector_bias", True
+            ),
+            patch_merge_bias=getattr(config, "patch_merge_bias", True),
+        )
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
@@ -257,6 +265,23 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
             raise ValueError("MiniMax DFlash capture taps must be unique and sorted")
         self.set_dspark_layers_to_capture(layer_ids)
 
+    def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
+        input_embeds = kwargs.pop("input_embeds", None)
+        if input_embeds is None:
+            input_embeds = prepare_mm_inputs(
+                forward_batch.input_ids,
+                forward_batch,
+                self.model,
+                kwargs,
+                multimodal_model=self,
+            )
+        positions = (
+            forward_batch.mrope_positions
+            if self.is_mrope_enabled
+            else forward_batch.positions
+        )
+        return input_embeds, positions, kwargs
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -357,11 +382,13 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 )
                 continue
 
-            load_vision_weight(
-                name, loaded_weight, params_dict, vit_qkv_weights, vit_qkv_biases
-            )
+            if self.vision_tower is not None:
+                load_vision_weight(
+                    name, loaded_weight, params_dict, vit_qkv_weights, vit_qkv_biases
+                )
 
-        merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
+        if self.vision_tower is not None:
+            merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
 
         build_minimax_fused_qkv_index(self)
 

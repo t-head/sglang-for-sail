@@ -417,6 +417,7 @@ def _ppu_msa_sparse_prefill(
         extend_seq_lens_cpu=seqlens_cpu,
         max_seqlen_q=max_seqlen_q,
         layer_id=-1,  # unused by msa_ppu_forward_extend
+        req_pool_indices=slot_ids,
     )
     return None, o
 

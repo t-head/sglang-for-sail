@@ -60,6 +60,12 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["quantization"] = quant_method
         quant_resolved = quant_method
 
+    if cfg.enable_prefill_cp:
+        if cfg.cp_strategy != "zigzag" or cfg.cp_kv_layout is not None:
+            raise ValueError("MiniMax-M3 prefill CP requires zigzag and replicated KV")
+        if quant_resolved == "minimax_m3_nvfp4":
+            raise ValueError("MiniMax-M3 NVFP4 does not support prefill CP")
+
     if quant_resolved == "minimax_m3_nvfp4":
         if cfg.speculative_algorithm not in (None, "DSPARK", "DFLASH"):
             raise ValueError("M3.1 NVFP4 only supports DSPARK or DFLASH speculation")

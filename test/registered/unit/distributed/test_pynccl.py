@@ -4,6 +4,8 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.device_communicators import pynccl
 from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -29,6 +31,22 @@ class TestPyNcclCommunicatorState(CustomTestCase):
         communicator.available = True
         communicator.disabled = disabled
         return communicator
+
+    def test_all_gatherv_skips_empty_roots(self):
+        communicator = self.make_available_communicator(disabled=False)
+        communicator.device = torch.device("cpu")
+        communicator.comm = None
+        communicator.nccl = Mock()
+        communicator._resolve_stream = Mock()
+        communicator._resolve_stream.return_value.cuda_stream = 0
+        output = torch.empty(5, 2)
+        communicator.all_gather(output, torch.empty(0, 2), [2, 0, 3])
+
+        calls = communicator.nccl.ncclBroadcast.call_args_list
+        self.assertEqual([(c.args[4], c.args[2]) for c in calls], [(0, 4), (2, 6)])
+        self.assertEqual(calls[1].args[1].value, output[2:].data_ptr())
+        communicator.nccl.ncclGroupStart.assert_called_once()
+        communicator.nccl.ncclGroupEnd.assert_called_once()
 
     def test_unavailable_communicator_cannot_be_enabled_explicitly(self):
         """Graph capture cannot activate an unavailable communicator."""

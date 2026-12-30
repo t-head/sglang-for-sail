@@ -218,6 +218,8 @@ class PyNcclCommunicator:
 
             self.nccl.ncclGroupStart()
             for root, split_size in enumerate(sizes):
+                if split_size == 0:
+                    continue
                 dst_slice = output_tensor[split_offset : split_offset + split_size]
                 self.nccl.ncclBroadcast(
                     buffer_type(input_tensor.data_ptr()),
