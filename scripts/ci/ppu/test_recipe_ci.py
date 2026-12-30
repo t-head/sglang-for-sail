@@ -13503,10 +13503,17 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             fields = _parse_github_output(output)
             worker = _parse_extra_env(fields["extra_env"])
             self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], "shared_update")
-            scratch, evidence = fields["host_volumes"].split(",")
+            *scratch, evidence = fields["host_volumes"].split(",")
+            names = env["PPU_CI_OPERATOR_CACHES"].split(",")
             self.assertEqual(
                 scratch,
-                f"{store}/.ci-runs/{run_id}-1/fast_sanity/ZW-M890P/glm-5.3:/recipe-jit:rw",
+                [
+                    f"{store.parent}/{name}/.ci-runs/{run_id}-1/fast_sanity/ZW-M890P/glm-5.3:/recipe-jit/{name}:rw"
+                    for name in names
+                ],
+            )
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/POD").read_text().strip(), "operator-mounts"
             )
             self.assertTrue(
                 evidence.endswith(":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw")
@@ -13525,8 +13532,10 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             )
             self.assertNotIn(str(store / "v1"), fields["host_volumes"])
             self.assertTrue((ws / ".ppu-deepgemm-runtime/native_cache.py").is_file())
-            for name in ("rtc", "triton", "flashinfer", "tilelang"):
-                self.assertNotIn(str(store.parent / name), fields["host_volumes"])
+            for name in names:
+                self.assertNotIn(
+                    str(store.parent / name / "v1"), fields["host_volumes"]
+                )
 
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
