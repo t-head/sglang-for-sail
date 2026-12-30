@@ -102,6 +102,7 @@ REDUCE_OP_SUM = int(torch.distributed.ReduceOp.SUM)
 # Reuse the user-provided distributed timeout for model-parallel subgroup
 # creation so runtime collectives do not silently fall back to backend defaults.
 _MODEL_PARALLEL_GROUP_TIMEOUT: Optional[timedelta] = None
+_DEFAULT_GLOO_TIMEOUT = timedelta(seconds=120 * 60)
 
 
 def get_torch_distributed_pg_options(group_name=None):
@@ -308,7 +309,7 @@ class GroupCoordinator:
         use_xpu_communicator: bool,
         use_message_queue_broadcaster: bool = False,
         group_name: Optional[str] = None,
-        gloo_timeout: timedelta = timedelta(seconds=120 * 60),
+        gloo_timeout: timedelta = _DEFAULT_GLOO_TIMEOUT,
         recovered_rank: bool = False,
         rank_offset: int = 0,
         max_world_size: Optional[int] = None,
@@ -2155,6 +2156,7 @@ def init_world_group(
         use_hpu_communicator=False,
         use_xpu_communicator=False,
         group_name="world",
+        gloo_timeout=_MODEL_PARALLEL_GROUP_TIMEOUT or _DEFAULT_GLOO_TIMEOUT,
         recovered_rank=recovered_rank,
         max_world_size=max_world_size,
     )
@@ -3115,7 +3117,10 @@ def create_custom_parallel_group(
     if not (_is_npu and is_standard_partition):
         # General path: collect every rank's group via all_gather_object.
         gathered_configs = [None for _ in range(world_size)]
-        torch.distributed.all_gather_object(gathered_configs, local_config)
+        # This metadata is CPU-only; keep it off the default GPU communicator.
+        torch.distributed.all_gather_object(
+            gathered_configs, local_config, group=get_world_group().cpu_group
+        )
     else:
         # NPU fast path: all_gather_object on the default HCCL PG allocates
         # an HCCL buffer; instead derive the standard TP/DP groups locally.

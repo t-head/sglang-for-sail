@@ -37,16 +37,20 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+import tempfile
 from contextlib import nullcontext
+from datetime import timedelta
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import publish_build_topology
+from sglang.test.test_utils import CustomTestCase, publish_build_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 
 # Import the actual parallel_state module
 parallel_state = pytest.importorskip("sglang.srt.distributed.parallel_state")
@@ -393,6 +397,113 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
             parallel_state.destroy_model_parallel()
 
 
+def _create_custom_group_metadata_worker(rank, init_method, emulate_npu):
+    world_size = 4
+    dist.init_process_group(
+        backend="gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=45),
+    )
+    world_cpu_group = dist.new_group(
+        ranks=list(range(world_size)), backend="gloo", timeout=timedelta(seconds=45)
+    )
+    assert world_cpu_group is not dist.group.WORLD
+    world = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    world.cpu_group = world_cpu_group
+    original_all_gather_object = dist.all_gather_object
+    gathered_configs = []
+
+    def all_gather_on_explicit_cpu_group(object_list, obj, group=None):
+        assert group is world_cpu_group, (
+            "custom-group CPU metadata must use the runtime WORLD cpu_group, "
+            "not the implicit default GPU communicator"
+        )
+        result = original_all_gather_object(object_list, obj, group=group)
+        gathered_configs.append(list(object_list))
+        return result
+
+    dist.all_gather_object = all_gather_on_explicit_cpu_group
+    try:
+        with (
+            parallel_state.get_parallel().override(world_group=world),
+            patch.object(parallel_state, "_is_npu", emulate_npu),
+        ):
+            group_cases = [
+                (list(range(world_size)), [list(range(world_size))] * world_size),
+                (
+                    [0, 1] if rank < 2 else [2, 3],
+                    [[0, 1], [0, 1], [2, 3], [2, 3]],
+                ),
+                (
+                    [0, 2] if rank % 2 == 0 else [1, 3],
+                    [[0, 2], [1, 3], [0, 2], [1, 3]],
+                ),
+            ]
+            for case_index, (local_group_ranks, expected_gather) in enumerate(
+                group_cases
+            ):
+                gathers_before = len(gathered_configs)
+                group = parallel_state.create_custom_parallel_group(
+                    local_group_ranks, backend="gloo"
+                )
+                assert group is not None
+                uses_gather = not emulate_npu or case_index == 2
+                assert len(gathered_configs) == gathers_before + int(uses_gather)
+                if uses_gather:
+                    assert gathered_configs[-1] == expected_gather
+                assert dist.get_process_group_ranks(group) == local_group_ranks
+                value = torch.tensor([rank + 1], dtype=torch.int64)
+                dist.all_reduce(value, group=group)
+                assert value.item() == sum(member + 1 for member in local_group_ranks)
+                dist.destroy_process_group(group)
+    finally:
+        dist.all_gather_object = original_all_gather_object
+        dist.destroy_process_group(world_cpu_group)
+        dist.destroy_process_group()
+
+
+def _run_real_gloo_custom_group_metadata_test(emulate_npu=False):
+    with tempfile.TemporaryDirectory() as directory:
+        init_method = f"file://{directory}/gloo-store"
+        mp.spawn(
+            _create_custom_group_metadata_worker,
+            args=(init_method, emulate_npu),
+            nprocs=4,
+            join=True,
+        )
+
+
+class TestCustomParallelGroupMetadata(CustomTestCase):
+    def test_cpu_metadata_uses_runtime_world_cpu_group(self):
+        """Real four-rank Gloo groups catch accidental default-WORLD GPU collectives.
+
+        The regression reproduced at startup when this CPU-only metadata gather
+        implicitly initialized the default NCCL/PCCL communicator under pressure.
+        """
+        _run_real_gloo_custom_group_metadata_test()
+
+    def test_npu_standard_partition_keeps_local_fast_path(self):
+        _run_real_gloo_custom_group_metadata_test(emulate_npu=True)
+
+
+@pytest.mark.parametrize("configured_timeout", [None, timedelta(seconds=45)])
+def test_world_cpu_group_uses_configured_distributed_timeout(configured_timeout):
+    dist.init_process_group(
+        backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+    )
+    try:
+        with patch.object(
+            parallel_state, "_MODEL_PARALLEL_GROUP_TIMEOUT", configured_timeout
+        ):
+            world = parallel_state.init_world_group([0], 0, "gloo")
+        backend = world.cpu_group._get_backend(torch.device("cpu"))
+        assert backend.options._timeout == (configured_timeout or timedelta(hours=2))
+    finally:
+        dist.destroy_process_group()
+
+
 def _read_group_descs(group_name):
     """Build a real ``GroupCoordinator`` over a single-rank gloo world and read the
     ``group_desc`` back off the live ProcessGroup objects it created.
@@ -471,6 +582,7 @@ if __name__ == "__main__":
         test_group_desc_propagated_via_real_new_group("tp")
         test_group_desc_propagated_via_real_new_group("pp")
         test_group_desc_none_normalized_to_anonymous()
+        _run_real_gloo_custom_group_metadata_test()
 
         sys.exit(0)
     except AssertionError as e:
