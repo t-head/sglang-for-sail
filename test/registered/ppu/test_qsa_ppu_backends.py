@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -245,6 +246,57 @@ def test_fa3_slot_mapping_handles_metadata_and_padding(monkeypatch, per_query):
     assert captured["cache_seqlens"] is lengths
     assert captured["cu_seqlens_q"] is cu_q
     assert out.shape == (3, 1024)
+
+
+def test_fa3_chunked_prefill_masks_sparse_padding(monkeypatch):
+    """A long prefix must not expose padding, even for a mixed prefill batch."""
+    if not is_sail() or backend_module._resolve_ppu_fa3_qsa_with_kvcache() is None:
+        pytest.skip("requires a QSA-enabled SAIL FA3 build")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN", "0")
+    q = torch.zeros(6, 16, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(64, 2, 256, device=q.device, dtype=q.dtype)
+    v = torch.full_like(k, 9)
+    v[16:20] = 1
+    v[32] = 3
+    table = torch.arange(48, device=q.device, dtype=torch.int32).view(3, 16)
+    backend = QwenSparseAttnBackend()
+    backend.req_to_token = table
+    backend.token_to_kv_pool = SimpleNamespace(
+        layer_router=SimpleNamespace(read=lambda _: SimpleNamespace(kv=lambda: (k, v)))
+    )
+    backend.forward_metadata = QwenSparseAttnMetadata(
+        sequence_lengths=torch.tensor([12, 1], device=q.device, dtype=torch.int32),
+        token_to_batch_idx=torch.tensor(
+            [0, 0, 0, 0, 1], device=q.device, dtype=torch.int32
+        ),
+        row_req_pool_indices=torch.tensor([1, 2], device=q.device, dtype=torch.int32),
+        token_slot_table=table[1:],
+        indexer_metadata=None,
+    )
+    batch = SimpleNamespace(
+        forward_mode=backend_module.ForwardMode.EXTEND,
+        extend_seq_lens_cpu=[4, 1],
+        seq_lens_cpu=[12, 1],
+        extend_seq_lens=torch.tensor([4, 1], device=q.device, dtype=torch.int32),
+    )
+    layer = SimpleNamespace(layer_id=0, scaling=1 / 16, tp_q_head_num=16, head_dim=256)
+    indices = torch.tensor(
+        [[0, -1, -1, -1], [0, -1, 1, -1], [0, 1, 2, -1], [0, 1, 2, 3], [0, -1, -1, -1]],
+        device=q.device,
+        dtype=torch.int32,
+    )
+    with patch.object(
+        backend, "_forward_fa3_qsa_sparse", wraps=backend._forward_fa3_qsa_sparse
+    ) as fa3:
+        out = backend._forward_extend(
+            q, k, v, layer, batch, save_kv_cache=False, topk_indices=indices
+        )
+    fa3.assert_called_once()
+    expected = torch.ones_like(q)
+    expected[4] = 3
+    expected[5] = 0
+    torch.testing.assert_close(out, expected.flatten(1))
 
 
 def test_fa3_quantized_cache_uses_original_backend(monkeypatch):

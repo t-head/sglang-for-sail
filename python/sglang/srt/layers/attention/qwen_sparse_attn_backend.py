@@ -1839,8 +1839,8 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         Entries are physical slots with page size 1. For draft reuse,
         each query has its own packed row and its own valid column count.
-        Multi-query extend retains request lengths for causal alignment.
-        With an explicit row-to-request mapping, compact each row separately.
+        Prefill supplies a row-to-request mapping. Its indexer has already
+        enforced causality, so each query can use its own compacted KV length.
         """
         flash_attn_with_kvcache = _resolve_ppu_fa3_qsa_with_kvcache()
         rows = topk_indices.shape[0]
@@ -1973,12 +1973,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         prefix_lens = [
             sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
         ]
-        cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(
-                0, dtype=torch.int32
-            ),
-            (1, 0),
-        ).contiguous()
         fp4_kv = self._fp4_kv(layer.layer_id)
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
@@ -2029,8 +2023,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         if fp4_kv is None and envs.SGLANG_SAIL_QSA_FA3_SPARSE_ATTN.get():
             pool = self.token_to_kv_pool
             k_buffer, v_buffer = pool.layer_router.read(layer.layer_id).kv()
-            if self._fa3_qsa_supported(q, layer, k_buffer, v_buffer):
+            if k_buffer.dtype == q.dtype and self._fa3_qsa_supported(
+                q, layer, k_buffer, v_buffer, compact_slots=True
+            ):
                 metadata = self._resolve_metadata(forward_batch)
+                # FA3 masks sparse columns. A request length can expose padding
+                # after the causal window grows past the selected KV count.
                 output = self._forward_fa3_qsa_sparse(
                     q,
                     k_buffer,
@@ -2038,10 +2036,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                     layer,
                     metadata,
                     topk_indices,
-                    cu_seqlens_q,
-                    max(extend_lens, default=1),
+                    row_to_batch=metadata.token_to_batch_idx[
+                        :num_valid_rows
+                    ].contiguous(),
                 )
                 return self._pad_extend_output(output, num_output_rows)
+        cu_seqlens_q = F.pad(
+            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(
+                0, dtype=torch.int32
+            ),
+            (1, 0),
+        ).contiguous()
         if not any(prefix_lens) and fp4_kv is None:
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
