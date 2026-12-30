@@ -10,7 +10,6 @@ import yaml
 
 MODELS = Path("test/ppu/policy/models")
 RECIPES = "test/ppu/recipes/"
-TIERS = {"fast_sanity", "model_sanity", "light_perf", "e2e_perf", "nightly", "release"}
 
 
 class _PolicyLoader(yaml.SafeLoader):
@@ -39,12 +38,8 @@ def declared_models(root: Path, tier: str) -> list[str]:
             and policy["stages"]
         ):
             continue
-        if (
-            not isinstance(tiers, dict)
-            or not tiers
-            or tiers.keys() - TIERS
-            or not all(isinstance(value, dict) for value in tiers.values())
-        ):
+        # Only membership is public. New tiers and their payloads belong to the release.
+        if not isinstance(tiers, dict) or not tiers:
             raise ValueError(f"Invalid PPU tier declarations: {path.name}")
         if tier in tiers:
             models.append(path.stem)

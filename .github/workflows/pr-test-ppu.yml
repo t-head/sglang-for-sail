@@ -412,6 +412,9 @@ jobs:
     permissions:
       contents: read
     outputs:
+      source: ${{ needs.pr-gate.outputs.sha }}
+      push_id: ${{ needs.pr-gate.outputs.push_id }}
+      attempt: ${{ github.run_attempt }}
       has_cases: ${{ steps.declarations.outputs.has_cases }}
     steps:
       - name: Check out only the approved test revision

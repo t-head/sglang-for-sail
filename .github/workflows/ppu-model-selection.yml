@@ -15,6 +15,9 @@ on:
     paths:
       - '.github/workflows/ppu-model-selection.yml'
       - '.github/workflows/pr-test-ppu.yml'
+      - '.github/workflows/nightly-dispatch-ppu.yml'
+      - 'scripts/ci/ppu/nightly_dispatch.cjs'
+      - 'scripts/ci/ppu/test_nightly_dispatch.cjs'
       - '.github/workflows/ppu-approval.yml'
       - '.github/workflows/ppu-review-recovery.yml'
       - 'scripts/ci/ppu/ppu_review_recovery.cjs'
@@ -111,4 +114,4 @@ jobs:
       - run: python3 -I -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
       - run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_copilot_review.py
       - run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_workflow_triggers.py
-      - run: node --test scripts/ci/ppu/test_ppu_approval.cjs
+      - run: node --test scripts/ci/ppu/test_ppu_approval.cjs scripts/ci/ppu/test_nightly_dispatch.cjs

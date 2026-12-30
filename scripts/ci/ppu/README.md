@@ -20,7 +20,9 @@ calls the approved revision's selector. Before running candidate code the
 dispatcher independently reads policy tier names and the full Git delta. It
 derives the catalog used for late review checks, grants the recipe-only
 exception from changed paths, and requires E2E discovery to match the declared
-tiers. Approval and execution checks stay with the trusted dispatcher.
+tiers. The dispatcher checks only whether a policy declares `model_sanity`
+or `e2e_perf`. Each release defines its tier payloads and can add tiers
+without changing the dispatcher.
 
 The branch-local planner keeps every distinct match from
 the following rules in priority order.
@@ -181,16 +183,22 @@ environment variable alone does not trigger every model.
   complete workflow. The build must be at least as recent as the plan,
   including when no Model Sanity cases were selected.
 
-Deploy the target branch workflow with its optional `pr_model_matrix` input and
-`model-sanity-result` output before enabling this dispatcher. For rollback,
-revert the dispatcher first. The executor is idle without a matrix.
+Deploy both v1 release workflows before enabling this dispatcher. They accept
+`pr_model_matrix` and report `execution-result`, `execution-sha`,
+`wheel-artifact-id`, `wheel-build-attempt`, `executed-model-matrix` and
+`model-sanity-result`.
+The dispatcher checks the lane, approved SHA, exact selected matrix and the
+GitHub artifact for that run and build attempt. The release workflow verifies
+actual execution and evidence, so it can rename jobs, steps and artifacts.
+Only v0.5.23 still uses job and step names. Roll back the dispatcher first.
 
 ## Nightly dispatch
 
 Run **Nightly Test (PPU)** or **Nightly Dispatch (PPU)** with **Use workflow
 from** set to `sail_ci_cd`. Both forms use the same Model Sanity dispatcher.
 Set `target_ref` to `release/v0.5.23`, `release/v1.0.0` (default), `sail/v1.0.1`
-or the current head SHA of one of these branches. Select the hardware with `hardware_filter`.
+or the current head SHA of one of these branches. Select the hardware with
+`hardware_filter`. Manual requests for different releases use separate queues.
 To test the packages already installed in an approved image, use
 `skip_wheel_build=true`. Omit it to build and install the target wheels.
 
@@ -211,7 +219,17 @@ which still accepts only the original tag and digest inputs.
 
 When scheduled runs are enabled, `PPU_NIGHTLY_ACTIVE_REFS` selects a
 comma-separated subset of the three branches. By default both hardware
-pools run all three branches in order. Set `PPU_NIGHTLY_IMAGE_TAG_V101` to
+pools run all three branches. Each version and hardware pool gets an independent
+run and artifact namespace. The dispatcher uses the event's cron expression
+to select one slot, so delays and overlapping runs do not change the target.
+
+| Version | 890P (UTC) | 810E (UTC) |
+| --- | --- | --- |
+| `release/v0.5.23` | 16:00 | 16:05 |
+| `release/v1.0.0` | 16:01 | 16:06 |
+| `sail/v1.0.1` | 16:02 | 16:07 |
+
+Set `PPU_NIGHTLY_IMAGE_TAG_V101` to
 override the scheduled v1.0.1 image tag. The separate performance schedule
 requires `PPU_NIGHTLY_TARGET_REF` to name `release/v1.0.0` or `sail/v1.0.1`.
 Other values fail before any performance job can run.

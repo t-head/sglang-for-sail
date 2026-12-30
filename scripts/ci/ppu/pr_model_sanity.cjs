@@ -46,55 +46,19 @@ function validRow(row) {
   return typeof row?.model === "string" && /^[a-z0-9][a-z0-9.-]*$/.test(row.model) &&
     Number.isInteger(row.nnodes) && row.nnodes > 0 &&
     Number.isInteger(row.ppu_count) && row.ppu_count > 0 &&
-    ["ZW-M890P", "OAM-810E"].includes(row.board);
+    typeof row.board === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(row.board);
 }
 
-// Use the same attempt-aware job list as the existing Fast Sanity gate.
-function requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed, fetched}) {
-  const selection = needs["plan-model-sanity"];
-  const {source, matrix, count, push_id: pushId, attempt} = selection?.outputs || {};
-  if (selection?.result !== "success" || source !== context.payload.pull_request.head.sha) {
-    throw new Error("Model Sanity selection failed, was skipped or belongs to another head.");
-  }
-  if (!pushId || pushId !== needs["pr-gate"].outputs.push_id) {
-    throw new Error("Model Sanity selection belongs to a different push.");
-  }
-  // A newly approved plan cannot use a previous attempt's build, even for
-  // an empty matrix. Retrying only failed cases on the same plan is valid.
-  if (!/^[1-9][0-9]*$/.test(attempt) || build.executedIn < Number(attempt)) {
-    throw new Error("Missing a build for the approved Model Sanity plan.");
-  }
+function requireModelSanity({matrix, count}, outputs) {
   const rows = JSON.parse(matrix);
   if (!Array.isArray(rows) || count !== String(rows.length) ||
       !rows.every(validRow) ||
       new Set(rows.map(r => r.model)).size !== rows.length) {
     throw new Error("Invalid Model Sanity selection.");
   }
-  const prefix = target + " / ppu-model-sanity";
-  const result = needs[target].outputs?.["model-sanity-result"];
-  const plan = latestByName.get(prefix + " / plan");
-  const skipped = latestByName.get(prefix);
-  if (!rows.length) {
-    if (result || (plan && plan.run_attempt >= build.executedIn && !skipped)) {
-      throw new Error("Empty Model Sanity plans must skip dispatch.");
-    }
-    return;
-  }
-  if (result !== "success" || !passed(plan) || plan.executedIn < build.executedIn ||
-      skipped?.run_attempt >= plan.run_attempt ||
-      !stepPassed(plan, "Require the exact approved PR matrix and wheel")) {
-    throw new Error("Missing successful Model Sanity execution for this build.");
-  }
-  const expected = new Set(rows.map(row => {
-    const shape = row.nnodes === 1 ? "" : `, ${row.nnodes}x${row.ppu_count}`;
-    return `${prefix} / Model Sanity (${row.model}${shape})`;
-  }));
-  for (const name of expected) {
-    const job = latestByName.get(name);
-    if (!passed(job) || job.executedIn < plan.executedIn ||
-        !fetched(job) || !stepPassed(job, "Upload checked public evidence")) {
-      throw new Error(`Missing passing Model Sanity evidence for ${name}.`);
-    }
+  if (outputs["executed-model-matrix"] !== matrix ||
+      (rows.length ? outputs["model-sanity-result"] !== "success" : outputs["model-sanity-result"])) {
+    throw new Error("Missing successful Model Sanity execution for the approved matrix.");
   }
 }
 

@@ -712,9 +712,10 @@ console.log(JSON.stringify(Object.fromEntries(
 
     def test_nightly_performance_schedule_isolated_from_sanity(self):
         workflow = self.dispatch
+        sanity_crons = [f"{minute} 16 * * *" for minute in (0, 1, 2, 5, 6, 7)]
         self.assertEqual(
             [item["cron"] for item in workflow["on"]["schedule"]],
-            ["0 16 * * *", "5 16 * * *", "0 18 * * *"],
+            sanity_crons + ["0 18 * * *"],
         )
         jobs = workflow["jobs"]
         performance = jobs["performance"]
@@ -730,11 +731,20 @@ console.log(JSON.stringify(Object.fromEntries(
             "performance": performance["if"],
             "finish": jobs["performance-finish"]["if"],
         }
+        sanity_slots = [
+            (cron, "schedule", "nightly-dispatch-" + cron, True, False)
+            for cron in sanity_crons
+        ]
         for cron, event, group, sanity, perf in (
-            ("0 16 * * *", "schedule", "nightly-dispatch-m890", True, False),
-            ("5 16 * * *", "schedule", "nightly-dispatch-810e", True, False),
+            *sanity_slots,
             ("0 18 * * *", "schedule", "nightly-pd-perf", False, True),
-            ("", "workflow_dispatch", "nightly-dispatch-m890", True, False),
+            (
+                "",
+                "workflow_dispatch",
+                "nightly-dispatch-m890-release/v1.0.0",
+                True,
+                False,
+            ),
         ):
             with self.subTest(cron=cron, event=event):
                 values = self.evaluate_workflow(
@@ -744,6 +754,13 @@ console.log(JSON.stringify(Object.fromEntries(
                 self.assertEqual(values["sanity"], sanity)
                 self.assertEqual(values["performance"], perf)
                 self.assertEqual(values["finish"], perf)
+        groups = set()
+        for branch in BRANCHES.values():
+            for hardware in ("zhenwu_m890", "zhenwu_810e"):
+                scope = self.nightly_scope(event="workflow_dispatch")
+                scope["inputs"] = {"target_ref": branch, "hardware_filter": hardware}
+                groups.add(self.evaluate_workflow(expressions, scope)["group"])
+        self.assertEqual(len(groups), len(BRANCHES) * 2)
         for override in (
             {"disabled": "true"},
             {"repository": "contributor/fork"},
@@ -761,7 +778,8 @@ console.log(JSON.stringify(Object.fromEntries(
         guard = jobs["verify-sail-v101"]
         self.assertEqual(guard["permissions"], {"contents": "read"})
         self.assertNotIn("secrets", str(guard))
-        self.assertEqual(guard["needs"], ["plan", "release-v0523", "release-v100"])
+        self.assertEqual(guard["needs"], "plan")
+        self.assertEqual(jobs["release-v100"]["needs"], "plan")
         self.assertEqual(guard["outputs"]["sha"], "${{ steps.verify.outputs.result }}")
         self.assertEqual(guard["steps"][0]["with"]["result-encoding"], "string")
         self.assertEqual(jobs["sail-v101"]["needs"], ["plan", "verify-sail-v101"])
@@ -781,8 +799,8 @@ console.log(JSON.stringify(Object.fromEntries(
         for event, cron, selected, perf in (
             ("workflow_dispatch", "", branch, False),
             ("workflow_dispatch", "", sha, False),
-            ("schedule", "0 16 * * *", branch, False),
-            ("schedule", "5 16 * * *", branch, False),
+            ("schedule", "2 16 * * *", branch, False),
+            ("schedule", "7 16 * * *", branch, False),
             ("schedule", "0 18 * * *", "", True),
         ):
             scope = self.nightly_scope(cron, event=event, target=branch if perf else "")
@@ -1220,10 +1238,15 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 advice_catalog(root, recipe + b"model.py")
             policy.write_text("tiers: {model_sanity: {}}\n")
             self.assertEqual(declared_models(root, "e2e_perf"), [])
+            policy.write_text(
+                "tiers: {model_sanity: [a, b], future: true, e2e_perf: null}\n"
+            )
+            self.assertEqual(declared_models(root, "e2e_perf"), ["model-a"])
+            self.assertEqual(advice_catalog(root, b"model.py\0"), ["model-a"])
             for malformed in (
                 "{}",
                 "tieres: {e2e_perf: {}}",
-                "tiers: {e2e_perf: null}",
+                "tiers: [e2e_perf]",
                 "tiers: {e2e_perf: {}}\ntiers: {model_sanity: {}}",
             ):
                 policy.write_text(malformed)

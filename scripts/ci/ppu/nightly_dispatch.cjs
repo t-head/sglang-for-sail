@@ -4,10 +4,14 @@ const v0523 = "release/v0.5.23";
 const v100 = "release/v1.0.0";
 const v101 = "sail/v1.0.1";
 const supported = {v0523, v100, v101};
-const schedulePoolByCron = Object.freeze({
-  "0 16 * * *": "zhenwu_m890",
-  "5 16 * * *": "zhenwu_810e",
-});
+const schedules = new Map([
+  ["0 16 * * *", ["v0523", "zhenwu_m890"]],
+  ["1 16 * * *", ["v100", "zhenwu_m890"]],
+  ["2 16 * * *", ["v101", "zhenwu_m890"]],
+  ["5 16 * * *", ["v0523", "zhenwu_810e"]],
+  ["6 16 * * *", ["v100", "zhenwu_810e"]],
+  ["7 16 * * *", ["v101", "zhenwu_810e"]],
+]);
 const concreteHardwarePools = new Set(["zhenwu_m890", "zhenwu_810e"]);
 
 function validRepository(repo) {
@@ -90,14 +94,14 @@ function validateHardwareFilter(hardwareFilter) {
   return hardwareFilter;
 }
 
-function resolveHardwarePool({event, scheduleCron = "", hardwareFilter}) {
-  if (event === "schedule") {
-    if (!scheduleCron) return "zhenwu_m890";
-    if (Object.hasOwn(schedulePoolByCron, scheduleCron)) {
-      return schedulePoolByCron[scheduleCron];
-    }
-    throw new Error("Unsupported Nightly schedule cron");
-  }
+function schedule(cron) {
+  const slot = schedules.get(cron);
+  if (!slot) throw new Error("Unsupported Nightly schedule cron");
+  return slot;
+}
+
+function resolveHardwarePool({event, scheduleCron, hardwareFilter}) {
+  if (event === "schedule") return schedule(scheduleCron)[1];
   if (event === "workflow_dispatch") {
     return validateHardwareFilter(hardwareFilter);
   }
@@ -113,16 +117,15 @@ async function headOrNull(getHead, branch) {
   }
 }
 
-async function selectRefs({event, activeRefs, target, getHead}) {
+async function selectRefs({event, activeRefs, target, getHead, scheduleCron}) {
   const selected = {v0523: "", v100: "", v101: ""};
   if (event === "schedule") {
     const refs = (activeRefs || Object.values(supported).join(",")).split(",").map(ref => ref.trim());
     if (refs.some(ref => !Object.values(supported).includes(ref)) || new Set(refs).size !== refs.length) {
       throw new Error("PPU_NIGHTLY_ACTIVE_REFS must select at most one branch per supported version");
     }
-    for (const [key, branch] of Object.entries(supported)) {
-      if (refs.includes(branch)) selected[key] = branch;
-    }
+    const [key] = schedule(scheduleCron);
+    if (refs.includes(supported[key])) selected[key] = supported[key];
     return selected;
   }
 
@@ -138,4 +141,4 @@ async function selectRefs({event, activeRefs, target, getHead}) {
   throw new Error("target_ref must identify a supported Nightly branch or its current head SHA");
 }
 
-module.exports = {resolveHardwarePool, resolveImage, schedulePoolByCron, selectRefs, validateHardwareFilter};
+module.exports = {resolveHardwarePool, resolveImage, selectRefs, validateHardwareFilter};
