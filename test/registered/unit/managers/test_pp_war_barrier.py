@@ -104,7 +104,7 @@ class _PPStage:
         read_done, self.done[batch] = self._launch_forward(batch)
         runner = self.scheduler.model_worker.last_shared_read_runner
         runner.shared_read_done_event = read_done if self.reads_end_early else None
-        return SimpleNamespace(), None
+        return GenerationBatchResult(), None
 
     def _take_output(self, next_first_rank_mb_id, next_mb_id):
         batch = self.scheduler.mbs[next_mb_id]

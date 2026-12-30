@@ -64,6 +64,7 @@ class _BoundedMambaAllocator:
 
 class _RatioCache:
     tree_components = (ComponentType.FULL, ComponentType.MAMBA)
+    page_size = 1
 
     def __init__(self, pool_size: int):
         self.root_node = UnifiedTreeNode(self.tree_components)
