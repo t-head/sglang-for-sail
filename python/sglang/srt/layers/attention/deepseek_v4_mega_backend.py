@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
@@ -187,7 +187,8 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
         extra_k_cache: Optional[torch.Tensor],
         extra_indices: Optional[torch.Tensor],
         extra_topk_lengths: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bf16_output: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         from sglang.kernels.ops.attention import flash_mla_interface
 
         data, scale, _ = flash_mla_interface.flash_mla_mega_decode(
@@ -203,7 +204,10 @@ class DeepseekV4MegaAttnBackend(DeepseekV4AttnBackend):
             extra_indices=extra_indices,
             extra_topk_length=extra_topk_lengths,
             use_legacy=not self._swa_interleaved,
+            bf16_output=bf16_output,
         )
+        if bf16_output:
+            return data
         return data, scale
 
     def _forward_mega_prefill(
