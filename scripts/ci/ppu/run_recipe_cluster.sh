@@ -830,6 +830,22 @@ PY
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
+        if [[ "$mode" == model_sanity && "$MODEL_KEY" == glm-5.3-flash &&
+              "${GITHUB_REF:-}" == refs/heads/Soda4542/five-cache-glm-1229 ]]; then
+            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared &&
+               -z "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" &&
+               "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" == "$PPU_CI_OPERATOR_CACHE_ROOT/deepgemm" ]]
+            runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
+            # The pinned framework checkout only calls the cache for Fast Sanity.
+            # Overlay only the #1022 Pod launcher in this test's private checkout.
+            launcher="$GITHUB_WORKSPACE/scripts/ci/ppu/recipe_container.sh"
+            [[ -f "$launcher" && ! -L "$launcher" &&
+               "$(realpath "$launcher")" == "$launcher" ]] || exit 2
+            printf '%s  %s\n' 9ae61bf8e9ab2b7497a044a30520ea2b2301bf9f719e7504657e54a2b207ca21 "$launcher" | sha256sum -c --status - || exit 2
+            install -m 755 "$SCRIPT_DIR/recipe_container.sh" "$launcher"
+            printf '%s  %s\n' a82fe7f5283c5762c719be6640feec5dc40661db14781655493d92814f120ac0 "$launcher" | sha256sum -c --status - || exit 2
+            python3 -IB "$SCRIPT_DIR/cache_audit.py" stage "$runtime"
+        fi
     fi
 
     # Cluster Run mounts NAS roots read-only. Share just this job's writable
@@ -1253,6 +1269,10 @@ if [[ "$mode" == legacy ]]; then
     exit "$rc"
 fi
 
+if [[ "$mode" == model_sanity && "$MODEL_KEY" == glm-5.3-flash &&
+      "${GITHUB_REF:-}" == refs/heads/Soda4542/five-cache-glm-1229 ]]; then
+    python3 -IB "$SCRIPT_DIR/cache_audit.py" worker-report "$raw" >&3 || echo 'Cache metrics unavailable' >&3
+fi
 python3 -I -B "$SCRIPT_DIR/recipe_report.py" "$raw/public-candidate.json" || rc=1
 if [[ -f "$raw/public-candidate.json" ]] && jq -e '.private_retention == true' "$raw/public-candidate.json" >/dev/null 2>&1; then
     if ! write_archive_committed_marker || ( [[ "$cluster_clean_ok" == true ]] && ! purge_archived_local_logs ); then

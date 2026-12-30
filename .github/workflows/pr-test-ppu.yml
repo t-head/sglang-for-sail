@@ -108,7 +108,26 @@ env:
   GIT_CONFIG_NOSYSTEM: "1"
 
 jobs:
+  glm-cache-restore:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.run_model_sanity &&
+      github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
+      inputs.model_filter == 'glm-5.3-flash'
+    uses: ./.github/workflows/nightly-test-ppu.yml
+    with:
+      target_ref: release/v1.0.0
+      skip_wheel_build: true
+      wheel_artifact_run_id: '52742831634'
+      tier: model_sanity
+      model_filter: glm-5.3-flash
+      hardware_filter: zhenwu_m890
+    secrets:
+      PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
+      PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
+      PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
+
   lane-validation:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -720,7 +739,7 @@ jobs:
            'ignored-label-pr-test-ppu-finish' || 'pr-test-ppu-finish') }}
     needs: [lane-validation, pr-gate, check-changes, ppu-ci-selftest, ppu-build, ppu-cluster-config, ppu-fast-sanity, cpu-unit-test, ppu-unit-test, ppu-light-perf]
     if: >-
-      always() && inputs.run_legacy_sanity != true &&
+      github.event_name != 'workflow_dispatch' && always() && inputs.run_legacy_sanity != true &&
       !(inputs.ppu_lane == 'e2e-perf' || (github.event_name == 'pull_request_target' &&
         github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-e2e-perf')) &&
       (github.event_name != 'pull_request_target' || github.event.action != 'labeled' ||
