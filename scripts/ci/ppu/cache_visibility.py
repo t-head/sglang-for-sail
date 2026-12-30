@@ -7,12 +7,23 @@ import os
 import re
 import stat
 import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 NAMES = ("deepgemm", "rtc", "triton", "flashinfer", "tilelang")
 BOARD = "ZW-M890P"
 ROOT_FILE = Path(".cache-component/inspection-root")
 FIELDS = {
+    "manifest_entries",
+    "payload_ok",
+    "payload_missing",
+    "invalid",
+    "misplaced",
+    "link_ok",
+    "link_missing",
+    "link_regular",
+    "link_invalid",
     "root",
     "readonly",
     "network_fs",
@@ -49,6 +60,69 @@ def children(path):
                 yield child
 
 
+def check_copy(store, op, snap, row):
+    """Inspect only the original revision, even if the pointer is missing."""
+    folder = snap.directory(snap.directory(store / "snapshots") / "v000000000001")
+    cache = snap.directory(folder / "cache")
+    doc = snap.regular(folder / "manifest.json")
+    row["manifest_sha"] = snap.digest(doc)
+    entries = json.loads(doc.read_bytes())
+    row["manifest_entries"] = len(entries)
+    row["seed_sha"] = snap.digest(folder / "seed.json")
+    links = {}
+    if op.name == "triton":
+        aliases = snap.regular(folder / "links.json")
+        row["links_sha"] = snap.digest(aliases)
+        links = json.loads(aliases.read_bytes())
+
+    def verify(item):
+        key, files = item
+        counts = Counter()
+        try:
+            op.validate(key, files)
+            origin = snap.entry_dir(cache, op, key)
+        except (ValueError, OSError):
+            counts["misplaced"] += len(files)
+            return counts
+        for name, checksum in files.items():
+            path = origin / name
+            link = links.get(f"{key}/{name}")
+            try:
+                info = path.lstat()
+                if link is not None:
+                    if stat.S_ISREG(info.st_mode):
+                        counts["link_regular"] += 1
+                    elif (
+                        stat.S_ISLNK(info.st_mode)
+                        and op.link(path, files) == link
+                        and files.get(link) == checksum
+                    ):
+                        counts["link_ok"] += 1
+                    else:
+                        counts["link_invalid"] += 1
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    counts["invalid"] += 1
+                elif (
+                    snap.digest(path, allow_empty=snap.allow_empty(op, name))
+                    == checksum
+                ):
+                    counts["payload_ok"] += 1
+                else:
+                    counts["invalid"] += 1
+            except FileNotFoundError:
+                counts["link_missing" if link is not None else "payload_missing"] += 1
+            except (OSError, ValueError):
+                counts["link_invalid" if link is not None else "invalid"] += 1
+        return counts
+
+    results = Counter()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for counts in pool.map(verify, entries.items()):
+            results.update(counts)
+    row.update(results)
+
+
 def inspect(root, op, build, snap):
     parts = ("v1", *build.splitlines(), BOARD)
     row = {"root": int(directory(root)), "readonly": int(not os.access(root, os.W_OK))}
@@ -77,6 +151,8 @@ def inspect(root, op, build, snap):
     row["readable"] = int(os.access(path, os.R_OK | os.X_OK))
     row["initial"] = int(directory(path / "snapshots" / "v000000000001"))
     row["current"] = int(os.path.lexists(path / "current"))
+    if row["initial"]:
+        check_copy(path, op, snap, row)
     if not row["current"]:
         return row
     row["relative_link"] = int((path / "current").is_symlink())
@@ -118,14 +194,21 @@ def report(logs, job):
     text = (logs / job / "monitor.log").read_text(errors="replace")
     seen = set()
     for name, record in re.findall(
-        r"CACHE_LAYOUT ([a-z]+) (\{[^\r\n]{1,640}?\})", text
+        r"CACHE_LAYOUT ([a-z]+) (\{[^\r\n]{1,1152}?\})", text
     ):
         row = json.loads(record)
         if (
             name in NAMES
             and name not in seen
-            and row.keys() <= FIELDS
-            and all(type(v) is int and 0 <= v <= 128 for v in row.values())
+            and all(
+                (k in FIELDS and type(v) is int and 0 <= v <= 500000)
+                or (
+                    k in {"manifest_sha", "links_sha", "seed_sha"}
+                    and isinstance(v, str)
+                    and re.fullmatch("[0-9a-f]{64}", v)
+                )
+                for k, v in row.items()
+            )
         ):
             print("CACHE_LAYOUT", name, json.dumps(row, sort_keys=True))
             seen.add(name)
