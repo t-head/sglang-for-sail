@@ -18,7 +18,7 @@ from sglang.srt.function_call.utils import (
 
 
 class _ParseState(Enum):
-    """5 FSM states for the streaming parser.
+    """FSM states for the streaming parser.
 
     Entry guard: READING_VALUE is reachable only from READING_KEY, so the
     "stray <arg_value> before <tool_call>" bug class is structurally
@@ -36,6 +36,7 @@ class _ParseState(Enum):
     READING_NAME = auto()
     READING_KEY = auto()
     READING_VALUE = auto()
+    STREAMING_STRING_VALUE = auto()
     DRAINING = auto()
 
 
@@ -63,6 +64,7 @@ class PoolsideV1Detector(BaseFormatDetector):
     arg_key_end = "</arg_key>"
     arg_value_start = "<arg_value>"
     arg_value_end = "</arg_value>"
+    stream_string_values = False
 
     tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
     # Key uses [^<]*? to prevent the non-greedy `.*?` from backtracking
@@ -94,6 +96,29 @@ class PoolsideV1Detector(BaseFormatDetector):
         self.current_func_name: Optional[str] = None
         self.current_pending_key: Optional[str] = None
         self.json_started: bool = False
+        self.incomplete_tool_call_indices: set[int] = set()
+
+    @property
+    def streamed_args_for_tool(self) -> List[str]:
+        # Materialize only when a caller reads the public string list.
+        for index, fragments in enumerate(self._streamed_argument_fragments):
+            if fragments:
+                self._streamed_arguments[index] += "".join(fragments)
+                fragments.clear()
+        return self._streamed_arguments
+
+    @streamed_args_for_tool.setter
+    def streamed_args_for_tool(self, values: List[str]) -> None:
+        self._streamed_arguments = values
+        self._streamed_argument_fragments: List[List[str]] = [
+            [] for _ in values
+        ]
+
+    def _track_argument_fragment(self, fragment: str) -> None:
+        if self.stream_string_values:
+            self._streamed_argument_fragments[self.current_tool_id].append(fragment)
+        else:
+            self._streamed_arguments[self.current_tool_id] += fragment
 
     # ---------- Helpers ----------
 
@@ -132,7 +157,8 @@ class PoolsideV1Detector(BaseFormatDetector):
                 parameters=fragment,
             )
         )
-        self.streamed_args_for_tool[self.current_tool_id] += fragment
+        self._track_argument_fragment(fragment)
+        self.incomplete_tool_call_indices.discard(self.current_tool_id)
         self.parsed_pos += len(self.tool_call_end_token)
         self._state = _ParseState.OUTSIDE
         self._reset_call_state()
@@ -160,8 +186,87 @@ class PoolsideV1Detector(BaseFormatDetector):
 
     _STRING_TYPES = frozenset({"string", "str", "text", "enum"})
 
+    @classmethod
+    def _schema_types(cls, spec: Any) -> Optional[set[str]]:
+        """Return constrained primitive types, or None for an unconstrained schema."""
+        if not isinstance(spec, dict):
+            return None
+        allowed = None
+
+        def constrain(types):
+            nonlocal allowed
+            if types is not None:
+                allowed = types if allowed is None else allowed & types
+
+        raw_type = spec.get("type")
+        if isinstance(raw_type, str):
+            raw_type = [raw_type]
+        if isinstance(raw_type, list) and all(isinstance(t, str) for t in raw_type):
+            types = {
+                "string" if t.lower() in cls._STRING_TYPES else t.lower()
+                for t in raw_type
+            }
+            if "number" in types:
+                types.add("integer")
+            constrain(types)
+
+        def value_type(value):
+            if value is None:
+                return "null"
+            if isinstance(value, bool):
+                return "boolean"
+            if isinstance(value, str):
+                return "string"
+            if isinstance(value, int):
+                return "integer"
+            if isinstance(value, float):
+                return "number"
+            if isinstance(value, list):
+                return "array"
+            return "object"
+
+        if isinstance(spec.get("enum"), list) and spec["enum"]:
+            constrain({value_type(value) for value in spec["enum"]})
+        if "const" in spec:
+            constrain({value_type(spec["const"])})
+        for keyword in ("anyOf", "oneOf"):
+            branches = spec.get(keyword)
+            if isinstance(branches, list) and branches:
+                options = [cls._schema_types(branch) for branch in branches]
+                if all(option is not None for option in options):
+                    constrain(set().union(*options))
+        branches = spec.get("allOf")
+        if isinstance(branches, list):
+            for branch in branches:
+                constrain(cls._schema_types(branch))
+        if spec.get("nullable") is True and allowed is not None:
+            allowed.add("null")
+        return allowed
+
+    @classmethod
+    def _is_string_param(cls, schema: dict, key: str) -> bool:
+        spec = schema.get(key)
+        if cls.stream_string_values:
+            return cls._schema_types(spec) == {"string"}
+        return (
+            isinstance(spec, dict)
+            and str(spec.get("type", "")).lower() in cls._STRING_TYPES
+        )
+
+    def _emit_arguments(self, fragment: str, calls: List[ToolCallItem]) -> None:
+        if fragment:
+            calls.append(
+                ToolCallItem(tool_index=self.current_tool_id, parameters=fragment)
+            )
+            self._track_argument_fragment(fragment)
+
     @staticmethod
-    def _convert_param_value(raw: str, schema: dict, key: str) -> Any:
+    def _normalize_arg_value(raw: str) -> str:
+        # Poolside's template wraps each value in one newline on each side.
+        return raw.removeprefix("\n").removesuffix("\n")
+
+    @classmethod
+    def _convert_param_value(cls, raw: str, schema: dict, key: str) -> Any:
         """Coerce a raw arg_value string per schema; fall back to raw on failure.
 
         Decoder selection by schema type:
@@ -178,6 +283,20 @@ class PoolsideV1Detector(BaseFormatDetector):
         streaming JSON emission downstream.
         """
         spec = schema.get(key) if isinstance(schema, dict) else None
+        types = cls._schema_types(spec) if cls.stream_string_values else None
+        if types and "string" in types:
+            if types == {"string"}:
+                return raw
+            try:
+                decoded = json.loads(raw)
+            except (ValueError, TypeError):
+                return raw
+            decoded_type = cls._schema_types({"const": decoded})
+            if decoded_type == {"integer"} and "number" in types:
+                return decoded
+            if decoded_type != {"string"} and decoded_type & types:
+                return decoded
+            return raw
         param_type = str(spec.get("type", "")).lower() if isinstance(spec, dict) else ""
         if param_type in PoolsideV1Detector._STRING_TYPES:
             return raw
@@ -242,7 +361,7 @@ class PoolsideV1Detector(BaseFormatDetector):
                 # Strip at most one wrapping `\n` on each side (template adds
                 # them around the value); preserve newlines that are part of
                 # the value itself.
-                val = raw_val.removeprefix("\n").removesuffix("\n")
+                val = self._normalize_arg_value(raw_val)
                 args[key] = self._convert_param_value(val, schema, key)
 
             calls.append(
@@ -314,8 +433,11 @@ class PoolsideV1Detector(BaseFormatDetector):
 
                 if name and name in tool_indices:
                     self.current_tool_id += 1
-                    while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                        self.streamed_args_for_tool.append("")
+                    while len(self._streamed_arguments) <= self.current_tool_id:
+                        self._streamed_arguments.append("")
+                        self._streamed_argument_fragments.append([])
+                    if self.stream_string_values:
+                        self.incomplete_tool_call_indices.add(self.current_tool_id)
                     self.current_func_name = name
                     # Per-response sequential index — OpenAI clients group
                     # chunks by tool_index, so the name event and later
@@ -378,18 +500,28 @@ class PoolsideV1Detector(BaseFormatDetector):
                         break  # incomplete <arg_key>
                     continue  # stay in READING_VALUE: orphan replaced
                 if slice_.startswith(self.arg_value_start):
+                    schema = self._get_param_schema(self.current_func_name, tools)
+                    if self.stream_string_values and self._is_string_param(
+                        schema, self.current_pending_key
+                    ):
+                        prefix = ", " if self.json_started else "{"
+                        self._emit_arguments(
+                            prefix + json.dumps(self.current_pending_key) + ': "',
+                            calls,
+                        )
+                        self.json_started = True
+                        self.parsed_pos += len(self.arg_value_start)
+                        self._state = _ParseState.STREAMING_STRING_VALUE
+                        continue
                     end = slice_.find(self.arg_value_end)
                     if end == -1:
                         break  # incomplete <arg_value> — no partial emission
-                    raw = (
+                    raw = self._normalize_arg_value(
                         slice_[len(self.arg_value_start) : end]
-                        .removeprefix("\n")
-                        .removesuffix("\n")
                     )
                     # READING_VALUE is reachable only via READING_KEY
                     # consuming an <arg_key>...</arg_key>, so
                     # current_pending_key is set by construction.
-                    schema = self._get_param_schema(self.current_func_name, tools)
                     converted = self._convert_param_value(
                         raw, schema, self.current_pending_key
                     )
@@ -405,7 +537,7 @@ class PoolsideV1Detector(BaseFormatDetector):
                             parameters=fragment,
                         )
                     )
-                    self.streamed_args_for_tool[self.current_tool_id] += fragment
+                    self._track_argument_fragment(fragment)
                     self.current_pending_key = None
                     self.parsed_pos += end + len(self.arg_value_end)
                     self._state = _ParseState.READING_KEY
@@ -417,6 +549,25 @@ class PoolsideV1Detector(BaseFormatDetector):
                     continue
                 next_lt = slice_.find("<")
                 self.parsed_pos += len(slice_) if next_lt == -1 else next_lt
+                continue
+
+            if state is _ParseState.STREAMING_STRING_VALUE:
+                end = slice_.find(self.arg_value_end)
+                if end == -1:
+                    end = len(slice_) - self._ends_with_partial_token(
+                        slice_, self.arg_value_end
+                    )
+                    self._emit_arguments(
+                        json.dumps(slice_[:end], ensure_ascii=False)[1:-1], calls
+                    )
+                    self.parsed_pos += end
+                    break
+                self._emit_arguments(
+                    json.dumps(slice_[:end], ensure_ascii=False)[1:-1] + '"', calls
+                )
+                self.parsed_pos += end + len(self.arg_value_end)
+                self.current_pending_key = None
+                self._state = _ParseState.READING_KEY
                 continue
 
             if state is _ParseState.DRAINING:
@@ -441,6 +592,20 @@ class PoolsideV1Detector(BaseFormatDetector):
             calls=calls,
             normal_text="".join(normal_text_chunks),
         )
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if self.stream_string_values:
+            if self._state is _ParseState.OUTSIDE:
+                normal_text, self._buffer = self._buffer, ""
+                return StreamingParseResult(normal_text=normal_text)
+            if self._state is _ParseState.STREAMING_STRING_VALUE and self._buffer:
+                calls: List[ToolCallItem] = []
+                self._emit_arguments(
+                    json.dumps(self._buffer, ensure_ascii=False)[1:-1], calls
+                )
+                self._buffer = ""
+                return StreamingParseResult(calls=calls)
+        return super().finish(tools)
 
     # ---------- Constrained generation ----------
 
