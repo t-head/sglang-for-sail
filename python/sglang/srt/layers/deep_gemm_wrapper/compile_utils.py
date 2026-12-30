@@ -334,7 +334,8 @@ def _maybe_compile_deep_gemm_one_type_all(
             # shape eagerly (best effort, no cross-rank lock for one kernel)
             # before the caller falls back, so an immediately following
             # capture launches an already-compiled kernel. Recovery is
-            # limited to ordinary failures on the dense BF16 executor:
+            # limited to ordinary failures on the dense BF16-output and
+            # FP32-output executors (the FP32 executor never skips rows):
             # interrupts and exit requests must propagate without starting
             # more GPU work, FP8 and several grouped executors skip
             # m >= max_m, and grouped-contiguous layouts drop unaligned row
@@ -344,7 +345,11 @@ def _maybe_compile_deep_gemm_one_type_all(
                 isinstance(exc, Exception)
                 and current_m is not None
                 and current_m > 0
-                and kernel_type == DeepGemmKernelType.GEMM_NT_BF16BF16BF16
+                and kernel_type
+                in (
+                    DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+                    DeepGemmKernelType.GEMM_NT_BF16BF16F32,
+                )
             ):
                 # The failed sweep's traceback pins its executor's activation,
                 # weight, and output buffers. Drain in-flight kernels, then
@@ -1195,7 +1200,10 @@ def _deep_gemm_execution_hook(
     # A successful eager launch prepared this shape on demand; clear any
     # recovery-failure mark so later captures may use the kernel again. This
     # post-yield code runs only when the wrapped GEMM did not raise.
-    if m > 0 and kernel_type == DeepGemmKernelType.GEMM_NT_BF16BF16BF16:
+    if m > 0 and kernel_type in (
+        DeepGemmKernelType.GEMM_NT_BF16BF16BF16,
+        DeepGemmKernelType.GEMM_NT_BF16BF16F32,
+    ):
         _UNPREPARED_CAPTURE_SHAPES.discard((kernel_type, n, k, num_groups, m))
 
 

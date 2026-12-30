@@ -11,7 +11,7 @@ import traceback
 import weakref
 from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import torch
 import torch.nn.functional as F
@@ -1821,12 +1821,13 @@ class TestWarmupFailureRecovery(CustomTestCase):
         """FP8 and several grouped executors skip m >= max_m, and grouped
         contiguous layouts drop unaligned row counts, so a single-shape
         recovery sweep there would allocate buffers without ever warming the
-        requested shape; only the dense BF16 executor may recover.
+        requested shape; only the dense BF16-output and FP32-output executors
+        (which never skip rows) may recover.
         """
         kernel_types = compile_utils.DeepGemmKernelType
         for kernel_type, expect_recovery in (
             (kernel_types.GEMM_NT_BF16BF16BF16, True),
-            (kernel_types.GEMM_NT_BF16BF16F32, False),
+            (kernel_types.GEMM_NT_BF16BF16F32, True),
             (kernel_types.GEMM_NT_F8F8BF16, False),
             (kernel_types.GROUPED_GEMM_NT_BF16_CONTIG, False),
             (kernel_types.GROUPED_GEMM_NT_F8F8BF16_CONTIG, False),
@@ -2591,6 +2592,387 @@ class TestWarmupFailureRecovery(CustomTestCase):
             )
             self.assertEqual(backend.compiles, [2, 4, 8, 2, 4, 8])
             self.assertEqual(backend.compile_mode, 0)
+
+
+class TestFp32WarmupFailureRecovery(CustomTestCase):
+    """FP32-output projections share the failed-warmup recovery and capture
+    guards with the dense BF16 route: a failed sweep warms just the current
+    shape, a shape recovery could not prepare is rejected during CUDA Graph
+    capture, and a successful eager launch clears the stale mark.
+    """
+
+    @contextmanager
+    def _fp32_env(self, *, fail_ms):
+        backend = _ModeAwareDeepGemmBackend()
+        executors = []
+        unprepared = set()
+        state = SimpleNamespace(
+            backend=backend,
+            executors=executors,
+            unprepared=unprepared,
+            capturing=False,
+        )
+
+        def create_executor(kernel_type, *, max_m, n, k, num_groups):
+            executor = _FakeWarmupExecutor(backend, max_m, n, k, fail_ms)
+            # _BF16F32WarmupExecutor never sets max_m and never skips rows.
+            del executor.max_m
+            executors.append(executor)
+            return executor
+
+        with (
+            patch.object(compile_utils, "deep_gemm", backend, create=True),
+            patch.object(dg_entrypoint, "deep_gemm", backend, create=True),
+            patch.multiple(
+                compile_utils,
+                _INITIALIZATION_DICT={},
+                _WARMUP_FAILURE_COUNTS={},
+                _UNPREPARED_CAPTURE_SHAPES=unprepared,
+                _ENABLE_JIT_DEEPGEMM_PRECOMPILE=True,
+                _DO_COMPILE_ALL=True,
+                _IS_FIRST_RANK_ON_NODE=False,
+                _IN_PRECOMPILE_STAGE=True,
+                _BUILTIN_M_LIST=[2, 4, 8],
+            ),
+            patch.object(
+                compile_utils,
+                "_local_rank_compile_lock",
+                side_effect=lambda *args: nullcontext(),
+            ),
+            patch.object(compile_utils, "get_available_gpu_memory", return_value=100.0),
+            patch.object(
+                compile_utils._BaseWarmupExecutor,
+                "create",
+                side_effect=create_executor,
+            ),
+            patch.object(
+                torch.cuda,
+                "is_current_stream_capturing",
+                side_effect=lambda: state.capturing,
+            ),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(unquant, "_is_ppu", True),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                unquant, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(
+                torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
+            ),
+        ):
+            yield state
+
+    def test_fp32_recovery_warms_current_shape_for_capture(self):
+        """Both eager FP32 warmups fail their sweep at m=4, but each warms
+        the current m=3 shape eagerly; an immediately following capture
+        launches the already-compiled kernel without any sweep or lock.
+        """
+        x = torch.randn(3, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        out = torch.empty(3, 32, dtype=torch.float32)
+        expected = F.linear(x, weight).float()
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with self._fp32_env(fail_ms={4}) as env:
+                for log_owner in (unquant.logger, compile_utils.logger):
+                    with self.assertLogs(log_owner, level="WARNING"):
+                        got = unquant.sail_deepgemm_bf16_linear(
+                            x, weight, out=out, out_dtype=torch.float32
+                        )
+                    self.assertIsNone(got)
+                self.assertEqual(len(env.executors), 4)
+                self.assertEqual(env.executors[0].warmed, [2, 4])
+                self.assertEqual(env.executors[1].warmed, [3])
+                self.assertEqual(env.executors[2].warmed, [2, 4])
+                self.assertEqual(env.executors[3].warmed, [3])
+                self.assertEqual(env.backend.launches, 0)
+                self.assertEqual(env.backend.compile_mode, 0)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+                self.assertFalse(env.unprepared)
+
+                env.capturing = True
+                got = unquant.sail_deepgemm_bf16_linear(
+                    x, weight, out=out, out_dtype=torch.float32
+                )
+                self.assertIs(got, out)
+                self.assertTrue(torch.equal(got, expected))
+                self.assertEqual(len(env.executors), 4)
+                self.assertEqual(env.backend.launches, 1)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 1)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+    def test_fp32_failed_recovery_rejects_capture_until_eager_success(self):
+        """When the single-shape recovery also fails, the FP32 shape must be
+        marked unprepared so capture falls back instead of launching a cold
+        kernel; a later successful eager launch clears the mark for capture.
+        """
+        x = torch.randn(3, 64, dtype=torch.bfloat16)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        out = torch.empty(3, 32, dtype=torch.float32)
+        expected = F.linear(x, weight).float()
+        shape_key = (
+            compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16F32,
+            32,
+            64,
+            1,
+            3,
+        )
+        fail_ms = {3, 4}
+        saved_stats = dict(unquant._ppu_bf16_dense_stats())
+        unquant._ppu_bf16_dense_stats().update(hit=0, fallback=0, error=0)
+        try:
+            with self._fp32_env(fail_ms=fail_ms) as env:
+                # The sweep fails at m=4 and recovery's m=3 warm fails too.
+                with self.assertLogs(compile_utils.logger, level="WARNING"):
+                    got = unquant.sail_deepgemm_bf16_linear(
+                        x, weight, out=out, out_dtype=torch.float32
+                    )
+                self.assertIsNone(got)
+                self.assertIn(shape_key, env.unprepared)
+                self.assertEqual(env.backend.launches, 0)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 1)
+
+                # Capture must reject the unprepared shape, not launch it.
+                env.capturing = True
+                got = unquant.sail_deepgemm_bf16_linear(
+                    x, weight, out=out, out_dtype=torch.float32
+                )
+                self.assertIsNone(got)
+                self.assertEqual(env.backend.launches, 0)
+                self.assertIn(shape_key, env.unprepared)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 2)
+
+                # A successful eager launch prepares the shape and clears
+                # the stale mark so a later capture may use the kernel.
+                env.capturing = False
+                fail_ms.clear()
+                got = unquant.sail_deepgemm_bf16_linear(
+                    x, weight, out=out, out_dtype=torch.float32
+                )
+                self.assertIs(got, out)
+                self.assertTrue(torch.equal(got, expected))
+                self.assertNotIn(shape_key, env.unprepared)
+                self.assertEqual(env.backend.launches, 1)
+
+                env.capturing = True
+                got = unquant.sail_deepgemm_bf16_linear(
+                    x, weight, out=out, out_dtype=torch.float32
+                )
+                self.assertIs(got, out)
+                self.assertTrue(torch.equal(got, expected))
+                self.assertEqual(env.backend.launches, 2)
+                self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 2)
+        finally:
+            unquant._ppu_bf16_dense_stats().update(saved_stats)
+
+
+class TestSailLmHeadDeepgemmRoute(CustomTestCase):
+    def _tensors(self, m=8, n=64, k=64):
+        return (
+            torch.randn(m, k, dtype=torch.bfloat16),
+            torch.randn(n, k, dtype=torch.bfloat16),
+        )
+
+    def _fake_self(self, *, fp32=False):
+        return SimpleNamespace(
+            use_fp32_lm_head=fp32,
+            use_fp32_lm_head_output=False,
+            rl_on_policy_target=None,
+        )
+
+    @contextmanager
+    def _sail_env(self, *, enabled=True, ppu=True, batch_invariant=False):
+        import sglang.srt.layers.logits_processor as lp
+
+        saved = dict(unquant._ppu_bf16_dense_stats())
+        with (
+            lp.envs.SGLANG_SAIL_DEEPGEMM_LM_HEAD.override(enabled),
+            patch.object(lp, "_is_ppu", ppu),
+            patch.object(unquant, "_is_ppu", ppu),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 89),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(
+                unquant,
+                "get_bf16_gemm_backend",
+                return_value=unquant.Bf16GemmBackend.AUTO,
+            ),
+            patch.object(
+                unquant,
+                "is_batch_invariant_mode_enabled",
+                return_value=batch_invariant,
+            ),
+            patch.object(
+                torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
+            ),
+        ):
+            try:
+                yield lp
+            finally:
+                unquant._ppu_bf16_dense_stats().update(saved)
+
+    def test_switch_defaults_to_false(self):
+        import sglang.srt.layers.logits_processor as lp
+
+        self.assertFalse(lp.envs.SGLANG_SAIL_DEEPGEMM_LM_HEAD.default)
+        x, w = self._tensors()
+        with self._sail_env(enabled=False) as lp:
+            self.assertIsNone(lp.sail_deepgemm_lm_head(x, w))
+            self.assertIsNone(lp.sail_deepgemm_lm_head(x, w, fp32_out=True))
+
+    def test_bf16_and_fp32_out_buffers_and_validation(self):
+        x, w = self._tensors()
+        bf16_out = torch.empty(x.shape[0], w.shape[0], dtype=torch.bfloat16)
+        fp32_out = torch.empty(x.shape[0], w.shape[0], dtype=torch.float32)
+        with self._sail_env() as lp:
+            with patch.object(
+                unquant,
+                "_ppu_gemm_nt_bf16",
+                side_effect=lambda a, b, c: c.copy_(F.linear(a, b)),
+            ) as bf16_k:
+                got = lp.sail_deepgemm_lm_head(x, w, out=bf16_out)
+            self.assertIs(got, bf16_out)
+            torch.testing.assert_close(got, F.linear(x, w), rtol=0, atol=0)
+            bf16_k.assert_called_once()
+
+            with patch.object(
+                unquant.deep_gemm_wrapper,
+                "gemm_nt_bf16bf16f32",
+                side_effect=lambda a, b, c: c.copy_(torch.mm(a.float(), b.float().T)),
+            ) as fp32_k:
+                got = lp.sail_deepgemm_lm_head(x, w, out=fp32_out, fp32_out=True)
+            self.assertIs(got, fp32_out)
+            fp32_k.assert_called_once()
+
+            # Mismatched out dtype/shape must be rejected by validation
+            # before either kernel is reached, not by a kernel failure.
+            wrong_shape_bf16 = torch.empty(
+                x.shape[0] + 1, w.shape[0], dtype=torch.bfloat16
+            )
+            wrong_shape_fp32 = torch.empty(
+                x.shape[0] + 1, w.shape[0], dtype=torch.float32
+            )
+            with (
+                patch.object(unquant, "_ppu_gemm_nt_bf16") as bf16_k,
+                patch.object(
+                    unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16f32"
+                ) as fp32_k,
+            ):
+                self.assertIsNone(
+                    lp.sail_deepgemm_lm_head(x, w, out=bf16_out, fp32_out=True)
+                )
+                self.assertIsNone(lp.sail_deepgemm_lm_head(x, w, out=fp32_out))
+                self.assertIsNone(lp.sail_deepgemm_lm_head(x, w, out=wrong_shape_bf16))
+                self.assertIsNone(
+                    lp.sail_deepgemm_lm_head(x, w, out=wrong_shape_fp32, fp32_out=True)
+                )
+                bf16_k.assert_not_called()
+                fp32_k.assert_not_called()
+
+    def test_fp32_large_m_and_deterministic_fall_back_to_torch_mm(self):
+        x_big, w = self._tensors(m=1025, n=64, k=64)
+        head = SimpleNamespace(weight=w, quant_method=None)
+        sentinel = object()
+        with self._sail_env() as lp:
+            with (
+                patch.object(torch, "mm", return_value=sentinel) as mm,
+                patch.object(
+                    unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16f32"
+                ) as fp32_k,
+            ):
+                got = lp.LogitsProcessor._compute_lm_head(
+                    self._fake_self(fp32=True), x_big, head
+                )
+            self.assertIs(got, sentinel)
+            mm.assert_called_once()
+            # The row cap must reject before the kernel, not via a kernel error.
+            fp32_k.assert_not_called()
+
+        x, w = self._tensors()
+        head = SimpleNamespace(weight=w, quant_method=None)
+        with self._sail_env(batch_invariant=True) as lp:
+            with (
+                patch.object(torch, "mm", return_value=sentinel) as mm,
+                patch.object(
+                    unquant.deep_gemm_wrapper, "gemm_nt_bf16bf16f32"
+                ) as fp32_k,
+            ):
+                got = lp.LogitsProcessor._compute_lm_head(
+                    self._fake_self(fp32=True), x, head
+                )
+            self.assertIs(got, sentinel)
+            mm.assert_called_once()
+            # The deterministic gate must reject before the kernel as well.
+            fp32_k.assert_not_called()
+
+    def test_kernel_error_falls_back_to_torch_mm(self):
+        x, w = self._tensors()
+        head = SimpleNamespace(weight=w, quant_method=None)
+        sentinel = object()
+        with self._sail_env() as lp:
+            before = unquant._ppu_bf16_dense_stats()["error"]
+            with (
+                patch.object(
+                    unquant.deep_gemm_wrapper,
+                    "gemm_nt_bf16bf16f32",
+                    side_effect=RuntimeError("boom"),
+                ),
+                patch.object(torch, "mm", return_value=sentinel) as mm,
+            ):
+                got = lp.LogitsProcessor._compute_lm_head(
+                    self._fake_self(fp32=True), x, head
+                )
+            self.assertIs(got, sentinel)
+            mm.assert_called_once()
+            self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], before + 1)
+
+    def test_12bit_lora_quant_precedence_and_dspark_draft(self):
+        from sglang.srt.models import dspark
+
+        x, w = self._tensors()
+        head = SimpleNamespace(weight=w, quant_method=None)
+        sentinel = torch.zeros(x.shape[0], w.shape[0], dtype=torch.bfloat16)
+        with self._sail_env() as lp:
+            with (
+                lp.envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.override(True),
+                patch.object(
+                    lp,
+                    "_get_sail_12bit_alloc",
+                    return_value=Mock(return_value=sentinel),
+                ),
+                patch.object(lp, "sail_deepgemm_lm_head") as route,
+            ):
+                got = lp.LogitsProcessor._compute_lm_head(
+                    self._fake_self(fp32=False), x, head
+                )
+            self.assertIs(got, sentinel)
+            route.assert_not_called()
+
+            with (
+                patch.object(
+                    dspark,
+                    "get_spec",
+                    return_value=SimpleNamespace(speculative_dspark_lm_head_dtype=None),
+                ),
+                patch.object(
+                    unquant,
+                    "_ppu_gemm_nt_bf16",
+                    side_effect=lambda a, b, c: c.copy_(F.linear(a, b)),
+                ) as kernel,
+            ):
+                got = dspark.project_through_lm_head(x, head)
+            kernel.assert_called_once()
+            torch.testing.assert_close(got, F.linear(x, w), rtol=0, atol=0)
 
 
 if __name__ == "__main__":
