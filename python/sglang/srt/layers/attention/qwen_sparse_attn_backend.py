@@ -2788,7 +2788,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 cu_seqlens_q,
                 max_seqlen_q=1,
-                packed_draft=self.should_reuse_mtp_sparse_indices(forward_batch),
+                packed_draft=(
+                    forward_batch is not None
+                    and self.should_reuse_mtp_sparse_indices(forward_batch)
+                ),
                 num_splits=num_splits,
             )
         trtllm_decode = _resolve_trtllm_sparse_decode()
