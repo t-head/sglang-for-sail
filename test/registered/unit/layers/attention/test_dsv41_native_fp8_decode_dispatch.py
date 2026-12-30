@@ -258,11 +258,20 @@ def test_rotated_prefill_uses_consumer_metadata(rows, ratio):
         api.supports_native_fp8_rotated_prefill.assert_called_once_with(
             640 if ratio else 128
         )
+        backend.token_to_kv_pool = SimpleNamespace(uniform_fp8=True)
+        batch.ragged_verify_layout = None
+        plan = backend.q_projection_plan(batch, 0, ratio, rows, fused_qkv=True)
+        assert (plan is not None) == (rows >= 4096 and ratio in (1, 2))
         sparse.return_value = False
         assert positions(batch, 0, ratio, rows) is None
         sparse.return_value = True
         api.supports_native_fp8_rotated_prefill.return_value = False
         assert positions(batch, 0, ratio, rows) is None
+        if plan is not None:
+            assert plan[1] == torch.float8_e4m3fn
+            bf16 = backend.q_projection_plan(batch, 0, ratio, rows, fused_qkv=True)
+            assert bf16[1] == torch.bfloat16
+            assert torch.equal(bf16[0], pos)
         api.supports_native_fp8_rotated_prefill.return_value = True
         with mega.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(False):
             assert positions(batch, 0, ratio, rows) is None
