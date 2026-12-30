@@ -139,9 +139,9 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
       inputs.collection == 'ptg' && inputs.tier == 'fast_sanity' &&
-      inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
+      inputs.model_filter == '' && inputs.hardware_filter == 'all' &&
       inputs.target_ref == 'release/v1.0.0' &&
-      ((inputs.skip_wheel_build && inputs.wheel_artifact_run_id == '52674636588') ||
+      ((inputs.skip_wheel_build && inputs.wheel_artifact_run_id == '52742831634') ||
        (!inputs.skip_wheel_build && inputs.wheel_artifact_run_id == '')) &&
       inputs.image_tag == '' && inputs.image_digest == '' &&
       github.repository == 't-head/sglang-for-sail' &&
@@ -233,7 +233,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
+          ref: ec8e74a1aba16fcd83668be4cc4f91c3920d0d32
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false
@@ -357,7 +357,7 @@ jobs:
         run: |
           set -euo pipefail
           source=$(git rev-parse HEAD)
-          [[ "$source" == 926fb90d69792205285d54c7eadd17f1a733366c ]] || exit 1
+          [[ "$source" == 4bc93872ab1115411a7721979f0310d1c6dfb805 ]] || exit 1
           case "$TIER" in fast_sanity|model_sanity|e2e_perf|light_perf|unit_test) ;; *) exit 2 ;; esac
           [[ "${APPROVED_SHA:-}" == "$source" || ( "$TIER" != e2e_perf && -z "${APPROVED_SHA:-}" ) ]] || exit 1
           printf 'tier=%s\n' "$TIER" >> "$GITHUB_OUTPUT"
@@ -468,7 +468,7 @@ jobs:
             fi
             validate_image_inputs
           fi
-          select_args=("$TIER" --model-filter "$MODEL_FILTER")
+          select_args=("$TIER" --model-filter "$MODEL_FILTER" --include-all-810e)
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
             select_args+=(--hardware "$EFFECTIVE_HARDWARE")
           fi
@@ -508,9 +508,8 @@ jobs:
             fi
             all_models=$(PPU_CI_SELECT_GENERATE_ONLY="$mark_generate_only" python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
           fi
-          jq -e '.include | length == 1 and .[0].model == "glm-5.3-flash" and
-            .[0].ppu_count == 8 and (.[0].nnodes // 1) == 1 and
-            (.[0].board // "ZW-M890P") == "ZW-M890P"' <<< "$all_models" >/dev/null
+          jq -e '.include | length > 0 and all(.[]; (.nnodes // 1) == 1 and
+            ((.board // "ZW-M890P") == "ZW-M890P" or .board == "OAM-810E"))' <<< "$all_models" >/dev/null
           rm -f "${changed_files_tmp:-}"
           models=$(jq -c '{include: [.include[] | select((.nnodes // 1) == 1)]}' <<< "$all_models")
           multinode_models=$(jq -c '{include: [.include[] | select((.nnodes // 1) > 1)]}' <<< "$all_models")
@@ -627,7 +626,7 @@ jobs:
                 jq -er --arg prefix "ppu-wheels-$WHEEL_RUN-" \
                   '[.[].artifacts[] | select(.expired | not) | select(.name | startswith($prefix))] |
                     max_by(.id).id')
-              [[ "$WHEEL_ID" == 18209689616 ]] || exit 1
+              [[ "$WHEEL_ID" == 18239297756 ]] || exit 1
             else
               if [[ "$TIER" == e2e_perf ]] &&
                  ! jq -e 'all(.include[]; .generate_only == true and .validation_error != true)' <<< "$all_models" >/dev/null; then
@@ -923,7 +922,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
+          ref: ec8e74a1aba16fcd83668be4cc4f91c3920d0d32
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
@@ -1190,11 +1189,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
+          ref: ec8e74a1aba16fcd83668be4cc4f91c3920d0d32
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Use the configured snapshot store in read-only mode
+        run: python3 -IB .ppu-trusted-ci/scripts/ci/ppu/cache_audit.py readonly
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -1445,11 +1446,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
+          ref: ec8e74a1aba16fcd83668be4cc4f91c3920d0d32
           path: .ppu-trusted-ci/.deepgemm-ci
           sparse-checkout: /scripts/ci/ppu/deepgemm/
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Use the configured snapshot store in read-only mode
+        run: python3 -IB .ppu-trusted-ci/scripts/ci/ppu/cache_audit.py readonly
       - name: Prepare private multi-node Cluster Run inputs
         id: prepare
         env:
@@ -1584,7 +1587,7 @@ jobs:
           if-no-files-found: error
 
   deepgemm-maintenance:
-    name: Clean only the private workspace of the read-only GLM check
+    name: Clean private Fast Sanity workspaces for all five operators
     needs: [plan, recipe-sanity, recipe-sanity-810e, recipe-sanity-multinode]
     if: >-
       always() && (vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != '') &&
@@ -1616,7 +1619,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: t-head/sglang-for-sail
-          ref: 4b9ab2abacdae4e68f5b549bf2f213204a7ae284
+          ref: ec8e74a1aba16fcd83668be4cc4f91c3920d0d32
           path: .cache-component
           sparse-checkout: scripts/ci/ppu/deepgemm
           persist-credentials: false

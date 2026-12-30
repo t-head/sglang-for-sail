@@ -19,7 +19,7 @@ COUNTS = set(
     """
 phase board_id borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
-restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
+audit_before_ms audit_after_ms split_mounts restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
 fallback_roots jit_groups jit_tp0 complete_groups warmup_s objects_before objects_after ninja_logs_before ninja_logs_after graph_max_cs
 weights_max_cs bars new_groups log_count measure_error binaries_after
@@ -154,9 +154,9 @@ def binary(name, files):
             return matches[0]
 
 
-def inventory(snap, work, name):
+def inventory(snap, paths, name):
     op = snap.OPERATORS[name]
-    private = work / name / "cache"
+    private = paths[name] / "cache"
     groups = {}
     files = {}
     if private.is_dir():
@@ -168,10 +168,10 @@ def inventory(snap, work, name):
     return groups, files
 
 
-def inspect_ninja(snap, work, groups, stage):
+def inspect_ninja(snap, paths, groups, stage):
     # Read only build metadata and object files. Never open a restored library
     # while the access probes are running.
-    base = work / "flashinfer/cache"
+    base = paths["flashinfer"] / "cache"
     objects = {}
     metadata = {}
     stamps = {}
@@ -359,7 +359,7 @@ def stage(runtime):
     # subsequent platform probe imports the framework and may compile kernels.
     script = runtime / "worker.sh"
     original = script.read_text()
-    prepare = '            export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"\n            return 0'
+    prepare = '                export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"\n            fi\n            return 0'
     command = '    python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?'
     if original.count(prepare) != 1 or original.count(command) != 1:
         raise ValueError("Unexpected pinned worker")
@@ -406,20 +406,25 @@ def stage(runtime):
 def observe():
     sys.path.insert(0, str(HERE))
     import operator_snapshot as snap
+    import real_operator_cache as impl
 
-    work = Path(os.environ["DG_JIT_CACHE_DIR"]).parent
+    start_audit = time.monotonic()
+    work = Path(os.environ["DG_JIT_CACHE_DIR"])
+    if not (work / "POD").is_file():
+        work = work.parent
+    paths = {name: impl.workspace(work, name) for name in NAMES}
     out = target_dir()
     result = {}
     states = {}
     for name in NAMES:
-        build = work / "baseline" / name / "BUILD"
+        build = impl.baseline_dir(work, name) / "BUILD"
         row = result[name] = {"restore_ok": int(build.is_file())}
         try:
             if build.is_file():
                 row["build_sha"] = signature(build.read_text())
-            groups, files = inventory(snap, work, name)
+            groups, files = inventory(snap, paths, name)
             if name == "flashinfer":
-                row.update(inspect_ninja(snap, work, groups, "before"))
+                row.update(inspect_ninja(snap, paths, groups, "before"))
             before = fingerprints(snap, files)
             row.update(
                 groups_before=len(groups),
@@ -435,6 +440,7 @@ def observe():
     ready = work / "audit-ready"
     start = work / "audit-start"
     finish = work / "audit-finish"
+    before_ms = ms(start_audit)
     ready.touch()
     try:
         while not finish.exists():
@@ -442,7 +448,17 @@ def observe():
                 return
             time.sleep(0.1)
     finally:
-        service = result["service"] = {}
+        stop_audit = time.monotonic()
+        with open("/proc/self/mountinfo") as stream:
+            mounted = {line.split()[4] for line in stream}
+        service = result["service"] = {
+            "audit_before_ms": before_ms,
+            "split_mounts": sum(
+                path.parent == Path("/recipe-jit") / name
+                and str(path.parent) in mounted
+                for name, path in paths.items()
+            ),
+        }
         if start.exists() and finish.exists():
             service["worker_ms"] = max(
                 0, (finish.stat().st_mtime_ns - start.stat().st_mtime_ns) // 1_000_000
@@ -455,9 +471,9 @@ def observe():
         for name, (groups, before, stat_before, observer) in states.items():
             row = result[name]
             try:
-                end_groups, files = inventory(snap, work, name)
+                end_groups, files = inventory(snap, paths, name)
                 if name == "flashinfer":
-                    row.update(inspect_ninja(snap, work, end_groups, "after"))
+                    row.update(inspect_ninja(snap, paths, end_groups, "after"))
                 after = fingerprints(snap, files)
                 stat_after = stamps(files)
                 added = after.keys() - before.keys()
@@ -495,9 +511,9 @@ def observe():
                         hits=len(hits), hit_sha=signature({k: before[k] for k in hits})
                     )
                 if name == "rtc":
-                    sdk = sdk_logs(out, work / name / "cache", added)
+                    sdk = sdk_logs(out, paths[name] / "cache", added)
                     row.update({k: v for k, v in sdk.items() if k in COUNTS})
-                folder = work / name / "cache"
+                folder = paths[name] / "cache"
                 suffixes = (".bin",) if name == "rtc" else (".cubin", ".hgbin", ".so")
                 known = set(files.values())
                 row["untracked"] = sum(
@@ -515,6 +531,7 @@ def observe():
                     service[key] = service.get(key, 0) + value
         except Exception:
             service["measure_error"] = 1
+        service["audit_after_ms"] = ms(stop_audit)
         report.write_text(json.dumps(result))
 
 
