@@ -484,6 +484,11 @@ class TestReplayAttnMetadataWiring(CustomTestCase):
     def _replay(self, glue, *, raw_bs=2, bs=2, skip=True, staged=False):
         runner = mod.DecodeCudaGraphRunner.__new__(mod.DecodeCudaGraphRunner)
         runner._metadata_glue = glue
+        runner._dspark_q64_kv4 = None
+        runner._dspark_q64_kv4_key = None
+        runner._dspark_q64_kv4_wrappers = None
+        runner._dspark_q64_kv4_planned_batch = None
+        runner._dspark_q64_kv4_workspace = None
         runner._skip_glued_replay_view = skip
         runner.enable_two_batch_overlap = False
         runner.enable_pdmux = False
