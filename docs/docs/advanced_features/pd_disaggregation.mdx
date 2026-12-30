@@ -74,6 +74,20 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+## Early prefill response with pipeline parallelism
+
+Some gateways wait for the prefill HTTP response before forwarding decode
+tokens. On a pipelined prefill worker using the default `early` allocation
+policy, set `SGLANG_PP0_EARLY_HTTP_RESPONSE=1` to let the first pipeline stage
+acknowledge handoff after submitting the final KV chunk. The default is off.
+Requests still waiting for bootstrap, beam search, deferred responses and
+requests for auxiliary outputs such as log probabilities use the normal path.
+
+Enable this only if the gateway handles decode failures and timeouts independently.
+An early HTTP 200 confirms submission. KV transfer can still fail on any stage
+after this response, and the prefill worker cannot send a second HTTP status.
+All stages still wait for transfer consensus before releasing KV memory.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.
