@@ -217,6 +217,14 @@ the v1.0.1 call without blocking the other releases.
 
 ## Runner configuration
 
+For PR tests and PR-triggered Nightly runs, set the repository secrets
+`PPU_CI_K8S_RUNTIME_DIGEST_V100` for `release/v1.0.0` and
+`PPU_CI_K8S_RUNTIME_DIGEST_V101` for `sail/v1.0.1` to full image references
+(`registry/repository@sha256:<64 hex digits>`). The dispatcher passes the
+selected value as `PPU_CI_K8S_RUNTIME_DIGEST` to the target workflow.
+PRs to `release/v0.5.23` and manual and scheduled Nightly runs keep the
+shared default.
+
 Before dispatching a full reference, the planner checks the requested repository
 against the Actions secret `PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS`. If that list is
 blank, only the repository in `PPU_CI_K8S_RUNTIME_DIGEST` is allowed. Without

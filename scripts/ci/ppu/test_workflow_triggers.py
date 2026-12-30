@@ -38,6 +38,14 @@ def workflow_event_names(workflow):
     return {events} if isinstance(events, str) else set(events)
 
 
+def recipe_secrets(runtime_secret):
+    return {
+        "PPU_CI_K8S_RUNTIME_DIGEST": f"${{{{ secrets.{runtime_secret} }}}}",
+        "PPU_CI_RECIPE_IMAGE_REPO": "${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}",
+        "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS": "${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}",
+    }
+
+
 def run_node(source, **payload):
     result = subprocess.run(
         ["node", "-e", source],
@@ -116,7 +124,7 @@ class TestWorkflowTriggers(unittest.TestCase):
         self.assertEqual(
             manual["with"], {key: f"${{{{ inputs.{key} }}}}" for key in form}
         )
-        self.assertEqual(manual["secrets"], nightly["jobs"]["release-v100"]["secrets"])
+        self.assertEqual(manual["secrets"], recipe_secrets("PPU_CI_K8S_RUNTIME_DIGEST"))
         self.assertLessEqual(manual["secrets"].keys(), contract["secrets"].keys())
         for name in BRANCHES:
             job = self.dispatch["jobs"][name]
@@ -502,20 +510,6 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         self.assertEqual(skip["if"], "steps.docs.outputs.result == 'true'")
         self.assertIn("GITHUB_STEP_SUMMARY", skip["run"])
         self.assertEqual(result_step["if"], "steps.docs.outputs.result != 'true'")
-        expected_secrets = {
-            key: f"${{{{ secrets.{key} }}}}"
-            for key in (
-                "PPU_CI_K8S_RUNTIME_DIGEST",
-                "PPU_CI_RECIPE_IMAGE_REPO",
-                "PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS",
-            )
-        }
-        for name, workflow in self.workflows.items():
-            for job in BRANCHES:
-                with self.subTest(workflow=name, job=job):
-                    secrets = workflow["jobs"][job]["secrets"]
-                    self.assertNotEqual(secrets, "inherit")
-                    self.assertEqual(secrets, expected_secrets)
         tiers = json.loads((ROOT / "scripts/ci/opt_in_ci_tiers.json").read_text())
         self.assertEqual(
             tiers["ppu-extra"],
@@ -524,6 +518,20 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 "workflows": [".github/workflows/pr-test-ppu-extra.yml"],
             },
         )
+
+    def test_pr_runtime_secrets_by_target_branch(self):
+        runtime_secrets = {
+            "release-v0523": "PPU_CI_K8S_RUNTIME_DIGEST",
+            "release-v100": "PPU_CI_K8S_RUNTIME_DIGEST_V100",
+            "sail-v101": "PPU_CI_K8S_RUNTIME_DIGEST_V101",
+        }
+        for name, workflow in self.workflows.items():
+            for job in BRANCHES:
+                with self.subTest(workflow=name, job=job):
+                    self.assertEqual(
+                        workflow["jobs"][job]["secrets"],
+                        recipe_secrets(runtime_secrets[job]),
+                    )
 
     def routing(
         self,
