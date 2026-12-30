@@ -196,6 +196,8 @@ class TestSailMxfp4W4a16(CustomTestCase):
         method.use_deep_gemm = True
         layer = torch.nn.Module()
         layer.num_local_experts = 2
+        layer.moe_tp_size = 1
+        layer.use_presharded_weights = False
         layer.hidden_size = 65
         layer.intermediate_size_per_partition = 129
         with patch.object(mxfp4, "_is_sail", True):
