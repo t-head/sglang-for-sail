@@ -21,7 +21,7 @@ COUNTS = set(
 phase board_id borrowed manifest_ok restored groups_before groups_after opened read rewritten hits new recompiled
 unchanged trace_ok restore_ok export_ok removed untracked before_aliases
 source_verified source_files source_readonly source_stable source_check_error
-ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
+ninja_newer ninja_command ninja_missing ninja_deps_issue ninja_valid ninja_stale build_alias ninja_unchanged ninja_changed ninja_check_errors
 audit_before_ms audit_after_ms split_mounts restore_ms export_ms worker_ms preflight_ms published_total published_bins revision exported
 verified_export publish_ms publisher_ms sdk_misses sdk_saves private_roots
 fallback_roots jit_groups jit_tp0 complete_groups warmup_s objects_before objects_after ninja_logs_before ninja_logs_after graph_max_cs
@@ -201,7 +201,15 @@ def ninja_readiness(base, groups):
             deps = query("-t", "deps")
             result["ninja_valid"] += deps.count("(VALID)")
             result["ninja_stale"] += deps.count("(STALE)")
-            out = query("-n")
+            out = query("-n", "-d", "explain")
+            for name, tokens in (
+                ("ninja_newer", ("older than", "newer than")),
+                ("ninja_command", ("command line changed",)),
+                ("ninja_missing", ("doesn't exist", "does not exist")),
+                ("ninja_deps_issue", ("deps for", "deps log", "deps are missing")),
+            ):
+                if any(token in out for token in tokens):
+                    result[name] = result.get(name, 0) + 1
             bucket = "ninja_unchanged" if "no work to do" in out else "ninja_changed"
             result[bucket] += 1
         except (OSError, subprocess.SubprocessError):
