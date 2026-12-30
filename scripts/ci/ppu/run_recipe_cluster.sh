@@ -632,7 +632,10 @@ PY
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
     [[ "$RECIPE_NNODES" =~ ^[1-9][0-9]*$ ]]
-    INPUT_HOST_VOLUMES=""
+    PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/${raw##*/}"
+    export PPU_CI_WORKER_ARTIFACT_DIR
+    [[ "$raw" != *[,:[:cntrl:]]* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[,:[:cntrl:]]* ]] || exit 2
+    INPUT_HOST_VOLUMES="$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
     case "$mode" in
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
@@ -734,7 +737,7 @@ PY
             PPU_CI_RECIPE_IMAGE_KEY=$(jq -er '.image_key' <<< "$resolved_image_json")
             [[ "$PPU_CI_RECIPE_IMAGE_KEY" =~ ^[0-9a-f]{64}$ ]]
             [[ "${PPU_CI_JIT_ROOT:?}" == /* && "$PPU_CI_JIT_ROOT" != *[:,$'\r\n']* ]]
-            export INPUT_HOST_VOLUMES="$PPU_CI_JIT_ROOT:/recipe-jit"
+            INPUT_HOST_VOLUMES+=",$PPU_CI_JIT_ROOT:/recipe-jit"
             export PPU_CI_RECIPE_IMAGE_KEY RECIPE_NNODES WORKER_POD_COUNT
             export EXPECTED_IMAGE_REPO EXPECTED_IMAGE_DIGEST
             phase wheel_verification
@@ -788,9 +791,6 @@ PY
     else
         export INPUT_COMMAND="exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
     fi
-    PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/$(basename -- "$raw")"
-    export PPU_CI_WORKER_ARTIFACT_DIR
-
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
     if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"

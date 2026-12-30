@@ -12981,6 +12981,16 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
+    def _assert_worker_artifact_mount(self, env, raw_dir):
+        outputs = _parse_github_output(Path(env["GITHUB_OUTPUT"]))
+        worker_env = _parse_extra_env(outputs["extra_env"])
+        worker_dir = Path(env["PPU_CI_K8S_PRIVATE_WORKER_ROOT"]) / raw_dir.name
+        self.assertEqual(worker_env["PPU_CI_WORKER_ARTIFACT_DIR"], str(worker_dir))
+        expected = [f"{raw_dir}:{worker_dir}:rw"]
+        if env["TIER"] != "legacy":
+            expected.append(f"{env['PPU_CI_JIT_ROOT']}:/recipe-jit")
+        self.assertCountEqual(outputs["host_volumes"].split(","), expected)
+
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
         if not source or not (Path(source) / "runner.sh").is_file():
@@ -13384,6 +13394,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 (runner_temp / "ppu-cluster-context.json").read_text(encoding="utf-8")
             )
             self.assertEqual(ctx["stage_root"], str(staging))
+            self._assert_worker_artifact_mount(env, Path(ctx["raw"]))
             state = json.loads(
                 (runner_temp / "ppu-cleanup-state.json").read_text(encoding="utf-8")
             )
@@ -14089,6 +14100,7 @@ exit 0
             raw_dir = sorted(
                 Path(legacy_env["PPU_CI_K8S_HOST_SCRATCH_ROOT"]).glob("cluster.*")
             )[0]
+            self._assert_worker_artifact_mount(legacy_env, raw_dir)
             (raw_dir / "results").mkdir(parents=True, exist_ok=True)
             (raw_dir / "results/summary.json").write_text(
                 json.dumps(
