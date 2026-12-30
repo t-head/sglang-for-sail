@@ -2846,6 +2846,10 @@ class Envs:
     # `apply()`, so unsetting it only rolls back eager calls; those captured
     # graphs need recapture or a process restart.
     SGLANG_SAIL_DEEPGEMM_DENSE_BF16 = EnvBool(False)
+    # Opt-in DeepGEMM BF16 route for unquantized lm_head projections on SAIL
+    # SM89+ (FP32-out target verify and BF16-out draft/standard lm_head).
+    # Disabled by default; set to 1 to enable.
+    SGLANG_SAIL_DEEPGEMM_LM_HEAD = EnvBool(False)
     # Online channel-wise FP8 W8A8 for eligible BF16 dense projections in the
     # Kimi-K3/K3.1 text decoder on SAIL/PPU (requires SM >= 89, JIT DeepGEMM,
     # and non-deterministic inference). Intended for long-context prefill

@@ -86,6 +86,92 @@ class TestPpuBf16DenseGemmNumerics(CustomTestCase):
         self.assertEqual(actual.shape, (3, m, n))
         torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-2, atol=2e-1)
 
+    def test_lm_head_opt_in_bf16_and_fp32_out_hit_deepgemm(self):
+        import sglang.srt.layers.logits_processor as lp
+
+        if unquant._PPU_BF16_DENSE_DEVICE_SM < 89:
+            self.skipTest("the lm_head DeepGEMM route requires SM89+")
+        n, k = 65536, 4096
+        weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
+        x_default = torch.randn((8, k), device="cuda", dtype=torch.bfloat16)
+        # Default OFF: returns None without hitting DeepGEMM.
+        with lp.envs.SGLANG_SAIL_DEEPGEMM_LM_HEAD.override(False):
+            self.assertIsNone(lp.sail_deepgemm_lm_head(x_default, weight))
+            self.assertIsNone(
+                lp.sail_deepgemm_lm_head(x_default, weight, fp32_out=True)
+            )
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 0)
+
+        with lp.envs.SGLANG_SAIL_DEEPGEMM_LM_HEAD.override(True):
+            for m in (1, 32):
+                x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+                out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+                actual = lp.sail_deepgemm_lm_head(x, weight, out=out)
+                self.assertIs(actual, out)
+                torch.testing.assert_close(
+                    actual, F.linear(x, weight), rtol=2e-2, atol=2e-1
+                )
+            for m in (8, 32):
+                x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+                out = torch.empty((m, n), device="cuda", dtype=torch.float32)
+                actual = lp.sail_deepgemm_lm_head(x, weight, out=out, fp32_out=True)
+                self.assertIs(actual, out)
+                reference = torch.mm(x, weight.t(), out_dtype=torch.float32)
+                torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-3)
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["hit"], 4)
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 0)
+
+    def test_lm_head_caller_out_cuda_graph_replay_both_dtypes(self):
+        # A caller-supplied out buffer must stay the graph's write target:
+        # capture the routed GEMM for both output dtypes, then mutate the
+        # static input, replay, and check the buffer holds the new result.
+        import sglang.srt.layers.logits_processor as lp
+
+        if unquant._PPU_BF16_DENSE_DEVICE_SM < 89:
+            self.skipTest("the lm_head DeepGEMM route requires SM89+")
+        n, k, m = 65536, 4096, 8
+        weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
+        x_static = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+        with lp.envs.SGLANG_SAIL_DEEPGEMM_LM_HEAD.override(True):
+            for out_dtype, fp32_out in (
+                (torch.bfloat16, False),
+                (torch.float32, True),
+            ):
+                with self.subTest(out_dtype=out_dtype):
+                    out_static = torch.empty((m, n), device="cuda", dtype=out_dtype)
+                    # Eager warmup JIT-compiles the kernel before capture.
+                    got = lp.sail_deepgemm_lm_head(
+                        x_static, weight, out=out_static, fp32_out=fp32_out
+                    )
+                    self.assertIs(got, out_static)
+
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        got = lp.sail_deepgemm_lm_head(
+                            x_static, weight, out=out_static, fp32_out=fp32_out
+                        )
+                    self.assertIs(got, out_static)
+
+                    x_static.copy_(torch.randn_like(x_static))
+                    out_static.zero_()
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    if fp32_out:
+                        reference = torch.mm(
+                            x_static, weight.t(), out_dtype=torch.float32
+                        )
+                        torch.testing.assert_close(
+                            out_static, reference, rtol=1e-4, atol=1e-3
+                        )
+                    else:
+                        torch.testing.assert_close(
+                            out_static,
+                            F.linear(x_static, weight),
+                            rtol=2e-2,
+                            atol=2e-1,
+                        )
+        self.assertEqual(unquant._ppu_bf16_dense_stats()["error"], 0)
+
     def test_indexer_weights_proj_shape_hits_deepgemm(self):
         # The indexer's narrow-N (32, 5120) projection must reach DeepGEMM
         # through the real SAIL route on device, not just mocked CPU gates:
