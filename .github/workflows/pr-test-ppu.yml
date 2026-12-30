@@ -66,18 +66,22 @@ permissions:
   pull-requests: read
 
 concurrency:
+  # Coalesce edits and unrelated label changes for the same open PR head.
+  # Keep reruns and skipped events from cancelling a newer review or PPU run.
   group: >-
     pr-test-ppu-dispatch-${{ inputs.legacy_call && 'reusable' || (inputs.run_legacy_sanity && 'legacy' || (inputs.run_model_sanity && 'model-sanity' ||
       (github.event_name == 'pull_request_target' &&
        (github.event.action == 'converted_to_draft' && format('lifecycle-{0}', github.run_id) ||
         (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
          github.event.label.name == 'run-ci-ppu-e2e-perf' && 'e2e-perf' || 'fast_sanity')) || 'recipe'))) }}-${{
-      (github.event.action == 'edited' && github.event.changes.base == null &&
-       format('ignored-edit-{0}', github.run_id)) ||
-      (github.event_name == 'pull_request_target' &&
-       contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
-       !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name)) &&
-      format('ignored-label-{0}', github.run_id) ||
+      github.event_name == 'pull_request_target' &&
+      ((github.event.action == 'edited' && github.event.changes.base == null) ||
+       (contains(fromJSON('["labeled","unlabeled"]'), github.event.action) &&
+        !contains(fromJSON('["run-ci-ppu","run-ci-ppu-e2e-perf"]'), github.event.label.name))) &&
+      (github.run_attempt == 1 && !inputs.legacy_call &&
+       github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
+       format('review-only-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
+       format('metadata-run-{0}', github.run_id)) ||
       github.event.pull_request.number || inputs.ref || github.ref
     }}
   cancel-in-progress: true
@@ -185,11 +189,13 @@ jobs:
     # Recheck reviews even when an edit or label event skips PPU dispatch.
     name: >-
       ${{ (github.event_name != 'pull_request_target' || inputs.legacy_call ||
+           github.event.pull_request.state != 'open' ||
            github.event.pull_request.draft || github.event.action == 'converted_to_draft') &&
           'ignored-copilot-review' || 'copilot-review-gate' }}
     if: >-
       !cancelled() && github.event_name == 'pull_request_target' && !inputs.legacy_call &&
-      !github.event.pull_request.draft && github.event.action != 'converted_to_draft'
+      github.event.pull_request.state == 'open' && !github.event.pull_request.draft &&
+      github.event.action != 'converted_to_draft'
     runs-on: ubuntu-latest
     timeout-minutes: 22
     permissions:

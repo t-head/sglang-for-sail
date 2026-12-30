@@ -535,6 +535,11 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         gate=None,
         cancellation="skipped",
         attempt=1,
+        run_id=10,
+        pr_number=589,
+        head_sha="a" * 40,
+        state="open",
+        merged=False,
         plan="success",
         has_cases="true",
         selection="success",
@@ -588,7 +593,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
             "github": {
                 "event_name": event,
                 "repository": "org/repo",
-                "run_id": 10,
+                "run_id": run_id,
                 "run_attempt": attempt,
                 "ref": "refs/heads/sail_ci_cd",
                 "event": {
@@ -596,12 +601,15 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                     "changes": {"base": {"ref": {"from": "main"}}} if retarget else {},
                     "label": {"name": label},
                     "pull_request": {
-                        "number": 589,
+                        "number": pr_number,
+                        "state": state,
+                        "merged": merged,
                         "draft": draft,
                         "base": {"ref": "topic" if stacked else branch},
                         "stack": {"base": {"ref": branch if stacked else ""}},
                         "head": {
-                            "repo": {"full_name": "fork/repo" if fork else "org/repo"}
+                            "repo": {"full_name": "fork/repo" if fork else "org/repo"},
+                            "sha": head_sha,
                         },
                         "labels": [
                             {"name": "run-ci-ppu"},
@@ -616,7 +624,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                     "result": gate,
                     "outputs": {
                         "approved": approved,
-                        "sha": "a" * 40,
+                        "sha": head_sha,
                         "push_id": push_id,
                         "target_branch": branch,
                     },
@@ -1158,7 +1166,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 result = self.routing(label, action=action, gate="skipped")
                 self.assertFalse(result["gate"])
                 self.assertFalse(result["finish_if"])
-                self.assertIn("ignored-label-10", result["group"])
+                self.assertIn("review-only-", result["group"])
                 self.assertEqual(result["finish"], "ignored-ppu-dispatch-finish")
 
     def test_approval_and_performance_cases_control_delegation(self):
@@ -1378,11 +1386,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertTrue(retarget["gate"])
 
     def test_metadata_events_recheck_review_without_dispatching_ppu(self):
-        for action, group in (
-            ("edited", "ignored-edit"),
-            ("labeled", "ignored-label"),
-            ("unlabeled", "ignored-label"),
-        ):
+        for action in ("edited", "labeled", "unlabeled"):
             for fork in (False, True):
                 with self.subTest(action=action, fork=fork):
                     result = self.routing(
@@ -1395,7 +1399,6 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     )
                     self.assertTrue(result["review"])
                     self.assertEqual(result["review_name"], "copilot-review-gate")
-                    self.assertIn(group, result["group"])
                     self.assertEqual(result["run_name"], "PR Test (PPU)")
                     for job in (
                         "gate",
@@ -1409,6 +1412,68 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                         "finish_if",
                     ):
                         self.assertFalse(result[job], job)
+
+    def test_closed_and_merged_pr_metadata_cannot_publish_the_gate(self):
+        for merged in (False, True):
+            for action in ("edited", "labeled", "unlabeled"):
+                with self.subTest(merged=merged, action=action):
+                    route = self.routing(
+                        action=action,
+                        label="documentation",
+                        state="closed",
+                        merged=merged,
+                    )
+                    self.assertFalse(route["review"])
+                    self.assertEqual(route["review_name"], "ignored-copilot-review")
+                    self.assertFalse(route["gate"])
+        reopened = self.routing(action="reopened")
+        self.assertTrue(reopened["review"])
+        self.assertEqual(reopened["review_name"], "copilot-review-gate")
+
+    def test_metadata_burst_replaces_only_reviews_for_the_same_pr_head(self):
+        # An unapproved fork can still be waiting for its first review.
+        def metadata(action="edited", **kwargs):
+            return self.routing(
+                action=action,
+                label="documentation",
+                branch="sail/v1.0.1",
+                fork=True,
+                approved="",
+                push_id="",
+                **kwargs,
+            )
+
+        burst = [
+            metadata(action, run_id=run_id)
+            for run_id, action in enumerate(
+                ("edited", "edited", "labeled", "unlabeled"), start=10
+            )
+        ]
+        self.assertEqual(
+            self.workflows["pr"]["concurrency"]["cancel-in-progress"], "true"
+        )
+        group = burst[0]["group"]
+        for route in burst:
+            self.assertEqual(route["group"], group)
+            self.assertTrue(route["review"])
+            self.assertEqual(route["review_name"], "copilot-review-gate")
+            self.assertFalse(route["fork_request"])
+            self.assertFalse(route["cancel"])
+            self.assertFalse(route["v101"])
+
+        # A retry belongs to the old check suite. It must not cancel a newer one.
+        for other in (
+            metadata(run_id=10, attempt=2),
+            metadata(pr_number=590),
+            metadata(head_sha="b" * 40),
+            metadata(draft=True),
+            metadata(state="closed"),
+            self.routing(action="synchronize"),
+            self.routing(action="edited", retarget=True),
+            self.routing(label="run-ci-ppu"),
+            self.routing(label="run-ci-ppu-e2e-perf"),
+        ):
+            self.assertNotEqual(other["group"], group)
 
     def test_review_gate_blocks_all_executors_and_keeps_fork_requests_isolated(self):
         jobs = self.workflows["pr"]["jobs"]
