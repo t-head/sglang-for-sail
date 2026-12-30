@@ -207,6 +207,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      approval-label: ${{ needs.pr-gate.outputs.approval-label }}
+      cooldown-attempt: ${{ needs.pr-gate.outputs.cooldown-attempt }}
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
       pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
@@ -225,6 +227,14 @@ jobs:
       no-perf-cases: ${{ steps.plan.outputs.no_perf_cases }}
       unit-test-deps: ${{ steps.unit-test-deps.outputs.artifact-id }}
     steps:
+      - name: Recheck PPU approval and cooldown on partial reruns
+        if: >-
+          github.event_name == 'pull_request_target' && (needs.pr-gate.outputs.cooldown-attempt != github.run_attempt ||
+          github.event.label.name == 'run-ci-ppu-multinode')
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.pr-gate.outputs.approval-label }}
+          require-multinode: ${{ github.event.action == 'labeled' && github.event.label.name == 'run-ci-ppu-multinode' }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -634,6 +644,11 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Recheck PPU approval and cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.plan.outputs.approval-label }}
       - name: Initialize private build directories and Git configuration
         run: |
           umask 077
@@ -678,6 +693,11 @@ jobs:
     outputs:
       artifact-id: ${{ steps.wheels.outputs.artifact-id }}
     steps:
+      - name: Recheck PPU approval and cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.plan.outputs.approval-label }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -740,6 +760,11 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
+      - name: Recheck PPU approval and cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.plan.outputs.approval-label }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -1001,6 +1026,11 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
+      - name: Recheck PPU approval and cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.plan.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.plan.outputs.approval-label }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -1261,6 +1291,14 @@ jobs:
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}
     steps:
+      # Retrying the primary gate can refresh plan while reusing the separate
+      # multi-node gate. Its approval must still be valid at execution time.
+      - name: Recheck PPU approval and cooldown before multi-node work
+        if: github.event_name == 'pull_request_target'
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.plan.outputs.approval-label }}
+          require-multinode: ${{ needs.plan.outputs.tier != 'e2e_perf' && needs.pr-gate-multinode.outputs.approval-label != 'run-ci-ppu' }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}

@@ -214,8 +214,7 @@ def is_deep_select_supported() -> bool:
 def _wheel_available() -> bool:
     """Whether the precompiled PPU DeepSelect wheel exposes its top-k entry.
 
-    The JIT cannot build on PPU (its cluster probe requires sm90), so the wheel
-    is the DeepSelect backend there; every entry point below prefers it."""
+    The JIT cannot build on PPU (its cluster probe requires sm90)."""
     if not is_sail_runtime():
         return False
     try:
@@ -223,6 +222,15 @@ def _wheel_available() -> bool:
     except ImportError:
         return False
     return callable(topk) and callable(get_stride_requirement)
+
+
+def _use_wheel(topk: int) -> bool:
+    # The wheel's 2048 bucket uses ppu.cp.async.aiu.bulk.tensor, which
+    # asserts on 810E (ppu0010). Route both entry points to the existing
+    # exact fp32 kernels before launching anything on the device.
+    return _wheel_available() and not (
+        1024 < topk <= 2048 and current_arch().is_sm(8, 0)
+    )
 
 
 @functools.cache
@@ -430,8 +438,8 @@ def _paged_fp32(
 def warn_no_backend() -> None:
     """One log per process: no DeepSelect backend here, so top-k runs on fp32."""
     logger.warning(
-        "DeepSelect has no backend on this device (no wheel and no supported "
-        "JIT arch); the top-k ranks exact fp32 values instead."
+        "DeepSelect has no backend for this device and top-k configuration. "
+        "Ranking exact fp32 values instead."
     )
 
 
@@ -567,7 +575,7 @@ def topk(
             )
         _jit_streaming_fp32_topk_module().topk(input, end, output_idx)
         return None, output_idx
-    if _wheel_available():
+    if _use_wheel(topk):
         if (
             begin is not None
             or indices_type != torch.int32
@@ -653,7 +661,7 @@ def topk_page_transform(
     This is the narrow case of :func:`topk`: int32 indices, no values, no
     value sort. Returns the int32 ``[rows, topk]`` indices.
     """
-    if _wheel_available():
+    if _use_wheel(topk):
         from deep_select import interface as wheel
 
         fused = getattr(wheel, "topk_page_transform", None)

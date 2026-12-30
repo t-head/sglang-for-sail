@@ -165,6 +165,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      approval-label: ${{ needs.pr-gate.outputs.approval-label || needs.pr-gate-perf.outputs.approval-label }}
+      cooldown-attempt: ${{ needs.pr-gate.outputs.cooldown-attempt || needs.pr-gate-perf.outputs.cooldown-attempt }}
       ppu: >-
         ${{ inputs.run_legacy_sanity || steps.filter.outputs.ppu == 'true' ||
           needs.pr-gate-perf.outputs.approved == 'true' ||
@@ -270,8 +272,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
+      pull-requests: read
     steps:
+      - name: Recheck PPU approval and cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.check-changes.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.check-changes.outputs.approval-label }}
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -366,7 +375,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
+      actions: read
       contents: read
+      pull-requests: read
     container:
       image: download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.13.0-ubuntu24.04-hggcrt3-py312-20261005
     env:
@@ -376,6 +387,11 @@ jobs:
     outputs:
       wheel-artifact-id: ${{ steps.wheels.outputs.artifact-id }}
     steps:
+      - name: Recheck PPU approval and cooldown on partial reruns
+        if: github.event_name == 'pull_request_target' && needs.check-changes.outputs.cooldown-attempt != github.run_attempt
+        uses: t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd
+        with:
+          approval-label: ${{ needs.check-changes.outputs.approval-label }}
       - name: Initialize private build directories and Git configuration
         run: |
           work="$(mktemp -d "${RUNNER_TEMP}/ppu-build.XXXXXX")"

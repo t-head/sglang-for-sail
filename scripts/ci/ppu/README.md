@@ -1,5 +1,15 @@
 # SGLang PPU Recipe CI
 
+**PR authors can retry failed jobs on their own approved revision** with `/rerun-failed-ci ppu` or `/rerun-failed-ci`. This applies to fork PRs too. Only people with Write, Maintain or Admin access can approve PPU CI, add the approval label or restart the full suite. They can retry immediately, including on someone else's PR. Other commenters cannot retry PPU jobs.
+
+The default interval is **120 minutes per user across PPU PRs and commits**. Set `cooldown_interval_minutes` under a contributor's GitHub login in [CI_PERMISSIONS.json on sail_ci_cd](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/.github/CI_PERMISSIONS.json) to shorten it to 15, 30 or 60 minutes. A value of `0` waives the wait. This setting grants no permission to label, approve or retry another person's PR.
+
+The interval starts when the most recent qualifying run was created or a retry started. The check follows older runs and earlier attempts, including comment retries identified by the bot receipt. A queued retry reserves its place until work starts or the attempt finishes, even if it waits longer than the configured interval. A rerun keeps its run ID, so only the current combination of run ID and attempt number is excluded. Builds and tests count as soon as they start, including the offline EvalScope wheel build. Cancelling work that has started does not erase it. Skipped work, missing approvals and blocked requests do not start a new interval. A push does not clear the user's history and still needs approval. Scheduled runs and standalone dispatches are unaffected.
+
+The comment handler reports the earliest retry time in UTC without starting a blocked attempt. If the cooldown was the only failed step in the release gate, the author can use `/rerun-failed-ci ppu` after it expires while approval remains valid. It checks the current approval and revision again after reading the retry history. Partial reruns recheck the original workload's approval before builds or tests, even for users exempt from the wait.
+
+For manual reruns only the triggering user is charged, even if someone else started the original run. For bot-mediated reruns it verifies the original command and the bot's receipt. If either is missing or edited, completed work counts toward the PR author's interval. Deleting a comment cannot reset the cooldown.
+
 The release branch owns the SGLang serving recipes, test policies and chip-specific accuracy references (`accuracy_<key>_<chip>.json`) in `test/ppu`. Native SAIL wheels and their Recipe bundle carry the same source revision. The runner verifies the wheel inventory, archive and recipe tree before installation and records the release runtime's manifest digest.
 
 - **Fast Sanity** runs single-node `fast_sanity` policies (all `ZW-M890P` policies plus the `OAM-810E` core subset on routine PRs, expanding touched `OAM-810E` models on recipe/policy changes). The current models start directly with full-layer dummy weights. The model policy controls prefix caching. Both non-streaming and streaming probes must complete.
@@ -10,7 +20,7 @@ For PRs targeting `release/x.x.x`, review the latest push before approving PPU C
 
 GitHub reads `.github/workflows/slash-command-handler.yml` from the **default branch**. Its **Route release PPU commands** step selects which PR targets use `.github/scripts/ppu-slash-command.cjs`. For other targets, use the manual column.
 
-PPU approval and retries require write access or higher. Put the command on the first line of a new PR comment. Editing a comment does not grant approval.
+Put the command on the first line of a new PR comment. Edited comments cannot approve or retry PPU CI. The manual alternatives require write access.
 
 | Action | PR comment | Manual alternative |
 | --- | --- | --- |
@@ -18,7 +28,7 @@ PPU approval and retries require write access or higher. Put the command on the 
 | Approve a new push or restart the full suite | `/approve-ci` | Remove and reapply `run-ci-ppu` |
 | Retry failed jobs on the same approved revision | `/rerun-failed-ci ppu` | Select **Re-run failed jobs** on the PPU run |
 
-Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. PR authors can use `/rerun-failed-ci` for eligible non-PPU failures such as lint. PPU retries still require write access and an approved push. Do not add `run-ci` for PPU tests.
+Every push invalidates approval, even if the label remains. A fresh approval replaces an active PPU attempt. The bare `/rerun-failed-ci` command also retries eligible non-PPU failures such as lint under their own rules. Neither retry command approves a push. Do not add `run-ci` for PPU tests.
 
 On a routine PR, `run-ci-ppu` approves the exact Model Sanity selection, including multi-node cases. Multi-node jobs use privileged host-network Pods. Review the current push with that access in mind.
 
