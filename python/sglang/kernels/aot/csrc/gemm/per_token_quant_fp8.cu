@@ -295,7 +295,8 @@ __global__ void per_token_quant_fp8_persistent_kernel(
     // compile-time: 2 for fp16/bf16, 4 for fp32) to enable full unrolling.
     const T* src = input + token_id * hidden_dim;
     // hidden_dim x fp16 per warp
-#if defined(SGL_KERNEL_SAIL) && !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(SGL_KERNEL_SAIL) && !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && \
+    !defined(SGL_KERNEL_DISABLE_FP8_AIU_LOAD)
     if constexpr (sizeof(T) == 2 and useAIU) {
       constexpr int AIU_CHUNK_SLISE_4 = 16 * 64;
       for (int aiu_cp_offset = 0; aiu_cp_offset < hidden_dim; aiu_cp_offset += AIU_CHUNK_SLISE_4) {
