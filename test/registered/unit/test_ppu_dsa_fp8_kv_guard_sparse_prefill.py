@@ -71,7 +71,7 @@ class _Platform:
         self.is_sail = is_sail
 
 
-def _view(**overrides) -> ResolvedView:
+def _view(*, hf_config=None, **overrides) -> ResolvedView:
     """A minimal argument view: the guard only reads these fields."""
     rope = overrides.pop("qk_rope_head_dim", 64)
     fields = dict(
@@ -89,9 +89,9 @@ def _view(**overrides) -> ResolvedView:
     record = SimpleNamespace(**fields)
     # A fixture-supplied model config is handed back by model_config_of
     # unchanged, so the rope width the exemption reads stays deterministic.
-    record._model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(qk_rope_head_dim=rope)
-    )
+    if hf_config is None:
+        hf_config = SimpleNamespace(qk_rope_head_dim=rope)
+    record._model_config = SimpleNamespace(hf_config=hf_config)
     return ResolvedView(record)
 
 
@@ -361,6 +361,30 @@ GUARD_CASES = [
 
 
 class TestPpuDsaFp8KvCacheGuard(CustomTestCase):
+    def test_multimodal_draft_backend_and_rope_width(self):
+        """Use the text model's RoPE width without relaxing draft KV checks."""
+        nested = SimpleNamespace(text_config=SimpleNamespace(qk_rope_head_dim=64))
+        flat = SimpleNamespace(text_config=None, qk_rope_head_dim=64)
+        wide = SimpleNamespace(
+            qk_rope_head_dim=64, text_config=SimpleNamespace(qk_rope_head_dim=128)
+        )
+        for config, algo, prefill, expected in (
+            (nested, "DFLASH", "flashmla_sparse_q8", {}),
+            (nested, "DFLASH", "flashmla_sparse", {}),
+            (flat, "DFLASH", "flashmla_sparse_q8", {}),
+            (wide, "DFLASH", "flashmla_sparse_q8", AUTO),
+            (nested, "EAGLE", "flashmla_sparse_q8", AUTO),
+            (nested, "DSPARK", "flashmla_sparse_q8", AUTO),
+        ):
+            with self.subTest(config=config, algo=algo, prefill=prefill):
+                view = _view(
+                    hf_config=config,
+                    dsa_prefill_backend=prefill,
+                    speculative_algorithm=algo,
+                    speculative_draft_attention_backend="flashmla",
+                )
+                self.assertEqual(_run_guard(sail=True, sm=89, view=view), expected)
+
     def test_fp8_kv_guard_matrix(self):
         for name, sail, sm, kwargs, expected in GUARD_CASES:
             strip = bool(kwargs.pop("strip_optional", False))

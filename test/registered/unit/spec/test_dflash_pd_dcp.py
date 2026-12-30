@@ -30,6 +30,7 @@ def _earlier_stage_worker():
     worker._target_worker = Mock()
     worker.model_runner = worker._target_worker.model_runner
     worker._hosts_draft = False
+    worker._info_dumper = None
     worker._draft_worker = None
     worker.draft_model_runner = None
     worker.draft_model = None
@@ -37,6 +38,25 @@ def _earlier_stage_worker():
 
 
 class TestDFlashEarlierPipelineStage(CustomTestCase):
+    def test_draft_stats_do_not_touch_the_target(self):
+        worker = _earlier_stage_worker()
+        target = worker._target_worker._info_dumper
+        target.dump.return_value = {"steps": 3}
+        self.assertIsNone(worker.dump_info_records())
+        worker.clear_info_records()
+        target.dump.assert_not_called()
+        target.clear.assert_not_called()
+
+    def test_draft_stats_on_stage_with_draft(self):
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker._info_dumper = Mock()
+        worker._info_dumper.dump.return_value = {"steps": 3}
+        records = worker.dump_info_records()
+        self.assertEqual(records["steps"], 3)
+        self.assertIn("simulate_acc_len", records)
+        worker.clear_info_records()
+        worker._info_dumper.clear.assert_called_once()
+
     def test_forward_runs_the_target_with_aux_capture_only(self):
         worker = _earlier_stage_worker()
         target_output = SimpleNamespace(new_seq_lens=None)
