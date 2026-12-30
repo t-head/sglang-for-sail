@@ -138,7 +138,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/Soda4542/five-cache-glm-1229' &&
-      inputs.collection == 'ptg' && inputs.tier == 'model_sanity' &&
+      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
+      inputs.tier == 'model_sanity' &&
       inputs.model_filter == 'glm-5.3-flash' && inputs.hardware_filter == 'zhenwu_m890' &&
       inputs.target_ref == 'release/v1.0.0' && !inputs.skip_wheel_build &&
       inputs.wheel_artifact_run_id == '' && inputs.image_tag == '' && inputs.image_digest == '' &&
