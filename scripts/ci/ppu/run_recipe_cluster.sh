@@ -804,10 +804,17 @@ PY
         deepgemm_prepare "$mode" "$root"
         if [[ "$mode" == fast_sanity &&
               "${GITHUB_REF:-}" == refs/heads/Soda4542/cache-sanity-sail-101 ]]; then
-            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared &&
-               -z "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" &&
+            [[ "$PPU_CI_DEEPGEMM_SEED_MODE" == shared_update &&
+               "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" == "1b25261bd638441284b647099398c12ebb8f68f3" &&
                "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" == "$PPU_CI_OPERATOR_CACHE_ROOT/deepgemm" ]]
             runtime="$GITHUB_WORKSPACE/.ppu-deepgemm-runtime"
+            # Stage the reviewed cache entry in the private checkout only.
+            if [[ "$mode" == model_sanity || "$mode" == fast_sanity ]]; then
+                launcher="$GITHUB_WORKSPACE/scripts/ci/ppu/recipe_container.sh"
+                [[ -f "$launcher" && ! -L "$launcher" &&
+                   "$(realpath "$launcher")" == "$launcher" ]] || exit 2
+                install -m 755 "$SCRIPT_DIR/recipe_container.sh" "$launcher"
+            fi
             python3 -IB "$SCRIPT_DIR/cache_audit.py" stage "$runtime"
         fi
     fi

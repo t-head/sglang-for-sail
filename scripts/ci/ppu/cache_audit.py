@@ -45,7 +45,16 @@ HASHES = {
 }
 
 
-def readonly():
+def protected():
+    if (
+        os.environ.get("PPU_CI_DEEPGEMM_PROTECTED_SHA")
+        != "1b25261bd638441284b647099398c12ebb8f68f3"
+        or os.environ.get("PPU_CI_SOURCE_SHA")
+        != "1b25261bd638441284b647099398c12ebb8f68f3"
+        or os.environ.get("PPU_CI_EXTERNAL_WHEEL")
+        or os.environ.get("TIER") != "fast_sanity"
+    ):
+        raise ValueError("Expected approved target and local wheel")
     root = os.environ.get("PPU_CI_OPERATOR_CACHE_ROOT")
     if not root:
         legacy = Path(os.environ["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"])
@@ -59,8 +68,6 @@ def readonly():
         raise ValueError("Unexpected operator root")
     print(f"::add-mask::{target}")
     with open(os.environ["GITHUB_ENV"], "a") as stream:
-        # Only read existing snapshots, including on reruns.
-        print("PPU_CI_DEEPGEMM_PROTECTED_SHA=", file=stream)
         print(f"PPU_CI_OPERATOR_CACHE_ROOT={target}", file=stream)
         print(f"PPU_CI_DEEPGEMM_SNAPSHOT_ROOT={target}/deepgemm", file=stream)
 
@@ -603,6 +610,229 @@ def worker_report(raw):
             emit(key, row)
 
 
+def _publication_fields():
+    # Only these aggregate counters and set fingerprints can leave the Pod.
+    numbers = set(
+        "old_revision revision old_total old_bins exported verified_export "
+        "added_groups added_bins published_total published_bins publish_ms "
+        "submitted exported_bins".split()
+    )
+    hashes = set(
+        "build_sha before_sha old_manifest_sha manifest_sha published_sha export_sha".split()
+    )
+    service = {"publisher_ms", "approved_cases", "commits"}
+    COUNTS.update(numbers | service)
+    HASHES.update(hashes)
+    return numbers, hashes, service
+
+
+def _check_publication(rows):
+    numbers, hashes, service = _publication_fields()
+    if set(rows) != {*NAMES, "service"}:
+        raise ValueError("incomplete publisher audit")
+    for name, row in rows.items():
+        fields = service if name == "service" else numbers | hashes
+        if not isinstance(row, dict) or set(row) != fields:
+            raise ValueError("invalid publisher audit fields")
+        for field, value in row.items():
+            if field in hashes:
+                if not isinstance(value, str) or not re.fullmatch(
+                    "[0-9a-f]{64}", value
+                ):
+                    raise ValueError("invalid publisher fingerprint")
+            elif type(value) is not int or not 0 <= value <= 86400000:
+                raise ValueError("invalid publisher count")
+    if not (
+        1 <= rows["service"]["approved_cases"] <= 2
+        and rows["service"]["commits"] == sum(bool(rows[n]["exported"]) for n in NAMES)
+    ):
+        raise ValueError("unexpected publication count")
+    for name in NAMES:
+        r = rows[name]
+        if not (
+            r["submitted"] >= r["exported"] >= r["added_groups"] >= r["added_bins"]
+            and r["added_bins"] <= r["exported_bins"] <= r["exported"]
+            and r["verified_export"] == r["added_groups"]
+            and r["old_bins"] <= r["old_total"]
+            and r["published_total"] == r["old_total"] + r["added_groups"]
+            and r["published_bins"] == r["old_bins"] + r["added_bins"]
+            and r["revision"] >= r["old_revision"]
+            and (r["revision"] != r["old_revision"]) == bool(r["added_groups"])
+            and bool(r["revision"]) == bool(r["published_total"])
+            and bool(r["old_revision"]) == bool(r["old_total"])
+        ):
+            raise ValueError("inconsistent publication evidence")
+
+
+def publisher():
+    from contextlib import contextmanager
+
+    sys.path.insert(0, str(Path(".cache-component/scripts/ci/ppu/deepgemm").resolve()))
+    import operator_cache as cache
+    import operator_snapshot as snap
+    import publish_operator_snapshot as writer
+    import snapshot_pod as pod
+
+    plan = json.loads(snap.regular(pod.PLAN).read_bytes())
+    board = "ZW-M890P"
+    allowed = {"glm-5.3-flash", "qwen3.8-flash-next-tp4"}
+    cases = plan["cases"]
+    if (
+        plan["eligible"] is not True
+        or plan["tier"] != "fast_sanity"
+        or plan["source"] != "1b25261bd638441284b647099398c12ebb8f68f3"
+        or plan["operators"] != ",".join(NAMES)
+        or not isinstance(cases, list)
+        or not 1 <= len(cases) <= len(allowed)
+        or any(
+            b != board
+            or model not in allowed
+            or type(rank) is not int
+            or rank != 0
+            or suffix != ""
+            for b, model, rank, suffix in cases
+        )
+        or len({case[1] for case in cases}) != len(cases)
+    ):
+        raise ValueError("unexpected approved cache experiment")
+    started = time.monotonic()
+    roots = pod.stores(plan)
+    bases = pod.scratch_paths(plan)
+    builds = {op: cache.runtime_build(op) for op in roots}
+    stores = {
+        op: cache.store_for(root, builds[op], board, op) for op, root in roots.items()
+    }
+    # This experiment uses the default pinned image for both compute and
+    # maintenance. Reject a different runtime before starting any commits.
+    expected = {}
+    for op, root in roots.items():
+        for _, model, _, _ in cases:
+            delta = (
+                pod.case_path(bases[op], board, model) / "exports" / "rank-0" / op.name
+            )
+            if os.path.lexists(delta / "BUILD"):
+                if (
+                    os.access(delta, os.W_OK)
+                    or cache.export_store(delta, root, board, op) != stores[op]
+                ):
+                    raise ValueError("unexpected export namespace")
+                expected[delta] = op
+
+    def binaries(op, entries):
+        return {k: v[f] for k, v in entries.items() if (f := binary(op.name, v))}
+
+    def read(op):
+        store = stores[op]
+        if not os.path.lexists(store / "current"):
+            return 0, {}, "0" * 64
+        head = snap.current(store)
+        folder, entries = snap.manifest(store, head, op)
+        return int(head[1:]), entries, snap.digest(folder.parent / "manifest.json")
+
+    rows = {}
+    incoming = {op: {} for op in roots}
+    submitted = {op: 0 for op in roots}
+    inspect_input, original_writer = writer.inspect_input, writer.writer
+
+    def checked_input(source, op):
+        if expected.pop(source, None) is not op:
+            raise ValueError("export outside approved cases")
+        entries = inspect_input(source, op)
+        submitted[op] += len(entries)
+        for key, files in entries.items():
+            incoming[op].setdefault(key, files)
+        return entries
+
+    def verify(op, before, duration):
+        old_revision, old, old_sha = before
+        revision, current, manifest_sha = read(op)
+        delta = incoming[op]
+        added = {k: v for k, v in delta.items() if k not in old}
+        if current != old | added or (not added and revision != old_revision):
+            raise ValueError("published snapshot does not preserve the approved union")
+        if revision:
+            folder = stores[op] / "snapshots" / f"v{revision:012d}" / "cache"
+            writer.verify(snap.directory(folder), current, op)
+        previous, published = binaries(op, old), binaries(op, current)
+        new_bins = binaries(op, added)
+        rows[op.name] = dict(
+            old_revision=old_revision,
+            revision=revision,
+            old_total=len(old),
+            old_bins=len(previous),
+            submitted=submitted[op],
+            exported=len(delta),
+            exported_bins=len(binaries(op, delta)),
+            verified_export=sum(current.get(k) == v for k, v in added.items()),
+            added_groups=len(added),
+            added_bins=len(new_bins),
+            published_total=len(current),
+            published_bins=len(published),
+            before_sha=signature(previous),
+            build_sha=signature(builds[op]),
+            old_manifest_sha=old_sha,
+            manifest_sha=manifest_sha,
+            published_sha=signature(published),
+            export_sha=signature(new_bins),
+            publish_ms=duration,
+        )
+
+    @contextmanager
+    def checked_writer(store):
+        (op,) = [op for op, path in stores.items() if path == store]
+        if op.name in rows or not incoming[op]:
+            raise ValueError("unexpected batch")
+        start = time.monotonic()
+        # Observe both sides under the production writer's existing lock.
+        with original_writer(store) as versions:
+            before = read(op)
+            yield versions
+            verify(op, before, ms(start))
+
+    try:
+        writer.inspect_input = checked_input
+        writer.writer = checked_writer
+        pod.publish(plan)
+    finally:
+        writer.inspect_input = inspect_input
+        writer.writer = original_writer
+    if expected:
+        raise ValueError("unconsumed approved exports")
+    commits = len(rows)
+    for op in roots:
+        if op.name not in rows:
+            if incoming[op]:
+                raise ValueError("missing commit")
+            # Read unchanged stores without creating a lock or a new revision.
+            verify(op, read(op), 0)
+    rows["service"] = dict(
+        publisher_ms=ms(started), approved_cases=len(cases), commits=commits
+    )
+    _check_publication(rows)
+    for name, row in rows.items():
+        emit(name, row)
+
+
+def report(logs, job):
+    if not re.fullmatch(r"[a-z0-9-]{1,253}", job):
+        raise ValueError("invalid publisher job")
+    path = logs / job / "monitor.log"
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError("invalid publisher log")
+    rows = {}
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            match = re.search(r"CACHE_AB ([a-z]+) (\{[^{}\r\n]{0,2048}\})", line)
+            if match:
+                name, data = match.groups()
+                row = json.loads(data)
+                if rows.setdefault(name, row) != row:
+                    raise ValueError("conflicting publisher audit records")
+    _check_publication(rows)
+    for name, row in rows.items():
+        emit(name, row)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "stage":
         stage(Path(sys.argv[2]))
@@ -610,7 +840,11 @@ if __name__ == "__main__":
         observe()
     elif Path(__file__).name == "operator_cache.py":
         timed_cache()
-    elif sys.argv[1] == "readonly":
-        readonly()
+    elif sys.argv[1] == "protected":
+        protected()
+    elif sys.argv[1] == "publish":
+        publisher()
+    elif sys.argv[1] == "report":
+        report(Path(sys.argv[2]), sys.argv[3])
     elif sys.argv[1] == "worker-report":
         worker_report(Path(sys.argv[2]))
