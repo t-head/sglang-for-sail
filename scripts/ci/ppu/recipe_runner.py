@@ -91,6 +91,8 @@ MODEL_SANITY_QUESTIONS = (
 SINGLE_NODE_READY_TIMEOUT = 3600
 DEFAULT_MODEL_SANITY_READY_TIMEOUT = 2400
 PD_GSM8K_TIMEOUT_S = 7200
+# Allow the server to drain, release schedulers and reap children before forced cleanup.
+MULTINODE_SHUTDOWN_TIMEOUT_S = 120
 
 
 def phase(name):
@@ -536,6 +538,29 @@ def _wait_workers_exit(
     raise TimeoutError("timed out waiting for multi-node workers to exit")
 
 
+def _shutdown_multinode_server(
+    process: subprocess.Popen, barrier_dir: Path, nnodes: int
+) -> None:
+    # Only the leader can broadcast ShutdownReq while all schedulers are still alive.
+    process.terminate()
+    deadline = time.monotonic() + MULTINODE_SHUTDOWN_TIMEOUT_S
+
+    def check_leader():
+        if process.poll() not in (None, 0):
+            phase("server_exit")
+            raise StartupError(f"rank 0 exited with code {process.returncode}")
+
+    _wait_workers_exit(
+        barrier_dir, nnodes, timeout=MULTINODE_SHUTDOWN_TIMEOUT_S, check=check_leader
+    )
+    try:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as exc:
+        phase("server_exit")
+        raise TimeoutError("rank 0 did not shut down in time") from exc
+    check_leader()
+
+
 def run_worker_node(
     config: dict,
     label: str,
@@ -571,168 +596,46 @@ def run_worker_node(
                 start_new_session=True,
             )
             try:
+                deadline = None
                 while True:
-                    # Check process liveness FIRST so a real non-zero exit that
-                    # happened before rank0.done is never rewritten to exit 0.
                     rc = process.poll()
-                    if rc is not None:
-                        names = _barrier_names(barrier_dir)
-                        done_ok = False
-                        if rc == 0 and "rank0.done" in names:
-                            try:
-                                done_doc = json.loads(
-                                    (barrier_dir / "rank0.done").read_text(
-                                        encoding="utf-8"
-                                    )
-                                )
-                                done_ok = done_doc.get("status") == "ok"
-                            except (OSError, json.JSONDecodeError):
-                                done_ok = False
-                        if done_ok:
-                            _barrier_write(
-                                barrier_dir,
-                                f"exit-rank-{node_rank}.json",
-                                {
-                                    "rank": node_rank,
-                                    "exit_code": 0,
-                                    "reason": "rank0_done",
-                                },
-                            )
-                            return {"outcome": "pass", "node_rank": node_rank}
-                        phase("server_exit")
-                        exit_code = rc if rc != 0 else 1
-                        _barrier_write(
-                            barrier_dir,
-                            f"fail-rank-{node_rank}.json",
-                            {
-                                "rank": node_rank,
-                                "exit_code": exit_code,
-                                "reason": "server_exit",
-                            },
-                        )
-                        _barrier_write(
-                            barrier_dir,
-                            f"exit-rank-{node_rank}.json",
-                            {
-                                "rank": node_rank,
-                                "exit_code": exit_code,
-                                "reason": "server_exit",
-                            },
-                        )
-                        raise StartupError("server_exit")
-                    names = _barrier_names(barrier_dir)
-                    if "rank0.done" in names:
-                        done_status = _rank0_done_status(barrier_dir)
-                        signal_sent, stop_rc = _stop_process_group(process)
-                        if done_status != "ok":
-                            phase("worker_exit")
-                            _barrier_write(
-                                barrier_dir,
-                                f"exit-rank-{node_rank}.json",
-                                {
-                                    "rank": node_rank,
-                                    "exit_code": 1,
-                                    "reason": "rank0_error",
-                                },
-                            )
-                            return {"outcome": "fail", "node_rank": node_rank}
-                        expected_signal_rcs = {
-                            0,
-                            -signal.SIGTERM,
-                            -signal.SIGKILL,
-                            128 + signal.SIGTERM,
-                            128 + signal.SIGKILL,
-                        }
-                        if not signal_sent and stop_rc != 0:
-                            phase("server_exit")
-                            exit_code = stop_rc if stop_rc not in (None, 0) else 1
-                            _barrier_write(
-                                barrier_dir,
-                                f"fail-rank-{node_rank}.json",
-                                {
-                                    "rank": node_rank,
-                                    "exit_code": exit_code,
-                                    "reason": "server_exit",
-                                },
-                            )
-                            _barrier_write(
-                                barrier_dir,
-                                f"exit-rank-{node_rank}.json",
-                                {
-                                    "rank": node_rank,
-                                    "exit_code": exit_code,
-                                    "reason": "server_exit",
-                                },
-                            )
-                            raise StartupError("server_exit")
-                        if stop_rc not in expected_signal_rcs:
-                            phase("server_exit")
-                            exit_code = stop_rc if stop_rc not in (None, 0) else 1
-                            _barrier_write(
-                                barrier_dir,
-                                f"fail-rank-{node_rank}.json",
-                                {
-                                    "rank": node_rank,
-                                    "exit_code": exit_code,
-                                    "reason": "server_exit",
-                                },
-                            )
-                            _barrier_write(
-                                barrier_dir,
-                                f"exit-rank-{node_rank}.json",
-                                {
-                                    "rank": node_rank,
-                                    "exit_code": exit_code,
-                                    "reason": "server_exit",
-                                },
-                            )
-                            raise StartupError("server_exit")
-                        _barrier_write(
-                            barrier_dir,
-                            f"exit-rank-{node_rank}.json",
-                            {
-                                "rank": node_rank,
-                                "exit_code": 0,
-                                "reason": "rank0_done",
-                            },
-                        )
-                        return {"outcome": "pass", "node_rank": node_rank}
+                    done = _rank0_done_status(barrier_dir)
                     if terminated_by_signal["signum"] is not None:
-                        _stop_process_group(process)
                         code = 128 + terminated_by_signal["signum"]
-                        _barrier_write(
-                            barrier_dir,
-                            f"fail-rank-{node_rank}.json",
-                            {
-                                "rank": node_rank,
-                                "exit_code": code,
-                                "reason": "signal",
-                            },
-                        )
-                        _barrier_write(
-                            barrier_dir,
-                            f"exit-rank-{node_rank}.json",
-                            {
-                                "rank": node_rank,
-                                "exit_code": code,
-                                "reason": "signal",
-                            },
-                        )
-                        return {"outcome": "fail", "node_rank": node_rank}
+                        reason = "signal"
+                        break
+                    if rc is not None:
+                        if rc == 0 and done == "ok":
+                            code, reason = 0, "rank0_done"
+                        else:
+                            code, reason = rc or 1, "server_exit"
+                        break
+                    if done == "error":
+                        code, reason = 1, "rank0_error"
+                        break
                     if _peer_failures(barrier_dir, own_rank=node_rank):
-                        phase("worker_exit")
-                        _stop_process_group(process)
-                        _barrier_write(
-                            barrier_dir,
-                            f"exit-rank-{node_rank}.json",
-                            {
-                                "rank": node_rank,
-                                "exit_code": 1,
-                                "reason": "peer_failed",
-                            },
-                        )
-                        return {"outcome": "fail", "node_rank": node_rank}
+                        code, reason = 1, "peer_failed"
+                        break
+                    # rank0.done authorizes a clean exit. Keep participating in
+                    # collectives until SGLang receives the leader's ShutdownReq.
+                    if done == "ok" and deadline is None:
+                        deadline = time.monotonic() + MULTINODE_SHUTDOWN_TIMEOUT_S
+                    if deadline is not None and time.monotonic() >= deadline:
+                        code, reason = 1, "shutdown_timeout"
+                        break
                     time.sleep(poll_s)
+
+                record = {"rank": node_rank, "exit_code": code, "reason": reason}
+                if code:
+                    phase("server_exit" if reason == "server_exit" else "worker_exit")
+                    if reason not in ("rank0_error", "peer_failed"):
+                        _barrier_write(
+                            barrier_dir, f"fail-rank-{node_rank}.json", record
+                        )
+                _barrier_write(barrier_dir, f"exit-rank-{node_rank}.json", record)
+                if reason == "server_exit":
+                    raise StartupError("server_exit")
+                return {"outcome": "fail" if code else "pass", "node_rank": node_rank}
             finally:
                 # Always reap any surviving members of the launcher's process
                 # group even when the group leader already exited early.
@@ -832,6 +735,9 @@ def server(
                     raise StartupError("readiness_timeout")
                 timings["cold_start_s"] = round(time.monotonic() - start, 3)
                 yield process if yield_process else None
+                if signal_done_on_exit and nnodes > 1 and process.poll() is not None:
+                    phase("server_exit")
+                    raise StartupError("server_exit")
                 sig_state["defer"] = True
                 status["ok"] = True
             finally:
@@ -847,9 +753,7 @@ def server(
                         sig_state["received"] = exc.code - 128
                 try:
                     if barrier_dir is not None and signal_done_on_exit:
-                        # Publish rank0.done BEFORE stopping rank 0's server, and on the
-                        # normal path wait for live workers to stop cleanly while rank 0
-                        # is still up so workers never see a premature disconnect.
+                        # Publish the result before followers can exit on ShutdownReq.
                         _barrier_write(
                             barrier_dir,
                             "rank0.done",
@@ -864,7 +768,7 @@ def server(
                                 sig_state["defer"] = False
                                 if sig_state["received"] is not None:
                                     raise SystemExit(128 + sig_state["received"])
-                                _wait_workers_exit(barrier_dir, nnodes)
+                                _shutdown_multinode_server(process, barrier_dir, nnodes)
                             except Exception as exc:
                                 wait_error = exc
                             finally:

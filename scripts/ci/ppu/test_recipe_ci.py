@@ -10230,35 +10230,66 @@ class MultiNodeRecipeTest(unittest.TestCase):
             worker_results = ranks_dir / "rank-1/results"
             worker_results.mkdir(parents=True)
 
-            # Case 1: Rank 0 writes rank0.done -> worker stops process and exits 0.
-            sleep_cfg = {
-                "argv": [sys.executable, "-c", "import time; time.sleep(60)"],
-                "server_env": {},
+            # Followers must survive rank0.done until the leader broadcasts shutdown.
+            from concurrent.futures import ThreadPoolExecutor
+
+            stub = root / "server.py"
+            stub.write_text(
+                """import signal, sys, time
+from pathlib import Path
+
+root = Path(__file__).parent
+shutdown = root / "shutdown"
+rank = sys.argv[sys.argv.index("--node-rank") + 1]
+
+def broadcast(*_):
+    shutdown.touch()
+
+if rank == "0":
+    signal.signal(signal.SIGTERM, broadcast)
+(root / f"ready-{rank}").touch()
+deadline = time.monotonic() + 10
+while not shutdown.exists():
+    if time.monotonic() > deadline:
+        sys.exit(7)
+    time.sleep(0.02)
+if rank == "1":
+    (root / "drained").touch()
+""",
+                encoding="utf-8",
+            )
+            config = {"argv": [sys.executable, str(stub)], "server_env": {}}
+            nodes = {
+                "nnodes": 2,
+                "dist_init_addr": "198.51.100.10:29500",
+                "barrier_dir": barrier_dir,
             }
-
-            def _finish_soon():
-                import time
-
-                time.sleep(0.3)
-                recipe_runner._barrier_write(
-                    barrier_dir, "rank0.done", {"status": "ok"}
-                )
-
-            import threading
-
-            t = threading.Thread(target=_finish_soon, daemon=True)
-            t.start()
-            with patch.object(recipe_runner, "RESULTS", worker_results):
-                out = recipe_runner.run_worker_node(
-                    sleep_cfg,
-                    "fast_full",
-                    nnodes=2,
+            with (
+                patch.object(recipe_runner, "RESULTS", worker_results),
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                follower = pool.submit(
+                    recipe_runner.run_worker_node,
+                    config,
+                    "worker",
                     node_rank=1,
-                    dist_init_addr="198.51.100.10:29500",
-                    barrier_dir=barrier_dir,
-                    poll_s=0.1,
+                    poll_s=0.05,
+                    **nodes,
                 )
-            t.join(timeout=5)
+                with recipe_runner.server(
+                    config,
+                    "leader",
+                    {},
+                    8,
+                    signal_done_on_exit=True,
+                    readiness_check=lambda _: all(
+                        (root / f"ready-{rank}").exists() for rank in range(2)
+                    ),
+                    **nodes,
+                ):
+                    pass
+                out = follower.result(timeout=5)
+            self.assertTrue((root / "drained").exists())
             self.assertEqual(out["outcome"], "pass")
             exit_rec = json.loads((barrier_dir / "exit-rank-1.json").read_text())
             self.assertEqual(exit_rec["exit_code"], 0)
@@ -10266,6 +10297,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
 
             # Case 2: Worker crashes before rank0.done -> writes fail-rank-1.json,
             # and rank 0's server() immediately aborts with StartupError("worker_exit").
+            sleep_cfg = {
+                "argv": [sys.executable, "-c", "import time; time.sleep(60)"],
+                "server_env": {},
+            }
             barrier2 = root / "ranks2/barrier"
             barrier2.mkdir(parents=True)
             worker_results2 = root / "ranks2/rank-1/results"
@@ -10356,7 +10391,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 recipe_runner._wait_workers_exit(barrier3, 2, timeout=2.0, poll_s=0.05)
 
             # Case 4: Exact mid-window race: first poll() returns None, then worker
-            # exits 7 AND rank0.done appears before _stop_process_group() runs ->
+            # exits 7 AND rank0.done appears before the next poll ->
             # must still preserve exit_code 7 and fail rank 0 wait.
             barrier4 = root / "ranks4/barrier"
             barrier4.mkdir(parents=True)
