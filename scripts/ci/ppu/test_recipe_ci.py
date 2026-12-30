@@ -79,7 +79,7 @@ from recipe_runner import (
 from recipe_select import cluster_width, select
 from unit_test_summary import MAX_UNIT_TEST_SUMMARY_BYTES
 
-CI_INFRA_PIN = "b8bccd58db59ba91b42fef8dd89749585afae94d"
+CI_INFRA_PIN = "ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
 
 

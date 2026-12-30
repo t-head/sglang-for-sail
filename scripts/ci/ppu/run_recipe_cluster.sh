@@ -627,7 +627,7 @@ PY
     [[ "$(git rev-parse HEAD)" == "${PPU_CI_SOURCE_SHA:?}" ]]
     infra_root="$GITHUB_WORKSPACE/.ppu-infra"
     [[ ! -L "$infra_root" && -d "$infra_root/cluster-run" ]]
-    [[ "$(git -C "$infra_root" rev-parse HEAD)" == b8bccd58db59ba91b42fef8dd89749585afae94d ]]
+    [[ "$(git -C "$infra_root" rev-parse HEAD)" == ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51 ]]
     [[ "$stage_root" == /* && ! -L "$stage_root" ]]
     [[ "$SKIP_WHEEL_INSTALL" == true || "$SKIP_WHEEL_INSTALL" == false ]]
     RECIPE_NNODES=${RECIPE_NNODES:-1}
