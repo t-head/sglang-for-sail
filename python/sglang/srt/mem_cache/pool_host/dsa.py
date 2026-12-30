@@ -196,7 +196,13 @@ class DSAIndexerPoolHost(HostKVCache):
     def destroy(self):
         if self._destroyed:
             return
-        if not self._is_dummy and self.pin_memory and (_is_cuda or _is_hip):
+        if (
+            not self._is_dummy
+            and self.index_k_with_scale_buffer is not None
+            and self.index_k_with_scale_buffer.numel() > 0
+            and self.pin_memory
+            and (_is_cuda or _is_hip)
+        ):
             _cuda_host_unregister(self.index_k_with_scale_buffer)
         self.index_k_with_scale_buffer = None
         self.index_k_data_refs = []
@@ -233,6 +239,30 @@ class DSAIndexerPoolHost(HostKVCache):
             dtype=torch.uint64,
             device=self._buffer_device,
         )
+        if self.layer_num == 0:
+            if self.layout == "layer_first":
+                shape = (0, self.indexer_page_num, self.indexer_page_stride_size)
+            elif self.layout in ["page_first", "page_first_direct"]:
+                shape = (
+                    self.indexer_page_num,
+                    0,
+                    1,
+                    self.indexer_page_stride_size,
+                )
+            else:
+                raise ValueError(f"Unsupported layout: {self.layout}")
+            # Avoid requesting a zero-byte mmap/pinned registration from host allocators.
+            self.index_k_with_scale_buffer = torch.empty(
+                shape, dtype=self.indexer_dtype, device=self.device
+            )
+            if self.layout == "layer_first":
+                self.index_k_data_refs = []
+                self.index_k_data_ptrs = make_kernel_ptr_table(
+                    [],
+                    self._buffer_device,
+                    host_memory_registered=False,
+                )
+            return
         if self.layout == "layer_first":
             self.index_k_with_scale_buffer = alloc_func(
                 (self.layer_num, self.indexer_page_num, self.indexer_page_stride_size),
@@ -269,7 +299,8 @@ class DSAIndexerPoolHost(HostKVCache):
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
         if (
-            self.layout != "page_first"
+            self.layer_num == 0
+            or self.layout != "page_first"
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
@@ -585,19 +616,38 @@ class DSAIndexerPoolHost(HostKVCache):
     def get_page_buffer_meta(self, indices):
         """Meta data for zero-copy storage I/O."""
         assert len(indices) % self.storage_page_span == 0
-        if self.layout not in ["page_first", "page_first_direct"]:
-            raise ValueError(f"Unsupported layout: {self.layout}")
+        if self.layer_num == 0:
+            return [], []
         ptr_list = []
         indices = indices.tolist()
-        page_stride_bytes = (
-            self.layer_num * self.indexer_page_stride_size * self.indexer_dtype.itemsize
-        )
-        key_bytes = page_stride_bytes * self.storage_pages_per_key
         base_ptr = self.index_k_with_scale_buffer.data_ptr()
-        for i in range(0, len(indices), self.storage_page_span):
-            page_index = self._storage_page_number(indices[i])
-            ptr_list.append(base_ptr + page_index * page_stride_bytes)
-        return ptr_list, [key_bytes] * len(ptr_list)
+        if self.layout == "layer_first":
+            page_stride_bytes = (
+                self.indexer_page_stride_size * self.indexer_dtype.itemsize
+            )
+            layer_stride_bytes = self.indexer_page_num * page_stride_bytes
+            key_layer_bytes = page_stride_bytes * self.storage_pages_per_key
+            for i in range(0, len(indices), self.storage_page_span):
+                page_index = self._storage_page_number(indices[i])
+                for layer_id in range(self.layer_num):
+                    ptr_list.append(
+                        base_ptr
+                        + layer_id * layer_stride_bytes
+                        + page_index * page_stride_bytes
+                    )
+            return ptr_list, [key_layer_bytes] * len(ptr_list)
+        if self.layout in ["page_first", "page_first_direct"]:
+            page_stride_bytes = (
+                self.layer_num
+                * self.indexer_page_stride_size
+                * self.indexer_dtype.itemsize
+            )
+            key_bytes = page_stride_bytes * self.storage_pages_per_key
+            for i in range(0, len(indices), self.storage_page_span):
+                page_index = self._storage_page_number(indices[i])
+                ptr_list.append(base_ptr + page_index * page_stride_bytes)
+            return ptr_list, [key_bytes] * len(ptr_list)
+        raise ValueError(f"Unsupported layout: {self.layout}")
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
         if self.layout not in ["page_first", "page_first_direct"]:
