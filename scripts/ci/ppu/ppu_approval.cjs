@@ -121,6 +121,13 @@ async function approvedPullRequest(github, context, label, ref) {
   return {approved: true, sha: pr.head.sha, targetBranch};
 }
 
+// Keep permission to run a job separate from permission to publish its kernels.
+function approvedCaller(context) {
+  return process.env.GITHUB_REF_PROTECTED === "true"
+    ? {approved: true, sha: context.sha, protectedTarget: true}
+    : {approved: true, sha: context.sha};
+}
+
 async function approvedTargetBranch(github, repo, branch) {
   let target;
   try {
@@ -131,7 +138,7 @@ async function approvedTargetBranch(github, repo, branch) {
   }
   const sha = target.commit?.sha || "";
   if (target.name !== branch || !isSha(sha)) return DENIED;
-  if (target.protected === true) return {approved: true, sha};
+  if (target.protected === true) return {approved: true, sha, protectedTarget: true};
   return branch === "yuhe/v1.0.0" && await trustedBranchHead(github, repo, branch, sha)
     ? {approved: true, sha}
     : DENIED;
@@ -157,7 +164,7 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
     ...repo, protected: true, per_page: 100,
   });
   return protectedBranches.some(item => (item.name === "sail/v1.0.1" || item.name.startsWith("release/")) && item.commit?.sha === ref)
-    ? {approved: true, sha: ref}
+    ? {approved: true, sha: ref, protectedTarget: true}
     : DENIED;
 }
 
@@ -192,13 +199,11 @@ async function resolve({
     }
     if (ownRef) {
       if (!actorAuth.isBot && !rerunnerIsBot) {
-        return {approved: true, sha: context.sha};
+        return approvedCaller(context);
       }
       if (!isTrustedReleaseBranchName(branch)) return DENIED;
       const target = await approvedTargetBranch(github, context.repo, branch);
-      return target.approved && target.sha === context.sha
-        ? {approved: true, sha: context.sha}
-        : DENIED;
+      return target.approved && target.sha === context.sha ? target : DENIED;
     }
     if (allowReleaseTarget && ["run-ci-ppu", "run-ci-ppu-multinode"].includes(label) &&
         !actorAuth.isBot && !rerunnerIsBot) {
@@ -226,7 +231,7 @@ async function resolve({
       !(branch === "sail_ci_cd" && await trustedBranchHead(github, context.repo, branch, context.sha))) {
     return DENIED;
   }
-  if (ownRef) return {approved: true, sha: context.sha};
+  if (ownRef) return approvedCaller(context);
   return approvedCrossBranchTarget(github, context.repo, ref, workflowSha);
 }
 
