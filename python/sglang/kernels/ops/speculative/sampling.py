@@ -4,11 +4,23 @@ import math
 from typing import TYPE_CHECKING
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 
 if TYPE_CHECKING:
     import torch
     from tvm_ffi.module import Module
+
+
+@cache_once
+def _jit_ppu_sampling_module() -> Module:
+    return load_jit(
+        "ppu_speculative_sampling_v1",
+        cuda_files=["speculative/ppu_sampling.cuh"],
+        cuda_wrappers=[
+            ("sample", "PpuSpecSampling::tree_speculative_sampling_target_only"),
+        ],
+    )
 
 
 @cache_once
@@ -46,8 +58,13 @@ def tree_speculative_sampling_target_only(
     threshold_acc: float = 1.0,
     deterministic: bool = True,
 ) -> None:
-    vec_size = math.gcd(4, target_probs.shape[-1])
-    module = _jit_sampling_module(vec_size, deterministic)
+    if is_sail_runtime():
+        # PPU standalone kernel always uses a deterministic prefix-sum scan,
+        # which satisfies the sampling distribution contract for any `deterministic` flag.
+        module = _jit_ppu_sampling_module()
+    else:
+        vec_size = math.gcd(4, target_probs.shape[-1])
+        module = _jit_sampling_module(vec_size, deterministic)
     module.sample(
         predicts,
         accept_index,
