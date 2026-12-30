@@ -423,11 +423,12 @@ def materialize_engram(
     input_ids,
     cp_all_tokens=False,
     prepared_kv=None,
+    allow_shared_post=False,
 ):
     """Fuse the pending mHC post into the Engram gate on SAIL and return the
-    post-Engram state, or None for the regular path. Only a finalized,
-    post-reduction tensor qualifies: raw MoE pieces still owe scaling,
-    reduction, and rank-aware shared work that the fused gate cannot do."""
+    post-Engram state, or None for the regular path. Only a finalized
+    tensor or a qualified local pair with just a BF16 add left is safe.
+    Raw MoE contributions may still owe scaling or reduction."""
     from sglang.kernels.ops.embeddings.engram_gate import engram_post_gate_available
 
     stream = residual_batch.stream_of(batch)
@@ -450,12 +451,30 @@ def materialize_engram(
     y = pending.value
     shared = None
     if isinstance(y, DeferredSharedOutput):
-        if prepared_kv is not None or not get_moe_a2a_backend().is_megamoe():
+        if not get_moe_a2a_backend().is_megamoe():
             return None
         y, shared = y.routed, y.shared
     if not isinstance(y, torch.Tensor):
         return None
-    if not engram_post_gate_available(residual, y, shared):
+    if shared is not None and prepared_kv is not None:
+        if not allow_shared_post or cp_all_tokens:
+            return None
+        from sglang.kernels.ops.embeddings.engram_gate import (
+            can_fuse_second_engram_post_gate,
+        )
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled() or not can_fuse_second_engram_post_gate(
+            residual,
+            y,
+            shared,
+            prepared_kv,
+            engram.q_weight,
+            engram.k_weight,
+            input_ids if engram.image_token_id is not None else None,
+        ):
+            return None
+    elif not engram_post_gate_available(residual, y, shared):
         return None
     # FP32 or misaligned gate weights would demote the fused op to its eager
     # post fallback; decline fusion so the regular path keeps the optimized

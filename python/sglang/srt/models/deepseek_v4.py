@@ -5116,6 +5116,14 @@ class DeepseekV4Model(nn.Module):
                         input_ids=local_input_ids,
                         cp_all_tokens=cp_extend,
                         prepared_kv=prepared_kv,
+                        allow_shared_post=(
+                            prepared_kv is not None
+                            and _is_sail
+                            and envs.SGLANG_OPT_PPU_DSV41_SECOND_ENGRAM_POST_GATE.get()
+                            and forward_batch.batch_size == 64
+                            and tail is None
+                            and not use_tail_graph
+                        ),
                     )
                     if fused_state is not None:
                         hidden_states = state = fused_state

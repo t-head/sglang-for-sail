@@ -738,6 +738,80 @@ class TestEngramMaterialize(unittest.TestCase):
             pending=stream.pending,
         )
 
+    def test_second_engram_prefetched_shared_pair(self):
+        from sglang.kernels.ops.embeddings import engram_gate
+
+        for enabled, prefetched, eligible in (
+            (False, True, True),
+            (True, False, True),
+            (True, True, False),
+            (True, True, True),
+        ):
+            with self.subTest(
+                enabled=enabled, prefetched=prefetched, eligible=eligible
+            ):
+                shared = torch.full((self.T, self.D), 0.5, dtype=torch.bfloat16)
+                case = self._make_case(value_kind="merged", shared=shared)
+                pair = case.value
+                kv = object() if prefetched else None
+                engram = Mock(
+                    q_weight=torch.ones(self.HC, self.D, dtype=torch.bfloat16),
+                    k_weight=torch.ones(self.HC, self.D, dtype=torch.bfloat16),
+                    image_token_id=None,
+                    return_value=case.residual,
+                )
+                pre, post, comb = object(), object(), object()
+                with (
+                    patch.object(
+                        boundary,
+                        "get_moe_a2a_backend",
+                        return_value=SimpleNamespace(is_megamoe=lambda: True),
+                    ),
+                    patch.object(
+                        engram_gate, "engram_post_gate_available", return_value=True
+                    ) as upstream_gate,
+                    patch.object(
+                        engram_gate,
+                        "can_fuse_second_engram_post_gate",
+                        return_value=eligible,
+                    ) as prefetched_gate,
+                    patch.object(
+                        mhc, "_compute_triplet", return_value=(pre, post, comb)
+                    ) as triplet,
+                ):
+                    result = boundary.materialize_engram(
+                        case.hidden,
+                        case.batch,
+                        engram=engram,
+                        hash_ids=None,
+                        input_ids=None,
+                        prepared_kv=kv,
+                        allow_shared_post=enabled,
+                    )
+                if prefetched and not (enabled and eligible):
+                    self.assertIsNone(result)
+                    self.assertIs(case.stream.pending, case.pending)
+                    self.assertIs(case.pending.value, pair)
+                    triplet.assert_not_called()
+                    engram.assert_not_called()
+                    continue
+                engram.assert_called_once()
+                self.assertIs(engram.call_args.kwargs.get("prepared_kv"), kv)
+                if prefetched:
+                    prefetched_gate.assert_called_once()
+                    upstream_gate.assert_not_called()
+                else:
+                    upstream_gate.assert_called_once()
+                    prefetched_gate.assert_not_called()
+                actual = engram.call_args.kwargs["post_fusion"]
+                for got, expected in zip(
+                    actual, (case.y, shared, post, comb), strict=True
+                ):
+                    self.assertIs(got, expected)
+                self.assertIs(result.pre, pre)
+                self.assertIsNone(case.stream.pending)
+                self.assertIsNone(case.pending.value)
+
     def test_fuses_pending_ffn_post_once(self):
         pre = torch.randn(self.T, self.HC, dtype=torch.float32)
         post_mix = torch.rand(self.T, self.HC, dtype=torch.float32)
