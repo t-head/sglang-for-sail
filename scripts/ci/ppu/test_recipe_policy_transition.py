@@ -63,6 +63,66 @@ presets:
             self.source, policy_path=self.path, tier="model_sanity"
         )
 
+    def test_model_sanity_must_use_the_referenced_recipe(self):
+        other = self.source.with_name("Other.yaml")
+        other.write_text(
+            self.source.read_text().replace("fixture/Example", "fixture/Other")
+        )
+        self.path.write_text(yaml.safe_dump(self.policy))
+        with self.assertRaisesRegex(
+            recipe.ValidationError,
+            "model_sanity recipe must match the validated policy",
+        ):
+            recipe.resolve_recipe(other, policy_path=self.path, tier="model_sanity")
+
+    def test_policy_golden_key_only_overrides_model_sanity(self):
+        # Fast Sanity and Light Perf both support a single 810E device.
+        doc = yaml.safe_load(self.source.read_bytes())
+        doc["ppu"]["topology"]["devices_per_node"] = 1
+        doc["model"]["base_args"] = ["--tp-size", "1"]
+        self.source.write_text(yaml.safe_dump(doc))
+        self.policy.update(model_id="fixture/Example", hardware="zhenwu_810e")
+        del self.sanity["ready_timeout_s"], self.sanity["preset"]
+        self.policy["tiers"]["fast_sanity"] = {
+            "dummy_weights": True,
+            "cache": "enabled",
+            "probe": {},
+        }
+        self.policy["tiers"]["light_perf"] = {
+            "engine": "one_batch_server",
+            "hardware": "zhenwu_810e",
+            "variant": "default",
+            "dummy_weights": True,
+            "cases": [
+                {
+                    "id": "prefill",
+                    "input": {"batch_size": 1, "input_len": [16], "output_len": 1},
+                    "threshold": {"metric": "input_throughput", "min_tokens_per_s": 1},
+                }
+            ],
+        }
+        self.assertEqual(self.resolve()["golden_model_key"], "example_v2")
+        for tier, case_id in (("fast_sanity", None), ("light_perf", "prefill")):
+            with self.subTest(tier=tier):
+                self.assertEqual(
+                    recipe_select.select(tier)["include"][0]["model"], "example"
+                )
+                plan = recipe.resolve_recipe(
+                    self.source, policy_path=self.path, tier=tier, case_id=case_id
+                )
+                self.assertEqual(plan["golden_model_key"], "example")
+        recipe.validate_paths([self.path], sglang_parser_mode="skip")
+
+    def test_legacy_policy_without_recipe_does_not_accept_golden_key(self):
+        self.policy.update(model_id="fixture/Example", hardware="zhenwu_810e")
+        del self.policy["recipe"], self.sanity["ready_timeout_s"], self.sanity["preset"]
+        with self.assertRaisesRegex(
+            recipe.ValidationError, "unknown key.*golden_model_key"
+        ):
+            self.resolve()
+        del self.policy["golden_model_key"]
+        self.assertEqual(self.resolve()["golden_model_key"], "example")
+
     def test_inherited_policy_and_legacy_stages_resolve_the_same_server(self):
         plan = self.resolve()
         self.assertEqual(plan["golden_model_key"], "example_v2")
@@ -88,6 +148,26 @@ presets:
         previous = self.resolve()
         self.assertEqual(previous["golden_model_key"], "example")
         self.assertEqual(previous["argv"], plan["argv"])
+
+    def test_neutral_bf16_uses_shared_or_stage_preset_hardware(self):
+        doc = yaml.safe_load(self.source.read_bytes())
+        del doc["variants"]["default"]["hardware"]
+        doc["presets"]["decode"]["hardware"] = "zhenwu_810e"
+        self.source.write_text(yaml.safe_dump(doc))
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                if not shared:
+                    del self.sanity["preset"]
+                    for stage in self.sanity["stages"]:
+                        stage["preset"] = "decode"
+                self.assertEqual(self.resolve()["hardware"], "zhenwu_810e")
+                (row,) = recipe_select.select("model_sanity")["include"]
+                self.assertEqual(row["board"], "OAM-810E")
+                with (
+                    patch.dict(self.policy, hardware="zhenwu_m890"),
+                    self.assertRaisesRegex(recipe.ValidationError, "incompatible"),
+                ):
+                    self.resolve()
 
     def test_standalone_selection_does_not_consume_pd_roles(self):
         doc = yaml.safe_load(self.source.read_bytes())

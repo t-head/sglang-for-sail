@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -148,152 +149,146 @@ def _extract_top_scalars(text: str) -> dict[str, str]:
     return scalars
 
 
+def _flow_items(text: str) -> list[str]:
+    """Split one YAML flow collection without treating argument text as metadata."""
+    items = []
+    closing = {"{": "}", "[": "]"}
+    stack = [closing[text[0]]]
+    quote = None
+    item = []
+    previous = text[0]
+    i = 1
+    while i < len(text):
+        char = text[i]
+        i += 1
+        if quote:
+            if (quote == '"' and char == "\\") or (
+                quote == char == "'" and text.startswith("'", i)
+            ):
+                item.append(text[i - 1 : i + 1])
+                i += 1
+                continue
+            if char == quote:
+                quote = None
+        elif char == "#" and text[i - 2].isspace():
+            # Ignore trailing comments, including any embedded delimiters.
+            i = text.find("\n", i)
+            if i == -1:
+                break
+            continue
+        elif char in "'\"" and previous in "[{,:":
+            quote = char
+        elif char in closing:
+            stack.append(closing[char])
+        elif char in "]}":
+            if stack.pop() != char:
+                raise ValueError("unbalanced YAML collection")
+            if not stack:
+                tail = text[i:].strip()
+                if tail and not tail.startswith("#"):
+                    raise ValueError("unexpected text after YAML collection")
+                last = "".join(item).strip()
+                if last:
+                    items.append(last)
+                return items
+        elif char == "," and len(stack) == 1:
+            items.append("".join(item).strip())
+            item.clear()
+            previous = char
+            continue
+        if not char.isspace():
+            previous = char
+        item.append(char)
+    raise ValueError("unterminated YAML collection")
+
+
+def _metadata_fields(text: str) -> dict[str, str]:
+    """Read one mapping level, keeping nested values opaque until selected."""
+    text = dedent(
+        "\n".join(
+            line
+            for line in text.splitlines()
+            if line.strip()
+            and not line.lstrip().startswith("#")
+            and line not in ("---", "...")
+        )
+    ).strip()
+    if not text:
+        return {}
+    # An indentless sequence belongs to the preceding mapping key.
+    entries = (
+        _flow_items(text)
+        if text.startswith("{")
+        else re.split(r"""\n(?=['"]?[\w.-]+['"]?[ \t]*:)""", text)
+    )
+    fields = {}
+    for entry in entries:
+        key, sep, raw = entry.partition(":")
+        key = _unquote_yaml_scalar(key)
+        if not sep or not key or key in fields:
+            raise ValueError("invalid or duplicate YAML mapping field")
+        first, _, block = raw.partition("\n")
+        if not first.strip() or first.lstrip().startswith("#"):
+            raw = dedent(block)
+        fields[key] = raw.strip()
+    return fields
+
+
+def _model_sanity_preset(policy: dict[str, str]) -> str:
+    tiers = _metadata_fields(policy.get("tiers", ""))
+    sanity = _metadata_fields(tiers.get("model_sanity", ""))
+    shared = _unquote_yaml_scalar(sanity.get("preset", ""))
+    stages = sanity.get("stages", "")
+    if not stages:
+        return shared
+    if stages.startswith("["):
+        records = _flow_items(stages)
+    else:
+        # Replace each list marker with a space to preserve field indentation.
+        records = [" " + item for item in re.split(r"(?m)^-(?=\s)", stages)[1:]]
+    names = {
+        _unquote_yaml_scalar(_metadata_fields(record).get("preset", shared))
+        for record in records
+    }
+    if shared:
+        names.add(shared)
+    if len(names) > 1:
+        raise ValueError("conflicting Model Sanity presets")
+    return next(iter(names), "")
+
+
 def _recipe_variant_metadata(
-    recipe_text: str, variant: str
+    recipe_text: str, variant: str, preset: str = ""
 ) -> tuple[str | None, dict[str, str]]:
     """Read only the selected variant's identity without loading candidate code."""
-    fields: dict[str, str] = {}
-    found_variant = False
-
-    def add_field(key: str, value: str) -> None:
-        if key in fields:
-            raise ValueError("duplicate recipe variant field")
-        fields[key] = _unquote_yaml_scalar(value)
-
-    top_golden: str | None = None
-    top_asset: str | None = None
-    var_asset: str | None = None
-    section: str | None = None
-    var_indent: int | None = None
-    in_target_variant = False
-    target_indent: int | None = None
-    ppu_child_indent: int | None = None
-    var_child_indent: int | None = None
-    in_ppu_assets = False
-    ppu_assets_indent: int | None = None
-    in_var_assets = False
-    var_assets_indent: int | None = None
-
-    for line in recipe_text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if indent == 0:
-            section = None
-            in_target_variant = False
-            var_indent = None
-            target_indent = None
-            ppu_child_indent = None
-            var_child_indent = None
-            in_ppu_assets = False
-            ppu_assets_indent = None
-            in_var_assets = False
-            var_assets_indent = None
-            top_match = re.match(r"""^['"]?(ppu|variants)['"]?\s*:\s*(.*)$""", stripped)
-            if top_match:
-                section = top_match.group(1)
-            continue
-        if section == "ppu":
-            if (
-                in_ppu_assets
-                and ppu_assets_indent is not None
-                and indent > ppu_assets_indent
-            ):
-                am = re.match(r"""^['"]?model['"]?\s*:\s*(.+)$""", stripped)
-                if am:
-                    top_asset = _unquote_yaml_scalar(am.group(1)) or None
-                continue
-            in_ppu_assets = False
-            if ppu_child_indent is None or indent <= ppu_child_indent:
-                ppu_child_indent = indent
-                gm = re.match(r"""^['"]?golden_model_key['"]?\s*:\s*(.+)$""", stripped)
-                if gm:
-                    top_golden = _unquote_yaml_scalar(gm.group(1)) or None
-                    continue
-                assets_m = re.match(r"""^['"]?assets['"]?\s*:\s*(.*)$""", stripped)
-                if assets_m:
-                    rest = assets_m.group(1).strip()
-                    if rest.startswith("{"):
-                        inline_a = re.search(
-                            r"""['"]?model['"]?\s*:\s*([^,}]+)""", rest
-                        )
-                        if inline_a:
-                            top_asset = _unquote_yaml_scalar(inline_a.group(1)) or None
-                    elif not rest or rest.startswith("#"):
-                        in_ppu_assets = True
-                        ppu_assets_indent = indent
-        elif section == "variants":
-            if var_indent is None or indent <= var_indent:
-                var_indent = indent
-                in_target_variant = False
-                var_child_indent = None
-                in_var_assets = False
-                var_assets_indent = None
-                vm = re.match(r"""^['"]?([A-Za-z0-9_.-]+)['"]?\s*:\s*(.*)$""", stripped)
-                in_target_variant = bool(vm and vm.group(1) == variant)
-                target_indent = indent
-                if in_target_variant and vm:
-                    if found_variant:
-                        raise ValueError("duplicate recipe variant")
-                    found_variant = True
-                    rest = vm.group(2).strip()
-                    if rest.startswith("{"):
-                        for key, value in re.findall(
-                            r"""(?:^|,)\s*['"]?(hardware|precision|golden_model_key)['"]?\s*:\s*([^,}]+)""",
-                            rest[1:],
-                        ):
-                            add_field(key, value)
-                        inline_a = re.search(
-                            r"""['"]?model['"]?\s*:\s*([^,}]+)""", rest
-                        )
-                        if inline_a:
-                            var_asset = _unquote_yaml_scalar(inline_a.group(1)) or None
-                continue
-            if (
-                in_target_variant
-                and target_indent is not None
-                and indent > target_indent
-            ):
-                if (
-                    in_var_assets
-                    and var_assets_indent is not None
-                    and indent > var_assets_indent
-                ):
-                    am = re.match(r"""^['"]?model['"]?\s*:\s*(.+)$""", stripped)
-                    if am:
-                        var_asset = _unquote_yaml_scalar(am.group(1)) or None
-                    continue
-                in_var_assets = False
-                if var_child_indent is None or indent <= var_child_indent:
-                    var_child_indent = indent
-                    field = re.match(
-                        r"""^['"]?(hardware|precision|golden_model_key)['"]?\s*:\s*(.*)$""",
-                        stripped,
-                    )
-                    if field:
-                        add_field(*field.groups())
-                        continue
-                    assets_m = re.match(r"""^['"]?assets['"]?\s*:\s*(.*)$""", stripped)
-                    if assets_m:
-                        rest = assets_m.group(1).strip()
-                        if rest.startswith("{"):
-                            inline_a = re.search(
-                                r"""['"]?model['"]?\s*:\s*([^,}]+)""", rest
-                            )
-                            if inline_a:
-                                var_asset = (
-                                    _unquote_yaml_scalar(inline_a.group(1)) or None
-                                )
-                        elif not rest or rest.startswith("#"):
-                            in_var_assets = True
-                            var_assets_indent = indent
-    if not found_variant:
+    recipe = _metadata_fields(recipe_text)
+    variants = _metadata_fields(recipe.get("variants", ""))
+    if variant not in variants:
         raise ValueError("unknown recipe variant")
-    # Older recipes own the Golden key at ppu or variant level.
-    if top_golden and "golden_model_key" not in fields:
-        fields["golden_model_key"] = top_golden
-    return var_asset or top_asset, fields
+    selected = _metadata_fields(variants[variant])
+    ppu = _metadata_fields(recipe.get("ppu", ""))
+    fields = {
+        key: _unquote_yaml_scalar(selected[key])
+        for key in ("hardware", "precision", "golden_model_key")
+        if key in selected
+    }
+    if preset:
+        presets = _metadata_fields(recipe.get("presets", ""))
+        if preset not in presets:
+            raise ValueError("unknown Model Sanity preset")
+        settings = _metadata_fields(presets[preset])
+        if "hardware" in settings:
+            fields["preset_hardware"] = _unquote_yaml_scalar(settings["hardware"])
+
+    if "golden_model_key" in ppu:
+        fields.setdefault(
+            "golden_model_key", _unquote_yaml_scalar(ppu["golden_model_key"])
+        )
+    for source in (selected, ppu):
+        assets = _metadata_fields(source.get("assets", ""))
+        if "model" in assets:
+            return _unquote_yaml_scalar(assets["model"]), fields
+    return None, fields
 
 
 def _read_recipe(policy_path: Path, recipe_rel: str) -> str:
@@ -313,18 +308,26 @@ def _read_recipe(policy_path: Path, recipe_rel: str) -> str:
     return recipe_resolved.read_text(encoding="utf-8")
 
 
-def _policy_header(policy_path: Path, *, with_golden: bool = False) -> dict[str, str]:
+def _policy_header(
+    policy_path: Path, *, with_golden: bool = False, tier: str = "model_sanity"
+) -> dict[str, str]:
     if policy_path.is_symlink() or not policy_path.is_file():
         raise ValueError("invalid policy path")
-    scalars = _extract_top_scalars(policy_path.read_text(encoding="utf-8"))
+    policy = _metadata_fields(policy_path.read_text(encoding="utf-8"))
+    scalars = {
+        key: _unquote_yaml_scalar(policy[key])
+        for key in ("recipe", "variant", "hardware", "golden_model_key")
+        if key in policy
+    }
     recipe_rel = scalars.get("recipe", "")
     variant = scalars.get("variant") or "default"
     hardware = scalars.get("hardware")
     golden_key = None
     # Legacy board-only checks can run with just the policy directory staged.
     if hardware is None or with_golden or "golden_model_key" in scalars:
+        preset = _model_sanity_preset(policy) if tier == "model_sanity" else ""
         asset, fields = _recipe_variant_metadata(
-            _read_recipe(policy_path, recipe_rel), variant
+            _read_recipe(policy_path, recipe_rel), variant, preset
         )
         legacy_key = fields.get("golden_model_key")
         golden_key = scalars.get("golden_model_key", legacy_key or asset)
@@ -339,7 +342,7 @@ def _policy_header(policy_path: Path, *, with_golden: bool = False) -> dict[str,
             # Mirror serving precision inference for hardware-neutral variants.
             precision = fields.get("precision", "").lower()
             if precision == "bf16":
-                board = hardware or "zhenwu_m890"
+                board = fields.get("preset_hardware", hardware or "zhenwu_m890")
             elif re.fullmatch(
                 r"int8|w[48]a8_int8(?:_[a-z0-9]+)?|mxfp4_w4a16|int4_w4a16", precision
             ):
@@ -350,6 +353,8 @@ def _policy_header(policy_path: Path, *, with_golden: bool = False) -> dict[str,
                 board = "zhenwu_m890"
             else:
                 raise ValueError("unknown recipe precision")
+        if fields.get("preset_hardware", board) != board:
+            raise ValueError("preset hardware conflicts with recipe variant")
         if hardware is not None and hardware != board:
             raise ValueError("policy hardware conflicts with recipe variant")
         hardware = board
@@ -365,8 +370,10 @@ def _policy_header(policy_path: Path, *, with_golden: bool = False) -> dict[str,
     }
 
 
-def _policy_contract(policy_path: Path) -> dict[str, object]:
-    header = _policy_header(policy_path, with_golden=True)
+def _policy_contract(
+    policy_path: Path, *, tier: str = "model_sanity"
+) -> dict[str, object]:
+    header = _policy_header(policy_path, with_golden=True, tier=tier)
     chip = header["chip"]
     variant = header["variant"]
     repo_root = policy_path.resolve().parents[4]
@@ -514,7 +521,7 @@ def _validate_performance_workload(workload):
 
 
 def _performance_contract(policy_path):
-    contract = _policy_contract(policy_path)
+    contract = _policy_contract(policy_path, tier="e2e_perf")
     key = contract["golden_model_key"]
     if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
         raise ValueError("invalid performance golden key")
@@ -801,7 +808,7 @@ def validate(payload):
         ):
             raise ValueError("invalid PPU unit test failures")
     else:
-        expected_board = _policy_header(policy_path)["expected_board"]
+        expected_board = _policy_header(policy_path, tier=tier)["expected_board"]
         expected_golden_score = None
     if payload.get("board", "ZW-M890P") != expected_board:
         raise ValueError("unexpected Recipe board for policy hardware")
@@ -1132,7 +1139,10 @@ def main():
                 "OAM-810E",
             }:
                 raise ValueError("invalid board check arguments")
-            contract = _policy_header(_model_policy_root() / f"{model_key}.yaml")
+            contract = _policy_header(
+                _model_policy_root() / f"{model_key}.yaml",
+                tier=os.environ.get("TIER", "model_sanity"),
+            )
             if contract["expected_board"] != board:
                 raise ValueError("policy hardware mismatches requested board")
         except (ValueError, OSError, RecursionError):

@@ -3216,6 +3216,14 @@ def resolve_recipe(
         validate_policy_structure(
             policy, context=str(policy_path), base_dir=REPO_ROOT, tier=tier
         )
+        if (
+            tier == "model_sanity"
+            and "recipe" in policy
+            and recipe_path.resolve() != (REPO_ROOT / policy["recipe"]).resolve()
+        ):
+            raise ValidationError(
+                "model_sanity recipe must match the validated policy reference"
+            )
 
     resolved = _resolve_recipe_from_doc(
         recipe,
@@ -4545,7 +4553,7 @@ def validate_policy_structure(
         allowed={
             "schema_version",
             "model_id",
-            *({"golden_model_key"} if inherit else set()),
+            *({"golden_model_key"} if "recipe" in policy else set()),
             "recipe",
             "variant",
             "hardware",
@@ -4610,13 +4618,11 @@ def validate_policy_structure(
             raise ValidationError(
                 f"{context}: selected recipe variant must be a mapping"
             )
+        _validate_policy_golden_key(policy, rec_doc, var_cfg, context=context)
         if inherit:
-            _validate_policy_golden_key(policy, rec_doc, var_cfg, context=context)
             policy = dict(policy)
             policy.setdefault("model_id", recipe_model_id)
-            if "hardware" not in policy:
-                policy["hardware"] = _infer_variant_hardware(var_cfg, context=context)
-    if (
+    if "hardware" in policy and (
         not isinstance(policy["hardware"], str)
         or policy["hardware"] not in SUPPORTED_HARDWARE
     ):
@@ -4634,17 +4640,18 @@ def validate_policy_structure(
                 f"{context}: policy model_id {policy['model_id']!r} does not match "
                 f"recipe {policy['recipe']} model.model_id {recipe_model_id!r}"
             )
-        _validate_hardware_precision(
-            hardware=policy["hardware"],
-            precision=var_cfg.get("precision"),
-            context=f"{context} ({policy['recipe']}#{policy_variant})",
-        )
-        var_explicit_hw = var_cfg.get("hardware")
-        if var_explicit_hw is not None and var_explicit_hw != policy["hardware"]:
-            raise ValidationError(
-                f"{context}: variant {policy_variant!r} in {policy['recipe']} targets hardware "
-                f"{var_explicit_hw!r}, incompatible with policy hardware {policy['hardware']!r}"
+        if "hardware" in policy:
+            _validate_hardware_precision(
+                hardware=policy["hardware"],
+                precision=var_cfg.get("precision"),
+                context=f"{context} ({policy['recipe']}#{policy_variant})",
             )
+            var_explicit_hw = var_cfg.get("hardware")
+            if var_explicit_hw is not None and var_explicit_hw != policy["hardware"]:
+                raise ValidationError(
+                    f"{context}: variant {policy_variant!r} in {policy['recipe']} targets hardware "
+                    f"{var_explicit_hw!r}, incompatible with policy hardware {policy['hardware']!r}"
+                )
 
     tiers = policy.get("tiers", {})
     if tier is not None:
@@ -4809,7 +4816,9 @@ def validate_policy_structure(
                     resolved = resolve_recipe(
                         recipe_path,
                         variant=policy_variant,
-                        hardware=policy["hardware"],
+                        # Let the selected preset bind a neutral variant before
+                        # falling back to its precision, just as at launch.
+                        hardware=policy.get("hardware"),
                         preset=stage.get("preset", ms.get("preset")),
                         cache=stage.get("cache"),
                         tier="model_sanity",

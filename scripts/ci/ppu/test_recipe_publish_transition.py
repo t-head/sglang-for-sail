@@ -5,6 +5,8 @@ import io
 import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,6 +77,94 @@ class PublisherTransitionTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             publisher._policy_contract(self.policy)
+
+    def test_bf16_inherits_shared_or_stage_preset_hardware(self):
+        self.recipe.write_text(
+            "variants:\n  default:\n    precision: bf16\n"
+            "presets:\n  decode:\n    hardware: zhenwu_810e\n"
+            "  prefill:\n    hardware: zhenwu_m890\n"
+        )
+        header = self.header + "golden_model_key: reference\ntiers:\n  model_sanity:\n"
+        for shared in (True, False):
+            stage_preset = "" if shared else "        preset: decode\n"
+            policy = header + ("    preset: decode\n" if shared else "")
+            policy += "    stages:\n" + "".join(
+                f"      - kind: {kind}\n{stage_preset}"
+                for kind in ("sanity", "evalscope", "bench")
+            )
+            with self.subTest(shared=shared):
+                self.policy.write_text(policy)
+                contract = publisher._policy_contract(self.policy)
+                self.assertEqual(contract["expected_board"], "OAM-810E")
+                self.assertEqual(contract["expected_golden_score"], 0.92)
+            with self.subTest(shared=shared, conflict=True):
+                self.policy.write_text("hardware: zhenwu_m890\n" + policy)
+                with self.assertRaises(ValueError):
+                    publisher._policy_contract(self.policy)
+        self.policy.write_text(
+            header + "    stages:\n      - preset: decode\n      - preset: prefill\n"
+        )
+        with self.assertRaises(ValueError):
+            publisher._policy_contract(self.policy)
+
+    def test_flow_variant_identity_ignores_quoted_and_nested_fields(self):
+        self.policy.write_text(self.header + "hardware: zhenwu_m890\n")
+        for extra in (
+            'extra_args: ["--chat-template", "demo, hardware: other"]',
+            "extra_env: {model: other, golden_model_key: unrelated, precision: fp8}",
+        ):
+            with self.subTest(extra=extra):
+                self.recipe.write_text(
+                    f"variants:\n  default: {{precision: bf16, {extra}, "
+                    "assets: {model: reference, tokenizer: reference}}\n"
+                )
+                contract = publisher._policy_contract(self.policy)
+                self.assertEqual(contract["expected_board"], "ZW-M890P")
+                self.assertEqual(contract["golden_model_key"], "reference")
+        self.recipe.write_text(
+            "variants:\n  default: {precision: bf16, hardware: zhenwu_m890, "
+            "'hardware': zhenwu_m890}\n"
+        )
+        with self.assertRaises(ValueError):
+            publisher._policy_contract(self.policy)
+
+    def test_multiline_flow_variant_keeps_only_direct_fields(self):
+        self.policy.write_text(self.header)
+        self.recipe.write_text(
+            "variants:\n  default: {precision: bf16, # note, hardware: ignored\n"
+            "    extra_args: [--chat-template, don't, 'it''s, hardware: ignored'],\n"
+            '    hardware: zhenwu_810e, assets: {model: "reference"}\n'
+            "  }\n"
+        )
+        contract = publisher._policy_contract(self.policy)
+        self.assertEqual(contract["expected_board"], "OAM-810E")
+        self.assertEqual(contract["expected_golden_score"], 0.92)
+
+    def test_board_check_uses_only_the_selected_tier(self):
+        self.recipe.write_text(
+            "variants:\n  default: {precision: bf16}\n"
+            "presets:\n  decode: {hardware: zhenwu_810e}\n"
+        )
+        self.policy.write_text(
+            self.header + "tiers:\n  model_sanity:\n    stages: [{preset: decode}]\n"
+            "  fast_sanity: {cache: enabled}\n"
+        )
+        for tier, board in (("model_sanity", "OAM-810E"), ("fast_sanity", "ZW-M890P")):
+            with self.subTest(tier=tier):
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-S",
+                        "-B",
+                        publisher.__file__,
+                        "--check-board",
+                        "fixture",
+                        board,
+                    ],
+                    env={**os.environ, "TIER": tier},
+                    check=True,
+                )
 
     def test_invalid_identity_is_not_inferred_from_result(self):
         for fields in (
