@@ -371,6 +371,60 @@ test ! -e "$artifact_dir"
             check=True,
         )
 
+    def test_pod_operator_work_and_exports_use_only_their_mount(self):
+        stage = self.base / ".ppu-deepgemm-seed"
+        stage.mkdir()
+        (stage / "POD").touch()
+        (stage / "ROOT").write_text(str(self.root / "deepgemm"))
+        (stage / "OPERATORS").write_text(ALL + "\n")
+        mounts = self.base / "mounts"
+        for op in ALL.split(","):
+            (mounts / op).mkdir(parents=True)
+        component = self.base / "scripts"
+        component.mkdir()
+        here = Path(__file__).resolve().parent
+        for f in ("operator_cache.py", "native_cache.py", "operator_snapshot.py"):
+            shutil.copyfile(here / f, component / f)
+        (component / "worker.sh").write_text(
+            (here / "worker.sh").read_text().replace("/recipe-jit", str(mounts))
+        )
+        script = """
+source_dir=$PWD
+artifact_dir=$PWD/out
+cleanup_dirs=()
+source "$1/worker.sh"
+deepgemm_worker_prepare prefill
+test "$DG_JIT_CACHE_DIR" = "$2/deepgemm/worker-2-prefill"
+test "$TRITON_CACHE_DIR" = "$2/triton/worker-2-prefill/cache"
+test "$ALIPPU_CONFIG_PATH" = "$2/rtc/worker-2-prefill/config"
+test "$FLASHINFER_WORKSPACE_BASE" = "$2/flashinfer/worker-2-prefill/cache"
+test "$TILELANG_TMP_DIR" = "$2/tilelang/worker-2-prefill/tmp"
+test "${#cleanup_dirs[@]}" = 5
+deepgemm_worker_prepare decode
+test "$TILELANG_CACHE_DIR" = "$2/tilelang/worker-2-decode/cache"
+"""
+        subprocess.run(
+            ["bash", "-euc", script, "test", component, mounts],
+            cwd=self.base,
+            env={
+                **os.environ,
+                "PPU_CI_DEEPGEMM_SEED_MODE": "shared_update",
+                "PPU_CI_NODE_RANK": "2",
+            },
+            check=True,
+        )
+        private = mounts / "deepgemm/worker-2-prefill"
+        dest = mounts / "exports/rank-2/prefill"
+        for name in ALL.split(","):
+            work = mounts / name / "worker-2-prefill"
+            self.assertTrue(work.is_dir())
+            self.assertEqual(cache.workspace(private, name), work)
+            self.assertEqual(cache.baseline_dir(private, name), work / "baseline")
+            self.assertEqual(
+                cache.export_dir(private, dest, name),
+                mounts / name / "exports/rank-2/prefill" / name,
+            )
+
     def test_maintenance_combines_only_approved_exports_by_namespace(self):
         plan = dict(
             root=str(self.root / "deepgemm"),
@@ -380,12 +434,11 @@ test ! -e "$artifact_dir"
             eligible=True,
             cases=[[BOARD, "model", 0, "prefill"], [BOARD, "model", 0, "decode"]],
         )
-        base = Path(plan["root"]) / ".ci-runs/12-1/light_perf"
-        exports = base / BOARD / "model/exports/rank-0"
+        bases = pod.scratch_paths(plan)
         writable = {root / "v1" for root in pod.stores(plan).values()}
         for i, case in enumerate(("prefill", "decode", "unapproved")):
             for op in NATIVE:
-                delta = exports / case / op.name
+                delta = bases[op] / BOARD / "model/exports/rank-0" / case / op.name
                 fixture(delta, op, i)
                 (delta / "BUILD").write_text(build(op))
         with patch.object(os, "access", side_effect=lambda p, m: Path(p) in writable):
@@ -394,8 +447,9 @@ test ! -e "$artifact_dir"
             store = self.store(op)
             self.assertEqual(writer.revisions(store / "snapshots"), ["v000000000001"])
             self.assertEqual(snap.restore(store, self.base / "result" / op.name, op), 2)
-        pod.clean(plan, self.root / "deepgemm/.ci-runs")
-        self.assertFalse(base.exists())
+        for base in bases.values():
+            pod.clean_tier(base.parent.parent, base)
+            self.assertFalse(base.exists())
 
     def test_unknown_group_child_cannot_poison_an_active_revision(self):
         op = snap.Triton

@@ -25,12 +25,15 @@ evidence mounts are still needed.
 
 | Role | Writable storage under the operator root |
 | --- | --- |
-| Compute Pod | `deepgemm/.ci-runs/<run>-<attempt>/<tier>/<board>/<model>` mounted at `/recipe-jit` |
+| Compute Pod | `<operator>/.ci-runs/<run>-<attempt>/<tier>/<board>/<model>` mounted at `/recipe-jit/<operator>` for each enabled operator |
 | Publisher Pod | The `v1/` subdirectory of each enabled operator only |
-| Cleanup Pod | `deepgemm/.ci-runs` only |
+| Cleanup Pod | Each enabled `<operator>/.ci-runs` mounted at `/dg-ci-runs/<operator>` |
 | CPU runner | None |
 
-Workers read the shared store and keep JIT output private. Worker exports
+Each worker writes its cache and baseline under `worker-<rank>` in each
+operator mount. Light Perf appends the case ID to the worker directory.
+No operator uses a sibling's scratch. Cleanup removes only the requested
+attempt and tier, leaving other jobs and all `v1/` snapshots intact. Worker exports
 use `exports/rank-<index>/[<light-perf-case>/]<operator>` within that mount.
 The publisher and cleaner run trusted code in separate Pods with the default
 digest-pinned maintenance image. Neither checks out
@@ -75,7 +78,7 @@ adjusting paths in their own writable copy.
   kernel `cache_dir` fields for the private location.
 * FlashInfer appends `.cache/flashinfer` to `FLASHINFER_WORKSPACE_BASE`.
   Each Pod uses the same container path for a given rank, normally
-  `/recipe-jit/worker-0/flashinfer/cache`. The backing mount is private
+  `/recipe-jit/flashinfer/worker-0/cache`. The backing mount is private
   to each model and attempt. If the directory is occupied, the worker
   creates fresh private scratch instead of sharing it.
   Export, publication and restore preserve the build timestamps required

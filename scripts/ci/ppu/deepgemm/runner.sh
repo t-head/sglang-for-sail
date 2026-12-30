@@ -99,8 +99,8 @@ deepgemm_prepare() {
                 scratch=$(TIER="$mode" python3 -I -B "$_deepgemm_component/snapshot_pod.py" worker) || return 1
                 # Only this worker's scratch is writable. The backend supplies the
                 # read-only root and the runner separately mounts recipe evidence.
-                export INPUT_HOST_VOLUMES="$scratch:/recipe-jit:rw"
-                touch "$stage/POD" || return 1
+                export INPUT_HOST_VOLUMES="$scratch"
+                printf '%s\n' operator-mounts > "$stage/POD" || return 1
             fi
             printf '%s\n' "$operators" > "$stage/OPERATORS" || return 1
             shared_mode=shared

@@ -23,38 +23,72 @@ deepgemm_worker_prepare() {
     unset PPU_CI_DEEPGEMM_HITS PPU_CI_DEEPGEMM_INCOMPLETE
     seed_mode=${PPU_CI_DEEPGEMM_SEED_MODE:-}
     if [[ -n "$seed_mode" ]]; then
+        local rtc="" triton="" flashinfer="" tilelang=""
         if [[ -f "$source_dir/.ppu-deepgemm-seed/POD" ]]; then
             rank=${PPU_CI_NODE_RANK:-0}
             [[ "$rank" =~ ^[0-9]+$ ]] || return 1
+            local op work primary=""
+            candidate_cache=""
+            local -a operators
+            IFS=, read -r -a operators < "$source_dir/.ppu-deepgemm-seed/OPERATORS" || return 1
             cache_parent=/recipe-jit
             cache_export="$cache_parent/exports/rank-$rank${1:+/$1}"
+            for op in "${operators[@]}"; do
+                case "$op" in deepgemm|rtc|triton|flashinfer|tilelang) ;; *) return 1 ;; esac
+                [[ -d "$cache_parent/$op" && ! -L "$cache_parent/$op" ]] || return 1
+                if [[ -z "$primary" ]]; then
+                    primary=$(_deepgemm_private_workdir "$cache_parent/$op" "$rank${1:+-$1}") || return 1
+                    work=$primary
+                else
+                    work="$cache_parent/$op/${primary##*/}"
+                    mkdir -m 700 -- "$work" || return 1
+                fi
+                cleanup_dirs+=("$work")
+                case "$op" in
+                    deepgemm) candidate_cache=$work ;;
+                    rtc) rtc=$work ;;
+                    triton) triton=$work ;;
+                    flashinfer) flashinfer=$work ;;
+                    tilelang) tilelang=$work ;;
+                esac
+            done
+            [[ -n "$primary" ]] || return 1
+            cache_work=$primary
+            touch "$cache_work/POD" || return 1
+        else
+            cache_work=$(_deepgemm_private_workdir "$cache_parent" "$rank") || return 1
+            cleanup_dirs+=("$cache_work")
+            candidate_cache="$cache_work/deepgemm"
+            rtc="$cache_work/rtc"
+            triton="$cache_work/triton"
+            flashinfer="$cache_work/flashinfer"
+            tilelang="$cache_work/tilelang"
+            mkdir -m 700 -- "$candidate_cache" || return 1
         fi
-        cache_work=$(_deepgemm_private_workdir "$cache_parent" "$rank") || return 1
-        cleanup_dirs+=("$cache_work")
-        candidate_cache="$cache_work/deepgemm"
-        mkdir -m 700 -- "$candidate_cache" || return 1
         copy_args=("$seed_stage" "$candidate_cache")
         if [[ "$seed_mode" == shared || "$seed_mode" == shared_update ]]; then
             operator_work=$cache_work
             python3 -I -B "$_deepgemm_component/operator_cache.py" prepare \
                 "$source_dir/.ppu-deepgemm-seed" "$operator_work" || echo 'Operator restore skipped.'
-            if [[ -f "$operator_work/rtc/config/acompute.cfg" ]]; then
-                export ALIPPU_CONFIG_PATH="$operator_work/rtc/config"
+            if [[ -n "$rtc" && -f "$rtc/config/acompute.cfg" ]]; then
+                export ALIPPU_CONFIG_PATH="$rtc/config"
             fi
-            if [[ -d "$operator_work/triton/cache" ]]; then
-                export TRITON_CACHE_DIR="$operator_work/triton/cache"
+            if [[ -n "$triton" && -d "$triton/cache" ]]; then
+                export TRITON_CACHE_DIR="$triton/cache"
             fi
-            if [[ -d "$operator_work/flashinfer/cache" ]]; then
+            if [[ -n "$flashinfer" && -d "$flashinfer/cache" ]]; then
                 # FlashInfer appends .cache/flashinfer to the workspace base.
-                export FLASHINFER_WORKSPACE_BASE="$operator_work/flashinfer/cache"
+                export FLASHINFER_WORKSPACE_BASE="$flashinfer/cache"
             fi
-            if [[ -d "$operator_work/tilelang/cache" ]]; then
-                export TILELANG_CACHE_DIR="$operator_work/tilelang/cache"
-                export TILELANG_TMP_DIR="$operator_work/tilelang/tmp"
+            if [[ -n "$tilelang" && -d "$tilelang/cache" ]]; then
+                export TILELANG_CACHE_DIR="$tilelang/cache"
+                export TILELANG_TMP_DIR="$tilelang/tmp"
                 mkdir -p -- "$TILELANG_TMP_DIR"
             fi
-            export SGLANG_DG_CACHE_DIR="$candidate_cache"
-            export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
+            if [[ -n "$candidate_cache" ]]; then
+                export SGLANG_DG_CACHE_DIR="$candidate_cache"
+                export DG_JIT_CACHE_DIR="$candidate_cache" DG_CACHE_DIR="$candidate_cache"
+            fi
             return 0
         fi
         if [[ "$seed_mode" == record || "$seed_mode" == private ]] ||

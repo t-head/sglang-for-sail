@@ -94,7 +94,7 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
                 result.stdout.splitlines(),
                 [
                     expected,
-                    f"{self.root}/.ci-runs/42-3/model_sanity/{BOARD}/{MODEL}:/recipe-jit:rw",
+                    f"{self.root}/.ci-runs/42-3/model_sanity/{BOARD}/{MODEL}:/recipe-jit/deepgemm:rw",
                 ],
             )
             self.assertTrue((ws / ".ppu-deepgemm-seed/POD").is_file())
@@ -182,7 +182,10 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         other = self.root / ".ci-runs/42-4/model_sanity"
         other.mkdir(parents=True)
         for _ in range(2):
-            pod.clean(self.plan, self.root / ".ci-runs")
+            pod.clean_tier(
+                self.root / ".ci-runs",
+                pod.run_path(str(self.root), "42-3", "model_sanity"),
+            )
         self.assertFalse(base.exists())
         self.assertTrue(retained.exists() and other.exists())
         self.assertEqual(dg.current(store), rev)
@@ -196,5 +199,57 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         link.parent.mkdir(parents=True)
         link.symlink_to(self.work)
         with self.assertRaises(ValueError):
-            pod.clean(self.plan, self.root / ".ci-runs")
+            pod.clean_tier(
+                self.root / ".ci-runs",
+                pod.run_path(str(self.root), "42-3", "model_sanity"),
+            )
         self.assertTrue(self.work.is_dir())
+
+    def test_five_private_mounts_and_scoped_cleanup(self):
+        names = list(dg.OPERATORS)
+        self.plan["operators"] = ",".join(names)
+        mounts = pod.worker_mounts(self.plan, BOARD, MODEL).split(",")
+        scratch = self.work / "cleanup"
+        expected = []
+        for name in names:
+            folder = self.root.parent / name / ".ci-runs"
+            path = folder / "42-3/model_sanity" / BOARD / MODEL
+            expected.append(f"{path}:/recipe-jit/{name}:rw")
+            for scope in ("42-3/model_sanity", "42-3/light_perf", "42-2/model_sanity"):
+                (scratch / name / scope / "residue").mkdir(parents=True)
+        self.assertEqual(mounts, expected)
+        self.assertFalse(self.root.parent.exists())
+        for _ in range(2):
+            pod.clean(self.plan, scratch)
+        for name in names:
+            self.assertFalse((scratch / name / "42-3/model_sanity").exists())
+            self.assertTrue((scratch / name / "42-3/light_perf/residue").is_dir())
+            self.assertTrue((scratch / name / "42-2/model_sanity/residue").is_dir())
+
+    def test_maintenance_mounts_are_disjoint(self):
+        names = list(dg.OPERATORS)
+        env = dict(
+            TIER="fast_sanity",
+            GITHUB_RUN_ID="42",
+            GITHUB_RUN_ATTEMPT="3",
+            GITHUB_EVENT_NAME="pull_request_target",
+            PPU_CI_SOURCE_SHA=SHA,
+            PPU_CI_OPERATOR_CACHE_ROOT=str(self.root.parent),
+            PPU_CI_OPERATOR_CACHES=",".join(names),
+        )
+        with (
+            patch.dict(os.environ, env),
+            patch.object(pod, "PLAN", self.work / "plan"),
+            patch.object(pod, "outputs") as output,
+        ):
+            pod.setup()
+        fields = output.call_args.kwargs
+        self.assertEqual(
+            fields["cleanup_mount"].split(","),
+            [f"{self.root.parent}/{n}/.ci-runs:/dg-ci-runs/{n}:rw" for n in names],
+        )
+        self.assertEqual(
+            fields["publish_mount"].split(","),
+            [f"{self.root.parent}/{n}/v1:{self.root.parent}/{n}/v1:rw" for n in names],
+        )
+        self.assertFalse(self.root.parent.exists())

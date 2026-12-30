@@ -22,7 +22,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def run_path(root, run, tier):
+def run_path(root, run, tier, op=snapshot.DeepGEMM):
     # The CPU container has no NAS mount. Check syntax only, never resolve here.
     require(
         re.fullmatch(r"/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+deepgemm", root),
@@ -30,7 +30,7 @@ def run_path(root, run, tier):
     )
     require(re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run), "invalid attempt")
     require(tier in TIERS, "unexpected tier")
-    return Path(root) / ".ci-runs" / run / tier
+    return cache.operator_root(Path(root), op) / ".ci-runs" / run / tier
 
 
 def case_path(base, board, model):
@@ -87,9 +87,22 @@ def stores(plan):
     }
 
 
+def scratch_paths(plan):
+    return {
+        op: run_path(plan["root"], plan["run"], plan["tier"], op)
+        for op in cache.operators(plan["operators"])
+    }
+
+
+def worker_mounts(plan, board, model):
+    return ",".join(
+        f"{case_path(base, board, model)}:/recipe-jit/{op.name}:rw"
+        for op, base in scratch_paths(plan).items()
+    )
+
+
 def setup():
     plan = from_env()
-    base = run_path(**plan)
     plan["operators"] = os.environ.get("PPU_CI_OPERATOR_CACHES", "deepgemm")
     mounts = [f"{root}/v1:{root}/v1:rw" for root in stores(plan).values()]
     plan["source"] = os.environ["PPU_CI_SOURCE_SHA"]
@@ -98,7 +111,10 @@ def setup():
     outputs(
         eligible=str(plan["eligible"]).lower(),
         publish_mount=",".join(mounts),
-        cleanup_mount=f"{base.parent.parent}:/dg-ci-runs:rw",
+        cleanup_mount=",".join(
+            f"{base.parent.parent}:/dg-ci-runs/{op.name}:rw"
+            for op, base in scratch_paths(plan).items()
+        ),
     )
 
 
@@ -145,9 +161,10 @@ def approved(plan, matrix, evidence):
 def publish(plan):
     import publish_operator_snapshot as writer
 
-    base = run_path(plan["root"], plan["run"], plan["tier"])
+    bases = scratch_paths(plan)
     require(
-        plan["eligible"] and not os.access(base, os.W_OK),
+        plan["eligible"]
+        and all(not os.access(base, os.W_OK) for base in bases.values()),
         "incorrect publisher permissions",
     )
     roots = stores(plan)
@@ -169,8 +186,8 @@ def publish(plan):
             and (not name or re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", name)),
             "invalid case",
         )
-        folder = case_path(base, board, model) / "exports" / f"rank-{rank}"
         for op, root in roots.items():
+            folder = case_path(bases[op], board, model) / "exports" / f"rank-{rank}"
             delta = folder / name / op.name
             if not os.path.lexists(delta / "BUILD"):
                 continue
@@ -203,7 +220,11 @@ def publish(plan):
 def clean(plan, mount=Path("/dg-ci-runs")):
     # This Pod has no writable snapshot mount. Refuse symlinks and remove
     # only the current tier, including outputs of failed or cancelled workers.
-    base = run_path(plan["root"], plan["run"], plan["tier"])
+    for op, base in scratch_paths(plan).items():
+        clean_tier(mount / op.name, base)
+
+
+def clean_tier(mount, base):
     target = mount / base.parent.name / base.name
     require(
         mount.resolve() == mount
@@ -224,9 +245,9 @@ def clean(plan, mount=Path("/dg-ci-runs")):
 
 def main(action):
     if action == "worker":
-        cache.operators(os.environ.get("PPU_CI_OPERATOR_CACHES", "deepgemm"))
-        base = run_path(**from_env())
-        print(case_path(base, os.environ["PPU_CI_BOARD"], os.environ["MODEL_KEY"]))
+        plan = from_env()
+        plan["operators"] = os.environ.get("PPU_CI_OPERATOR_CACHES", "deepgemm")
+        print(worker_mounts(plan, os.environ["PPU_CI_BOARD"], os.environ["MODEL_KEY"]))
     elif action == "setup":
         setup()
     elif action == "approve":

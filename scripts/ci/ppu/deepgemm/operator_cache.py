@@ -178,6 +178,27 @@ def publish_shared(source, root, board, op):
     print(f"{op.label} publisher verified {revision}", flush=True)
 
 
+def workspace(private, name):
+    # In Pods each library has its own mount. Non-Pod callers still provide
+    # one private parent with named children.
+    if (private / "POD").is_file():
+        return private.parent.parent / name / private.name
+    return private / name
+
+
+def baseline_dir(private, name):
+    if (private / "POD").is_file():
+        return workspace(private, name) / "baseline"
+    return private / "baseline" / name
+
+
+def export_dir(private, destination, name):
+    if (private / "POD").is_file():
+        root = private.parent.parent
+        return root / name / destination.relative_to(root) / name
+    return destination / name
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("action", choices=("prepare", "export", "publish"))
@@ -201,8 +222,8 @@ def main():
         private = args.source
         names = (private / "OPERATORS").read_text().strip()
     for op in operators(names):
-        target = private / op.name
-        baseline = private / "baseline" / op.name
+        target = workspace(private, op.name)
+        baseline = baseline_dir(private, op.name)
         try:
             if args.action == "prepare":
                 target.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -220,7 +241,9 @@ def main():
                     and not (target / "config/acompute.cfg").is_file()
                 ):
                     continue
-                export_delta(target, args.target / op.name, baseline, op)
+                export_delta(
+                    target, export_dir(private, args.target, op.name), baseline, op
+                )
         except (
             OSError,
             KeyError,

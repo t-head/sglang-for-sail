@@ -371,11 +371,17 @@ deepgemm_worker_run -- bash bench.sh "$3" "$4" "$5"
         base = self.dg / ".ci-runs/42-1/model_sanity"
         exports = base / BOARD / "model/exports"
         for i in (0, 1):
-            source = exports / f"rank-{i}/rtc"
+            source = (
+                self.rtc
+                / ".ci-runs/42-1/model_sanity"
+                / BOARD
+                / "model/exports"
+                / f"rank-{i}/rtc"
+            )
             write(source, binary(i))
             (source / "BUILD").write_text(SDK + "\n")
         bad = exports / "rank-0/deepgemm"
-        bad.mkdir()
+        bad.mkdir(parents=True)
         (bad / "BUILD").write_text("../x\nlib\n")
         mounts = {self.dg / "v1", self.rtc / "v1"}
         with patch.object(os, "access", side_effect=lambda p, m: Path(p) in mounts):
@@ -383,6 +389,8 @@ deepgemm_worker_run -- bash bench.sh "$3" "$4" "$5"
                 pod.publish(plan)
         self.assertEqual(snap.restore(self.store, self.base / "private", RTC), 1)
         self.assertTrue((self.base / "private/cache" / binary(0)).is_file())
-        pod.clean(plan, self.dg / ".ci-runs")
+        for op, scope in pod.scratch_paths(plan).items():
+            pod.clean_tier(scope.parent.parent, scope)
+            self.assertFalse(scope.exists())
         self.assertFalse(base.exists())
         self.assertEqual(snap.restore(self.store, self.base / "new", RTC), 1)
