@@ -83,6 +83,41 @@ def test_page_transform_matches_torch(k: int) -> None:
     torch.testing.assert_close(got.sort(dim=-1).values, expected.sort(dim=-1).values)
 
 
+def test_810e_large_topk_bypasses_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from deep_select import interface as wheel
+
+    unexpected_wheel = Mock(side_effect=AssertionError("810E launched the 2048 bucket"))
+    device, k = torch.device("cuda"), 2048
+    scores = _distinct_bf16_rows(3, 4096, device, seed=3)
+    lens = torch.tensor([4096, 17, 0], device=device, dtype=torch.int32)
+    pages = torch.arange(64, device=device, dtype=torch.int32).repeat(3, 1)
+    expected = _reference_page(scores, lens, pages, k, 64)
+    arch = Mock()
+    arch.is_sm.side_effect = lambda major, minor: (major, minor) == (8, 0)
+    monkeypatch.setattr(ds, "current_arch", lambda: arch)
+    monkeypatch.setattr(ds, "is_deep_select_supported", lambda: False)
+    monkeypatch.setattr(wheel, "topk", unexpected_wheel)
+    monkeypatch.setattr(wheel, "topk_page_transform", unexpected_wheel, raising=False)
+
+    assert ds._use_wheel(1024)
+    assert not ds._use_wheel(1025)
+    for paged in (False, True):
+        out = torch.empty_like(expected)
+        kwargs = dict(end=lens, output_idx=out, idx_oob_fill_value=-7)
+        if paged:
+            got = ds.topk_page_transform(
+                scores, k, page_table=pages, page_size=64, **kwargs
+            )
+        else:
+            _, got = ds.topk(scores, k, **kwargs)
+        assert got.data_ptr() == out.data_ptr()
+        torch.testing.assert_close(
+            got.sort().values, expected.masked_fill(expected < 0, -7).sort().values
+        )
+
+
 @pytest.mark.parametrize("width", [4000, 4096])
 def test_page_transform_unaligned_row_stride(width: int) -> None:
     # 4000 bf16 columns is not a multiple of the wheel's 1024 B run, so the
