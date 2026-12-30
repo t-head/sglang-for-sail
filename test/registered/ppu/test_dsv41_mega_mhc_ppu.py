@@ -53,6 +53,19 @@ class TestMegaMHCPPU(CustomTestCase):
         if not all(mega_mhc_capabilities()):
             self.skipTest("MegaMHC token-FP8 and MXFP4 outputs are required")
 
+    def require_shared_expert(self):
+        from sglang.kernels.ops.layernorm.mhc_mega import (
+            mega_mhc_supports_shared_expert,
+        )
+
+        if not mega_mhc_supports_shared_expert():
+            self.skipTest("MegaMHC shared_expert fusion requires a #313+ wheel")
+
+    def make_shared(self, rows):
+        torch = self.torch
+        torch.manual_seed(917)
+        return torch.randn((rows, 5120), device="cuda", dtype=torch.bfloat16)
+
     def boundary(
         self,
         x,
@@ -68,6 +81,7 @@ class TestMegaMHCPPU(CustomTestCase):
         hc_eps,
         norm_eps,
         sinkhorn_iters,
+        shared=None,
     ):
         mhc = self.mhc
         cfg = mhc.HcConfig(4, sinkhorn_iters, hc_eps, rms_eps, x.shape[1], True, False)
@@ -83,7 +97,7 @@ class TestMegaMHCPPU(CustomTestCase):
         )
         with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True):
             state = mhc._post_fusion(
-                hc, x, residual, (pre, post, comb), next_boundary, self.batch
+                hc, x, residual, (pre, post, comb), next_boundary, self.batch, shared
             )
         self.assertIs(state.pre, pre)
         self.assertIsInstance(state.input, mhc.HcNormed, "valid inputs must fuse")
@@ -107,9 +121,17 @@ class TestMegaMHCPPU(CustomTestCase):
             rand((hidden,)).bfloat16(),
         ]
 
-    def reference(self, args, *, rms_eps=1e-6, sinkhorn_iters=10):
+    def reference(
+        self, args, *, rms_eps=1e-6, sinkhorn_iters=10, shared=None, round_shared=True
+    ):
         torch = self.torch
         x, residual, pre, post, comb, fn, scale, base, weight = args
+        if shared is not None:
+            # The shared expert folds into the routed rows in BF16 before the
+            # residual update, exactly as the kernel's shared_expert epilogue does.
+            # round_shared=False keeps the add in FP32 (no intermediate rounding)
+            # so a rounding-sensitive case can tell the two hypotheses apart.
+            x = x + shared if round_shared else x.float() + shared.float()
         updated = (
             x.float().unsqueeze(1) * post.unsqueeze(-1)
             + torch.einsum("tij,tih->tjh", comb, residual.float())
@@ -558,6 +580,289 @@ class TestMegaMHCPPU(CustomTestCase):
         self.assertTrue(torch.equal(y_sf, eager_sf))
         self.assertTrue(torch.equal(x_buf[:rows], eager_buf[:rows]))
         self.assertTrue(torch.equal(sf_buf[0, 0, :rows], eager_sf_buf[0, 0, :rows]))
+
+    def test_shared_expert_boundary_numerics(self):
+        self.require_shared_expert()
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.override(True):
+            for mode, rows in (
+                (ForwardMode.DECODE, 1),
+                (ForwardMode.DECODE, 65),
+                (ForwardMode.TARGET_VERIFY, 32),
+                (ForwardMode.EXTEND, 257),
+                (ForwardMode.EXTEND, 2496),
+            ):
+                with self.subTest(mode=mode, rows=rows):
+                    self.batch = SimpleNamespace(forward_mode=mode)
+                    args = self.make_inputs(rows)
+                    shared = self.make_shared(rows)
+                    original_x = args[0].clone()
+                    state = self.boundary(*args, 1e-6, 1e-6, 1e-6, 20, shared=shared)
+                    expected = self.reference(
+                        args, rms_eps=1e-6, sinkhorn_iters=20, shared=shared
+                    )
+                    self.assert_numerics(self.flatten_result(state), expected)
+                    # The fused epilogue reads x and shared without mutating either.
+                    self.assertTrue(self.torch.equal(original_x, args[0]))
+
+    def test_shared_expert_graph_replay(self):
+        self.require_shared_expert()
+        torch = self.torch
+        rows = 65
+        args = self.make_inputs(rows)
+        shared = self.make_shared(rows)
+        static_args = [arg.clone() for arg in args]
+        static_shared = shared.clone()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(stream):
+            for _ in range(3):
+                self.boundary(*static_args, 1e-6, 1e-6, 1e-6, 20, shared=static_shared)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+            result = self.boundary(
+                *static_args, 1e-6, 1e-6, 1e-6, 20, shared=static_shared
+            )
+        for factor in (1.0, 0.5, -0.75):
+            static_args[0].copy_(args[0] * factor)
+            static_shared.copy_(shared * factor)
+            graph.replay()
+            torch.cuda.synchronize()
+            expected = self.reference(
+                static_args, rms_eps=1e-6, sinkhorn_iters=20, shared=static_shared
+            )
+            self.assert_numerics(self.flatten_result(result), expected)
+
+    def test_shared_expert_try_boundary_contract(self):
+        self.require_shared_expert()
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+        torch = self.torch
+        rows = 65
+        args = self.make_inputs(rows)
+        shared = self.make_shared(rows)
+
+        def call(sh, iters=20):
+            return try_mhc_mega_boundary(
+                *args, 1e-6, 1e-6, 1e-6, iters, shared_expert=sh
+            )
+
+        self.assertIsNotNone(call(shared), "a valid shared expert must fuse")
+        # iters != 20 fails the shared contract even though the boundary is valid.
+        self.assertIsNone(call(shared, iters=10))
+        self.assertIsNone(
+            call(torch.randn((rows, 5121), device="cuda", dtype=torch.bfloat16))
+        )
+        self.assertIsNone(call(shared.float()))
+        noncontig = torch.randn((rows, 5120 * 2), device="cuda", dtype=torch.bfloat16)[
+            :, ::2
+        ]
+        self.assertFalse(noncontig.is_contiguous())
+        self.assertIsNone(call(noncontig))
+
+    def test_shared_contract_failure_still_hits_mega_boundary(self):
+        # iters=10 fails the shared-fusion contract on every wheel, so the add
+        # falls back to a non-inplace BF16 add while the MegaMHC boundary still
+        # hits (the seam is not demoted to the plain mHC post). Passes on old wheels.
+        torch = self.torch
+        for rows in (1, 65, 2496):
+            with self.subTest(rows=rows):
+                args = self.make_inputs(rows)
+                shared = self.make_shared(rows)
+                expected = self.reference(
+                    args, rms_eps=1e-6, sinkhorn_iters=10, shared=shared
+                )
+                x_before = args[0].clone()
+                state = self.boundary(*args, 1e-6, 1e-6, 1e-6, 10, shared=shared)
+                self.assert_numerics(self.flatten_result(state), expected)
+                # The fallback add is non-inplace: the producer's routed rows stay
+                # pristine so a consume=False re-read cannot double-add.
+                torch.testing.assert_close(args[0], x_before, atol=0, rtol=0)
+
+    def test_closed_seam_adds_shared_exactly_once(self):
+        # next=None closes the seam: no MegaMHC boundary takes the add, so the
+        # explicit BF16 fallback owns it exactly once before the plain mHC post.
+        torch = self.torch
+        mhc = self.mhc
+        rows = 65
+        args = self.make_inputs(rows)
+        shared = self.make_shared(rows)
+        x, residual, pre, post, comb, fn, scale, base, weight = args
+        x_before = x.clone()
+        cfg = mhc.HcConfig(4, 20, 1e-6, 1e-6, 5120, True, False)
+        norm = SimpleNamespace(
+            weight=weight,
+            variance_epsilon=1e-6,
+            cast_x_before_out_mul=False,
+            variance_size_override=None,
+        )
+        hc = mhc.HcSubLayer(cfg, fn, scale, base, norm)
+        with self.envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(True):
+            state = mhc._post_fusion(
+                hc, x, residual, (pre, post, comb), None, self.batch, shared
+            )
+        # Non-inplace: the routed rows are never mutated, so a later re-read adds
+        # shared only once rather than into an already-polluted tensor.
+        torch.testing.assert_close(x, x_before, atol=0, rtol=0)
+        self.assertIsInstance(state, mhc.HcState)
+        self.assertIs(state.pre, pre)
+        expected_updated = (
+            (x_before + shared).float().unsqueeze(1) * post.unsqueeze(-1)
+            + torch.einsum("tij,tih->tjh", comb, residual.float())
+        ).bfloat16()
+        # A double add would shift the residual by a whole extra shared term.
+        self.assertLess(self.rel_l2(state.residual, expected_updated), 1e-3)
+
+    def test_shared_expert_token_fp8_joint_output(self):
+        # Medium #3: shared_expert and the per-token FP8 pair are independent
+        # epilogues; the same fused call must add shared once and quantize the
+        # resulting BF16 rows, matching an explicit x+shared reference.
+        self.require_shared_expert()
+        self.require_mega_mhc_direct_write()
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        torch = self.torch
+        for rows in (65, 257):
+            with self.subTest(rows=rows):
+                args = self.make_inputs(rows)
+                shared = self.make_shared(rows)
+                original_x = args[0].clone()
+                y_fp8 = torch.empty(
+                    (rows, 5120), device="cuda", dtype=torch.float8_e4m3fn
+                )
+                y_sf = torch.empty((rows, 1), device="cuda", dtype=torch.float32)
+                out = try_mhc_mega_boundary(
+                    *args,
+                    1e-6,
+                    1e-6,
+                    1e-6,
+                    20,
+                    y_fp8=y_fp8,
+                    y_token_sf=y_sf,
+                    shared_expert=shared,
+                )
+                self.assertIsNotNone(out, "shared + token-FP8 joint output must fuse")
+                updated, normalized, stats = out
+                expected = self.reference(
+                    args, rms_eps=1e-6, sinkhorn_iters=20, shared=shared
+                )
+                self.assert_numerics((updated, normalized, *stats), expected)
+                # The FP8 pair is the per-token quantization of those same rows.
+                ref_q, ref_s = sglang_per_token_quant_fp8(normalized)
+                self.assertLess(
+                    (
+                        (y_sf.flatten() - ref_s.flatten()).abs()
+                        / ref_s.flatten().clamp_min(1e-12)
+                    )
+                    .max()
+                    .item(),
+                    1e-6,
+                )
+                dequant = y_fp8.float() * y_sf
+                self.assertLess(self.rel_l2(dequant, ref_q.float() * ref_s), 1e-2)
+                self.assertLess(self.rel_l2(dequant, normalized), 5e-2)
+                # The epilogue reads x and shared without mutating either.
+                self.assertTrue(torch.equal(original_x, args[0]))
+
+    def test_shared_expert_token_fp8_graph_replay(self):
+        # Medium #3: capture the joint shared + token-FP8 output, then modify only
+        # some shared rows and replay; the recomputed FP8 pair must match an eager
+        # call on the same modified shared bit-for-bit.
+        self.require_shared_expert()
+        self.require_mega_mhc_direct_write()
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+        torch = self.torch
+        rows = 65
+        args = self.make_inputs(rows)
+        shared = self.make_shared(rows)
+        static_args = [arg.clone() for arg in args]
+        static_shared = shared.clone()
+        y_fp8 = torch.empty((rows, 5120), device="cuda", dtype=torch.float8_e4m3fn)
+        y_sf = torch.empty((rows, 1), device="cuda", dtype=torch.float32)
+
+        def run():
+            return try_mhc_mega_boundary(
+                *static_args,
+                1e-6,
+                1e-6,
+                1e-6,
+                20,
+                y_fp8=y_fp8,
+                y_token_sf=y_sf,
+                shared_expert=static_shared,
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.no_grad(), torch.cuda.stream(stream):
+            for _ in range(3):
+                run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph, stream=stream):
+            run()
+        first_fp8 = y_fp8.clone()
+        # Perturb only the even shared rows; replay must recompute the joint add.
+        static_shared[::2].copy_(shared[::2] * -0.75)
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertFalse(torch.equal(first_fp8, y_fp8))
+        eager_fp8 = torch.empty_like(y_fp8)
+        eager_sf = torch.empty_like(y_sf)
+        self.assertIsNotNone(
+            try_mhc_mega_boundary(
+                *static_args,
+                1e-6,
+                1e-6,
+                1e-6,
+                20,
+                y_fp8=eager_fp8,
+                y_token_sf=eager_sf,
+                shared_expert=static_shared,
+            )
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(y_fp8, eager_fp8))
+        self.assertTrue(torch.equal(y_sf, eager_sf))
+
+    def test_shared_expert_bf16_intermediate_rounding(self):
+        # Medium #3: a rounding-sensitive probe. At a BF16 base of 256 the ULP is
+        # 2, so x +/- 1 lands on a tie that rounds back to 256: BF16 intermediate
+        # rounding yields a uniform 256 while an FP32 accumulate keeps the +/-1
+        # spread. The fused kernel must match the BF16-rounding reference and be
+        # clearly distinguishable from the no-rounding FP32 reference.
+        self.require_shared_expert()
+        from sglang.kernels.ops.layernorm.mhc_mega import try_mhc_mega_boundary
+
+        torch = self.torch
+        rows = 65
+        args = self.make_inputs(rows)
+        args[0] = torch.full((rows, 5120), 256.0, device="cuda", dtype=torch.bfloat16)
+        shared = torch.where(
+            torch.rand((rows, 5120), device="cuda") > 0.5, 1.0, -1.0
+        ).bfloat16()
+        out = try_mhc_mega_boundary(*args, 1e-6, 1e-6, 1e-6, 20, shared_expert=shared)
+        self.assertIsNotNone(out, "the rounding-sensitive shared contract must fuse")
+        normalized = out[1]
+        bf16_ref = self.reference(args, rms_eps=1e-6, sinkhorn_iters=20, shared=shared)[
+            1
+        ]
+        fp32_ref = self.reference(
+            args, rms_eps=1e-6, sinkhorn_iters=20, shared=shared, round_shared=False
+        )[1]
+        # The two hypotheses must themselves be distinguishable on these inputs.
+        self.assertGreater(self.rel_l2(bf16_ref, fp32_ref), 5e-4)
+        err_bf16 = self.rel_l2(normalized, bf16_ref)
+        err_fp32 = self.rel_l2(normalized, fp32_ref)
+        # The kernel rounds x+shared to BF16 before the residual update.
+        self.assertLess(err_bf16, err_fp32)
+        self.assertLess(err_bf16, 1e-3)
 
 
 if __name__ == "__main__":

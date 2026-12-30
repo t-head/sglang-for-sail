@@ -14,6 +14,7 @@ from sglang.srt.models import deepseek_v4_boundary as boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common import moe_transport
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -373,6 +374,13 @@ class TestMoeSourceRows(unittest.TestCase):
             # The local finalize adds the shared output into routed in place.
             routed = torch.arange(6.0).reshape(2, 3)
             expected = routed + shared
+            # flashinfer hands back an already-merged output; the DeepGEMM
+            # fallback hands back raw pieces that still owe their expert sum.
+            pieces = (
+                MergedMoEOutput(routed, shared, None, 1.0, True)
+                if backend.is_flashinfer_megamoe()
+                else boundary.MoEOutput(routed, shared, None, 1.0, True)
+            )
             with (
                 self.subTest(backend=backend.value),
                 patch.object(boundary, "get_moe_a2a_backend", return_value=backend),
@@ -389,9 +397,7 @@ class TestMoeSourceRows(unittest.TestCase):
                 call = boundary.MoeTransport(
                     layer, torch.ones(2, 3), batch, boundary.LayerCall(), rows
                 )
-                output = call.prepare_output(
-                    MergedMoEOutput(routed, shared, None, 1.0, True)
-                )
+                output = call.prepare_output(pieces)
                 if backend.is_flashinfer_megamoe():
                     torch.testing.assert_close(output, expected, atol=0, rtol=0)
                 else:
@@ -400,6 +406,282 @@ class TestMoeSourceRows(unittest.TestCase):
                     self.assertIsInstance(output, boundary.MoeFinalize)
                     self.assertIs(output.completion_group, SumGroup.MOE_OUTPUT)
                 call.release()
+
+
+class TestMoeSharedDefer(CustomTestCase):
+    def _setup(self, *, allow=True, fusions=True):
+        from sglang.srt.layers.layer_boundary.layout import TokenAxis
+
+        layer = SimpleNamespace(
+            boundary_mhc_fusions=fusions,
+            boundary_pre_from_prev=True,
+            _can_fuse_ffn_mhc=False,
+            mlp=SimpleNamespace(),
+            config=SimpleNamespace(model_type="deepseek_v41"),
+        )
+        local = Layout.sharded_over(
+            TokenAxis.ATTN_DP, axis_sizes={TokenAxis.ATTN_DP: 2}
+        )
+        rows = TransportRows(local, local, local, None)
+        batch = SimpleNamespace(dp_padding_mode=None)
+        call = boundary.LayerCall(allow_cross_layer_fusion=allow)
+        return layer, rows, batch, call
+
+    def test_merged_output_defers_shared_add_to_boundary(self):
+        from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        layer, rows, batch, call = self._setup()
+        backend = MoeA2ABackend.MEGAMOE
+        routed = torch.arange(6.0).reshape(2, 3)
+        shared = torch.full((2, 3), 0.5)
+        original = routed.clone()
+        with (
+            patch.object(boundary, "get_moe_a2a_backend", return_value=backend),
+            patch.object(moe_transport, "get_moe_a2a_backend", return_value=backend),
+        ):
+            transport = boundary.MoeTransport(
+                layer, torch.ones(2, 3), batch, call, rows
+            )
+            self.assertTrue(transport._defer_shared_add)
+            merged = DeferredSharedOutput(routed, shared)
+            prepared = transport.prepare_output(merged)
+            # The deferred add rides the boundary seam: rows stay untouched.
+            self.assertIs(prepared, merged)
+            torch.testing.assert_close(routed, original, atol=0, rtol=0)
+            returned = transport.return_output(prepared)
+            self.assertIs(returned, merged)
+            transport.release()
+
+    def test_merged_output_restored_when_ineligible(self):
+        from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        backend = MoeA2ABackend.MEGAMOE
+        for allow, fusions in ((False, True), (True, False)):
+            with self.subTest(allow=allow, fusions=fusions):
+                layer, rows, batch, call = self._setup(allow=allow, fusions=fusions)
+                routed = torch.arange(6.0).reshape(2, 3)
+                shared = torch.full((2, 3), 0.5)
+                expected = routed + shared
+                with (
+                    patch.object(boundary, "get_moe_a2a_backend", return_value=backend),
+                    patch.object(
+                        moe_transport, "get_moe_a2a_backend", return_value=backend
+                    ),
+                ):
+                    transport = boundary.MoeTransport(
+                        layer, torch.ones(2, 3), batch, call, rows
+                    )
+                    self.assertFalse(transport._defer_shared_add)
+                    prepared = transport.prepare_output(
+                        DeferredSharedOutput(routed, shared)
+                    )
+                    # No seam owns the add: restore a plain tensor, added once.
+                    self.assertIsInstance(prepared, torch.Tensor)
+                    torch.testing.assert_close(prepared, expected, atol=0, rtol=0)
+                    # These rows are not a registered pending value yet, so the
+                    # restore adds in place instead of allocating a temporary.
+                    self.assertIs(prepared, routed)
+                    torch.testing.assert_close(routed, expected, atol=0, rtol=0)
+                    returned = transport.return_output(prepared)
+                    torch.testing.assert_close(returned, expected, atol=0, rtol=0)
+                    transport.release()
+
+    def test_cp_identity_transport_defers_shared_add(self):
+        # Regression: an identity CP transport moves no rows and runs no
+        # collective, so the replicated shared add still rides the boundary seam.
+        # mlp_reduce_scatter is True under CP and must not veto it.
+        from sglang.srt.layers.layer_boundary.layout import TokenAxis
+        from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        backend = MoeA2ABackend.MEGAMOE
+        cp = Layout.sharded_over(TokenAxis.ATTN_CP, axis_sizes={TokenAxis.ATTN_CP: 8})
+        for mega_cp_prefill in (True, False):
+            with self.subTest(mega_cp_prefill=mega_cp_prefill):
+                layer, _, batch, call = self._setup()
+                rows = TransportRows(cp, cp, cp, None)
+                routed = torch.arange(6.0).reshape(2, 3)
+                shared = torch.full((2, 3), 0.5)
+                original = routed.clone()
+                expected = routed + shared
+                with (
+                    patch.object(boundary, "get_moe_a2a_backend", return_value=backend),
+                    patch.object(
+                        moe_transport, "get_moe_a2a_backend", return_value=backend
+                    ),
+                    patch.object(
+                        boundary.mhc,
+                        "_mega_mhc_cp_prefill_batch",
+                        return_value=mega_cp_prefill,
+                    ),
+                ):
+                    transport = boundary.MoeTransport(
+                        layer, torch.ones(2, 3), batch, call, rows
+                    )
+                    self.assertTrue(transport._use_cp)
+                    self.assertTrue(transport.mlp_reduce_scatter)
+                    self.assertFalse(transport._use_tp_moe_gather)
+                    self.assertFalse(transport._use_tp_attn_a2a_scatter)
+                    merged = DeferredSharedOutput(routed, shared)
+                    prepared = transport.prepare_output(merged)
+                    if mega_cp_prefill:
+                        self.assertTrue(transport._defer_shared_add)
+                        self.assertIs(prepared, merged)
+                        torch.testing.assert_close(routed, original, atol=0, rtol=0)
+                        self.assertIs(transport.return_output(prepared), merged)
+                    else:
+                        # MegaMHC will not run on this CP batch, so no seam owns
+                        # the add: restore a plain tensor in place, added once.
+                        self.assertFalse(transport._defer_shared_add)
+                        self.assertIs(prepared, routed)
+                        torch.testing.assert_close(prepared, expected, atol=0, rtol=0)
+                        # Identity transport: the rows pass through untouched by
+                        # any collective on the way out.
+                        self.assertIs(transport.return_output(prepared), prepared)
+                    transport.release()
+
+    def test_merged_moe_output_under_megamoe_keeps_completion_path(self):
+        # Regression (High #1): the dual-stream MergedMoEOutput fallback must not
+        # be mistaken for a deferred shared add even under MEGAMOE; it keeps the
+        # original MoEOutput completion semantics.
+        from sglang.srt.layers.moe import utils as moe_utils
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.models.deepseek_v2 import MergedMoEOutput
+
+        layer, rows, batch, call = self._setup()
+        backend = MoeA2ABackend.MEGAMOE
+        routed = torch.arange(6.0).reshape(2, 3)
+        shared = torch.full((2, 3), 0.5)
+        original = routed.clone()
+        experts = SimpleNamespace(quant_method=object())
+        with (
+            patch.object(boundary, "get_moe_a2a_backend", return_value=backend),
+            patch.object(moe_transport, "get_moe_a2a_backend", return_value=backend),
+            patch.object(moe_utils, "get_moe_a2a_backend", return_value=backend),
+            patch.object(
+                moe_utils, "get_parallel", return_value=SimpleNamespace(dwdp_size=1)
+            ),
+            patch.object(
+                moe_utils,
+                "should_use_flashinfer_cutlass_moe_fp4_allgather",
+                return_value=False,
+            ),
+        ):
+            transport = boundary.MoeTransport(
+                layer, torch.ones(2, 3), batch, call, rows
+            )
+            self.assertTrue(transport._defer_shared_add)
+            pieces = MergedMoEOutput(routed, shared, experts, 1.0, True)
+            prepared = transport.prepare_output(pieces)
+            # Not intercepted as deferred: it takes the MoEOutput completion path
+            # and the routed rows are not pre-added with the shared output.
+            self.assertNotIsInstance(prepared, boundary.DeferredSharedOutput)
+            self.assertIsInstance(prepared, boundary.MoeFinalize)
+            torch.testing.assert_close(routed, original, atol=0, rtol=0)
+            transport.release()
+
+
+class TestHcUpdateSharedRouting(CustomTestCase):
+    def _layer_state(self):
+        layer = SimpleNamespace(
+            boundary_pre_from_prev=True,
+            ffn_hc=SimpleNamespace(cfg=mhc.HcConfig(2, 4, 1e-5, 1e-6, 8, True, False)),
+            mlp=SimpleNamespace(tp_size=1),
+        )
+        residual = torch.randn(3, 2, 8, dtype=torch.bfloat16)
+        state = SimpleNamespace(
+            streams=residual,
+            stats=None,
+            stats_stream=None,
+            call=boundary.LayerCall(),
+            batch=None,
+        )
+        return layer, state, residual
+
+    def test_post_unpacks_mega_merged_but_passes_tp_pieces_through(self):
+        from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.models.deepseek_v2 import MergedMoEOutput
+
+        y = torch.randn(3, 8, dtype=torch.bfloat16)
+        shared = torch.randn(3, 8, dtype=torch.bfloat16)
+        experts = SimpleNamespace(quant_method=object())
+        cases = [
+            (
+                MoeA2ABackend.MEGAMOE,
+                DeferredSharedOutput(y, shared),
+                "unpack",
+            ),
+            (
+                MoeA2ABackend.NONE,
+                boundary.MoEOutput(y, shared, experts, 1.0, True),
+                "pass",
+            ),
+            (
+                MoeA2ABackend.FLASHINFER_MEGAMOE,
+                MergedMoEOutput(y, shared, None, 1.0, True),
+                "pass",
+            ),
+        ]
+        for backend, pieces, mode in cases:
+            with self.subTest(backend=backend.value):
+                layer, state, residual = self._layer_state()
+                update = boundary.HcUpdate(layer, False)
+                with (
+                    patch.object(boundary, "get_moe_a2a_backend", return_value=backend),
+                    patch.object(boundary.mhc, "run_moe_post") as run,
+                ):
+                    update.post(pieces, state, next=None)
+                args, kwargs = run.call_args
+                if mode == "unpack":
+                    self.assertIs(args[1], y)
+                    self.assertIs(kwargs["shared"], shared)
+                else:
+                    # TP / flashinfer pieces keep their reduction path intact.
+                    self.assertIs(args[1], pieces)
+                    self.assertIsNone(kwargs["shared"])
+
+    def test_tp_moe_output_keeps_post_experts_all_reduce(self):
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        y = torch.randn(3, 8, dtype=torch.bfloat16)
+        shared = torch.randn(3, 8, dtype=torch.bfloat16)
+        other = torch.randn(3, 8, dtype=torch.bfloat16)
+        experts = SimpleNamespace(quant_method=object())
+        triplet = (torch.rand(3, 2), torch.rand(3, 2), torch.rand(3, 2, 2))
+        layer, state, residual = self._layer_state()
+        update = boundary.HcUpdate(layer, False)
+        captured = {}
+
+        def fake_post_fusion(hc, out, res, coeff, nxt, batch, shared=None):
+            captured["out"], captured["shared"] = out, shared
+            return mhc.HcState(res, torch.ones(3, 2))
+
+        with (
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE
+            ),
+            patch(
+                "sglang.srt.layers.moe.post_experts_all_reduce",
+                side_effect=lambda x: x + other,
+            ) as reduce,
+            patch(
+                "sglang.srt.layers.moe.utils.should_add_replicated_moe_output",
+                return_value=True,
+            ),
+            patch.object(boundary.mhc, "_compute_triplet", return_value=triplet),
+            patch.object(boundary.mhc, "_post_fusion", side_effect=fake_post_fusion),
+        ):
+            update.post(
+                boundary.MoEOutput(y, shared, experts, 1.0, True), state, next=None
+            )
+        reduce.assert_called_once()
+        self.assertIsNone(captured["shared"])
+        torch.testing.assert_close(
+            captured["out"], (y + other) + shared, atol=0, rtol=0
+        )
 
 
 class TestEngramMaterialize(unittest.TestCase):
@@ -429,6 +711,8 @@ class TestEngramMaterialize(unittest.TestCase):
         value = (
             y
             if value_kind == "tensor"
+            else boundary.DeferredSharedOutput(y, shared)
+            if value_kind == "merged"
             else boundary.MoEOutput(y, shared, None, 1.0, False)
         )
         hidden = (
@@ -516,6 +800,206 @@ class TestEngramMaterialize(unittest.TestCase):
         # The consumed contribution released its tensors.
         self.assertIsNone(case.pending.value)
         self.assertIsNone(case.pending.update)
+
+    def test_merged_shared_fuses_into_engram_gate_once(self):
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        shared = torch.randn(self.T, self.D, dtype=torch.bfloat16)
+        case = self._make_case(value_kind="merged", shared=shared)
+        original_y = case.y.clone()
+        pre = torch.randn(self.T, self.HC, dtype=torch.float32)
+        post_mix = torch.rand(self.T, self.HC, dtype=torch.float32)
+        comb = torch.rand(self.T, self.HC, self.HC, dtype=torch.float32)
+        triplet = (pre, post_mix, comb)
+        new_residual = torch.randn(self.T, self.HC, self.D, dtype=torch.bfloat16)
+        calls = []
+
+        def engram(
+            residual,
+            hash_ids_in,
+            batch,
+            *,
+            input_ids,
+            cp_all_tokens=False,
+            post_fusion=None,
+        ):
+            calls.append(post_fusion)
+            return new_residual
+
+        engram.q_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        engram.k_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        available = Mock(return_value=True)
+        with (
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+            patch(
+                "sglang.kernels.ops.embeddings.engram_gate.engram_post_gate_available",
+                available,
+            ),
+            patch.object(boundary.mhc, "_compute_triplet", return_value=triplet),
+        ):
+            result = boundary.materialize_engram(
+                case.hidden,
+                case.batch,
+                engram=engram,
+                hash_ids=torch.zeros(self.T, dtype=torch.int64),
+                input_ids=torch.arange(self.T, dtype=torch.int32),
+            )
+        self.assertIsInstance(result, mhc.HcState)
+        self.assertEqual(len(calls), 1)
+        fusion = calls[0]
+        # The fused gate natively adds shared with the same bf16 rounding as an
+        # explicit add, so both original tensors enter it untouched: no pre-add,
+        # no allocation, and the pending routed rows stay clean for a re-read.
+        self.assertIs(fusion[0], case.y)
+        self.assertIs(fusion[1], shared)
+        self.assertIs(fusion[2], post_mix)
+        self.assertIs(fusion[3], comb)
+        torch.testing.assert_close(case.y, original_y, atol=0, rtol=0)
+        # The eligibility probe validates the same shared tensor it will receive.
+        available.assert_called_once()
+        self.assertIs(available.call_args.args[1], case.y)
+        self.assertIs(available.call_args.args[2], shared)
+        self.assertIs(result.residual, new_residual)
+        self.assertIs(result.pre, pre)
+        self.assertIs(case.stream.residual, result)
+        self.assertIsNone(case.stream.pending)
+
+    def test_merged_shared_decline_leaves_y_for_single_regular_add(self):
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        shared = torch.randn(self.T, self.D, dtype=torch.bfloat16)
+        case = self._make_case(value_kind="merged", shared=shared)
+        case.state.call = boundary.LayerCall()
+        case.pending.update.layer.mlp = SimpleNamespace(tp_size=1)
+        original_y = case.y.clone()
+        engram = Mock(side_effect=AssertionError("engram must not run"))
+        engram.q_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        engram.k_weight = torch.ones(self.HC, self.D, dtype=torch.bfloat16)
+        triplet = (
+            torch.rand(self.T, self.HC),
+            torch.rand(self.T, self.HC),
+            torch.rand(self.T, self.HC, self.HC),
+        )
+        # A non-mega backend never owns the deferred add: decline, y untouched.
+        with (
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.NONE
+            ),
+            patch(
+                "sglang.kernels.ops.embeddings.engram_gate.engram_post_gate_available",
+                return_value=True,
+            ),
+        ):
+            self.assertIsNone(
+                boundary.materialize_engram(
+                    case.hidden,
+                    case.batch,
+                    engram=engram,
+                    hash_ids=torch.zeros(self.T, dtype=torch.int64),
+                    input_ids=torch.arange(self.T, dtype=torch.int32),
+                )
+            )
+        torch.testing.assert_close(case.y, original_y, atol=0, rtol=0)
+        # Gate unavailable: decline before the add, leaving y and pending intact.
+        with (
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+            patch(
+                "sglang.kernels.ops.embeddings.engram_gate.engram_post_gate_available",
+                return_value=False,
+            ),
+            patch.object(boundary.mhc, "_compute_triplet") as compute,
+        ):
+            result = boundary.materialize_engram(
+                case.hidden,
+                case.batch,
+                engram=engram,
+                hash_ids=torch.zeros(self.T, dtype=torch.int64),
+                input_ids=torch.arange(self.T, dtype=torch.int32),
+            )
+        self.assertIsNone(result)
+        engram.assert_not_called()
+        compute.assert_not_called()
+        torch.testing.assert_close(case.y, original_y, atol=0, rtol=0)
+        self.assertIs(case.stream.pending, case.pending)
+        self.assertIs(case.pending.value, case.value)
+        # The regular materialize() path now owns the single shared add: it hands
+        # the untouched routed rows plus the shared kwarg to the mHC post.
+        captured = {}
+
+        def fake_post_fusion(hc, out, res, coeff, nxt, batch, shared=None):
+            captured["out"], captured["shared"] = out, shared
+            return mhc.HcState(res, torch.ones(self.T, self.HC))
+
+        with (
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+            patch(
+                "sglang.srt.layers.moe.post_experts_all_reduce",
+                side_effect=AssertionError("a mega output takes no TP sum"),
+            ),
+            patch.object(boundary.mhc, "_compute_triplet", return_value=triplet),
+            patch.object(boundary.mhc, "_post_fusion", side_effect=fake_post_fusion),
+        ):
+            boundary.materialize(case.hidden, case.batch, next=None)
+        self.assertIs(captured["out"], case.y)
+        self.assertIs(captured["shared"], shared)
+        torch.testing.assert_close(case.y, original_y, atol=0, rtol=0)
+
+    def test_consume_false_then_true_adds_shared_once(self):
+        # Regression (High #2): a consume=False read must not mutate the pending
+        # routed rows, so a following consume=True read adds shared exactly once
+        # rather than double-adding into an already-polluted routed tensor.
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        shared = torch.randn(self.T, self.D, dtype=torch.bfloat16)
+        case = self._make_case(value_kind="merged", shared=shared)
+        case.state.call = boundary.LayerCall()
+        case.pending.update.layer.mlp = SimpleNamespace(tp_size=1)
+        original_y = case.y.clone()
+        triplet = (
+            torch.rand(self.T, self.HC),
+            torch.rand(self.T, self.HC),
+            torch.rand(self.T, self.HC, self.HC),
+        )
+        seen = []
+        sentinel = torch.randn(self.T, self.HC, self.D, dtype=torch.bfloat16)
+
+        def fake_post(cfg, y, residual, post_mix, comb):
+            seen.append(y.clone())
+            return sentinel
+
+        with (
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+            patch.object(boundary.mhc, "_compute_triplet", return_value=triplet),
+            patch.object(boundary.mhc, "post", side_effect=fake_post),
+        ):
+            first = boundary.materialize(
+                case.hidden, case.batch, consume=False, next=None
+            )
+            # The closed-seam fallback hands post routed+shared exactly once ...
+            torch.testing.assert_close(seen[-1], original_y + shared, atol=0, rtol=0)
+            # ... non-inplace, so the pending routed rows stay pristine for re-read.
+            torch.testing.assert_close(
+                case.pending.value.routed, original_y, atol=0, rtol=0
+            )
+            self.assertIs(case.stream.pending, case.pending)
+            second = boundary.materialize(
+                case.hidden, case.batch, consume=True, next=None
+            )
+        # The second read adds shared once again, never twice.
+        self.assertEqual(len(seen), 2)
+        torch.testing.assert_close(seen[-1], original_y + shared, atol=0, rtol=0)
+        torch.testing.assert_close(case.y, original_y, atol=0, rtol=0)
+        self.assertIsNone(case.stream.pending)
+        self.assertIs(first.residual, sentinel)
+        self.assertIs(second.residual, sentinel)
 
     def test_rejections_keep_pending_for_regular_path(self):
         from sglang.kernels.ops.embeddings import engram_gate

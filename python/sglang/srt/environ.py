@@ -2269,6 +2269,10 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    # Fold the MegaMoE shared-expert residual add into the shifted MegaMHC boundary
+    # kernel on SAIL (DeepGEMM shared_expert extension). Enabled by default on SAIL;
+    # set to 0 to restore the explicit in-place add.
+    SGLANG_SAIL_OPT_DSV41_MEGA_MHC_SHARED_ADD = EnvBool(_default_sail)
     # Strict-BF16 SAIL DSpark draft: route pure-SWA draft attention through the
     # fused MegaAttention BF16 decode path. Enabled by default on SAIL SM89+; set
     # to 0 to opt out. The flag alone does not select the fused path: it also

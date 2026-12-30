@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.kernels.ops.layernorm.mhc_mega import mega_mhc_supports_shared_expert
 from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -57,6 +58,17 @@ logger = logging.getLogger(__name__)
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
 _is_sail = is_sail()
+
+
+class DeferredSharedOutput(NamedTuple):
+    """Routed rows plus a replicated shared add deferred to the MegaMHC seam.
+
+    A lightweight carrier private to the MegaMoE deferral path; it deliberately
+    does not subclass MoEOutput/MergedMoEOutput so the transport's completion
+    path never mistakes a real MoE output for a deferred shared add."""
+
+    routed: torch.Tensor
+    shared: torch.Tensor
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -357,7 +369,8 @@ def forward_mega_moe(
     hidden_states: torch.Tensor,
     forward_batch: Optional[ForwardBatch] = None,
     input_ids_global: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    leave_output_sum: bool = False,
+) -> torch.Tensor | DeferredSharedOutput:
     if _use_amd_flydsl_mega_moe():
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             forward_mega_moe as forward_flydsl_mega_moe,
@@ -400,6 +413,14 @@ def forward_mega_moe(
         current_stream.wait_stream(moe.alt_stream)
 
     if shared_output is not None:
+        if (
+            leave_output_sum
+            and _is_sail
+            and envs.SGLANG_SAIL_OPT_DSV41_MEGA_MHC_SHARED_ADD.get()
+            and mega_mhc_supports_shared_expert()
+        ):
+            # Defer the replicated shared add to the MegaMHC boundary seam.
+            return DeferredSharedOutput(y, shared_output)
         y.add_(shared_output)
     return y
 

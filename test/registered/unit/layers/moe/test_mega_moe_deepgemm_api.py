@@ -2103,6 +2103,67 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 mma_type="fp8xfp4",
             )
 
+    def test_forward_mega_moe_defers_or_adds_shared_once(self):
+        # Medium #2: the producer defers the replicated shared add only when every
+        # gate holds; otherwise it adds shared into the routed rows exactly once.
+        from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
+
+        hidden = torch.randn(3, 4, dtype=torch.bfloat16)
+        routed = torch.randn(3, 4, dtype=torch.bfloat16)
+        shared = torch.randn(3, 4, dtype=torch.bfloat16)
+        original = routed.clone()
+        expected = original + shared
+        moe = SimpleNamespace(
+            alt_stream=None,
+            mega_shared_l1_weights=None,
+            num_fused_shared_experts=0,
+            experts=SimpleNamespace(),
+            _forward_shared_experts=lambda hs: shared,
+        )
+
+        def run(leave_output_sum, *, sail, flag, probe):
+            rows = routed.clone()
+            with (
+                patch.object(mega_moe, "_use_amd_flydsl_mega_moe", return_value=False),
+                patch.object(
+                    mega_moe,
+                    "_record_mega_moe_recv_counts",
+                    return_value=nullcontext(),
+                ),
+                patch.object(mega_moe, "_run_mega_routed", return_value=rows),
+                patch.object(mega_moe, "_is_sail", sail),
+                patch.object(
+                    mega_moe, "mega_mhc_supports_shared_expert", return_value=probe
+                ),
+                envs.SGLANG_SAIL_OPT_DSV41_MEGA_MHC_SHARED_ADD.override(flag),
+            ):
+                out = mega_moe.forward_mega_moe(
+                    moe, hidden, leave_output_sum=leave_output_sum
+                )
+            return out, rows
+
+        # Enabled: a lightweight carrier rides the seam, routed rows untouched.
+        out, rows = run(True, sail=True, flag=True, probe=True)
+        self.assertIsInstance(out, DeferredSharedOutput)
+        self.assertIs(out.routed, rows)
+        self.assertIs(out.shared, shared)
+        torch.testing.assert_close(rows, original, atol=0, rtol=0)
+
+        # Each off-gate restores a plain tensor with shared added exactly once.
+        off_gates = [
+            dict(leave_output_sum=False, sail=True, flag=True, probe=True),
+            dict(leave_output_sum=True, sail=False, flag=True, probe=True),
+            dict(leave_output_sum=True, sail=True, flag=False, probe=True),
+            dict(leave_output_sum=True, sail=True, flag=True, probe=False),
+        ]
+        for gates in off_gates:
+            with self.subTest(**gates):
+                out, rows = run(**gates)
+                self.assertIsInstance(out, torch.Tensor)
+                self.assertNotIsInstance(out, DeferredSharedOutput)
+                self.assertIs(out, rows)
+                torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()
