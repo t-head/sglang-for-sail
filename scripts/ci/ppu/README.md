@@ -383,16 +383,94 @@ The local collective GID stays separate from Mooncake. Before starting any serve
 
 Each worker tries its best local device group for a common address family. The first choice maximizes the minimum NIC count across workers, then total NIC count, with IPv6 preferred on a tie. Each Prefill worker writes a byte to each Decode worker using Mooncake. Every prefill-to-decode transfer must be verified before model loading. A failed probe retries the other common family if available. Check the `multinode_network` phase and per-rank `runtime.log` for candidates and selected settings. The server uses the verified `MC_GID_INDEX`, `MC_IB_PORT` and device list.
 
-### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
+### Operator caches for Recipe jobs
 
-The cache component is maintained on `sail_ci_cd` under
-`scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
-trusted runner directory, then stages the worker files from that checkout into
-the Pod source bundle. The runner uses that same checkout to publish after
-result validation. Release workflow triggers accept `release/**`; protected
-pushes publish only for their own ref.
+The trusted component on `sail_ci_cd` lives under `scripts/ci/ppu/deepgemm/`.
+The release workflow enables DeepGEMM, RTC, Triton, FlashInfer and TileLang
+for Fast Sanity, Light Perf, Model Sanity and E2E Perf. Each eligible job
+stages worker code from the default branch. The publisher uses a separate
+trusted checkout.
 
-With a pinned runtime digest, the runner looks under its private scratch root
+#### Shared snapshots
+
+Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to the absolute path
+of the common parent of `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
+`tilelang/`. Choose a directory under one of the read-only NAS roots in the
+[pinned Cluster Run mount policy](https://github.com/t-head/ci-infra/blob/497f428746aa63fa29d2035c2f2063a7c64aad6a/cluster-run/README.md).
+Compute Pods cannot restore snapshots outside those mounts. The workflow
+adds writable scratch mounts only. Leave the variable unset to retain the per-branch
+DeepGEMM cache. No private Cluster Run settings or configuration digest
+changes are required. Actions variables may appear in logs.
+
+The CPU runner only prepares mounts and validates evidence. Compute Pods read
+snapshots from the read-only NAS root. They write to separate private
+directories under `<operator>/.ci-runs/<run>-<attempt>/<tier>/<board>/<model>/`.
+The five siblings are `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
+`tilelang/`. Each mounts its own scratch at `/recipe-jit/<operator>`.
+Ranks and Light Perf cases have distinct worker directories. Paired prefill
+and decode cases exchange hard links through a temporary directory on the
+same private DeepGEMM mount. Exports stay in their operator's mount until
+publication. A trusted publisher Pod has write access to the `v1/`
+directory under each enabled operator. A separate cleanup Pod removes this
+attempt's scratch for the tier in every selected library, including failed and cancelled cases.
+
+For privileged workers that require host networking, enforce read-only
+snapshot access at the storage layer. A read-only bind mount alone cannot
+provide that guarantee for privileged containers.
+
+The worker resolves the SDK and board at runtime. Except for SDK-bundled RTC,
+each operator also uses its exact installed library version. Prebuilt
+snapshots use `<operator>/v1/<sdk>/<library>/<board>/current`, omitting
+`<library>` for RTC. FlashInfer adds `images/<digest-hex>/` before `current`
+to separate runtime toolchains. An offline FlashInfer seed at the original
+path needs matching image and manifest data in `seed.json`. Keep the
+relative links and hidden directories intact.
+The worker points `TRITON_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE` and
+`TILELANG_CACHE_DIR` at private copies, relocating indexes before launch.
+Each operator has its own snapshot history, integrity checks and rollback. A
+failed restore disables export for that operator. Successful protected pushes
+can populate an empty store and add missing keys.
+
+Scheduled and manual jobs can also publish when the approval gate identifies
+the tested SHA as protected. Nested jobs recheck the approved branch and
+its pinned commit together. An ordinary branch cannot gain publication
+rights by sharing a commit with a protected branch. A protected dispatcher
+alone is insufficient.
+The gate checks the current protected branch head even on push and rerun.
+After a successful evidence download, maintenance selects passing cases and
+rechecks that same branch immediately before starting the publisher. A moved
+head, lost protection, failed lookup or failed download skips publication
+without disabling cleanup.
+A stale same-branch rerun or a partial rerun reusing an earlier approval
+runs read-only. If the branch lookup fails, an already authorized same-ref
+job can still run read-only. Cross-branch jobs still require approval.
+PRs, unprotected targets, image-only runs and externally supplied wheels
+cannot publish shared keys. The workflow defining the build and maintenance
+jobs must run from this repository at the approved commit. The default
+branch's Nightly entry points can call that release workflow to build a
+fresh wheel. Only a protected `pr-test-ppu.yml` caller at the same commit
+can supply its `ppu-build` output directly.
+
+Multi-node workers export to separate rank directories. After the
+matrix finishes, the maintenance job selects passing evidence from the
+current attempt and publishes only those deltas. Each eligible launch has
+a fresh `cache_invocation` ID. The CPU runner attaches it to passing evidence
+and verifies it again before upload. The publisher accepts only that launch's
+exports. Missing IDs disable publication. Maintenance
+uses the default digest-pinned image and trusted code from the release workflow
+and default branch. Before requesting shared scratch, each worker launcher
+checks that the trusted default image is pinned by digest. An explicit test
+image cannot satisfy this check. Without a pinned maintenance image, tests
+use Pod-local JIT storage and skip shared restore, publication and cleanup.
+The maintenance outcome is separate from the recipe verdict.
+See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
+for storage permissions, runtime version detection, retention and rollback.
+
+#### Default per-branch cache
+
+With the shared root unset, the existing single-node Fast Sanity and Light
+Perf behavior applies. With a pinned runtime digest, the runner looks under
+its private scratch root
 in `.deepgemm-seeds-v2/<scope>/<digest>/<board>/<card-count>/<model>/` for Fast Sanity.
 For Light Perf the path is
 `.deepgemm-seeds-v2/<scope>/light_perf/<digest>/<board>/<card-count>/<model>/<case-id>/`.

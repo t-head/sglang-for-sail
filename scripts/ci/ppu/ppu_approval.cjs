@@ -121,6 +121,21 @@ async function approvedPullRequest(github, context, label, ref) {
   return {approved: true, sha: pr.head.sha, targetBranch};
 }
 
+// Keep permission to run a job separate from permission to publish its kernels.
+async function approvedCaller(github, context, branch) {
+  const readOnly = {approved: true, sha: context.sha};
+  if (process.env.GITHUB_REF_PROTECTED !== "true") return readOnly;
+  // GitHub reruns keep the original event SHA even if the branch has moved.
+  try {
+    const target = await approvedTargetBranch(github, context.repo, branch);
+    return target.protectedTarget && target.sha === context.sha ? target : readOnly;
+  } catch {
+    // Execution was authorized before this optional cache publication check.
+    console.warn("Could not verify the protected branch head. Skipping cache publication.");
+    return readOnly;
+  }
+}
+
 async function approvedTargetBranch(github, repo, branch) {
   let target;
   try {
@@ -131,7 +146,9 @@ async function approvedTargetBranch(github, repo, branch) {
   }
   const sha = target.commit?.sha || "";
   if (target.name !== branch || !isSha(sha)) return DENIED;
-  if (target.protected === true) return {approved: true, sha};
+  if (target.protected === true) {
+    return {approved: true, sha, protectedTarget: true, protectedBranch: target.name};
+  }
   return branch === "yuhe/v1.0.0" && await trustedBranchHead(github, repo, branch, sha)
     ? {approved: true, sha}
     : DENIED;
@@ -141,24 +158,43 @@ function isTrustedReleaseBranchName(branch) {
   return branch === "yuhe/v1.0.0" || branch.startsWith("release/");
 }
 
-async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
-  // The default-branch dispatcher calls the release workflow with a release branch
-  // or forwards a previously pinned 40-char SHA into a nested reusable workflow.
+async function approvedCrossBranchTarget(github, repo, ref, workflowSha, sourceBranch) {
+  // Recheck the original branch and its pinned head. Another branch with the
+  // same SHA must neither grant nor suppress permission to publish snapshots.
+  if (sourceBranch) {
+    if (!isSha(ref) || !isTrustedReleaseBranchName(sourceBranch)) return DENIED;
+    const target = await approvedTargetBranch(github, repo, sourceBranch);
+    return target.sha === ref ? target : DENIED;
+  }
   if (isTrustedReleaseBranchName(ref)) {
-    return approvedTargetBranch(github, repo, ref);
+    const target = await approvedTargetBranch(github, repo, ref);
+    return target.approved ? {...target, sourceBranch: ref} : DENIED;
   }
   if (!isSha(ref)) return DENIED;
   const yuhe = await approvedTargetBranch(github, repo, "yuhe/v1.0.0");
-  if (yuhe.approved && yuhe.sha === ref) return yuhe;
-  if (workflowSha === ref && await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
-    return {approved: true, sha: ref};
+  const matchesYuhe = yuhe.approved && yuhe.sha === ref;
+  if (matchesYuhe && !yuhe.protectedTarget) return yuhe;
+  const readOnly = {approved: true, sha: ref};
+  if (!matchesYuhe && workflowSha === ref && await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
+    return readOnly;
   }
-  const protectedBranches = await github.paginate(github.rest.repos.listBranches, {
-    ...repo, protected: true, per_page: 100,
-  });
-  return protectedBranches.some(item => item.name.startsWith("release/") && item.commit?.sha === ref)
-    ? {approved: true, sha: ref}
-    : DENIED;
+  // A bare SHA can authorize execution without identifying a unique publisher.
+  let protectedBranches;
+  try {
+    protectedBranches = await github.paginate(github.rest.repos.listBranches, {
+      ...repo, protected: true, per_page: 100,
+    });
+  } catch (error) {
+    if (matchesYuhe) return readOnly;
+    throw error;
+  }
+  const matching = protectedBranches.filter(item =>
+    isTrustedReleaseBranchName(item.name) && item.commit?.sha === ref &&
+    (item.name !== "yuhe/v1.0.0" || matchesYuhe));
+  if (!matching.length && !matchesYuhe) return DENIED;
+  if (matching.length !== 1 || (matchesYuhe && matching[0].name !== yuhe.protectedBranch)) return readOnly;
+  const branch = matching[0].name;
+  return {approved: true, sha: ref, protectedTarget: true, protectedBranch: branch, sourceBranch: branch};
 }
 
 async function approvedReleaseHistoryTarget(github, repo, branch, sha) {
@@ -181,7 +217,7 @@ async function approvedReleaseHistoryTarget(github, repo, branch, sha) {
 
 async function resolve({
   github, context, label, ref = "", workflowSha = "", allowedDispatchBots = "",
-  allowReleaseTarget = false,
+  allowReleaseTarget = false, sourceBranch = "",
 }) {
   const {owner, repo} = context.repo;
   if (owner.toLowerCase() !== "t-head" || repo.toLowerCase() !== "sglang-for-sail" ||
@@ -193,7 +229,7 @@ async function resolve({
   if (label === "run-ci-cpu-unit") return DENIED;
   if (!context.ref.startsWith("refs/heads/") || !isSha(context.sha)) return DENIED;
   const branch = context.ref.slice("refs/heads/".length);
-  const ownRef = !ref || ref === context.sha || ref === context.ref || ref === branch;
+  const ownRef = !sourceBranch && (!ref || ref === context.sha || ref === context.ref || ref === branch);
   if (context.eventName === "workflow_dispatch") {
     const allowedBots = parseAllowedDispatchBots(
       allowedDispatchBots || process.env.PPU_CI_ALLOWED_DISPATCH_BOTS || "",
@@ -220,30 +256,28 @@ async function resolve({
     }
     if (ownRef) {
       if (!actorAuth.isBot && !rerunnerIsBot) {
-        return {approved: true, sha: context.sha};
+        return approvedCaller(github, context, branch);
       }
       if (!isTrustedReleaseBranchName(branch)) return DENIED;
       const target = await approvedTargetBranch(github, context.repo, branch);
-      return target.approved && target.sha === context.sha
-        ? {approved: true, sha: context.sha}
-        : DENIED;
+      return target.approved && target.sha === context.sha ? target : DENIED;
     }
     if (allowReleaseTarget && ["run-ci-ppu", "run-ci-ppu-multinode"].includes(label) &&
         !actorAuth.isBot && !rerunnerIsBot) {
       // A manual UT or Light Perf run can select an approved release head from
       // a different workflow branch. Do not accept historical workflow SHAs here.
-      return approvedCrossBranchTarget(github, context.repo, ref);
+      return approvedCrossBranchTarget(github, context.repo, ref, undefined, sourceBranch);
     }
     if (!["main", "sail_ci_cd"].includes(branch)) return DENIED;
     const {data: repository} = await github.rest.repos.get(context.repo);
     if (repository.default_branch !== branch) return DENIED;
-    return approvedCrossBranchTarget(github, context.repo, ref, workflowSha);
+    return approvedCrossBranchTarget(github, context.repo, ref, workflowSha, sourceBranch);
   }
   const isProtectedCaller = process.env.GITHUB_REF_PROTECTED === "true";
   if (context.eventName === "push") {
     if (!ownRef) return DENIED;
     if (isProtectedCaller || (branch === "sail_ci_cd" && await trustedBranchHead(github, context.repo, branch, context.sha))) {
-      return {approved: true, sha: context.sha};
+      return approvedCaller(github, context, branch);
     }
     return DENIED;
   }
@@ -254,13 +288,26 @@ async function resolve({
       !(branch === "sail_ci_cd" && await trustedBranchHead(github, context.repo, branch, context.sha))) {
     return DENIED;
   }
-  if (ownRef) return {approved: true, sha: context.sha};
-  return approvedCrossBranchTarget(github, context.repo, ref, workflowSha);
+  if (ownRef) return approvedCaller(github, context, branch);
+  return approvedCrossBranchTarget(github, context.repo, ref, workflowSha, sourceBranch);
 }
 
 async function ppuApproved(args) {
   return (await resolve(args)).approved;
 }
 
+// The matrix may outlive the approval. Check only the original branch, never
+// another branch that happens to point to the same commit.
+async function canPublishCache({github, repo, branch, sha, protectedSha}) {
+  if (!branch || !isSha(sha) || sha !== protectedSha) return false;
+  try {
+    const {data} = await github.rest.repos.getBranch({...repo, branch});
+    return data.name === branch && data.protected === true && data.commit?.sha === sha;
+  } catch {
+    return false;
+  }
+}
+
+ppuApproved.canPublishCache = canPublishCache;
 ppuApproved.resolve = resolve;
 module.exports = ppuApproved;

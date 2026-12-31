@@ -2824,8 +2824,20 @@ def run_light_perf(policy_path, assets_map, queue_s):
                 "light_perf requires local model and tokenizer directories"
             )
 
-    # Keep prefill kernels on this worker until the paired decode has finished.
-    with tempfile.TemporaryDirectory(prefix="sglang-prefill-") as handoff:
+    # The bridge tracks borrowed kernels by inode. recipe_container.sh puts
+    # this directory on the private DeepGEMM mount, outside either case's
+    # cleanup scope. Legacy workers keep both case caches under TMPDIR.
+    handoff_root = None
+    pod = REPO_ROOT / ".ppu-deepgemm-seed/POD"
+    if (
+        os.environ.get("PPU_CI_DEEPGEMM_SEED_MODE") == "per_case"
+        and pod.is_file()
+        and pod.read_text().strip() == "operator-mounts"
+    ):
+        handoff_root = os.environ.get("DG_JIT_CACHE_DIR")
+    with tempfile.TemporaryDirectory(
+        prefix="sglang-prefill-", dir=handoff_root
+    ) as handoff:
         return _run_light_perf_cases(cases, plans, queue_s, Path(handoff).resolve())
 
 

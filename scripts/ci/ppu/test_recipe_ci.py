@@ -1212,6 +1212,64 @@ class TestLightPerf(unittest.TestCase):
                                     argv,
                                 )
 
+    def test_light_perf_handoff_lives_on_private_pod_mount_until_decode(self):
+        policy = DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            pod = root / ".ppu-deepgemm-seed/POD"
+            pod.parent.mkdir()
+            mount = root / "recipe-jit/deepgemm"
+            jit = mount / "sglang-ci/model/deepgemm"
+            jit.mkdir(parents=True)
+            local = root / "tmp"
+            local.mkdir()
+            with (
+                patch("recipe_runner.REPO_ROOT", root),
+                patch("recipe_runner.RESULTS", root / "results"),
+                patch("tempfile.tempdir", str(local)),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PPU_CI_DEEPGEMM_SEED_MODE": "per_case",
+                        "DG_JIT_CACHE_DIR": str(jit),
+                        "RECIPE_PPU_COUNT": "1",
+                    },
+                ),
+                patch(
+                    "recipe_runner.cached_model_path",
+                    return_value=(directory, "a" * 40),
+                ),
+                patch("recipe_runner._run_light_perf_cases") as run,
+            ):
+                # A legacy worker keeps its case caches under TMPDIR.
+                run_light_perf(policy, None, 0)
+                self.assertEqual(run.call_args.args[3].parent, local)
+                pod.write_text("operator-mounts\n")
+                run_light_perf(policy, None, 0)
+                first = run.call_args.args[3]
+                self.assertEqual(first.parent, jit)
+                self.assertFalse(first.exists())
+
+                sibling = mount / "worker-0-prefill"
+                sibling.mkdir()
+                binary = sibling / "kernel.cubin"
+                binary.write_bytes(b"compiled")
+
+                def fail_decode(cases, plans, queue_s, handoff):
+                    (handoff / "0").mkdir()
+                    os.link(binary, handoff / "0/kernel.cubin")
+                    raise RuntimeError("decode failed")
+
+                run.side_effect = fail_decode
+                with self.assertRaisesRegex(RuntimeError, "decode failed"):
+                    run_light_perf(policy, None, 0)
+                second = run.call_args.args[3]
+                self.assertEqual(second.parent, jit)
+                self.assertNotEqual(first, second)
+                self.assertFalse(second.exists())
+                self.assertEqual(binary.stat().st_nlink, 1)
+                self.assertTrue(jit.is_dir())
+
     def _run_deepgemm_case(self, root, artifacts, case, code):
         return subprocess.check_output(
             [
@@ -1279,7 +1337,9 @@ for name in ("shared", "needed", "unused"):
                 "decode",
                 """
 assert (cache / "kernel.shared/kernel.cubin").read_text() == "decode"
-assert (cache / "kernel.needed/kernel.cubin").read_text() == "prefill"
+borrowed = cache / "kernel.needed/kernel.cubin"
+assert borrowed.samefile("handoff/cache/kernel.needed/kernel.cubin")
+assert borrowed.read_text() == "prefill"
 """,
             )
             if publishing:
@@ -3279,6 +3339,55 @@ class RunEvidenceTest(unittest.TestCase):
                     self.assertEqual(result["failure_phase"], "private_retention")
                     self.assertFalse(result["private_retention"])
                 validate(result)
+
+    def test_cache_evidence_is_bound_to_the_trusted_prepare_invocation(self):
+        invocation = "a" * 32
+        stale = "b" * 32
+        record = fast_result()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                PPU_CI_SOURCE_SHA=record["source_sha"],
+                MODEL_KEY=record["model"],
+                TIER=record["tier"],
+                PPU_CI_BOARD="ZW-M890P",
+                PPU_CI_CACHE_INVOCATION=invocation,
+            ),
+        ):
+            root = Path(tmp)
+            artifact = root / "recipe.json"
+            summary = root / "summary"
+            console = io.StringIO()
+            for worker_id in (invocation, stale):
+                with self.assertRaises(ValueError):
+                    publish(
+                        dict(record, cache_invocation=worker_id),
+                        artifact,
+                        summary,
+                        console,
+                    )
+            self.assertFalse(artifact.exists())
+            publish(record, artifact, summary, console)
+            evidence = json.loads(artifact.read_text())
+            self.assertEqual(evidence, dict(record, cache_invocation=invocation))
+            for bad in ("", "a" * 31, "a" * 33, "../bad", None):
+                with self.assertRaises(ValueError):
+                    validate(dict(record, cache_invocation=bad))
+            with (
+                patch.object(
+                    sys, "argv", ["recipe_publish.py", "--verify-only", str(artifact)]
+                ),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(publish_recipe(), 0)
+                os.environ["PPU_CI_CACHE_INVOCATION"] = stale
+                self.assertEqual(publish_recipe(), 1)
+                artifact.write_text(json.dumps(record))
+                self.assertEqual(publish_recipe(), 1)
+                # Historical read-only workflows have no cache invocation.
+                del os.environ["PPU_CI_CACHE_INVOCATION"]
+                self.assertEqual(publish_recipe(), 0)
 
     def test_fast_evidence_accepts_direct_full_and_previous_fallback(self):
         result = fast_result()
@@ -13470,6 +13579,127 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         }
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
+    def test_unpinned_maintenance_uses_only_pod_local_jit(self):
+        for default in ("", "registry.internal/team/sglang:latest"):
+            with self.subTest(default=default), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                staging = root / "staging"
+                staging.mkdir()
+                ws, _, _, output, env, _ = self._setup_cluster_test_env(root, staging)
+                scripts = ws / "scripts/ci/ppu"
+                (scripts / "recipe_bundle.py").write_text('print("a"*64)\n')
+                (scripts / "deepgemm").mkdir()
+                (scripts / "deepgemm/runner.sh").write_text("exit 99\n")
+                env.update(
+                    GITHUB_EVENT_NAME="workflow_dispatch",
+                    PPU_CI_OPERATOR_CACHE_ROOT=str(root / "unmounted"),
+                    PPU_CI_DEEPGEMM_PODS="true",
+                    PPU_CI_K8S_RUNTIME_DIGEST=default,
+                )
+                # An explicit test digest must not qualify the maintenance image.
+                result = subprocess.run(
+                    ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Pod-local JIT only", result.stdout)
+                fields = _parse_github_output(output)
+                self.assertEqual(fields["ready"], "true")
+                self.assertIn(env["PPU_CI_RUNTIME_IMAGE_DIGEST"], fields["image"])
+                self.assertIn("mkdir -p /recipe-jit && ", fields["command"])
+                worker = _parse_extra_env(fields["extra_env"])
+                self.assertNotIn("PPU_CI_DEEPGEMM_SEED_MODE", worker)
+                (evidence,) = fields["host_volumes"].split(",")
+                self.assertTrue(
+                    evidence.endswith(
+                        ":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw"
+                    )
+                )
+                self.assertFalse((ws / ".ppu-deepgemm-seed").exists())
+                self.assertFalse((ws / ".ppu-deepgemm-runtime").exists())
+
+    def test_snapshot_backend_mounts_worker_scratch_without_a_runner_mount(self):
+        source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not source or not (Path(source) / "snapshot_pod.py").is_file():
+            self.skipTest("Snapshot Pod component checkout is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            staging = root / "staging"
+            staging.mkdir()
+            ws, _, _, output, env, run_id = self._setup_cluster_test_env(root, staging)
+            scripts = ws / "scripts/ci/ppu"
+            shutil.copytree(source, scripts / "deepgemm")
+            (scripts / "recipe_bundle.py").write_text('print("a"*64)\n')
+            cache_root = root / "unmounted"
+            env.update(
+                GITHUB_EVENT_NAME="workflow_dispatch",
+                PPU_CI_OPERATOR_CACHE_ROOT=str(cache_root),
+                PPU_CI_OPERATOR_CACHES="deepgemm,rtc,triton,flashinfer,tilelang",
+                PPU_CI_DEEPGEMM_PODS="true",
+                PPU_CI_DEEPGEMM_PROTECTED_SHA=env["PPU_CI_SOURCE_SHA"],
+            )
+            result = subprocess.run(
+                ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            fields = _parse_github_output(output)
+            worker = _parse_extra_env(fields["extra_env"])
+            self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], "shared_update")
+            invocation = fields["cache_invocation"]
+            self.assertRegex(invocation, r"^[0-9a-f]{32}$")
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/INVOCATION").read_text().strip(), invocation
+            )
+            context = Path(env["RUNNER_TEMP"]) / "ppu-cluster-context.json"
+            self.assertEqual(
+                json.loads(context.read_text())["cache_invocation"], invocation
+            )
+            *scratch, evidence = fields["host_volumes"].split(",")
+            names = env["PPU_CI_OPERATOR_CACHES"].split(",")
+            # The shared component can also bind a child of this case's
+            # FlashInfer workspace at the offline compiler's original path.
+            # Neither layout may expose any extra host directory to the worker.
+            case = f"{run_id}-1/fast_sanity/ZW-M890P/glm-5.3"
+            expected = [
+                f"{cache_root}/{name}/.ci-runs/{case}:/recipe-jit/{name}:rw"
+                for name in names
+            ]
+            if len(scratch) == len(names) + 1:
+                expected.append(
+                    f"{cache_root}/flashinfer/.ci-runs/{case}/offline:/tmp/axmerged:rw"
+                )
+            self.assertCountEqual(scratch, expected)
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/POD").read_text().strip(), "operator-mounts"
+            )
+            self.assertTrue(
+                evidence.endswith(":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw")
+            )
+            self.assertFalse(cache_root.exists())
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/OPERATORS").read_text().strip(),
+                "deepgemm,rtc,triton,flashinfer,tilelang",
+            )
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/ROOT").read_text().strip(), str(cache_root)
+            )
+            self.assertTrue((ws / ".ppu-deepgemm-runtime/operator_cache.py").is_file())
+            self.assertFalse(
+                (ws / ".ppu-deepgemm-runtime/publish_operator_snapshot.py").exists()
+            )
+            self.assertTrue((ws / ".ppu-deepgemm-runtime/native_cache.py").is_file())
+            for name in names:
+                self.assertNotIn(str(cache_root / name / "v1"), fields["host_volumes"])
+
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
         if not source or not (Path(source) / "runner.sh").is_file():
@@ -13519,6 +13749,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 ws, _, tools, _, env, run_id = self._setup_cluster_test_env(
                     job, staging
                 )
+                env.pop("PPU_CI_OPERATOR_CACHE_ROOT", None)
                 scripts = job / "trusted/scripts/ci/ppu"
                 shutil.copytree(ws / "scripts/ci/ppu", scripts)
                 shutil.copytree(component, scripts / "deepgemm")
