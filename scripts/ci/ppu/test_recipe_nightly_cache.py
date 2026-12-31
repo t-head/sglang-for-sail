@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 from recipe_cluster_config import load_settings
-from test_recipe_pd_workflow import rendered
+from test_recipe_pd_workflow import job_enabled, rendered
 
 WORKFLOWS = Path(__file__).resolve().parents[3] / ".github/workflows"
 
@@ -19,26 +19,24 @@ def workflow(name):
 
 
 class NightlyCacheTest(unittest.TestCase):
-    def test_snapshot_root_comes_from_the_actions_variable(self):
+    def test_operator_cache_root_comes_from_the_actions_variable(self):
         nightly = workflow("nightly-test-ppu.yml")
         self.assertEqual(
             nightly["env"]["PPU_CI_OPERATOR_CACHES"],
             "deepgemm,rtc,triton,flashinfer,tilelang",
         )
-        self.assertEqual(
-            nightly["env"]["PPU_CI_OPERATOR_CACHE_ROOT"],
-            "${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}",
-        )
+        key = "PPU_CI_OPERATOR_CACHE_ROOT"
+        self.assertEqual(nightly["env"][key], "${{ vars.PPU_CI_OPERATOR_CACHE_ROOT }}")
         maintenance = nightly["jobs"]["deepgemm-maintenance"]
-        self.assertIn(
-            "vars.PPU_CI_OPERATOR_CACHE_ROOT != '' || vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT != ''",
-            maintenance["if"],
-        )
-        key = "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"
-        self.assertEqual(
-            nightly["env"][key], "${{ vars.PPU_CI_DEEPGEMM_SNAPSHOT_ROOT }}"
-        )
-        for name in ("recipe-sanity", "recipe-sanity-810e", "recipe-sanity-multinode"):
+        needs = {
+            "plan": {"result": "success", "outputs": {"tier": "fast_sanity"}},
+            "recipe-sanity": {"result": "success"},
+            "recipe-sanity-810e": {"result": "skipped"},
+            "recipe-sanity-multinode": {"result": "skipped"},
+        }
+        self.assertFalse(job_enabled(maintenance, {"vars": {}}, needs))
+        self.assertTrue(job_enabled(maintenance, {"vars": {key: "/cache"}}, needs))
+        for name in (*needs, "deepgemm-maintenance"):
             with self.subTest(job=name):
                 job = nightly["jobs"][name]
                 self.assertNotIn(key, job.get("env", {}))
@@ -50,7 +48,6 @@ class NightlyCacheTest(unittest.TestCase):
             directory = Path(tmp)
             config = directory / "config.json"
             for key in (
-                "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT",
                 "PPU_CI_OPERATOR_CACHE_ROOT",
                 "PPU_CI_OPERATOR_CACHES",
                 "PPU_CI_DEEPGEMM_SDK",

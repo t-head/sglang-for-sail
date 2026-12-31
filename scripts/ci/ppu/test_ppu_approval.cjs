@@ -13,6 +13,19 @@ const other = "b".repeat(40);
 const yuheSha = "c".repeat(40);
 const base = "release/v0.5.23";
 
+async function checkCallerProtection(request, sha) {
+  const original = process.env.GITHUB_REF_PROTECTED;
+  try {
+    process.env.GITHUB_REF_PROTECTED = "false";
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha});
+    process.env.GITHUB_REF_PROTECTED = "true";
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha, protectedTarget: true});
+  } finally {
+    if (original === undefined) delete process.env.GITHUB_REF_PROTECTED;
+    else process.env.GITHUB_REF_PROTECTED = original;
+  }
+}
+
 function fixture(label = "run-ci-ppu") {
   const repo = {owner: "t-head", repo: "sglang-for-sail", defaultBranch: "main"};
   const pr = {
@@ -456,19 +469,6 @@ test("manual E2E performance pins full SHAs from protected release history only"
   f.github.rest.repos.getBranch = async () => ({data: {name: branch, protected: false, commit: {sha: head}}});
   await assert.rejects(approved.resolve(request(head)), invalid);
 });
-
-async function checkCallerProtection(request, sha) {
-  const original = process.env.GITHUB_REF_PROTECTED;
-  try {
-    process.env.GITHUB_REF_PROTECTED = "false";
-    assert.deepEqual(await approved.resolve(request), {approved: true, sha});
-    process.env.GITHUB_REF_PROTECTED = "true";
-    assert.deepEqual(await approved.resolve(request), {approved: true, sha, protectedTarget: true});
-  } finally {
-    if (original === undefined) delete process.env.GITHUB_REF_PROTECTED;
-    else process.env.GITHUB_REF_PROTECTED = original;
-  }
-}
 
 test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
   const f = fixture();

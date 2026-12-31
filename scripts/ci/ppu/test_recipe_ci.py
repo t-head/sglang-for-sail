@@ -13530,11 +13530,10 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             scripts = ws / "scripts/ci/ppu"
             shutil.copytree(source, scripts / "deepgemm")
             (scripts / "recipe_bundle.py").write_text('print("a"*64)\n')
-            store = root / "unmounted" / "deepgemm"
+            cache_root = root / "unmounted"
             env.update(
                 GITHUB_EVENT_NAME="workflow_dispatch",
-                PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(root / "old/deepgemm"),
-                PPU_CI_OPERATOR_CACHE_ROOT=str(store.parent),
+                PPU_CI_OPERATOR_CACHE_ROOT=str(cache_root),
                 PPU_CI_OPERATOR_CACHES="deepgemm,rtc,triton,flashinfer,tilelang",
                 PPU_CI_DEEPGEMM_PODS="true",
                 PPU_CI_DEEPGEMM_PROTECTED_SHA=env["PPU_CI_SOURCE_SHA"],
@@ -13558,12 +13557,12 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             # Neither layout may expose any extra host directory to the worker.
             case = f"{run_id}-1/fast_sanity/ZW-M890P/glm-5.3"
             expected = [
-                f"{store.parent}/{name}/.ci-runs/{case}:/recipe-jit/{name}:rw"
+                f"{cache_root}/{name}/.ci-runs/{case}:/recipe-jit/{name}:rw"
                 for name in names
             ]
             if len(scratch) == len(names) + 1:
                 expected.append(
-                    f"{store.parent}/flashinfer/.ci-runs/{case}/offline:/tmp/axmerged:rw"
+                    f"{cache_root}/flashinfer/.ci-runs/{case}/offline:/tmp/axmerged:rw"
                 )
             self.assertCountEqual(scratch, expected)
             self.assertEqual(
@@ -13572,24 +13571,21 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             self.assertTrue(
                 evidence.endswith(":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw")
             )
-            self.assertFalse(store.parent.exists())
+            self.assertFalse(cache_root.exists())
             self.assertEqual(
                 (ws / ".ppu-deepgemm-seed/OPERATORS").read_text().strip(),
                 "deepgemm,rtc,triton,flashinfer,tilelang",
             )
             self.assertEqual(
-                (ws / ".ppu-deepgemm-seed/ROOT").read_text().strip(), str(store)
+                (ws / ".ppu-deepgemm-seed/ROOT").read_text().strip(), str(cache_root)
             )
             self.assertTrue((ws / ".ppu-deepgemm-runtime/operator_cache.py").is_file())
             self.assertFalse(
                 (ws / ".ppu-deepgemm-runtime/publish_operator_snapshot.py").exists()
             )
-            self.assertNotIn(str(store / "v1"), fields["host_volumes"])
             self.assertTrue((ws / ".ppu-deepgemm-runtime/native_cache.py").is_file())
             for name in names:
-                self.assertNotIn(
-                    str(store.parent / name / "v1"), fields["host_volumes"]
-                )
+                self.assertNotIn(str(cache_root / name / "v1"), fields["host_volumes"])
 
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
@@ -13640,6 +13636,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
                 ws, _, tools, _, env, run_id = self._setup_cluster_test_env(
                     job, staging
                 )
+                env.pop("PPU_CI_OPERATOR_CACHE_ROOT", None)
                 scripts = job / "trusted/scripts/ci/ppu"
                 shutil.copytree(ws / "scripts/ci/ppu", scripts)
                 shutil.copytree(component, scripts / "deepgemm")
