@@ -71,6 +71,23 @@ class NativeCacheTest(unittest.TestCase):
         with patch.object(os, "access", side_effect=lambda path, mode: mode != os.W_OK):
             cache.seed_shared(self.root / op.name, parent, parent / "baseline", op)
 
+    def test_cold_start_with_only_a_read_only_operator_parent(self):
+        self.root.mkdir()
+        for op in cache.operators(ALL):
+            with self.subTest(op=op.name):
+                private = self.base / op.name
+                baseline = private / "baseline"
+                with (
+                    patch.object(os, "access", return_value=True),
+                    self.assertRaises(PermissionError),
+                ):
+                    cache.seed_shared(self.root / op.name, private, baseline, op)
+                self.assertFalse(baseline.exists())
+                self.prepare(private, op)
+                self.assertEqual((baseline / "BUILD").read_text(), build(op))
+                self.assertEqual((baseline / "CURRENT").read_text(), "")
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_cold_delta_relocation_incremental_publication_and_rollback(self):
         self.root.mkdir()
         for op in NATIVE:
@@ -384,7 +401,7 @@ default {folder}/mod.so
             self.assertFalse((root / "private/cache").exists())
 
     def test_five_mounts_and_private_worker_overrides_before_import(self):
-        plan = dict(root=str(self.root / "deepgemm"), operators=ALL)
+        plan = dict(root=str(self.root), operators=ALL)
         self.assertEqual(
             set(pod.stores(plan).values()), {self.root / n for n in ALL.split(",")}
         )
@@ -427,7 +444,7 @@ test ! -e "$artifact_dir"
         stage = self.base / ".ppu-deepgemm-seed"
         stage.mkdir()
         (stage / "POD").touch()
-        (stage / "ROOT").write_text(str(self.root / "deepgemm"))
+        (stage / "ROOT").write_text(str(self.root))
         (stage / "OPERATORS").write_text(ALL + "\n")
         mounts = self.base / "mounts"
         for op in ALL.split(","):
@@ -479,7 +496,7 @@ test "$TILELANG_CACHE_DIR" = "$2/tilelang/worker-2-decode/cache"
 
     def test_maintenance_combines_only_approved_exports_by_namespace(self):
         plan = dict(
-            root=str(self.root / "deepgemm"),
+            root=str(self.root),
             operators=ALL,
             tier="light_perf",
             run="12-1",
@@ -515,7 +532,7 @@ test "$TILELANG_CACHE_DIR" = "$2/tilelang/worker-2-decode/cache"
 
     def test_maintenance_overlaps_two_operators_and_isolates_commit_failure(self):
         plan = dict(
-            root=str(self.root / "deepgemm"),
+            root=str(self.root),
             operators=ALL,
             tier="fast_sanity",
             run="12-1",

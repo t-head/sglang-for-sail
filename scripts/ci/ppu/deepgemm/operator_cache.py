@@ -30,12 +30,7 @@ def operators(names: str):
 
 
 def operator_root(root, op):
-    # Preserve the existing DeepGEMM v1 mount and its on-disk layout.
-    if op is snapshot.DeepGEMM:
-        return root
-    if root.name != "deepgemm":
-        raise ValueError("expected a DeepGEMM root under the operator store")
-    return root.parent / op.name
+    return root / op.name
 
 
 def runtime_build(op):
@@ -105,9 +100,8 @@ def configure_rtc(private: Path):
 def seed_shared(root, target, baseline, op):
     build = runtime_build(op)
     store = store_for(root, build, os.environ["PPU_CI_BOARD"], op)
-    # A sibling operator root may not exist until the first DirectoryOrCreate
-    # publisher mount. Require its parent to be mounted read-only in that case.
-    mount = root if os.path.lexists(root) or op is snapshot.DeepGEMM else root.parent
+    # Before the first publisher mount, only the read-only parent may exist.
+    mount = root if os.path.lexists(root) else root.parent
     snapshot.directory(mount)
     if os.access(mount, os.W_OK) or os.access(store, os.W_OK):
         raise PermissionError("writable worker snapshot store")
@@ -209,7 +203,7 @@ def main():
         # Compatibility path for callers without maintenance Pods.
         publish_shared(
             args.source / "deepgemm",
-            args.target,
+            operator_root(args.target, snapshot.DeepGEMM),
             os.environ["PPU_CI_BOARD"],
             snapshot.DeepGEMM,
         )

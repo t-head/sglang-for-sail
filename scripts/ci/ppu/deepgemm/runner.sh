@@ -36,20 +36,17 @@ _deepgemm_shared_target() {
             ;;
         *) return 1 ;;
     esac
-    [[ ( "${PPU_CI_DEEPGEMM_PODS:-}" == true || -d "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ) &&
+    [[ ( "${PPU_CI_DEEPGEMM_PODS:-}" == true || -d "${PPU_CI_OPERATOR_CACHE_ROOT:-}" ) &&
        "${EXPECTED_IMAGE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-    printf '%s/%s/%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" "$PPU_CI_BOARD" "$EXPECTED_IMAGE_DIGEST"
+    printf '%s/%s/%s\n' "$PPU_CI_OPERATOR_CACHE_ROOT" "$PPU_CI_BOARD" "$EXPECTED_IMAGE_DIGEST"
 }
 
 deepgemm_prepare() {
     local mode=$1 root=$2
-    if [[ -n "${PPU_CI_OPERATOR_CACHE_ROOT:-}" ]]; then
-        export PPU_CI_DEEPGEMM_SNAPSHOT_ROOT="$PPU_CI_OPERATOR_CACHE_ROOT/deepgemm"
-    fi
     local scope base_scope="" case_path target fallback="" stage worker_component
     local can_publish=false case_id case_mode seed_mode publish=""
     local -a case_ids
-    if [[ -n "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ]]; then
+    if [[ -n "${PPU_CI_OPERATOR_CACHE_ROOT:-}" ]]; then
         case "$mode" in
             fast_sanity|model_sanity|e2e_perf) ;;
             light_perf) [[ "$RECIPE_NNODES" == 1 ]] || return 0 ;;
@@ -62,7 +59,7 @@ deepgemm_prepare() {
        "$MODEL_KEY" =~ ^[a-z0-9][a-z0-9.-]*$ && "$PPU_CI_BOARD" =~ ^[A-Za-z0-9-]+$ &&
        "$RECIPE_PPU_COUNT" =~ ^[0-9]+$ ]] || return 0
     local shared_mode="" shared_target
-    if [[ -n "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ]]; then
+    if [[ -n "${PPU_CI_OPERATOR_CACHE_ROOT:-}" ]]; then
         shared_mode=private
         scope=""
     else
@@ -90,8 +87,8 @@ deepgemm_prepare() {
     if [[ -n "$shared_mode" ]]; then
         # Only pass the mount location. The Pod resolves its own build before JIT.
         mkdir -m 700 -- "$stage" || return 1
-        if [[ "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" == /* && "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" != *[$'\r\n']* ]]; then
-            printf '%s\n' "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" > "$stage/ROOT" || return 1
+        if [[ "$PPU_CI_OPERATOR_CACHE_ROOT" == /* && "$PPU_CI_OPERATOR_CACHE_ROOT" != *[$'\r\n']* ]]; then
+            printf '%s\n' "$PPU_CI_OPERATOR_CACHE_ROOT" > "$stage/ROOT" || return 1
             local operators=deepgemm
             if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
                 operators=${PPU_CI_OPERATOR_CACHES:-deepgemm}
@@ -149,7 +146,7 @@ _deepgemm_publish_case() {
     [[ -d "$incoming" && ! -L "$incoming" ]] || return 0
     if [[ "$deepgemm_seed_publish" == shared:* ]]; then
         if ! (umask 022; python3 -I -B "$_deepgemm_component/operator_cache.py" \
-            publish "$incoming" "$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT" >&3); then
+            publish "$incoming" "$PPU_CI_OPERATOR_CACHE_ROOT" >&3); then
             echo 'DeepGEMM shared publication unavailable. Recipe passed.' >&3
         fi
     elif ! PPU_CI_REF_TOKEN="$token" python3 -I -B "$_deepgemm_component/recipe_deepgemm_cache.py" \

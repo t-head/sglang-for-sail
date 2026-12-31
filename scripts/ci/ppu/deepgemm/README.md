@@ -4,15 +4,14 @@ Fast Sanity, Light Perf and Nightly (Model Sanity and E2E Perf) can build
 a shared cache as they run. Protected pushes and Nightly jobs testing an
 approved protected commit populate it. PRs and unverified revisions only
 read it. No initial warmup workflow is required.
-With both snapshot roots unset, the existing DeepGEMM branch cache stays active.
+When the shared root is unset, the existing DeepGEMM branch cache stays active.
 
 ## Configure the trusted Recipe runner
 
 Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to an absolute directory
-on the read-only NAS mount. The existing `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` is
-also supported. If only that variable is set, its final component must be
-`deepgemm` and its parent becomes the operator root. The generic root takes
-precedence. No migration of existing DeepGEMM snapshots is necessary.
+on the read-only NAS mount. Use the common parent of `deepgemm/`, `rtc/`,
+`triton/`, `flashinfer/` and `tilelang/`. The worker, publisher and cleanup
+Pods append each operator name once. Existing snapshots stay in place.
 
 The release workflow selects
 `PPU_CI_OPERATOR_CACHES=deepgemm,rtc,triton,flashinfer,tilelang` and

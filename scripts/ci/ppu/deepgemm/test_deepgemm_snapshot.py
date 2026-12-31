@@ -31,17 +31,18 @@ def fixture_bash():
 # Model the same NAS path with different access for the runner and worker.
 # Only the test fixture switches permissions. The actual Pod never changes them.
 READ_ONLY = """
-store=$PPU_CI_DEEPGEMM_SNAPSHOT_ROOT
+operator_root=$PPU_CI_OPERATOR_CACHE_ROOT
+store=$operator_root/deepgemm
 if [[ -z "${WRITABLE_WORKER:-}" ]]; then
     chmod 555 "$store"
     for dir in "$store"/v1/*/*/board; do
         [[ ! -d "$dir" ]] || chmod 555 "$dir"
     done
 fi
-unset PPU_CI_DEEPGEMM_SNAPSHOT_ROOT
+unset PPU_CI_OPERATOR_CACHE_ROOT
 """
 WRITABLE = """
-export PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=$store
+export PPU_CI_OPERATOR_CACHE_ROOT=$operator_root
 chmod 755 "$store"
 for dir in "$store"/v1/*/*/board; do
     [[ ! -d "$dir" ]] || chmod 755 "$dir"
@@ -55,6 +56,7 @@ class SnapshotTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.store = dg.namespace(self.root, "sdk", "lib+1", "board")
+        self.dg_root = self.root / "deepgemm"
 
     def source(self, i, binary="kernel.cubin"):
         path = self.root / str(i)
@@ -270,6 +272,7 @@ class SnapshotTest(unittest.TestCase):
             self.assertEqual(dg.restore(self.store, self.root / "restored"), 1)
 
     def run_recipe(self, name, *, tier="fast_sanity", rc=0, **overrides):
+        self.dg_root.mkdir(exist_ok=True)
         work = self.root / name
         work.mkdir()
         # Simulate the pinned worker image without installing PyTorch or DeepGEMM.
@@ -305,7 +308,7 @@ class SnapshotTest(unittest.TestCase):
             "MODEL_KEY": "test",
             "TIER": tier,
             "PPU_CI_LIGHT_PERF_CASE_IDS": "prefill decode",
-            "PPU_CI_DEEPGEMM_SNAPSHOT_ROOT": str(self.root),
+            "PPU_CI_OPERATOR_CACHE_ROOT": str(self.root),
             **overrides,
         }
         result = subprocess.run(
@@ -384,7 +387,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         )
 
     def test_protected_push_bootstraps_then_exports_only_missing_keys(self):
-        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         cold = self.run_recipe("cold")
         self.assertEqual({p.name for p in (cold / "cache").iterdir()}, {key(1), key(2)})
         self.assertEqual(dg.restore(store, self.root / "first"), 2)
@@ -402,7 +405,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         self.assertEqual(len(writer.revisions(store / "snapshots")), 2)
 
     def test_shared_light_perf_publishes_only_passing_cases(self):
-        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         self.run_recipe("fast")
         delta = self.run_recipe("perf", tier="light_perf")
         for case, i in [("prefill", 3), ("decode", 4)]:
@@ -413,7 +416,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         self.assertEqual(set(entries), {key(1), key(2), key(3)})
 
     def test_nightly_uses_approved_target_instead_of_dispatcher(self):
-        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         nightly = dict(
             GITHUB_EVENT_NAME="schedule",
             GITHUB_REF="refs/heads/default",
@@ -431,7 +434,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         self.assertEqual(dg.restore(store, self.root / "last"), 6)
 
     def test_corrupt_snapshot_does_not_bootstrap_over_existing_pointer(self):
-        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         self.run_recipe("first")
         head = dg.current(store)
         path, _ = dg.manifest(store, head)
@@ -467,11 +470,11 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         self.assertTrue(
             self.run_recipe("changed", FINAL_EVENT="pull_request_target").exists()
         )
-        self.assertFalse((self.root / "v1").exists())
+        self.assertFalse((self.dg_root / "v1").exists())
         self.assertFalse(self.run_recipe("empty", KEYS="").exists())
 
     def test_first_use_of_new_image_reuses_compatible_build(self):
-        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         self.run_recipe(
             "first",
             KEYS="1",
@@ -512,7 +515,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             ("sdk2", "1.0+test", 2),
             ("sdk", "1.0+other", 3),
         ):
-            store = dg.namespace(self.root, sdk, lib, "board")
+            store = dg.namespace(self.dg_root, sdk, lib, "board")
             self.assertEqual(set(dg.manifest(store, dg.current(store))[1]), {key(i)})
 
     def test_writable_store_or_unknown_build_falls_back_to_private(self):
@@ -524,7 +527,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             self.assertFalse(
                 self.run_recipe(name, EXPECT_EMPTY="1", KEYS="2", **kwargs).exists()
             )
-        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         self.assertEqual(dg.restore(store, self.root / "check"), 1)
 
     def test_reject_invalid_or_changed_worker_build(self):
@@ -548,7 +551,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
 
     def test_recipes_share_only_the_read_only_seed(self):
         self.run_recipe("init", KEYS="1")
-        store = dg.namespace(self.root, "sdk", "1.0+test", "board")
+        store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         for mode, version in (
             ("fast_sanity", "lib+1"),
             ("light_perf", "lib+1"),
@@ -568,7 +571,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
                 PPU_CI_BOARD="board",
                 RECIPE_PPU_COUNT="1",
                 PPU_CI_LIGHT_PERF_CASE_IDS="prefill decode",
-                PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(self.root),
+                PPU_CI_OPERATOR_CACHE_ROOT=str(self.root),
                 TEST_EXPECTED=version,
                 TEST_SDK="new" if version == "missing" else "sdk",
                 GITHUB_EVENT_NAME="pull_request_target",

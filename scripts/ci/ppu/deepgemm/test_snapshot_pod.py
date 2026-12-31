@@ -25,9 +25,10 @@ class SnapshotPodTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name).resolve()
-        self.root = self.work / "operator_cache/deepgemm"
+        self.cache_root = self.work / "operator_cache"
+        self.root = self.cache_root / "deepgemm"
         self.plan = dict(
-            root=str(self.root),
+            root=str(self.cache_root),
             run="42-3",
             tier="model_sanity",
             source=SHA,
@@ -67,7 +68,7 @@ class SnapshotPodTest(unittest.TestCase):
             PPU_CI_SOURCE_SHA=SHA,
             PPU_CI_DEEPGEMM_PROTECTED_SHA=SHA,
             PPU_CI_DEEPGEMM_PODS="true",
-            PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=str(self.root),
+            PPU_CI_OPERATOR_CACHE_ROOT=str(self.cache_root),
         )
         check = """
 exec 3>&1
@@ -96,6 +97,10 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
                     expected,
                     f"{self.root}/.ci-runs/42-3/model_sanity/{BOARD}/{MODEL}:/recipe-jit/deepgemm:rw",
                 ],
+            )
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/ROOT").read_text().strip(),
+                str(self.cache_root),
             )
             self.assertTrue((ws / ".ppu-deepgemm-seed/POD").is_file())
             self.assertFalse(self.root.exists())
@@ -184,7 +189,7 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         for _ in range(2):
             pod.clean_tier(
                 self.root / ".ci-runs",
-                pod.run_path(str(self.root), "42-3", "model_sanity"),
+                pod.run_path(str(self.cache_root), "42-3", "model_sanity"),
             )
         self.assertFalse(base.exists())
         self.assertTrue(retained.exists() and other.exists())
@@ -204,16 +209,19 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         self.assertFalse(self.root.exists())
 
     def test_cleanup_rejects_symlinks_and_invalid_attempts(self):
+        for root in ("", "/", "relative", "/store/../other", "/tmp//x", "/a:b", "/a,b"):
+            with self.subTest(root=root), self.assertRaises(ValueError):
+                pod.run_path(root, "42-3", "model_sanity")
         for run in ("../42-1", "42-3/..", "42-0"):
             with self.assertRaises(ValueError):
-                pod.run_path(str(self.root), run, "model_sanity")
+                pod.run_path(str(self.cache_root), run, "model_sanity")
         link = self.root / ".ci-runs/42-3/model_sanity"
         link.parent.mkdir(parents=True)
         link.symlink_to(self.work)
         with self.assertRaises(ValueError):
             pod.clean_tier(
                 self.root / ".ci-runs",
-                pod.run_path(str(self.root), "42-3", "model_sanity"),
+                pod.run_path(str(self.cache_root), "42-3", "model_sanity"),
             )
         self.assertTrue(self.work.is_dir())
 
@@ -224,7 +232,7 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         scratch = self.work / "cleanup"
         expected = []
         for name in names:
-            folder = self.root.parent / name / ".ci-runs"
+            folder = self.cache_root / name / ".ci-runs"
             path = folder / "42-3/model_sanity" / BOARD / MODEL
             expected.append(f"{path}:/recipe-jit/{name}:rw")
             if name == "flashinfer":
@@ -235,7 +243,7 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         self.assertNotIn(
             "/tmp/axmerged", pod.worker_mounts(self.plan, "OAM-810E", MODEL)
         )
-        self.assertFalse(self.root.parent.exists())
+        self.assertFalse(self.cache_root.exists())
         for _ in range(2):
             pod.clean(self.plan, scratch)
         for name in names:
@@ -251,7 +259,7 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
             GITHUB_RUN_ATTEMPT="3",
             GITHUB_EVENT_NAME="pull_request_target",
             PPU_CI_SOURCE_SHA=SHA,
-            PPU_CI_OPERATOR_CACHE_ROOT=str(self.root.parent),
+            PPU_CI_OPERATOR_CACHE_ROOT=str(self.cache_root),
             PPU_CI_OPERATOR_CACHES=",".join(names),
         )
         with (
@@ -263,10 +271,10 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         fields = output.call_args.kwargs
         self.assertEqual(
             fields["cleanup_mount"].split(","),
-            [f"{self.root.parent}/{n}/.ci-runs:/dg-ci-runs/{n}:rw" for n in names],
+            [f"{self.cache_root}/{n}/.ci-runs:/dg-ci-runs/{n}:rw" for n in names],
         )
         self.assertEqual(
             fields["publish_mount"].split(","),
-            [f"{self.root.parent}/{n}/v1:{self.root.parent}/{n}/v1:rw" for n in names],
+            [f"{self.cache_root}/{n}/v1:{self.cache_root}/{n}/v1:rw" for n in names],
         )
-        self.assertFalse(self.root.parent.exists())
+        self.assertFalse(self.cache_root.exists())

@@ -175,7 +175,7 @@ class OperatorCacheTest(unittest.TestCase):
         stage.mkdir()
         self.dg.mkdir(parents=True)
         self.rtc.mkdir()
-        (stage / "ROOT").write_text(str(self.dg))
+        (stage / "ROOT").write_text(str(self.root))
         (stage / "OPERATORS").write_text("deepgemm,rtc")
         private = self.base / "private"
         delta = self.base / "delta"
@@ -220,6 +220,7 @@ class OperatorCacheTest(unittest.TestCase):
             pod.setup()
             plan = json.loads(pod.PLAN.read_text())
             self.assertFalse(plan["eligible"])
+            self.assertEqual(plan["root"], str(self.root))
             self.assertEqual(pod.stores(plan), {snap.DeepGEMM: self.dg, RTC: self.rtc})
             self.assertIn(
                 f"publish_mount={self.dg}/v1:{self.dg}/v1:rw,{self.rtc}/v1:{self.rtc}/v1:rw\n",
@@ -294,7 +295,7 @@ class OperatorCacheTest(unittest.TestCase):
     def test_worker_wrapper_routes_rtc_before_child_and_only_exports_on_success(self):
         stage = self.base / ".ppu-deepgemm-seed"
         stage.mkdir()
-        (stage / "ROOT").write_text(str(self.dg))
+        (stage / "ROOT").write_text(str(self.root))
         (stage / "OPERATORS").write_text("deepgemm,rtc")
         self.rtc.mkdir(parents=True)
         compiler = self.base / "hgcc"
@@ -361,7 +362,7 @@ deepgemm_worker_run -- bash bench.sh "$3" "$4" "$5"
 
     def test_pod_publishes_only_approved_rank_and_isolates_bad_exports(self):
         plan = dict(
-            root=str(self.dg),
+            root=str(self.root),
             operators="deepgemm,rtc",
             tier="model_sanity",
             run="42-1",

@@ -26,7 +26,7 @@ def require(ok, reason):
 def run_path(root, run, tier, op=snapshot.DeepGEMM):
     # The CPU container has no NAS mount. Check syntax only, never resolve here.
     require(
-        re.fullmatch(r"/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+deepgemm", root),
+        re.fullmatch(r"(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+", root),
         "invalid snapshot root",
     )
     require(re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", run), "invalid attempt")
@@ -45,11 +45,7 @@ def case_path(base, board, model):
 def from_env():
     env = os.environ
     return dict(
-        root=(
-            env["PPU_CI_OPERATOR_CACHE_ROOT"] + "/deepgemm"
-            if env.get("PPU_CI_OPERATOR_CACHE_ROOT")
-            else env["PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"]
-        ),
+        root=env["PPU_CI_OPERATOR_CACHE_ROOT"],
         run=env["GITHUB_RUN_ID"] + "-" + env["GITHUB_RUN_ATTEMPT"],
         tier=env["TIER"],
     )
