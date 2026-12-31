@@ -140,6 +140,53 @@ class TestEngramGatherPeer(CustomTestCase):
     def test_mxfp4_byte_selector(self):
         self._check(mxfp4=True, decode_bytes=True)
 
+    def test_peer_wkv_packing(self):
+        if not peer_module.is_sail() or peer_module.get_device_sm() != 89:
+            self.skipTest("Requires SAIL SM89 native E4M3")
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        # Eight local shards, including repeated ids, both sides of each boundary
+        # and a zero token. A single scale must cover all three groups of columns.
+        starts = (0, 3, 8, 15, 23, 32, 44, 57)
+        ends = (*starts[1:], 64)
+        rng = torch.Generator().manual_seed(864)
+        weights, scales, wb, sb = [], [], [], []
+        for start, end in zip(starts, ends):
+            raw = torch.randint(
+                0, 256, (end - start, 256), generator=rng, dtype=torch.uint8
+            )
+            raw[(raw & 127) == 127] = 0
+            exps = torch.randint(
+                119, 134, (end - start, 8), generator=rng, dtype=torch.uint8
+            )
+            if start == 0:
+                raw[0].fill_(128)
+                exps[1, 0] = 0
+            weights.append(raw.cuda())
+            scales.append(exps.cuda())
+            wb.append(weights[-1].data_ptr() - start * 256)
+            sb.append(scales[-1].data_ptr() - start * 8)
+        wb = torch.tensor(wb, device="cuda", dtype=torch.int64)
+        sb = torch.tensor(sb, device="cuda", dtype=torch.int64)
+        boundaries = torch.tensor(starts, device="cuda", dtype=torch.int64)
+        for dtype in (torch.int32, torch.int64):
+            ids = torch.randint(0, 64, (17, 48), generator=rng, dtype=dtype)
+            ids[0].zero_()
+            ids[1, :24] = torch.tensor([*starts, *(end - 1 for end in ends), *starts])
+            ids = ids.cuda()[:, :24]
+            ref = torch.empty((17, 24, 256), dtype=torch.bfloat16, device="cuda")
+            peer_module.engram_gather_peer(ids, ref, wb, sb, boundaries, 256, 32)
+            expected_q, expected_sf = sglang_per_token_quant_fp8(ref.flatten(1))
+            q, sf = peer_module.engram_gather_peer_fp8(ids, wb, sb, starts)
+            self.assertTrue(
+                torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+            )
+            self.assertTrue(
+                torch.equal(sf.view(torch.int32), expected_sf.view(torch.int32))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
