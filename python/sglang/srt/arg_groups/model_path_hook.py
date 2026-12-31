@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     run_post_process_pass,
 )
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import check_gguf_file
 from sglang.srt.utils.common import find_local_repo_dir, is_remote_url
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
@@ -275,10 +276,15 @@ def handle_load_format(server_args: Any):
             "that selects IPC loading automatically."
         )
 
-    # Speculative decoding loads an extra draft model whose weights the
-    # daemon does not export, so refuse the combination up front instead of
-    # failing deep inside draft-worker load (draft-model daemon TBD).
-    if cfg.weight_cache_mode != "off" and cfg.speculative_algorithm is not None:
+    # The experimental DSpark client shares Target weights only.
+    if (
+        cfg.weight_cache_mode != "off"
+        and cfg.speculative_algorithm is not None
+        and not (
+            cfg.speculative_algorithm == "DSPARK"
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_TARGET_WEIGHT_CACHE.get()
+        )
+    ):
         raise ValueError(
             "--weight-cache-mode is not supported together with speculative "
             "decoding (--speculative-algorithm): the weight cache daemon does "
