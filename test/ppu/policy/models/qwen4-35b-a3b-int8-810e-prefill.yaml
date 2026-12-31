@@ -7,6 +7,7 @@ tiers:
     benchmark: prefill
     ready_timeout_s: 6600
     cuda_log_stderr: true
+    cuda_peek: true
     cuda_graph_sync: true
     devices: 1
     input_length: 4000

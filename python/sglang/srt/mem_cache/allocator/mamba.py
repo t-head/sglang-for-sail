@@ -26,6 +26,9 @@ from typing import Iterator, Optional
 
 import torch
 
+from sglang.srt.debug_utils.cuda_error_probe import trace_cuda_op
+from sglang.srt.environ import envs
+
 
 class MambaSlotAllocator:
     """Free-list of Mamba pool slot indices. Deliberately not a subclass of
@@ -34,6 +37,7 @@ class MambaSlotAllocator:
     def __init__(self, size: int, device: str):
         self.size = size
         self.device = device
+        self._debug_cuda_peek = envs.SGLANG_DEBUG_CUDA_PEEK.get()
         # Set by alloc_group_begin(); alloc(1) drains it until alloc_group_end().
         self._alloc_iter: Optional[Iterator] = None
         self.clear()
@@ -67,7 +71,20 @@ class MambaSlotAllocator:
         if self._alloc_iter is not None:
             remaining = list(self._alloc_iter)
             if remaining:
-                self.free(torch.cat(remaining))
+                if self._debug_cuda_peek and remaining[0].is_cuda:
+                    # All inputs are size-one views of the same slot allocation.
+                    slot = remaining[0]
+                    with trace_cuda_op(
+                        "mamba.remaining.cat",
+                        shape=slot.shape,
+                        dtype=slot.dtype,
+                        device=slot.device,
+                        count=len(remaining),
+                    ):
+                        unused = torch.cat(remaining)
+                    self.free(unused)
+                else:
+                    self.free(torch.cat(remaining))
         self._alloc_iter = None
 
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:

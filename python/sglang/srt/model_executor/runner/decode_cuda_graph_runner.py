@@ -37,6 +37,7 @@ import tqdm
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.debug_utils.cuda_error_probe import peek_cuda_error, trace_cuda_op
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
@@ -328,6 +329,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ):
         super().__init__(model_runner)
         self._debug_capture_sync = envs.SGLANG_DEBUG_CUDA_GRAPH_SYNC.get()
+        self._debug_cuda_peek = envs.SGLANG_DEBUG_CUDA_PEEK.get()
         self._sync_capture_stage("runner_entry")
         # The env only opts in to the automatic LoRA variant pair; explicit
         # requests (the UNO runner) are honoured regardless.
@@ -1167,10 +1169,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return
         # Synchronize only during preparation, outside the recorded graph.
         logger.info(
-            "[graph-sync] begin stage=%s device=%s bs=%s", stage, self.device, bs
+            "[graph-sync] begin stage=%s device=%s bs=%s peek=%s",
+            stage,
+            self.device,
+            bs,
+            peek_cuda_error() if self._debug_cuda_peek else "off",
         )
         self.device_module.synchronize()
-        logger.info("[graph-sync] done stage=%s bs=%s", stage, bs)
+        logger.info(
+            "[graph-sync] done stage=%s bs=%s peek=%s",
+            stage,
+            bs,
+            peek_cuda_error() if self._debug_cuda_peek else "off",
+        )
 
     def capture_prepare(
         self,
@@ -1287,6 +1298,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         attn_backend = self.attn_backend
 
         self._sync_capture_stage("before_seq_lens_sum", bs=bs)
+        with (
+            trace_cuda_op(
+                "seq_lens.sum",
+                shape=seq_lens.shape,
+                dtype=seq_lens.dtype,
+                device=seq_lens.device,
+            )
+            if self._debug_cuda_peek
+            else contextlib.nullcontext()
+        ):
+            seq_lens_sum = seq_lens.sum().item()
         forward_batch = ForwardBatch(
             forward_mode=self.capture_forward_mode,
             batch_size=bs,
@@ -1298,7 +1320,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             aux_hidden_states_buffer=aux_hidden_states_buffer,
             orig_seq_lens=seq_lens,
             out_cache_loc=out_cache_loc,
-            seq_lens_sum=seq_lens.sum().item(),
+            seq_lens_sum=seq_lens_sum,
             mamba_track_indices=mamba_track_indices,
             mamba_track_mask=mamba_track_mask,
             mamba_track_seqlens=None,
@@ -2308,11 +2330,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     seq_lens_cpu=None,
                 )
                 # MTP models (e.g. deepseek_nextn) read spec_info.hidden_states
-                spec_info.hidden_states = torch.zeros(
-                    (num_tokens, self.model_runner.model_config.hidden_size),
-                    dtype=self.model_runner.dtype,
-                    device=self.model_runner.device,
-                )
+                shape = (num_tokens, self.model_runner.model_config.hidden_size)
+                with (
+                    trace_cuda_op(
+                        "spec_info.hidden_states.zeros",
+                        shape=shape,
+                        dtype=self.model_runner.dtype,
+                        device=self.model_runner.device,
+                    )
+                    if self._debug_cuda_peek
+                    else contextlib.nullcontext()
+                ):
+                    spec_info.hidden_states = torch.zeros(
+                        shape,
+                        dtype=self.model_runner.dtype,
+                        device=self.model_runner.device,
+                    )
         elif self.model_runner.spec_algorithm.is_dflash_family():
             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
             from sglang.srt.speculative.dflash_utils import (
