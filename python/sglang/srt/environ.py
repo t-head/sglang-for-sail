@@ -2149,6 +2149,10 @@ class Envs:
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit, unless set explicitly.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
+    # With a DFLASH draft KV ring, skip target aux hidden capture and draft KV
+    # projection on prefill chunks guaranteed to be overwritten by later chunks,
+    # and slice partial/final chunks to surviving tail tokens (bit-exact).
+    SGLANG_OPT_DFLASH_RING_TAIL_ONLY = EnvBool(True)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.

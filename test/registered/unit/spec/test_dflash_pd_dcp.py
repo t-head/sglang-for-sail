@@ -34,6 +34,7 @@ def _earlier_stage_worker():
     worker._target_worker = Mock()
     worker.model_runner = worker._target_worker.model_runner
     worker._hosts_draft = False
+    worker._pp_draft_ring_span = None
     worker._draft_worker = None
     worker.draft_model_runner = None
     worker.draft_model = None
@@ -45,7 +46,11 @@ class TestDFlashEarlierPipelineStage(CustomTestCase):
         worker = _earlier_stage_worker()
         target_output = SimpleNamespace(new_seq_lens=None)
         worker._target_worker.forward_batch_generation.return_value = target_output
-        batch = SimpleNamespace(seq_lens=object())
+        batch = SimpleNamespace(
+            seq_lens=object(),
+            forward_mode=SimpleNamespace(is_extend=lambda: False, is_idle=lambda: False),
+            is_extend_in_batch=False,
+        )
         proxy = object()
         published = []
 

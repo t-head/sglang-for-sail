@@ -14,6 +14,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    compute_draft_kv_ring_tail_plan,
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
@@ -473,6 +474,426 @@ class TestPagedDraftKVRingPDTransfer(CustomTestCase):
                 rel = keys - floor
                 read = table[0, rel // page].to(torch.int64) * page + rel % page
                 self.assertTrue(torch.equal(dst_pool[read], keys))
+
+
+class TestDraftKVRingTailOnlyPlan(CustomTestCase):
+    def test_non_final_chunk_fully_overwritten_skips_draft(self):
+        reqs = [SimpleNamespace(full_untruncated_fill_ids=[0] * 50000)]
+        skip, keep = compute_draft_kv_ring_tail_plan(
+            reqs, prefix_lens=[0], extend_lens=[16384], span=1028
+        )
+        self.assertTrue(skip)
+        self.assertIsNone(keep)
+
+    def test_partial_chunk_keeps_only_surviving_tail_indices(self):
+        reqs = [SimpleNamespace(full_untruncated_fill_ids=[0] * 50000)]
+        # Chunk spans [32768, 49152); surviving window starts at 50000 - 1028 = 48972.
+        skip, keep = compute_draft_kv_ring_tail_plan(
+            reqs, prefix_lens=[32768], extend_lens=[16384], span=1028
+        )
+        self.assertFalse(skip)
+        self.assertEqual(keep, list(range(48972 - 32768, 16384)))
+
+    def test_short_or_final_chunk_keeps_all_tokens(self):
+        reqs = [SimpleNamespace(full_untruncated_fill_ids=[0] * 50000)]
+        skip, keep = compute_draft_kv_ring_tail_plan(
+            reqs, prefix_lens=[49152], extend_lens=[848], span=1028
+        )
+        self.assertFalse(skip)
+        self.assertIsNone(keep)
+
+        short_reqs = [SimpleNamespace(full_untruncated_fill_ids=[0] * 800)]
+        skip_short, keep_short = compute_draft_kv_ring_tail_plan(
+            short_reqs, prefix_lens=[0], extend_lens=[800], span=1028
+        )
+        self.assertFalse(skip_short)
+        self.assertIsNone(keep_short)
+
+    def test_mixed_batch_keeps_active_request_tokens_only(self):
+        reqs = [
+            SimpleNamespace(full_untruncated_fill_ids=[0] * 50000),
+            SimpleNamespace(full_untruncated_fill_ids=[0] * 500),
+        ]
+        skip, keep = compute_draft_kv_ring_tail_plan(
+            reqs, prefix_lens=[0, 0], extend_lens=[16384, 500], span=1028
+        )
+        self.assertFalse(skip)
+        self.assertEqual(keep, list(range(16384, 16884)))
+
+    def test_missing_full_fill_ids_falls_back_safely_to_chunk_end(self):
+        reqs = [SimpleNamespace()]
+        skip, keep = compute_draft_kv_ring_tail_plan(
+            reqs, prefix_lens=[0], extend_lens=[4096], span=1028
+        )
+        self.assertFalse(skip)
+        self.assertEqual(keep, list(range(4096 - 1028, 4096)))
+
+    def test_empty_batch_does_not_skip(self):
+        skip, keep = compute_draft_kv_ring_tail_plan(
+            [], prefix_lens=[], extend_lens=[], span=1028
+        )
+        self.assertFalse(skip)
+        self.assertIsNone(keep)
+
+    def test_worker_ring_tail_only_plan_honors_env_and_idle_guards(self):
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        reqs = [SimpleNamespace(full_untruncated_fill_ids=[0] * 50000)]
+        batch = SimpleNamespace(
+            reqs=reqs,
+            prefix_lens=[0],
+            extend_lens=[16384],
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+        )
+        with envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(True):
+            self.assertEqual(worker._ring_tail_only_plan(batch, 1028), (True, None))
+        with envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(False):
+            self.assertEqual(worker._ring_tail_only_plan(batch, 1028), (False, None))
+
+        idle_batch = SimpleNamespace(
+            reqs=reqs,
+            prefix_lens=[0],
+            extend_lens=[16384],
+            forward_mode=SimpleNamespace(is_idle=lambda: True),
+        )
+        with envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(True):
+            self.assertEqual(
+                worker._ring_tail_only_plan(idle_batch, 1028), (False, None)
+            )
+
+    def _make_hosting_worker(self, *, ring, prefill_runner=None, lilicorr=None):
+        from unittest.mock import Mock
+
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        pool = ReqToTokenPool(
+            size=4, row_width=8, device="cpu", enable_memory_saver=False
+        )
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker._hosts_draft = True
+        worker.draft_kv_ring = ring
+        worker.corrector = None
+        worker.lilicorr = lilicorr
+        worker._is_domino = False
+        worker.device = torch.device("cpu")
+        worker._validate_phase1_sampling_support = Mock()
+        worker._join_aux = Mock()
+        worker._note_non_decode_step = Mock()
+        worker._wait_for_fused_hicache_load = Mock()
+        worker._tp_sync = Mock()
+        worker._after_target_prefill = DFlashWorkerV2._after_target_prefill.__get__(
+            worker, DFlashWorkerV2
+        )
+        worker._split_target_hidden = lambda h: (h, None)
+        worker._append_target_hidden_to_draft_kv_by_loc = Mock()
+        worker._make_next_draft_input_prefill = (
+            lambda bonus_tokens, seq_lens: SimpleNamespace(
+                bonus_tokens=bonus_tokens, seq_lens=seq_lens
+            )
+        )
+        worker._target_worker = Mock()
+        worker.model_runner = SimpleNamespace(
+            prefill_cuda_graph_runner=prefill_runner,
+            prefill_attention_backend_str="flashinfer",
+            req_to_token_pool=pool,
+        )
+        return worker, pool
+
+    def _extend_batch(self, slots, full_lens, prefix_lens, extend_lens):
+        return SimpleNamespace(
+            reqs=[
+                SimpleNamespace(
+                    full_untruncated_fill_ids=[0] * full_len,
+                    kv=SimpleNamespace(req_pool_idx=slot),
+                )
+                for slot, full_len in zip(slots, full_lens)
+            ],
+            prefix_lens=list(prefix_lens),
+            extend_lens=list(extend_lens),
+            req_pool_indices=torch.tensor(slots, dtype=torch.int64),
+            out_cache_loc=torch.arange(sum(extend_lens), dtype=torch.int64),
+            seq_lens=torch.tensor(
+                [p + e for p, e in zip(prefix_lens, extend_lens)], dtype=torch.int64
+            ),
+            forward_mode=SimpleNamespace(is_extend=lambda: True, is_idle=lambda: False),
+            is_extend_in_batch=True,
+        )
+
+    def test_worker_flow_skips_overwritten_chunk_and_matches_full_ring(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+
+        # 1. Skipped first chunk: early return, records floors, avoids KV append.
+        ring_skip = _ring(1)
+        worker, pool = self._make_hosting_worker(
+            ring=ring_skip, prefill_runner=EagerRunner.__new__(EagerRunner)
+        )
+        slot = pool.alloc_rows(1)[0]
+        batch1 = self._extend_batch([slot], [3000], [0], [1500])
+        hidden1 = torch.randn(1500, 4)
+        out1 = SimpleNamespace(
+            logits_output=SimpleNamespace(hidden_states=hidden1, mm_input_embeds=None),
+            next_token_ids=torch.tensor([11]),
+            iteration_ids=None,
+            new_seq_lens=None,
+            next_draft_input=None,
+        )
+        worker._target_worker.forward_batch_generation.return_value = out1
+        with envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(True):
+            res1 = worker.forward_batch_generation(batch1)
+        self.assertEqual(
+            worker._target_worker.forward_batch_generation.call_args.kwargs[
+                "capture_hidden_mode"
+            ],
+            CaptureHiddenMode.NULL,
+        )
+        worker._append_target_hidden_to_draft_kv_by_loc.assert_not_called()
+        self.assertIsNone(res1.logits_output.hidden_states)
+        self.assertEqual(int(ring_skip.min_pos[slot]), 0)
+        self.assertEqual(res1.next_draft_input.bonus_tokens.tolist(), [11])
+
+        # 2. Graph-backed runner keeps CaptureHiddenMode.FULL even when skipping draft.
+        worker_graph, pool_graph = self._make_hosting_worker(
+            ring=_ring(1), prefill_runner=object()
+        )
+        slot_g = pool_graph.alloc_rows(1)[0]
+        batch_g = self._extend_batch([slot_g], [3000], [0], [1500])
+        worker_graph._target_worker.forward_batch_generation.return_value = (
+            SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    hidden_states=torch.randn(1500, 4), mm_input_embeds=None
+                ),
+                next_token_ids=torch.tensor([12]),
+                iteration_ids=None,
+                new_seq_lens=None,
+                next_draft_input=None,
+            )
+        )
+        with envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(True):
+            worker_graph.forward_batch_generation(batch_g)
+        self.assertEqual(
+            worker_graph._target_worker.forward_batch_generation.call_args.kwargs[
+                "capture_hidden_mode"
+            ],
+            CaptureHiddenMode.FULL,
+        )
+        worker_graph._append_target_hidden_to_draft_kv_by_loc.assert_not_called()
+
+        # 3. Partial chunk + final chunk + mixed batch: surviving ring values
+        # match full materialization after the prompt completes.
+        def _run_sequence(tail_only: bool, full_lens, steps):
+            ring = _ring(1)
+            w, p = self._make_hosting_worker(ring=ring, prefill_runner=None)
+            slots = p.alloc_rows(len(full_lens))
+            store = torch.full((1 + 4 * ring.rows_per_req, 4), -1.0)
+            written_counts = []
+
+            def _capture_append(
+                *, target_hidden, cache_loc, swa_cache_loc, positions, **_kwargs
+            ):
+                written_counts.append(int(target_hidden.shape[0]))
+                store[cache_loc] = target_hidden
+
+            w._append_target_hidden_to_draft_kv_by_loc.side_effect = _capture_append
+            with (
+                envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(tail_only),
+                patch(
+                    "sglang.srt.speculative.dflash_worker_v2.async_h2d",
+                    side_effect=lambda x, dtype, device: torch.tensor(
+                        x, dtype=dtype, device=device
+                    ),
+                ),
+            ):
+                for req_idxs, prefix_lens, extend_lens, hidden in steps:
+                    batch_slots = [slots[i] for i in req_idxs]
+                    batch_full = [full_lens[i] for i in req_idxs]
+                    batch = self._extend_batch(
+                        batch_slots, batch_full, prefix_lens, extend_lens
+                    )
+                    w._target_worker.forward_batch_generation.return_value = (
+                        SimpleNamespace(
+                            logits_output=SimpleNamespace(
+                                hidden_states=hidden.clone(), mm_input_embeds=None
+                            ),
+                            next_token_ids=torch.arange(len(req_idxs)),
+                            iteration_ids=None,
+                            new_seq_lens=None,
+                            next_draft_input=None,
+                        )
+                    )
+                    positions = torch.cat(
+                        [
+                            torch.arange(pr, pr + ex, dtype=torch.int64)
+                            for pr, ex in zip(prefix_lens, extend_lens)
+                        ]
+                    )
+                    with patch(
+                        "sglang.srt.speculative.dflash_worker_v2.compute_position",
+                        return_value=(positions, None),
+                    ):
+                        w.forward_batch_generation(batch)
+            return ring, slots, store, written_counts
+
+        gen = torch.Generator().manual_seed(0)
+        full_lens = [3000, 100]
+        steps = [
+            ([0], [0], [1500], torch.randn(1500, 4, generator=gen)),
+            ([0, 1], [1500, 0], [1200, 100], torch.randn(1300, 4, generator=gen)),
+            ([0], [2700], [300], torch.randn(300, 4, generator=gen)),
+        ]
+        ring_on, slots_on, store_on, counts_on = _run_sequence(True, full_lens, steps)
+        ring_off, slots_off, store_off, counts_off = _run_sequence(
+            False, full_lens, steps
+        )
+        self.assertTrue(
+            torch.equal(ring_on.min_pos[slots_on], ring_off.min_pos[slots_off])
+        )
+        # First chunk skipped entirely; partial mixed chunk sliced; final kept.
+        self.assertEqual(len(counts_on), 2)
+        self.assertLess(counts_on[0], 1300)
+        self.assertEqual(counts_on[1], 300)
+        self.assertEqual(counts_off, [1500, 1300, 300])
+        for i, full_len in enumerate(full_lens):
+            start = max(0, full_len - ring_on.span)
+            pos = torch.arange(start, full_len, dtype=torch.int64)
+            locs_on = ring_on.locs(torch.full_like(pos, slots_on[i]), pos)
+            locs_off = ring_off.locs(torch.full_like(pos, slots_off[i]), pos)
+            self.assertTrue(torch.equal(store_on[locs_on], store_off[locs_off]))
+
+        # 4. Excluded variant (lilicorr) keeps FULL capture and full append.
+        ring_lc = _ring(1)
+        w_lc, p_lc = self._make_hosting_worker(
+            ring=ring_lc, prefill_runner=None, lilicorr=object()
+        )
+        slot_lc = p_lc.alloc_rows(1)[0]
+        batch_lc = self._extend_batch([slot_lc], [3000], [0], [1500])
+        hidden_lc = torch.randn(1500, 4)
+        w_lc._target_worker.forward_batch_generation.return_value = SimpleNamespace(
+            logits_output=SimpleNamespace(
+                hidden_states=hidden_lc, mm_input_embeds=None
+            ),
+            next_token_ids=torch.tensor([1]),
+            iteration_ids=None,
+            new_seq_lens=None,
+            next_draft_input=None,
+        )
+        with (
+            envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(True),
+            patch(
+                "sglang.srt.speculative.dflash_worker_v2.compute_position",
+                return_value=(torch.arange(1500, dtype=torch.int64), None),
+            ),
+            patch(
+                "sglang.srt.speculative.dflash_worker_v2.async_h2d",
+                side_effect=lambda x, dtype, device: torch.tensor(
+                    x, dtype=dtype, device=device
+                ),
+            ),
+        ):
+            w_lc.forward_batch_generation(batch_lc)
+        self.assertEqual(
+            w_lc._target_worker.forward_batch_generation.call_args.kwargs[
+                "capture_hidden_mode"
+            ],
+            CaptureHiddenMode.FULL,
+        )
+        self.assertEqual(
+            w_lc._append_target_hidden_to_draft_kv_by_loc.call_args.kwargs[
+                "target_hidden"
+            ].shape[0],
+            1500,
+        )
+
+    def test_earlier_pipeline_stage_guards_capture_and_excludes_lilicorr(self):
+        from unittest.mock import Mock, patch
+
+        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+        from sglang.srt.model_executor.runner.eager_runner import EagerRunner
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+        def _make_stage(span, runner):
+            worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+            worker._hosts_draft = False
+            worker._pp_draft_ring_span = span
+            worker._target_worker = Mock()
+            worker._target_worker.forward_batch_generation.return_value = (
+                SimpleNamespace(new_seq_lens=None)
+            )
+            worker.model_runner = SimpleNamespace(prefill_cuda_graph_runner=runner)
+            return worker
+
+        batch = self._extend_batch([1], [3000], [0], [1500])
+        for runner, expected in (
+            (None, CaptureHiddenMode.NULL),
+            (EagerRunner.__new__(EagerRunner), CaptureHiddenMode.NULL),
+            (object(), CaptureHiddenMode.FULL),
+        ):
+            w = _make_stage(1028, runner)
+            with envs.SGLANG_OPT_DFLASH_RING_TAIL_ONLY.override(True):
+                w.forward_batch_generation(batch)
+            self.assertEqual(
+                w._target_worker.forward_batch_generation.call_args.kwargs[
+                    "capture_hidden_mode"
+                ],
+                expected,
+            )
+
+        # Excluded variants (LiLiCorrDraftModel, lilicorr_config, domino) leave
+        # _pp_draft_ring_span as None so earlier stages keep CaptureHiddenMode.FULL.
+        with (
+            patch(
+                "sglang.srt.speculative.dflash_worker_v2.get_spec",
+                return_value=SimpleNamespace(speculative_dflash_draft_kv_ring=True),
+            ),
+            patch(
+                "sglang.srt.speculative.dflash_worker_v2.get_parallel",
+                return_value=SimpleNamespace(attn_dcp_size=1),
+            ),
+            patch(
+                "sglang.srt.speculative.dflash_worker_v2.draft_kv_ring_rows_per_req_from_config",
+                return_value=1028,
+            ),
+        ):
+            with patch(
+                "sglang.srt.speculative.dflash_worker_v2.parse_dflash_draft_config",
+                return_value=SimpleNamespace(is_domino=False),
+            ):
+                self.assertIsNone(
+                    DFlashWorkerV2._resolve_pp_draft_ring_span(
+                        SimpleNamespace(architectures=["LiLiCorrDraftModel"]),
+                        has_corrector=False,
+                        after_target_prefill_is_default=True,
+                    )
+                )
+                self.assertIsNone(
+                    DFlashWorkerV2._resolve_pp_draft_ring_span(
+                        SimpleNamespace(architectures=["DFlashDraftModel"], lilicorr_config={}),
+                        has_corrector=False,
+                        after_target_prefill_is_default=True,
+                    )
+                )
+                self.assertEqual(
+                    DFlashWorkerV2._resolve_pp_draft_ring_span(
+                        SimpleNamespace(architectures=["DFlashDraftModel"]),
+                        has_corrector=False,
+                        after_target_prefill_is_default=True,
+                    ),
+                    1028,
+                )
+            with patch(
+                "sglang.srt.speculative.dflash_worker_v2.parse_dflash_draft_config",
+                return_value=SimpleNamespace(is_domino=True),
+            ):
+                self.assertIsNone(
+                    DFlashWorkerV2._resolve_pp_draft_ring_span(
+                        SimpleNamespace(architectures=["DFlashDraftModel"]),
+                        has_corrector=False,
+                        after_target_prefill_is_default=True,
+                    )
+                )
 
 
 if __name__ == "__main__":
