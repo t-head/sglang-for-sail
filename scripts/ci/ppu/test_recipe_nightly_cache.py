@@ -196,10 +196,60 @@ class NightlyCacheTest(unittest.TestCase):
         maintenance = jobs["deepgemm-maintenance"]["env"]
         sha = "a" * 40
         ref = "refs/heads/release/test"
-        caller = f"t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@{ref}"
+        repo = "t-head/sglang-for-sail"
+        caller = f"{repo}/.github/workflows/pr-test-ppu.yml@{ref}"
+        local = dict(
+            artifact="",
+            run="",
+            wheel="",
+            build="",
+            workflow=caller.replace("pr-test", "nightly-test"),
+        )
+        default_ref = "refs/heads/sail_ci_cd"
+        dispatcher = f"{repo}/.github/workflows/nightly-dispatch-ppu.yml@{default_ref}"
+        nightly = dict(
+            local,
+            branch=default_ref,
+            workflow=dispatcher,
+            revision="b" * 40,
+            trusted=False,
+        )
         for name, changes, expected in (
             ("protected producer", {}, sha),
-            ("local build", dict(artifact="", run="", wheel="", trusted=False), sha),
+            ("protected local build", local, sha),
+            ("ordinary caller at same commit", dict(local, trusted=False), ""),
+            ("untrusted local workflow", dict(local, executing="b" * 40), ""),
+            ("untrusted local caller", dict(local, revision="b" * 40), ""),
+            ("different executor with trusted wheel", dict(executing="b" * 40), ""),
+            ("unknown executor", dict(local, executing=""), ""),
+            ("different executor repository", dict(local, repo="other/fork"), ""),
+            ("default branch dispatches release", nightly, sha),
+            (
+                "default branch manual nightly",
+                dict(nightly, workflow=dispatcher.replace("dispatch", "test")),
+                sha,
+            ),
+            (
+                "default branch with a stale release executor",
+                dict(nightly, executing="c" * 40),
+                "",
+            ),
+            (
+                "default dispatcher passing a wheel",
+                dict(nightly, artifact="17", wheel="17", run="42", build=sha),
+                "",
+            ),
+            ("unknown default caller", dict(nightly, workflow=caller), ""),
+            (
+                "ordinary branch selects protected Light Perf target",
+                dict(
+                    nightly,
+                    branch="refs/heads/feature",
+                    executing="b" * 40,
+                    workflow=dispatcher.replace(default_ref, "refs/heads/feature"),
+                ),
+                "",
+            ),
             ("image only", dict(artifact="", run="", wheel="", skip="true"), ""),
             ("same run, unprotected caller", dict(trusted=False), ""),
             (
@@ -223,9 +273,13 @@ class NightlyCacheTest(unittest.TestCase):
                         "run_id": "42",
                         "run_attempt": "2",
                         "ref_protected": changes.get("trusted", True),
-                        "ref": ref,
+                        "ref": changes.get("branch", ref),
                         "workflow_ref": changes.get("workflow", caller),
                         "workflow_sha": changes.get("revision", sha),
+                    },
+                    "job": {
+                        "workflow_repository": changes.get("repo", repo),
+                        "workflow_sha": changes.get("executing", sha),
                     },
                     "inputs": {
                         "ref": changes.get("build", sha),

@@ -224,14 +224,20 @@ jobs:
       source-sha: ${{ steps.plan.outputs.source }}
       # A partial rerun can reuse both the plan and an earlier approval.
       protected-attempt: ${{ needs.pr-gate.outputs.protected_attempt }}
-      # Build here, or accept only the protected PR workflow's ppu-build output.
-      # A caller can supply arbitrary artifacts from its own run.
+      # The workflow defining the build and maintenance jobs must itself come
+      # from the approved head. A default-branch Nightly caller can have a
+      # different SHA, but only when this release workflow builds the wheel.
       protected-source-sha: >-
         ${{ steps.plan.outputs.skip_wheel_install == 'false' &&
             steps.plan.outputs.source == needs.pr-gate.outputs.protected_sha &&
+            job.workflow_repository == 't-head/sglang-for-sail' &&
+            job.workflow_sha == steps.plan.outputs.source &&
+            ((github.ref_protected && github.workflow_sha == job.workflow_sha) ||
+             (steps.plan.outputs.artifact == '' && github.ref == 'refs/heads/sail_ci_cd' &&
+              (github.workflow_ref == 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/sail_ci_cd' ||
+               github.workflow_ref == 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/sail_ci_cd'))) &&
             (steps.plan.outputs.artifact == '' ||
-             (github.ref_protected && github.workflow_sha == steps.plan.outputs.source &&
-              github.workflow_ref == format('t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@{0}', github.ref) &&
+             (github.workflow_ref == format('t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@{0}', github.ref) &&
               inputs.ref == steps.plan.outputs.source && inputs.wheel_artifact_run_id == '' &&
               steps.plan.outputs.run_id == github.run_id && steps.plan.outputs.artifact == inputs.wheel_artifact_id)) &&
             needs.pr-gate.outputs.protected_sha || '' }}

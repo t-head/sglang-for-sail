@@ -126,8 +126,14 @@ async function approvedCaller(github, context, branch) {
   const readOnly = {approved: true, sha: context.sha};
   if (process.env.GITHUB_REF_PROTECTED !== "true") return readOnly;
   // GitHub reruns keep the original event SHA even if the branch has moved.
-  const target = await approvedTargetBranch(github, context.repo, branch, {forCache: true});
-  return target.protectedTarget && target.sha === context.sha ? target : readOnly;
+  try {
+    const target = await approvedTargetBranch(github, context.repo, branch, {forCache: true});
+    return target.protectedTarget && target.sha === context.sha ? target : readOnly;
+  } catch {
+    // Execution was authorized before this optional cache publication check.
+    console.warn("Could not verify the protected branch head. Skipping cache publication.");
+    return readOnly;
+  }
 }
 
 // Only callers selecting a branch head for cache publication need its

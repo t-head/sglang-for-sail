@@ -466,8 +466,10 @@ snapshots from the read-only NAS root. They write to separate private
 directories under `<operator>/.ci-runs/<run>-<attempt>/<tier>/<board>/<model>/`.
 The five siblings are `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
 `tilelang/`. Each mounts its own scratch at `/recipe-jit/<operator>`.
-Ranks and Light Perf cases have distinct worker directories. Exports stay
-in their operator's mount until publication. A trusted publisher Pod has write access to the `v1/`
+Ranks and Light Perf cases have distinct worker directories. Paired prefill
+and decode cases exchange hard links through a temporary directory on the
+same private DeepGEMM mount. Exports stay in their operator's mount until
+publication. A trusted publisher Pod has write access to the `v1/`
 directory under each enabled operator. A separate cleanup Pod removes this
 attempt's scratch for the tier in every selected library, including failed and cancelled cases.
 
@@ -492,11 +494,14 @@ rights by sharing a commit with a protected branch. A protected dispatcher
 alone is insufficient.
 The gate checks the current protected branch head even on push and rerun.
 A stale same-branch rerun or a partial rerun reusing an earlier approval
-runs read-only. PRs, unprotected targets,
-image-only runs and externally supplied wheels cannot publish shared keys.
-Use a fresh build in this workflow or the `ppu-build` output passed directly
-by the protected `pr-test-ppu.yml` workflow for the same commit. A matching
-run ID alone is insufficient.
+runs read-only. If the branch lookup fails, an already authorized same-ref
+job can still run read-only. Cross-branch jobs still require approval.
+PRs, unprotected targets, image-only runs and externally supplied wheels
+cannot publish shared keys. The workflow defining the build and maintenance
+jobs must run from this repository at the approved commit. The default
+branch's Nightly entry points can call that release workflow to build a
+fresh wheel. Only a protected `pr-test-ppu.yml` caller at the same commit
+can supply its `ppu-build` output directly.
 
 Multi-node workers export to separate rank directories. After the
 matrix finishes, the maintenance job selects passing evidence from the
