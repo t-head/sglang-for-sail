@@ -948,6 +948,7 @@ class PrefillAdder:
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
         self.chunked_req_waits = False
+        self.yoco_phase = None
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -1627,6 +1628,10 @@ class PrefillAdder:
         )
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
+        if (phase := self.yoco_phase) is not None:
+            phase.vote(
+                phase.FINAL if new_len == 2048 and not truncated else phase.OTHER
+            )
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
         self._update_prefill_budget(
@@ -1836,6 +1841,14 @@ class PrefillAdder:
             if (tile_stop := self._check_prefill_tile_budget(trunc_len)) is not None:
                 return tile_stop
 
+            if self.yoco_phase is not None and self.yoco_phase.fresh(
+                req,
+                req.prefix_len,
+                trunc_len,
+                not self.can_run_list and self.kv_shard_scratch_spec is None,
+            ):
+                return AddReqResult.OTHER
+
             # Reserve after the tile gate so rejected requests consume no scratch.
             if not self._kv_shard_reserve_scratch(prefix_len=0, extend_len=trunc_len):
                 return AddReqResult.OTHER
@@ -1939,6 +1952,17 @@ class PrefillAdder:
                     max_running_requests=self.max_running_requests,
                     waiting_queue_len=self.waiting_queue_len,
                 )
+            ):
+                return AddReqResult.OTHER
+
+            if self.yoco_phase is not None and self.yoco_phase.fresh(
+                req,
+                admission.prefix_len,
+                admission.extend_len,
+                not has_chunked_req
+                and not self.can_run_list
+                and not req.needs_host_load_back()
+                and self.kv_shard_scratch_spec is None,
             ):
                 return AddReqResult.OTHER
 

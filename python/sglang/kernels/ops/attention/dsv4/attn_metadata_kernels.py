@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 
 def _inputs_on_cuda(*args, **kwargs) -> bool:
@@ -449,14 +449,24 @@ def late_layer_tail_lens(
     extend_lens_cpu: list[int],
     tail_len: int,
     whole_extend: Optional[list[bool]] = None,
+    remaining_lens_cpu: list[int] | None = None,
 ) -> list[int]:
-    """Each request's late-layer tail: its last min(tail_len, extend_len) tokens,
-    or its whole extend where whole_extend is set."""
-    if whole_extend is None:
-        return [min(tail_len, n) for n in extend_lens_cpu]
+    """Rows needed for the final prompt window, plus the per-request sample row."""
+    if remaining_lens_cpu is None:
+        if whole_extend is None:
+            return [min(tail_len, n) for n in extend_lens_cpu]
+        return [
+            n if whole else min(tail_len, n)
+            for n, whole in zip(extend_lens_cpu, whole_extend)
+        ]
+    whole_extend = whole_extend or [False] * len(extend_lens_cpu)
+    # LogitsProcessor still samples one row per nonempty chunk. Keeping this
+    # real row also avoids introducing zero-row EP participants.
     return [
-        n if whole else min(tail_len, n)
-        for n, whole in zip(extend_lens_cpu, whole_extend)
+        n if whole else min(n, max(1, tail_len - max(0, remaining)))
+        for n, whole, remaining in zip(
+            extend_lens_cpu, whole_extend, remaining_lens_cpu, strict=True
+        )
     ]
 
 
@@ -467,6 +477,7 @@ def late_layer_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: Optional[list[bool]] = None,
+    remaining_lens_cpu: list[int] | None = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
     """Tail rows of each prefill extend: its last min(tail_len, extend_len) tokens,
     or its whole extend where whole_extend is set.
@@ -474,13 +485,16 @@ def late_layer_tail_layout(
     absolute window floor). The floor is seq_len - tail_len, so a tail shorter
     than tail_len reads rows the request wrote before this extend. A whole
     extend keeps every row's plain window."""
-    if whole_extend is not None and any(whole_extend):
+    if remaining_lens_cpu is not None or (
+        whole_extend is not None and any(whole_extend)
+    ):
         return _whole_extend_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu,
             tail_len=tail_len,
             device=device,
-            whole_extend=whole_extend,
+            whole_extend=whole_extend or [False] * len(extend_lens_cpu),
+            remaining_lens_cpu=remaining_lens_cpu,
         )
     tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len)
     if len(extend_lens_cpu) == 1:
@@ -512,22 +526,40 @@ def _whole_extend_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: list[bool],
+    remaining_lens_cpu: list[int] | None = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
-    tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len, whole_extend)
+    tail_lens_cpu = late_layer_tail_lens(
+        extend_lens_cpu, tail_len, whole_extend, remaining_lens_cpu
+    )
     token_indices, floor, start = [], [], 0
-    for n, t, s, whole in zip(
-        extend_lens_cpu, tail_lens_cpu, seq_lens_cpu, whole_extend
+    has_remaining = remaining_lens_cpu is not None
+    remaining_lens_cpu = remaining_lens_cpu or [0] * len(extend_lens_cpu)
+    for n, t, s, whole, remaining in zip(
+        extend_lens_cpu, tail_lens_cpu, seq_lens_cpu, whole_extend, remaining_lens_cpu
     ):
         token_indices.append(torch.arange(start + n - t, start + n))
         # A whole extend's rows sit at s - t or later, so its floor never cuts
         # their plain window.
-        row_floor = max(0, s - t - tail_len) if whole else max(0, s - tail_len)
+        if whole:
+            row_floor = max(0, s - t - tail_len)
+        else:
+            # A partial final window must use the final prompt floor. For a
+            # non-final sample-only row, retain the ordinary bounded window.
+            overlap = remaining if 0 < remaining < tail_len else 0
+            row_floor = max(0, s + overlap - tail_len)
         floor.append(torch.full((t,), row_floor, dtype=torch.int32))
         start += n
+    indices, floors = torch.cat(token_indices), torch.cat(floor)
+    if has_remaining:
+        return (
+            async_h2d_tensor(indices, device),
+            tail_lens_cpu,
+            async_h2d_tensor(floors, device),
+        )
     return (
-        torch.cat(token_indices).to(device, non_blocking=True),
+        indices.to(device, non_blocking=True),
         tail_lens_cpu,
-        torch.cat(floor).to(device, non_blocking=True),
+        floors.to(device, non_blocking=True),
     )
 
 

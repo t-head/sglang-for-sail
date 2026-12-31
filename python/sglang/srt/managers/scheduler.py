@@ -1557,6 +1557,27 @@ class Scheduler(
                 self.policy.retire_waiting_members if active else None
             )
         )
+        from sglang.srt.managers.yoco_phase import make_phase
+
+        self.yoco_phase = None
+        parallel = get_parallel()
+        if (
+            parallel.attn_dp_size == 8
+            and parallel.attn_tp_size == 1
+            and parallel.attn_cp_size == 1
+            and parallel.pp_size == 1
+            and get_exec().moe.elastic_ep_backend is None
+        ):
+            self.yoco_phase = make_phase(
+                self.tp_cpu_group,
+                envs.SGLANG_OPT_YOCO_PHASE_ALIGN.get()
+                and self.require_mlp_sync
+                and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+                and self.chunked_prefill_size == 2048
+                and self.dynamic_chunk_sizer is None
+                and self.dllm_config is None
+                and get_disagg().disaggregation_mode != "decode",
+            )
         self.prefill_delayer: Optional[PrefillDelayer] = None
         self.prefill_bs_tracker = RecentPrefillBatchSizeTracker(
             window_size=envs.SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE.get()
@@ -4411,6 +4432,9 @@ class Scheduler(
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
+            if self.yoco_phase is not None:
+                self.yoco_phase.begin(self.waiting_queue, False)
+                self.yoco_phase.finish(False)
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
@@ -4503,6 +4527,13 @@ class Scheduler(
                 self.prefill_delayer, token_usage=max_pool_usage
             )
 
+        phase = self.yoco_phase
+        if phase is not None:
+            phase.begin(
+                self.waiting_queue,
+                self._yoco_no_decode(running_batch),
+                retiring=not running_batch.is_empty(),
+            )
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
@@ -4516,6 +4547,13 @@ class Scheduler(
                 self.max_prefill_bs = self.prefill_bs_tracker.observe_attempt(
                     observed_prefill_bs
                 )
+
+        # Idle, blocked and rejected ranks vote after delayer.finalize, in
+        # the same collective order as candidates that voted at admission.
+        if phase is not None:
+            phase.finish(
+                ret is None and self.chunked_req is None and not self.waiting_queue
+            )
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
@@ -4692,6 +4730,7 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
+        adder.yoco_phase = self.yoco_phase
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         if resumed_req is not None:
@@ -5156,6 +5195,13 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
+
+    def _yoco_no_decode(self, batch: ScheduleBatch) -> bool:
+        # Mirror the decode branch and update_running_batch without mutating
+        # the batch. Overlap merges last_batch before its result is consumed.
+        if batch.is_empty() or batch.is_prefill_only:
+            return True
+        return len(self._reqs_finishing_inflight(batch)) == len(batch.reqs)
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose step in flight commits their last output by length."""
