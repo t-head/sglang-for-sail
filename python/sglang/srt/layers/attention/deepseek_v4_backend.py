@@ -1447,6 +1447,11 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        self._prefill_index_sources = (
+            frozenset(getattr(cfg, "index_source_layer_ids", ()) or ())
+            if _is_sail and self.is_dsv41
+            else frozenset()
+        )
         self.index_n_heads = cfg.index_n_heads
         self.index_head_dim = model_runner.model_config.index_head_dim
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
@@ -5004,6 +5009,7 @@ class DeepseekV4AttnBackend(
         extra_page_size = None
         flat_token_ids = None
         if compress_ratio == 0:
+            cache.invalidate_low_ratio_inputs()
             workspace = self.sparse_prefill_kv_buffer.get(cache.swa_token_ids.shape[0])
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
@@ -5011,8 +5017,24 @@ class DeepseekV4AttnBackend(
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
+            sources = getattr(self, "_prefill_index_sources", frozenset())
+            reuse = (
+                sources
+                and compress_ratio in (1, 2)
+                and forward_batch.forward_mode == ForwardMode.EXTEND
+                and forward_batch._original_forward_mode is None
+                and forward_batch.tbo_parent_token_range is None
+                and not is_in_breakable_cuda_graph()
+                and not is_in_tc_piecewise_cuda_graph()
+                and get_tc_piecewise_forward_context() is None
+                and not torch.cuda.is_current_stream_capturing()
+            )
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
-                compress_ratio, core_attn_metadata, extra_page_size
+                compress_ratio,
+                core_attn_metadata,
+                extra_page_size,
+                layer_id=layer_id if reuse else None,
+                index_sources=sources,
             )
             if use_cutedsl_h16 and compress_ratio == 128:
                 combined_indices, combined_lens = cache.get_c128_combined(
@@ -5262,6 +5284,7 @@ class DeepseekV4AttnBackend(
         flat_token_ids = None
 
         if compress_ratio == 0:
+            cache.invalidate_low_ratio_inputs()
             workspace = self.sparse_prefill_kv_buffer.get(
                 cache.swa_token_ids.shape[0] + 1,
                 dtype=fp8_dtype,
