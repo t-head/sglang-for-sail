@@ -407,3 +407,44 @@ class DFlashDraftKVRing:
             [self.min_pos.nbytes],
             [self.min_pos.element_size()],
         )
+
+
+def compute_draft_kv_ring_tail_plan(
+    reqs,
+    prefix_lens,
+    extend_lens,
+    span: int,
+) -> Tuple[bool, Optional[List[int]]]:
+    """Return ``(skip_draft, keep_indices)`` for a chunked prefill extend batch.
+
+    A per-request draft KV ring retains only the final ``span`` positions of
+    each prompt; earlier positions are guaranteed to be overwritten before
+    decode reads the ring.
+
+    Returns:
+        ``(True, None)`` when every token in the batch will be overwritten by
+        subsequent chunks (target aux capture and draft KV write can be skipped).
+        ``(False, keep_indices)`` when a strict non-empty subset survives.
+        ``(False, None)`` when every token in the batch survives (or batch empty).
+    """
+    if not reqs or span <= 0:
+        return False, None
+    keep: List[int] = []
+    offset = 0
+    for req, prefix_len, extend_len in zip(reqs, prefix_lens, extend_lens):
+        p = int(prefix_len)
+        e = int(extend_len)
+        end = p + e
+        full_ids = getattr(req, "full_untruncated_fill_ids", None)
+        total = max(end, len(full_ids)) if full_ids is not None else end
+        min_pos = max(p, total - span)
+        if min_pos < end:
+            keep.extend(range(offset + (min_pos - p), offset + e))
+        offset += e
+    if offset == 0:
+        return False, None
+    if not keep:
+        return True, None
+    if len(keep) < offset:
+        return False, keep
+    return False, None

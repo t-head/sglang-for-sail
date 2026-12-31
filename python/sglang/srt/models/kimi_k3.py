@@ -4105,7 +4105,11 @@ class KimiK3LinearModel(nn.Module):
                 ),
             )
 
-        packs_aux = self.packs_aux_hidden_states
+        capture_aux = self.dspark_layers_to_capture is not None and (
+            forward_batch.capture_hidden_mode is None
+            or forward_batch.capture_hidden_mode.need_capture()
+        )
+        packs_aux = self.packs_aux_hidden_states and capture_aux
         aux_hidden_states: AuxHiddenStateAccumulator = (
             AuxHiddenStatePacker.for_batch(
                 forward_batch, len(self.dspark_layers_to_capture)
@@ -4113,16 +4117,13 @@ class KimiK3LinearModel(nn.Module):
             if packs_aux
             else AuxHiddenStateList()
         )
-        captures = self.dspark_layers_to_capture or ()
+        captures = self.dspark_layers_to_capture if capture_aux else ()
         # On the standard residual path the stream a layer hands on is what the
         # next layer's attention input reads, captured there on every row (the
         # final norm's, after the last layer). The bank's is the mixture the
         # next read would form, captured after the layer.
         captures_at_input = self.attn_bank is None
-        if (
-            self.dspark_layers_to_capture is not None
-            and not self.pp_group.is_first_rank
-        ):
+        if capture_aux and not self.pp_group.is_first_rank:
             if "dspark_hidden_states" in pp_proxy_tensors.tensors:
                 aux_hidden_states.append(pp_proxy_tensors["dspark_hidden_states"])
             if self.start_layer - 1 in captures and not captures_at_input:
@@ -4189,7 +4190,7 @@ class KimiK3LinearModel(nn.Module):
         if packs_aux:
             return hidden_states, aux_hidden_states.finalize()
         if self.dspark_layers_to_capture is not None:
-            return hidden_states, aux_hidden_states
+            return hidden_states, (aux_hidden_states if capture_aux else None)
         return hidden_states
 
     @property
