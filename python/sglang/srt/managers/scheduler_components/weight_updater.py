@@ -636,6 +636,15 @@ class SchedulerWeightUpdaterManager:
             pool = self.tp_worker.model_runner.token_to_kv_pool
             if isinstance(pool, Step5TokenToKVPool):
                 pool.reset_dsa_state()
+            # ReqToTokenPool lives in the non-backed-up kv_cache region, so
+            # recycled VMM physical pages may carry stale data into the
+            # reserved padding row (row 0) read by padded graph replay.
+            req_to_token_pool = getattr(
+                self.tp_worker.model_runner, "req_to_token_pool", None
+            )
+            req_to_token = getattr(req_to_token_pool, "req_to_token", None)
+            if isinstance(req_to_token, torch.Tensor) and req_to_token.shape[0] > 0:
+                req_to_token[0].zero_()
             scheduler = self.scheduler
             if scheduler is not None:
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
