@@ -109,6 +109,7 @@ class TestDPBalanceStats(CustomTestCase):
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
+        require_mlp_tp_gather=True,
         runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
     ):
@@ -193,7 +194,7 @@ class TestDPBalanceStats(CustomTestCase):
                 get_idle_batch=get_idle_batch
                 or Mock(side_effect=AssertionError("local batch must not be replaced")),
                 disable_cuda_graph=False,
-                require_mlp_tp_gather=True,
+                require_mlp_tp_gather=require_mlp_tp_gather,
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
             )
@@ -241,6 +242,87 @@ class TestDPBalanceStats(CustomTestCase):
                     disable_overlap_schedule=overlap_off,
                 )
                 self.assertIs(all_gather.call_args.kwargs["group"], group)
+
+    @patch.object(dp_attn, "_PROFILE_BATCH_ITERATION", False)
+    def test_disabled_profiling_skips_prebuilt_and_inner_idle_votes(self):
+        inner = SimpleNamespace(forward_mode=ForwardMode.IDLE, reqs=[])
+        batch = self._prepare_dp2_batch(
+            ForwardMode.PREBUILT,
+            local_tokens=0,
+            peer_tokens=7,
+            get_idle_batch=lambda: inner,
+        )
+        self.assertIs(batch.inner_idle_batch, inner)
+        self.assertEqual(inner.global_num_tokens, [0, 7])
+        self.assertFalse(hasattr(inner, "nvtx_has_global_work"))
+        self.assertFalse(hasattr(batch, "nvtx_has_global_work"))
+
+    @patch.object(dp_attn, "_PROFILE_BATCH_ITERATION", True)
+    def test_nvtx_work_vote_uses_full_dp_counts_for_local_only_batches(self):
+        idle = self._prepare_dp2_batch(
+            ForwardMode.IDLE,
+            local_tokens=0,
+            peer_tokens=7,
+            require_mlp_tp_gather=False,
+        )
+        peer = self._prepare_dp2_batch(
+            ForwardMode.DECODE,
+            local_tokens=7,
+            peer_tokens=0,
+            require_mlp_tp_gather=False,
+        )
+        self.assertEqual(idle.global_num_tokens, [0])
+        self.assertEqual(peer.global_num_tokens, [7])
+        self.assertIs(idle.nvtx_has_global_work, True)
+        self.assertIs(peer.nvtx_has_global_work, True)
+
+    @patch.object(dp_attn, "_PROFILE_BATCH_ITERATION", True)
+    def test_nvtx_work_vote_filters_global_idle_and_prebuilt(self):
+        for mode in (ForwardMode.IDLE, ForwardMode.PREBUILT):
+            with self.subTest(mode=mode):
+                batch = self._prepare_dp2_batch(mode, local_tokens=0, peer_tokens=0)
+                self.assertEqual(batch.global_num_tokens, [0, 0])
+                self.assertIs(batch.nvtx_has_global_work, False)
+        self.assertIsNone(self._prepare_dp2_batch(None, local_tokens=0, peer_tokens=0))
+
+    @patch.object(dp_attn, "_PROFILE_BATCH_ITERATION", True)
+    def test_nvtx_work_vote_reaches_prebuilt_and_inner_idle(self):
+        inner_idle = SimpleNamespace(forward_mode=ForwardMode.IDLE, reqs=[])
+        batch = self._prepare_dp2_batch(
+            ForwardMode.PREBUILT,
+            local_tokens=0,
+            peer_tokens=7,
+            require_mlp_tp_gather=False,
+            get_idle_batch=lambda: inner_idle,
+        )
+        self.assertIs(batch.inner_idle_batch, inner_idle)
+        self.assertEqual(inner_idle.global_num_tokens, [0])
+        self.assertIs(inner_idle.nvtx_has_global_work, True)
+        self.assertIs(batch.nvtx_has_global_work, True)
+
+    @patch.object(dp_attn, "_PROFILE_BATCH_ITERATION", True)
+    def test_nvtx_work_vote_does_not_reuse_stale_metadata(self):
+        for previous in (False, True):
+            with self.subTest(previous=previous):
+                batch = SimpleNamespace(nvtx_has_global_work=previous)
+                info = SimpleNamespace(
+                    num_tokens=0,
+                    num_tokens_for_logprob=0,
+                    can_run_decode_cuda_graph=True,
+                    can_run_draft_cuda_graph=True,
+                    can_run_prefill_cuda_graph=False,
+                    prefill_cuda_graph_max_prefix_len=0,
+                    global_num_tokens=None,
+                )
+                with envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.override(False):
+                    dp_attn._update_gather_batch(
+                        batch,
+                        info,
+                        require_mlp_tp_gather=False,
+                        skip_global_metadata=True,
+                    )
+                self.assertEqual(batch.global_num_tokens, [0])
+                self.assertIsNone(batch.nvtx_has_global_work)
 
     def test_attention_pairs_follow_context_not_rows(self):
         """Fewer rows with longer contexts is the busier rank in pairs.

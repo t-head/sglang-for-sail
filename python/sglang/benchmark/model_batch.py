@@ -103,6 +103,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.runner_utils.nvtx_profile import (
+    profile_model_batch_iteration,
+)
 from sglang.srt.runtime_context import (
     SpawnRanks,
     get_device,
@@ -564,6 +567,7 @@ def _prepare_prefill_batch(reqs, model_runner, spec_algorithm) -> ScheduleBatch:
     model_runner.sampling_params_pool.write(reqs)
     _set_sampling_launch_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
+    profile_model_batch_iteration(model_runner, batch)
     if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
         batch.input_ids = batch.prefill_input_ids_cpu.to(
             batch.device, non_blocking=True
@@ -590,6 +594,7 @@ def decode(input_token_ids, batch, model_runner):
     batch.prepare_for_decode()
     _set_sampling_launch_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
+    profile_model_batch_iteration(model_runner, batch)
     forward_batch = ForwardBatch.init_new(
         batch,
         model_runner,
@@ -735,6 +740,7 @@ class _SpecBenchRunner:
         batch.prepare_for_decode()
         _set_sampling_launch_state(batch, self._model_runner)
         _maybe_prepare_mlp_sync_batch(batch, self._model_runner)
+        profile_model_batch_iteration(self._model_runner, batch)
         next_token_ids, logits, _ = self._forward(batch)
         return next_token_ids, logits
 

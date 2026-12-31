@@ -178,6 +178,9 @@ class PipelineExecutor(ABC):
     ) -> Any:
         stage_name = stage._component_stage_name()
         self.before_stage(stage, stage_index, payload, server_args)
+        # Some stages open one SDK iteration and stage marker per request,
+        # even when the executor passes a group of requests.
+        use_nvtx = use_nvtx and not getattr(stage, "nvtx_per_request", False)
         with maybe_record_function(f"STAGE {stage_name}"):
             with maybe_nvtx_range(f"stage_{stage_name}", use_nvtx):
                 with conditioning_cache_group(

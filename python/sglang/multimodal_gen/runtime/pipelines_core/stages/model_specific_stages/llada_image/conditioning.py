@@ -20,6 +20,11 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     prepare_diffusers_component_path_for_loading,
 )
+from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
+from sglang.srt.model_executor.runner_utils.nvtx_profile import (
+    batch_iteration_enabled,
+    profile_model_batch_iteration,
+)
 
 # srt group globals the diffusion runtime mirrors from its own TP group. srt's
 # initialize_model_parallel refuses to run while any of them is set.
@@ -420,10 +425,24 @@ class LLaDAImageTextConditioningStage(PipelineStage):
             ComponentUse(stage_name, "text_projection"),
         ]
 
+    @property
+    def nvtx_per_request(self) -> bool:
+        return batch_iteration_enabled()
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         if not isinstance(batch.prompt, str):
             raise TypeError("LLaDA-Image currently supports one prompt per request")
+        # The SDK range survives this call. Advance it outside the shorter
+        # stage marker, once per encoder invocation (including grouped calls).
+        profile_model_batch_iteration(self.runner.model_runner)
+        with maybe_nvtx_range(
+            f"stage_{self._component_stage_name()}",
+            self.nvtx_per_request and self.current_use_nvtx,
+        ):
+            return self._encode_request(batch)
+
+    def _encode_request(self, batch: Req) -> Req:
         do_cfg = batch.guidance_scale > 1.0
         prompts = [format_llada_image_prompt(batch.prompt)]
         if do_cfg:

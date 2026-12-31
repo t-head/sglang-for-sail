@@ -221,3 +221,71 @@ def test_npu_platform_inference_mode_preserves_version_counters():
 
     assert tensor._version == 0
     assert torch.is_inference_mode_enabled() is False
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("sdk_enabled", [False, True])
+def test_llada_sdk_iteration_owns_each_stage_marker(monkeypatch, grouped, sdk_enabled):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages import base
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.llada_image.conditioning import (
+        LLaDAImageTextConditioningStage,
+    )
+    from sglang.multimodal_gen.runtime.utils import nvtx_pytorch_hooks
+    from sglang.srt.model_executor.runner_utils import nvtx_profile
+
+    stack = []
+    observed = []
+
+    def advance(iteration):
+        if iteration:
+            stack.pop()
+        stack.append(iteration)
+
+    def encode(batch):
+        observed.append(tuple(stack))
+        return batch
+
+    args = _server_args(enable_layerwise_nvtx_marker=True, comfyui_mode=False)
+    monkeypatch.setattr(base, "get_global_server_args", lambda: args)
+    monkeypatch.setattr(nvtx_profile, "_ENABLED", True)
+    monkeypatch.setattr(nvtx_profile, "_prof_iter", advance if sdk_enabled else None)
+    monkeypatch.setattr(nvtx_profile, "get_is_capture_mode", lambda: False)
+    monkeypatch.setattr(nvtx_pytorch_hooks.nvtx, "range_push", stack.append)
+    monkeypatch.setattr(nvtx_pytorch_hooks.nvtx, "range_pop", stack.pop)
+    profiler = nvtx_profile.RunnerNvtxProfiler(is_draft_worker=False)
+    runner = SimpleNamespace(model_runner=SimpleNamespace(nvtx_profiler=profiler))
+    stage = LLaDAImageTextConditioningStage(runner)
+    monkeypatch.setattr(stage, "_encode_request", encode)
+    executor = _RecordingExecutor()
+    monkeypatch.setattr(executor, "before_stage", Mock())
+    monkeypatch.setattr(
+        executor, "run_stage_with_context", lambda st, x, args, run: run(st, x)
+    )
+
+    def run(st, payload):
+        if grouped:
+            return st.run_grouped_requests(payload, args)
+        return st(payload, args)
+
+    requests = [
+        SimpleNamespace(
+            prompt=prompt, is_warmup=False, metrics=None, perf_dump_path=None
+        )
+        for prompt in ("a", "b")
+    ]
+    for payload in [requests] if grouped else requests:
+        executor._run_stage_with_executor_hooks(stage, 0, payload, args, run, True)
+    marker = "stage_LLaDAImageTextConditioningStage"
+    if sdk_enabled:
+        assert observed == [(0, marker), (1, marker)]
+        assert stack == [1]
+    else:
+        assert observed == [(marker,), (marker,)]
+        assert stack == []
+
+    monkeypatch.setattr(
+        stage, "_encode_request", Mock(side_effect=RuntimeError("encode"))
+    )
+    with pytest.raises(RuntimeError, match="encode"):
+        executor._run_stage_with_executor_hooks(stage, 0, payload, args, run, True)
+    assert stack == ([2] if sdk_enabled else [])
