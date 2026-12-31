@@ -66,9 +66,10 @@ inline constexpr bool group_fits(int64_t bytes, uint32_t lanes_per_worker, uint3
 }
 
 inline constexpr uint32_t pick_group_bytes(int64_t bytes, uint32_t lanes_per_worker) {
-  // The narrow rounds only pay off against the raised ROCm block quota, so CUDA
-  // keeps the original 128 B requirement and generates the same code as before.
-#ifdef USE_ROCM
+  // Check 128 B first so existing 128 B-aligned rows generate identical code,
+  // while narrower rounds admit element sizes like MLA's 576 B raw-FP8 row
+  // (9 x 64 B) on ROCm and SAIL. CUDA keeps the original 128 B requirement.
+#if defined(USE_ROCM) || defined(SGL_SAIL) || defined(__HGGCCC__)
   return group_fits(bytes, lanes_per_worker, 128)  ? 128u
          : group_fits(bytes, lanes_per_worker, 64) ? 64u
          : group_fits(bytes, lanes_per_worker, 32) ? 32u
