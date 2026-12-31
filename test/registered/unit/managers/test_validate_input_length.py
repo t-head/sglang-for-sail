@@ -20,7 +20,10 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _req(num_tokens):
-    return SimpleNamespace(origin_input_ids=array("q", range(num_tokens)))
+    return SimpleNamespace(
+        origin_input_ids=array("q", range(num_tokens)),
+        token_type_ids=[1] * num_tokens,
+    )
 
 
 class TestValidateInputLength(CustomTestCase):
@@ -50,6 +53,7 @@ class TestValidateInputLength(CustomTestCase):
             validate_input_length(req, max_req_input_len=1018, allow_auto_truncate=True)
         )
         self.assertEqual(list(req.origin_input_ids), list(range(1018)))
+        self.assertEqual(req.token_type_ids, [1] * 1018)
 
     def test_in_range_unchanged(self):
         req = _req(1017)
