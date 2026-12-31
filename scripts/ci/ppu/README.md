@@ -45,6 +45,25 @@ Within each group, ties use sorted keys. See `pr_model_sanity_rules.py` for
 the model mapping and tie breaks. The report labels each case **Rules**,
 **Copilot** or **Rules + Copilot**.
 
+## Editing a PR while PPU CI runs
+
+Editing the title or description, or changing a label unrelated to PPU
+dispatch, creates a lightweight **PPU checks for PR #…** run. GitHub uses
+the newest suite for the required `pr-test-ppu-finish` check. This run
+waits up to five hours for the latest **PPU CI for PR #…** run and links
+to the attempt it verified. It does not request PPU machines.
+
+The original finish must have passed for the same PR, head, target and
+approved push. A newer failure or cancellation takes precedence over an
+older pass. The check revalidates approval and blocking reviews. A
+documentation-only exemption also requires a fresh check of the diff.
+
+If the original CI is retried, the dispatcher refreshes the newer checks
+run. If verification times out or GitHub cannot return the evidence,
+rerun **PPU checks for PR #…** after the original run completes. Retargeting
+the PR, pushing code and changing the PPU approval label still use the normal
+dispatch path.
+
 ## Copilot review for release and sail branches
 
 Every ready PR targeting `release/**` or `sail/**` gets a read-only

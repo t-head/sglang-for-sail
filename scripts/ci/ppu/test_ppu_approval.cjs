@@ -10,6 +10,7 @@ const handlePpuCommand = require("../../../.github/scripts/ppu-slash-command.cjs
 const {guardAttempt} = require("../../../.github/actions/ppu-rerun-cooldown/cooldown.cjs");
 const requireFastSanity = require("./ppu_pr_result.cjs");
 const recovery = require("./ppu_review_recovery.cjs");
+const reuse = require("./ppu_reuse.cjs");
 const {buildBody} = require("../../../.github/scripts/pr-check-comment.cjs");
 
 const ROOT = path.resolve(__dirname, "../../..");
@@ -192,6 +193,163 @@ function metadataFixture(action = "edited", branch = "sail/v1.0.1", perf = false
   event.pull_request = structuredClone(f.pr);
   return {...f, gate: {result: "skipped", outputs: {}}};
 }
+
+function reuseFixture(action = "edited", branch = "release/v1.0.0") {
+  const f = metadataFixture(action, branch);
+  const {context, run, runs, jobs, marker, github} = f;
+  context.runId = 84;
+  Object.assign(run, {
+    run_number: 6472, conclusion: "success", html_url: "https://github.com/t-head/sglang-for-sail/actions/runs/81",
+  });
+  // The newer suite from an earlier edit must never serve as evidence.
+  runs.push({...run, id: 83, run_number: 6473, display_title: "PPU checks for PR #268"});
+  github.rest.actions.getWorkflowRun = async ({run_id}) => {
+    assert.equal(run_id, run.id);
+    return {data: {...run}};
+  };
+  marker.conclusion = "skipped";
+  const lane = {name: "Require lane results for the approved PR head", conclusion: "success"};
+  const reviewCheck = {
+    name: "Recheck blocking threads and Model Sanity coverage before reporting success", conclusion: "success",
+    started_at: "2026-12-01T00:00:05Z",
+  };
+  const docs = {name: "SKIP PPU tests for documentation-only changes", conclusion: "skipped"};
+  jobs[0].conclusion = "success";
+  const finish = Object.assign(jobs[1], {
+    run_id: run.id, run_attempt: run.run_attempt, head_sha: head, status: "completed",
+    conclusion: "success", steps: [docs, marker, lane, reviewCheck],
+  });
+  return {...f, finish, lane, reviewCheck, docs, review: "success", core: {info() {}, notice() {}},
+    wait: assert.fail, git: assert.fail};
+}
+
+test("PR edits and unrelated label changes reuse the latest real PPU finish without dispatch", async () => {
+  for (const [action, branch] of [["edited", "release/v1.0.0"], ["labeled", base], ["unlabeled", "sail/v1.0.1"]]) {
+    const f = reuseFixture(action, branch);
+    await reuse(f);
+    assert.deepEqual(f.restarts, []);
+  }
+});
+
+test("only successful Model Sanity jobs from the approved target can cover new advice", async () => {
+  const f = reuseFixture();
+  const model = {
+    name: "release-v100 / ppu-model-sanity / Model Sanity (model-a, 2x8)",
+    conclusion: "success", steps: [{name: "Upload checked public evidence", conclusion: "success"}],
+  };
+  f.jobs.push(model, {...model, name: model.name.replace("release-v100", "sail-v101")},
+    {...model, name: model.name.replace("model-a", "model-b"), steps: []},
+    {...model, name: model.name.replace("model-a", "model-c"), conclusion: "failure"});
+  assert.deepEqual(await reuse(f), {verified_at: f.reviewCheck.started_at, executed: ["model-a"]});
+});
+
+test("an edit cannot reuse another workflow, PR, revision, lane or metadata check", async () => {
+  for (const change of [
+    f => { f.runs.length = 0; },
+    f => { f.run.path = ".github/workflows/other.yml"; },
+    f => { f.run.event = "workflow_dispatch"; },
+    f => { f.run.head_sha = other; },
+    f => { f.run.head_branch = "other"; },
+    f => { f.run.head_repository = {id: 999}; },
+    f => { f.run.display_title = "PPU Performance for PR #268"; },
+    f => { f.run.display_title = "PR Test (PPU)"; },
+    f => { f.run.display_title = "PPU checks for PR #268"; },
+    f => { f.context.payload.changes.base = {ref: {from: base}}; },
+    f => { f.review = "failure"; },
+  ]) {
+    const f = reuseFixture();
+    change(f);
+    await assert.rejects(reuse(f), /No PPU CI dispatch|supported metadata event/, String(change));
+  }
+});
+
+test("an older success cannot cover a failed or incomplete latest PPU attempt", async () => {
+  for (const change of [
+    f => { f.run.conclusion = "failure"; },
+    f => { f.run.conclusion = "cancelled"; },
+    f => {
+      f.github.rest.actions.getWorkflowRun = async () => ({data: {...f.run, run_attempt: 3, conclusion: "failure"}});
+    },
+    f => { f.jobs.pop(); },
+    f => { f.jobs.push({...f.finish}); },
+    f => { f.finish.name = "release-v100 / pr-test-ppu-finish"; },
+    f => { f.finish.conclusion = "skipped"; },
+    f => { f.finish.status = "in_progress"; },
+    f => { f.finish.run_id--; },
+    f => { f.finish.head_sha = other; },
+    f => { f.finish.run_attempt--; },
+    f => { f.marker.name = "Copilot timeout / release/v1.0.0 / 101 / 1"; },
+    f => { f.marker.name = "Copilot timeout / sail/v1.0.1 / 101 / 2"; },
+    f => { f.marker.conclusion = "success"; },
+    f => { f.timeoutPushId = "102"; },
+    f => { f.lane.conclusion = "skipped"; },
+    f => { f.reviewCheck.conclusion = "failure"; },
+    f => { f.timeline[0].actor.login = "contributor"; },
+  ]) {
+    const f = reuseFixture();
+    f.runs.push({...f.run, id: 80, run_number: 6471});
+    change(f);
+    await assert.rejects(reuse(f), /did not pass|top-level|did not verify|approval gate/, String(change));
+  }
+});
+
+test("a rerun or a new dispatch during evidence checks invalidates the earlier verdict", async () => {
+  for (const rerun of [true, false]) {
+    const f = reuseFixture();
+    const paginate = f.github.paginate;
+    f.github.paginate = async (route, args) => {
+      const rows = await paginate(route, args);
+      if (route === f.github.rest.actions.listJobsForWorkflowRunAttempt) {
+        if (rerun) f.github.rest.actions.getWorkflowRun = async () => ({data: {...f.run, run_attempt: 3}});
+        else f.runs.push({...f.run, id: 85, run_number: 6475, status: "queued", conclusion: null});
+      }
+      return rows;
+    };
+    await assert.rejects(reuse(f), /changed during verification/);
+  }
+});
+
+test("an edit waits for the running dispatch and verifies approval again before passing", async () => {
+  for (const change of [null, f => { f.pr.labels = []; }, f => { f.change.id++; }]) {
+    const f = reuseFixture();
+    Object.assign(f.run, {status: "in_progress", conclusion: null});
+    let waits = 0;
+    f.wait = async () => {
+      assert.equal(++waits, 1);
+      Object.assign(f.run, {status: "completed", conclusion: "success"});
+      change?.(f);
+    };
+    if (change) await assert.rejects(reuse(f), /approval gate|did not verify/, String(change));
+    else await reuse(f);
+    assert.equal(waits, 1);
+    assert.deepEqual(f.restarts, []);
+  }
+});
+
+test("a documentation waiver requires both a real waiver and a fresh documentation-only diff", async () => {
+  const f = reuseFixture();
+  f.pr.labels = [];
+  f.pr.base.sha = other;
+  f.context.payload.pull_request = structuredClone(f.pr);
+  f.docs.conclusion = "success";
+  f.lane.conclusion = f.reviewCheck.conclusion = "skipped";
+  let file = "README.md";
+  f.git = (cmd, ...args) => {
+    if (cmd === "fetch") return "";
+    if (cmd === "merge-base") return other;
+    assert.equal(cmd, "diff");
+    return args.includes("--raw") ? `:100644 100644 abc def M\0${file}\0` : `1\t0\t${file}\n`;
+  };
+  await reuse(f);
+  file = "server.py";
+  await assert.rejects(reuse(f), /documentation-only exemption/);
+  file = "README.md";
+  f.docs.conclusion = "skipped";
+  await assert.rejects(reuse(f), /approval gate/);
+  f.docs.conclusion = "success";
+  f.pr.labels = [{name: f.label}];
+  await assert.rejects(reuse(f), /documentation-only exemption/);
+});
 
 test("metadata review timeouts honor the same approved Fast Sanity or E2E push without dispatch", async () => {
   for (const [action, branch, perf] of [

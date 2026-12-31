@@ -516,6 +516,26 @@ class TestCopilotReview(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "model-b.*Re-run all jobs"):
                         gate.check("org/repo", 42, "a", 0, **args)
 
+    def test_reused_finish_checks_late_advice_against_executed_models(self):
+        reviews = [[review(1, "a"), review(3, "a")]]
+        marker = 'PPU_SANITY_V1={"model-b":"additional coverage"}'
+        for executed in ({"model-a"}, {"model-b"}):
+            with patch.object(
+                gate,
+                "pages",
+                side_effect=[reviews, [page("a")], [[suggestion(3, marker)]], reviews],
+            ):
+                args = dict(verified_at="2026-12-01T00:00:02Z", executed=executed)
+                if "model-b" in executed:
+                    self.assertTrue(gate.check("org/repo", 42, "a", 0, **args))
+                else:
+                    with self.assertRaisesRegex(SystemExit, "model-b"):
+                        gate.check("org/repo", 42, "a", 0, **args)
+        with patch.object(gate, "pages", side_effect=[reviews, [page("a")], reviews]):
+            self.assertTrue(
+                gate.check("org/repo", 42, "a", 0, verified_at="2026-12-01T00:00:04Z")
+            )
+
     def test_finish_ignores_ineligible_advice_and_rechecks_review_ids(self):
         reviews = [[review(1, "a")]]
         marker = 'PPU_SANITY_V1={"model-a":"coverage"}'

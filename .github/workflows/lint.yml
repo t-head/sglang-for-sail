@@ -87,6 +87,7 @@ jobs:
           node --test .github/actions/ppu-rerun-cooldown/cooldown.test.cjs
           node --test scripts/ci/ppu/test_nightly_dispatch.cjs
           node --test scripts/ci/ppu/test_ppu_approval.cjs
+          node --test scripts/ci/ppu/test_ppu_refresh.cjs
           python scripts/ci/ppu/test_workflow_triggers.py
           python -B -m unittest discover -s scripts/ci/ppu/deepgemm
           python -m pip install PyGithub PyYAML

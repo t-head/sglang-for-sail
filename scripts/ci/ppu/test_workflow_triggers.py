@@ -502,14 +502,12 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
         )
         self.assertGreaterEqual(int(result_step["with"]["retries"]), 1)
         docs = next(step for step in finish_steps if step.get("id") == "docs")
-        self.assertEqual(docs["if"], "env.PPU_LANE == 'fast_sanity'")
         self.assertIn("canSkipPpu", docs["with"]["script"])
         skip = next(
             step for step in finish_steps if step.get("name", "").startswith("SKIP")
         )
         self.assertEqual(skip["if"], "steps.docs.outputs.result == 'true'")
         self.assertIn("GITHUB_STEP_SUMMARY", skip["run"])
-        self.assertEqual(result_step["if"], "steps.docs.outputs.result != 'true'")
         tiers = json.loads((ROOT / "scripts/ci/opt_in_ci_tiers.json").read_text())
         self.assertEqual(
             tiers["ppu-extra"],
@@ -637,7 +635,7 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                         "target_branch": branch,
                     },
                 },
-                "copilot-review-gate": {"result": review},
+                "copilot-review-gate": {"result": review, "outputs": {}},
                 "plan-model-sanity": {
                     "result": selection,
                     "outputs": {
@@ -652,14 +650,19 @@ plan({eventName}, {setOutput: (k, v) => { outputs[k] = v; }}, localRequire, {env
                 },
             },
         }
-        return self.evaluate_workflow(expressions, scope)
+        metadata = next(
+            step
+            for step in jobs["copilot-review-gate"]["steps"]
+            if step.get("id") == "metadata_approval"
+        )
+        return self.evaluate_workflow(expressions, scope, metadata=metadata)
 
     @staticmethod
-    def evaluate_workflow(expressions, scope):
+    def evaluate_workflow(expressions, scope, *, metadata=None):
         return run_node(
             r"""
 const vm = require('node:vm');
-const {expressions, scope} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const {expressions, scope, metadata, root} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const context = vm.createContext(Object.assign(scope, {
   fromJSON: JSON.parse, always: () => true, cancelled: () => false,
   join: (values, separator) => values.join(separator),
@@ -685,11 +688,27 @@ if (expressions.selection && !resolve(expressions.selection)) {
   scope.needs['plan-model-sanity'] = {result: 'skipped', outputs: {}};
 }
 if (expressions.finish_lane) scope.env = {PPU_LANE: resolve(expressions.finish_lane)};
-console.log(JSON.stringify(Object.fromEntries(
-  Object.entries(expressions).map(([name, text]) => [name, resolve(text)]))));
+(async () => {
+  if (metadata && resolve(expressions.review) && resolve(metadata.if)) {
+    const localRequire = require('node:module').createRequire(root + '/package.json');
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const capture = new AsyncFunction('require', 'core', 'github', 'context', metadata.with.script);
+    const payload = structuredClone(scope.github.event);
+    if (!payload.pull_request.stack.base.ref) delete payload.pull_request.stack;
+    // Run the dispatcher's routing logic without making any approval API calls.
+    localRequire('./scripts/ci/ppu/ppu_review_recovery.cjs').snapshotMetadataApproval = async () => null;
+    const outputs = scope.needs['copilot-review-gate'].outputs;
+    const core = {setOutput(key, value) { outputs[key] = String(value); }};
+    await capture(localRequire, core, {}, {eventName: scope.github.event_name, payload});
+  }
+  console.log(JSON.stringify(Object.fromEntries(
+    Object.entries(expressions).map(([name, text]) => [name, resolve(text)]))));
+})();
 """,
             expressions=expressions,
             scope=scope,
+            metadata=metadata,
+            root=str(ROOT),
         )
 
     @staticmethod
@@ -1173,9 +1192,9 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             ):
                 result = self.routing(label, action=action, gate="skipped")
                 self.assertFalse(result["gate"])
-                self.assertFalse(result["finish_if"])
+                self.assertTrue(result["finish_if"])
                 self.assertIn("review-only-", result["group"])
-                self.assertEqual(result["finish"], "ignored-ppu-dispatch-finish")
+                self.assertEqual(result["finish"], "pr-test-ppu-finish")
 
     def test_approval_and_performance_cases_control_delegation(self):
         for label in ("run-ci-ppu", "run-ci-ppu-e2e-perf"):
@@ -1340,9 +1359,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertEqual(
             gate["outputs"]["timeout_sha"], "${{ steps.no_response.outputs.sha }}"
         )
-        self.assertIn(
-            "core.setOutput('push_id', gate.outputs.push_id)", timeout["with"]["script"]
-        )
+        self.assertIn("gate.outputs.push_id", timeout["with"]["script"])
         self.assertEqual(
             gate["outputs"]["timeout_push_id"],
             "${{ steps.no_response.outputs.push_id }}",
@@ -1407,7 +1424,10 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                     )
                     self.assertTrue(result["review"])
                     self.assertEqual(result["review_name"], "copilot-review-gate")
-                    self.assertEqual(result["run_name"], "PR Test (PPU)")
+                    self.assertEqual(result["run_name"], "PPU checks for PR #589")
+                    self.assertTrue(result["finish_if"])
+                    self.assertEqual(result["finish"], "pr-test-ppu-finish")
+                    self.assertFalse(result["docs_if"])
                     for job in (
                         "gate",
                         "fork_request",
@@ -1417,11 +1437,88 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                         "v0523",
                         "v100",
                         "v101",
-                        "finish_if",
                     ):
                         self.assertFalse(result[job], job)
 
-    def test_review_only_timeout_rechecks_approval_without_dispatch_outputs(self):
+    def test_metadata_finish_only_runs_for_supported_open_prs(self):
+        for branch in BRANCHES.values():
+            result = self.routing(action="edited", branch=branch, stacked=True)
+            self.assertTrue(result["finish_if"])
+            self.assertEqual(result["finish"], "pr-test-ppu-finish")
+            self.assertFalse(result["gate"])
+        for change in (
+            {"draft": True},
+            {"state": "closed"},
+            {"branch": "release/future"},
+            {"branch": "sail/future", "stacked": True},
+            {"event": "workflow_dispatch"},
+            {"event": "workflow_call", "legacy_call": True},
+        ):
+            with self.subTest(change=change):
+                result = self.routing(action="edited", **change)
+                self.assertFalse(result["finish_if"])
+                self.assertEqual(result["finish"], "ignored-ppu-dispatch-finish")
+
+    def test_finish_chooses_exactly_one_verification_path(self):
+        finish = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]
+        steps = finish["steps"]
+        reuse = next(step for step in steps if step.get("id") == "reuse")
+        self.assertIn("ppu_reuse.cjs", reuse["with"]["script"])
+        self.assertEqual(
+            reuse["env"]["REVIEW_RESULT"], "${{ needs.copilot-review-gate.result }}"
+        )
+        self.assertNotIn("continue-on-error", reuse)
+        self.assertIn("github.event.pull_request.head.sha", steps[-1]["env"]["PR_HEAD"])
+        self.assertEqual(
+            reuse["env"]["TIMEOUT_PUSH_ID"],
+            "${{ needs.copilot-review-gate.outputs.timeout_push_id }}",
+        )
+        checks = {
+            "reuse": reuse["if"],
+            "lane": next(
+                step["if"]
+                for step in steps
+                if step.get("name") == "Require lane results for the approved PR head"
+            ),
+            "recheck": steps[-1]["if"],
+        }
+        for gate, docs, expected in (
+            ("skipped", "", {"reuse", "recheck"}),
+            ("success", "false", {"lane", "recheck"}),
+            ("failure", "false", {"lane", "recheck"}),
+            ("cancelled", "false", {"lane", "recheck"}),
+            ("success", "true", set()),
+        ):
+            with self.subTest(gate=gate, docs=docs):
+                scope = {
+                    "needs": {"pr-gate": {"result": gate}},
+                    "steps": {"docs": {"outputs": {"result": docs}}},
+                }
+                values = self.evaluate_workflow(checks, scope)
+                self.assertEqual({key for key, run in values.items() if run}, expected)
+
+    def test_only_real_ppu_retries_can_refresh_a_metadata_run(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/slash-command-handler.yml").read_text(),
+            Loader=WorkflowLoader,
+        )
+        self.assertCountEqual(
+            workflow["on"]["workflow_run"]["types"], ["in_progress", "completed"]
+        )
+        jobs = workflow["jobs"]
+        job = jobs["refresh_ppu_checks"]
+        self.assertEqual(
+            job["permissions"],
+            {"actions": "write", "contents": "read", "pull-requests": "read"},
+        )
+        self.assertEqual(job["concurrency"], jobs["resume_ppu"]["concurrency"])
+        self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        self.assertIn("ppu_refresh.cjs", job["steps"][1]["with"]["script"])
+        self.assertIn("github.event.action == 'completed'", jobs["resume_ppu"]["if"])
+        self.assertIn("github.event.workflow_run.run_attempt > 1", job["if"])
+        self.assertIn("'PPU CI for PR #'", job["if"])
+
+    def test_review_only_timeout_forwards_the_verified_push_to_finish(self):
         gate = self.workflows["pr"]["jobs"]["copilot-review-gate"]
         steps = {s["id"]: s for s in gate["steps"] if "id" in s}
         before = steps["metadata_approval"]
@@ -1430,6 +1527,10 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             list(steps).index("metadata_approval"), list(steps).index("review")
         )
         self.assertEqual(before["if"], "needs.pr-gate.result == 'skipped'")
+        self.assertEqual(
+            gate["outputs"]["reuse_ppu"],
+            "${{ steps.metadata_approval.outputs.reuse_ppu }}",
+        )
         self.assertEqual(
             after["env"]["METADATA_APPROVAL"],
             "${{ steps.metadata_approval.outputs.result }}",
@@ -1441,9 +1542,11 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const outputs = {};
 const core = {
   warning() {}, summary: {addRaw() {return this;}, async write() {}},
-  setOutput(key, value) {outputs[key] = value;},
+  setOutput(key, value) {outputs[key] = String(value);},
 };
 const policy = {
+  isMetadataReview: () => true,
+  resolveTargetBranch: () => 'release/v1.0.0',
   async snapshotMetadataApproval() {return {pushId: '101'};},
   async acceptNoResponse({snapshot, gate}) {
     if (snapshot?.pushId !== '101' || gate.result !== 'skipped') throw Error('lost approval');
@@ -1451,7 +1554,7 @@ const policy = {
   },
 };
 const run = (script, env) => new AsyncFunction('require', 'core', 'github', 'context', 'process', script)(
-  () => policy, core, {}, {}, {env});
+  () => policy, core, {}, {payload: {pull_request: {}}}, {env});
 (async () => {
   const snapshot = await run(before);
   await run(after, {PR_GATE: '{"result":"skipped","outputs":{}}', METADATA_APPROVAL: JSON.stringify(snapshot)});
@@ -1462,7 +1565,13 @@ const run = (script, env) => new AsyncFunction('require', 'core', 'github', 'con
             before=before["with"]["script"],
             after=after["with"]["script"],
         )
-        self.assertEqual(result, {"outputs": {}, "unavailable": None})
+        self.assertEqual(
+            result,
+            {
+                "outputs": {"reuse_ppu": "true", "sha": "sha", "push_id": "101"},
+                "unavailable": None,
+            },
+        )
 
     def test_closed_and_merged_pr_metadata_cannot_publish_the_gate(self):
         for merged in (False, True):
@@ -1650,20 +1759,26 @@ const run = (script, env) => new AsyncFunction('require', 'core', 'github', 'con
             self.assertEqual(
                 recheck["env"][name], "${{ needs.plan-model-sanity." + expr + " }}"
             )
-        for result, catalog, blocking, expected in (
-            ("success", '["model-a"]', "true", True),
-            ("success", '["model-a"]', "false", False),
-            ("success", "[]", "true", False),
-            ("skipped", "", "true", False),
+        self.assertEqual(
+            recheck["env"]["REUSED_PPU_RESULT"], "${{ steps.reuse.outputs.result }}"
+        )
+        for result, catalog, blocking, reused, expected in (
+            ("success", '["model-a"]', "true", "", True),
+            ("success", '["model-a"]', "false", "", False),
+            ("success", "[]", "true", "", False),
+            ("skipped", "", "true", "", False),
+            ("skipped", "", "true", "null", False),
+            ("skipped", "", "true", '{"executed":[]}', True),
         ):
             scope = {
+                "steps": {"reuse": {"outputs": {"result": reused}}},
                 "needs": {
                     "plan-model-sanity": {
                         "result": result,
                         "outputs": {"advice_catalog": catalog},
                     },
                     "copilot-review-gate": {"outputs": {"copilot_advice": blocking}},
-                }
+                },
             }
             self.assertEqual(
                 self.evaluate_workflow({"install": install["if"]}, scope)["install"],

@@ -145,7 +145,10 @@ async function canSkipPpu({github, context, needs}, git = runGit) {
       [...targets.values()].some(job => needs[job]?.result !== "skipped")) {
     return false;
   }
+  return unrequestedDocumentation({github, context}, git);
+}
 
+async function unrequestedDocumentation({github, context}, git = runGit) {
   // Re-read the PR even on a rerun of just the finish job.
   const {pr, targetBranch} = await currentPullRequest(github, context);
   if (!pr || !Array.isArray(pr.labels) || hasLabel(pr.labels, "run-ci-ppu")) return false;
@@ -364,5 +367,6 @@ ppuApproved.resolveTargetBranch = resolveTargetBranch;
 ppuApproved.resolve = resolve;
 ppuApproved.canWrite = canWrite;
 ppuApproved.canSkipPpu = canSkipPpu;
+ppuApproved.unrequestedDocumentation = unrequestedDocumentation;
 ppuApproved.formatDenialMessage = formatDenialMessage;
 module.exports = ppuApproved;
