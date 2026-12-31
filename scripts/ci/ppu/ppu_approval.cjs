@@ -128,7 +128,9 @@ function approvedCaller(context) {
     : {approved: true, sha: context.sha};
 }
 
-async function approvedTargetBranch(github, repo, branch) {
+// Only callers selecting a branch head for cache publication need its
+// protection status. A release history lookup only authorizes execution.
+async function approvedTargetBranch(github, repo, branch, {forCache = false} = {}) {
   let target;
   try {
     ({data: target} = await github.rest.repos.getBranch({...repo, branch}));
@@ -138,7 +140,9 @@ async function approvedTargetBranch(github, repo, branch) {
   }
   const sha = target.commit?.sha || "";
   if (target.name !== branch || !isSha(sha)) return DENIED;
-  if (target.protected === true) return {approved: true, sha, protectedTarget: true};
+  if (target.protected === true) {
+    return forCache ? {approved: true, sha, protectedTarget: true} : {approved: true, sha};
+  }
   return branch === "yuhe/v1.0.0" && await trustedBranchHead(github, repo, branch, sha)
     ? {approved: true, sha}
     : DENIED;
@@ -152,10 +156,10 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha) {
   // The default-branch dispatcher calls the release workflow with a release branch
   // or forwards a previously pinned 40-char SHA into a nested reusable workflow.
   if (isTrustedReleaseBranchName(ref)) {
-    return approvedTargetBranch(github, repo, ref);
+    return approvedTargetBranch(github, repo, ref, {forCache: true});
   }
   if (!isSha(ref)) return DENIED;
-  const yuhe = await approvedTargetBranch(github, repo, "yuhe/v1.0.0");
+  const yuhe = await approvedTargetBranch(github, repo, "yuhe/v1.0.0", {forCache: true});
   if (yuhe.approved && yuhe.sha === ref) return yuhe;
   if (workflowSha === ref && await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
     return {approved: true, sha: ref};
@@ -230,7 +234,7 @@ async function resolve({
         return approvedCaller(context);
       }
       if (!isTrustedReleaseBranchName(branch)) return DENIED;
-      const target = await approvedTargetBranch(github, context.repo, branch);
+      const target = await approvedTargetBranch(github, context.repo, branch, {forCache: true});
       return target.approved && target.sha === context.sha ? target : DENIED;
     }
     if (allowReleaseTarget && ["run-ci-ppu", "run-ci-ppu-multinode"].includes(label) &&
