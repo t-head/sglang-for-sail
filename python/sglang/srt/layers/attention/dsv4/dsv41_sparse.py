@@ -123,7 +123,7 @@ def fused_low_ratio_compress_supported() -> bool:
         return is_gfx95_supported()
     capability = torch.cuda.get_device_capability()
     if is_sail():
-        # M890P uses software FP4. V900 keeps the PPU 1.7 packing path.
+        # M890P uses software FP4. V900 retains its native packing path.
         return (
             capability == (8, 9)
             or capability[0] >= 9

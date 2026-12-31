@@ -1,6 +1,6 @@
-"""PPU1.7 FP8/FP4 dual-fused MoE correctness and graph regression.
+"""V900 FP8/FP4 dual-fused MoE correctness and graph regression.
 
-Run in the PPU1.7 SGLang environment:
+Run in the V900 SGLang environment:
     python test/srt/test_deepgemm_moe_ppu17.py
     python test/srt/test_deepgemm_moe_ppu17.py --dtype fp8 --m 1 129
     python test/srt/test_deepgemm_moe_ppu17.py --dtype fp4 --tp-fused-env 1
@@ -30,7 +30,7 @@ DeepEP LL cases run actual two-rank dispatch/combine with native SM90 INT32
 scales and two masked GEMMs. They require a DeepEP build with the SM90 layout.
 Only scheduler bookkeeping is stubbed in the isolated layer test.
 Kernel JIT stays enabled; only the offline precompile sweep is disabled.
-Framework import errors and missing PPU1.7 APIs are errors, never skips.
+Framework import errors and missing V900 APIs are errors, never skips.
 The precompile sweep remains in test_deepgemm_warmup_ppu17.py.
 """
 
@@ -77,7 +77,7 @@ def parse_args(argv=None):
         "--tp-fused-env",
         choices=("both", "0", "1"),
         default="both",
-        help="Legacy PPU1.5 switch; PPU1.7 must use dual fused for either value",
+        help="Legacy PPU1.5 switch; V900 must use dual fused for either value",
     )
     parser.add_argument(
         "--m",
@@ -202,7 +202,7 @@ def configure_worker(args):
 def check_device(torch, check, deep_gemm, sglang):
     from sglang.srt.utils import is_sail
 
-    check.assertTrue(torch.cuda.is_available(), "A PPU1.7 device is required")
+    check.assertTrue(torch.cuda.is_available(), "A V900 device is required")
     check.assertTrue(is_sail(), "This test requires the PPU backend")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     capability = torch.cuda.get_device_capability()

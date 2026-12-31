@@ -1,4 +1,4 @@
-"""Single-card PPU1.7 checks for V4.1 BF16 selection and MTP grouping."""
+"""Single-card V900 checks for V4.1 BF16 selection and MTP grouping."""
 
 import unittest
 from unittest.mock import patch

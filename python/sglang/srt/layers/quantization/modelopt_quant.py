@@ -2473,7 +2473,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         ):
             if not callable(getattr(deep_gemm, name, None)):
                 raise RuntimeError(
-                    f"DeepGEMM lacks {name}. Install the PPU1.7 NVFP4 EP build."
+                    f"DeepGEMM lacks {name}. Install the V900 NVFP4 EP build."
                 )
 
     # ----- CuteDSL v1 vs v2 path helpers -----

@@ -41,7 +41,7 @@ def _jit_topk_v2_module(stable_ties: bool = False):
     use_pdl = is_arch_support_pdl()
     args = make_cpp_args(use_pdl, stable_ties)
     extra_cuda_cflags = [f"-DSGL_TOPK_STABLE_TIES={int(stable_ties)}"]
-    # PPU1.7 cannot read another CTA's shared memory. Use the same
+    # V900 cannot read another CTA's shared memory. Use the same
     # cluster-free variant for planning and selection, including dense fallback.
     sail_arch = get_jit_cuda_arch() if is_sail_runtime() else None
     disable_cluster = sail_arch is not None and sail_arch.major == 9

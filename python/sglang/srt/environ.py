@@ -1932,7 +1932,7 @@ class Envs:
     # of the DeepGEMM dense fp4 logits kernel (test oracle / fallback).
     SGLANG_DSV41_TORCH_PREFILL_INDEXER = EnvBool(False)
     # Score the published candidate blocks with DeepGEMM's contiguous sparse MQA
-    # logits instead of dense per-request scoring (PPU PPU1.7 kernels).
+    # logits instead of dense per-request scoring (V900 kernels).
     SGLANG_SAIL_DSV41_DEEP_GEMM_SPARSE_MQA = EnvBool(True)
     # Carry the candidates of the ratio-1/2 index layers in DeepGEMM's paged
     # sparse table (decode scores only the published blocks); off keeps dense

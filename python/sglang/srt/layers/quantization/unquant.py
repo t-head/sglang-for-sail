@@ -937,7 +937,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # dims. Every other device allocates plainly, exactly as before.
         pad_ld_for_xpu = _use_xpu_moe_ld_padding(self.use_triton_kernels)
 
-        # PPU1.7: FusedMoE pads the intermediate partition so the arch-9 fused
+        # V900: FusedMoE pads the intermediate partition so the arch-9 fused
         # bf16 kernel sees K % 64 == 0. The loader only writes the checkpoint
         # columns, so zero the trailing pad here -- both fused GEMMs read it.
         intermediate_pad = intermediate_size_per_partition - getattr(

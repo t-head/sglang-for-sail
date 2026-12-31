@@ -43,7 +43,7 @@ def can_use_step5_selection_topk_v2(
         return False
     if rows > 512:
         return True
-    # PPU 1.7 does not implement the DSMEM cluster path correctly. The host
+    # V900 does not implement the DSMEM cluster path correctly. The host
     # chooses it from the batch size and row width, before the plan is read.
     cluster_floor = 32768 if rows <= 15 else 65536
     return topkv2_score_width(score_width) <= cluster_floor

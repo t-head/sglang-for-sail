@@ -1,4 +1,4 @@
-"""PPU1.7 MegaAttention and its per-32 WO-A projection."""
+"""V900 MegaAttention and its per-32 WO-A projection."""
 
 import os
 from functools import lru_cache

@@ -156,7 +156,7 @@ logger = logging.getLogger(__name__)
 
 
 def _ppu_megamoe_experts() -> bool:
-    """True when PPU1.7 MegaMoE owns the packed FP4 experts on this rank."""
+    """True when V900 MegaMoE owns the packed FP4 experts on this rank."""
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
     from sglang.srt.utils.common import get_device_sm, is_sail
 

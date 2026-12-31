@@ -1,4 +1,4 @@
-"""Isolated PPU1.7 accuracy check and A/B for the CP-local prefill projection."""
+"""Isolated V900 accuracy check and A/B for the CP-local prefill projection."""
 
 import math
 import os

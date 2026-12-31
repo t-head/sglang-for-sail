@@ -68,7 +68,7 @@ def has_dense_fp4_indexer() -> bool:
 
 @functools.cache
 def is_sail_deep_gemm_sparse() -> bool:
-    """The PPU1.7 contiguous sparse MQA logits kernels of this DeepGEMM fork;
+    """The V900 contiguous sparse MQA logits kernels of this DeepGEMM fork;
     probed so older builds keep the dense prefill path."""
     from sglang.srt.layers.deep_gemm_wrapper.configurer import (
         DEEPGEMM_SPARSE_MQA_LOGITS,
@@ -78,7 +78,7 @@ def is_sail_deep_gemm_sparse() -> bool:
 
 
 def has_paged_sparse_mqa_logits() -> bool:
-    """DeepGEMM's paged sparse MQA logits on this device: SM100+, or PPU1.7.
+    """DeepGEMM's paged sparse MQA logits on this device: SM100+, or V900.
     Uncached so the configurer's probe stays patchable in tests."""
     if not (is_sm100_or_newer() or is_sail()):
         return False

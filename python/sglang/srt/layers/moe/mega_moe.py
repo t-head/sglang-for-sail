@@ -191,7 +191,7 @@ def _get_mega_moe_symm_buffer(
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
-            # PPU1.7 uses the checkpoint's 128x128 block scales.
+            # V900 uses the checkpoint's 128x128 block scales.
             buffer_kwargs = (
                 {"quantization": "blockwise" if _device_sm == 90 else "channelwise"}
                 if _is_sail and mma_type == "fp8xfp8"
