@@ -68,6 +68,12 @@ def _env_fingerprint(cu_path: str, include_paths: list[str]) -> str:
     h = hashlib.sha256()
     with open(cu_path, "rb") as f:
         h.update(f.read())
+    local_inc = os.path.join(_CSRC_ROOT, "include")
+    if os.path.isdir(local_inc):
+        for hdr_path in sorted(glob.glob(os.path.join(local_inc, "*.cuh"))):
+            h.update(f"|hdr={os.path.basename(hdr_path)}:".encode())
+            with open(hdr_path, "rb") as hf:
+                h.update(hf.read())
     h.update(f"|py={sys.version_info[0]}.{sys.version_info[1]}{sys.abiflags}".encode())
     h.update(
         f"|torch={torch.__version__}|cuda={torch.version.cuda}|sail={getattr(torch.version, 'sail', '')}".encode()

@@ -29,7 +29,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import is_sail
+from sglang.srt.utils.device import is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -320,14 +320,29 @@ class StartupWeightLoadManager:
         options: StartupWeightLoadOptions,
     ) -> Optional[str]:
         architectures = tuple(model_config.hf_config.architectures or ())
+
         # NOTE(2026-08): The initial rollout supports only the configurations
         # admitted below. Expand this matrix only with storage-stability,
         # capture-sentinel, and startup-correctness coverage for the new case.
         # Keep these checks here because they depend on resolved loader and model
         # state; ServerArgs owns only the mode selection.
+        def _is_sail_12bit_overlap_blocked() -> bool:
+            if (
+                options.cpu_offload_gb > 0
+                or options.offload_group_size > 0
+                or not is_sail()
+                or not envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+            ):
+                return False
+            from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+                is_sail_12bit_bf16_configured,
+            )
+
+            return is_sail_12bit_bf16_configured()
+
         basic_rules = (
             (
-                is_sail() and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get(),
+                _is_sail_12bit_overlap_blocked(),
                 "SGLANG_SAIL_12BIT_BF16_WEIGHTS derived 12-bit weight caches "
                 "are not compatible with post-capture weight commit",
             ),

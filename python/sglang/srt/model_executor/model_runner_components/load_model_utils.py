@@ -27,6 +27,7 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
     register_forward_hook_for_model,
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
+from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_loader.loader import get_model_loader
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
@@ -42,7 +43,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_npu, is_sail
 from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_sail = is_sail()
 
 
 UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
@@ -453,6 +455,18 @@ def load_model_with_memory_saver(
                 is_draft_worker=is_draft_worker,
             )
             model = startup_weight_load.prepare()
+        elif is_draft_worker and _is_sail and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get():
+            from sglang.srt.layers.quantization.unquant import (
+                defer_sail_12bit_draft_lm_head,
+                finalize_sail_12bit_draft_lm_head,
+            )
+
+            with defer_sail_12bit_draft_lm_head():
+                model = loader.load_model(
+                    model_config=model_config,
+                    device_config=device_config,
+                )
+            finalize_sail_12bit_draft_lm_head(model)
         else:
             model = loader.load_model(
                 model_config=model_config,
@@ -462,6 +476,21 @@ def load_model_with_memory_saver(
             remote_instance_weight_info = (
                 loader.remote_instance_transfer_engine_weight_info
             )
+    if (
+        startup_weight_load is None
+        and _is_sail
+        and envs.SGLANG_SAIL_12BIT_BF16_WEIGHTS.get()
+    ):
+        from sglang.srt.hardware_backend.sail.bf16_12bit_moe import (
+            finalize_sail_12bit_post_load,
+        )
+
+        finalize_sail_12bit_post_load(
+            model,
+            memory_saver_adapter=memory_saver_adapter,
+            weight_memory_tag=GPU_MEMORY_TYPE_WEIGHTS,
+            is_draft_worker=is_draft_worker,
+        )
     if (
         not is_draft_worker
         and get_exec().offload.ple_offload_embedding
