@@ -20,6 +20,7 @@ def bf16_mega_gate(
     to_physical_map: Optional[torch.Tensor] = None,
     logical_count: Optional[torch.Tensor] = None,
     out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    force_random: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     import deep_gemm
 
@@ -54,5 +55,6 @@ def bf16_mega_gate(
         to_physical_map=to_physical_map,
         logical_count=logical_count,
         out=(ids, weights),
+        **({"force_random": force_random} if force_random is not None else {}),
     )
     return weights, ids
