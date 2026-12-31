@@ -416,7 +416,9 @@ class DeepseekV2MLP(nn.Module):
 
             M = gate_up.shape[0]
             down_input_fp8, down_input_scale = silu_and_mul_post_per_token_quant_fp8(
-                gate_up, swiglu_limit=self.swiglu_limit
+                gate_up,
+                swiglu_limit=self.swiglu_limit,
+                round_sf=envs.SGLANG_OPT_DSV41_DENSE_POW2.get(),
             )
             down_output = gate_up.new_empty(
                 (M, self.down_proj.output_size), dtype=torch.bfloat16

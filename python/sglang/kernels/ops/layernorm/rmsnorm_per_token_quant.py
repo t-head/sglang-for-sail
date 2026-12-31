@@ -5,11 +5,12 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.jit.utils.common import is_sail_runtime
+from sglang.srt.environ import envs
 from sglang.srt.utils.custom_op import register_custom_op
 
 
 @cache_once
-def _jit_per_token_quant_fp8_module(dtype):
+def _jit_per_token_quant_fp8_module(dtype, round_sf: bool = False):
     if dtype != torch.bfloat16:
         raise ValueError("fused RMSNorm per-token quant requires BF16 input")
     if not is_sail_runtime() and current_arch().cuda is None:
@@ -19,9 +20,11 @@ def _jit_per_token_quant_fp8_module(dtype):
     flags = (
         ["-DSGL_PER_TOKEN_QUANT_SAIL", "--use_fast_math"] if is_sail_runtime() else []
     )
+    if round_sf:
+        flags.append("-DSGL_PER_TOKEN_QUANT_POW2")
     args = make_cpp_args(dtype)
     return load_jit(
-        "rmsnorm_per_token_quant",
+        "rmsnorm_per_token_quant_pow2" if round_sf else "rmsnorm_per_token_quant",
         *args,
         cuda_files=["gemm/per_token_quant_fp8.cuh"],
         cuda_wrappers=[
@@ -45,7 +48,9 @@ def rmsnorm_per_token_quant_fp8(
     eps: float,
 ) -> None:
     """RMSNorm each row and quantize the normalized values to FP8 E4M3."""
-    module = _jit_per_token_quant_fp8_module(input.dtype)
+    module = _jit_per_token_quant_fp8_module(
+        input.dtype, is_sail_runtime() and envs.SGLANG_OPT_DSV41_DENSE_POW2.get()
+    )
     module.rmsnorm_per_token_quant_fp8(
         input,
         weight,

@@ -3227,7 +3227,14 @@ def apply_fp8_linear(
         else:
             # default use per-token quantization if dynamic
             if _is_cuda:
-                qinput, x_scale = sglang_per_token_quant_fp8(input_2d)
+                qinput, x_scale = sglang_per_token_quant_fp8(
+                    input_2d,
+                    round_sf=(
+                        _is_sail
+                        and weight_scale.numel() == weight.shape[1]
+                        and envs.SGLANG_OPT_DSV41_DENSE_POW2.get()
+                    ),
+                )
             else:
                 # TODO(kkhuang): temporarily enforce per-tensor activation scaling if weight is per-tensor scaling
                 # final solution should be: 1. add support to per-tensor activation scaling.

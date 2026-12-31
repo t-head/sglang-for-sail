@@ -235,7 +235,7 @@ _SAIL_MEGA_FIXED_PARAMS = dict(
     rope_dim=64,
     num_per_channels=4096,
     use_tma_aligned_col_major_sf=False,
-    round_sf=False,
+    round_sf=envs.SGLANG_OPT_DSV41_DENSE_POW2.get(),
     use_packed_ue8m0=False,
 )
 

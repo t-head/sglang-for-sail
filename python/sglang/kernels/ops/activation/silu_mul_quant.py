@@ -89,15 +89,20 @@ def silu_and_mul_post_quant_mxfp4(
 
 
 @cache_once
-def _jit_fp8_module(apply_clamp: bool, apply_gemm1_alpha: bool) -> Module:
+def _jit_fp8_module(
+    apply_clamp: bool, apply_gemm1_alpha: bool, round_sf: bool = False
+) -> Module:
     if not is_sail_runtime():
         raise RuntimeError(
             _PPU_ONLY_MSG.format(name="silu_and_mul_post_per_token_quant_fp8")
         )
     clamp_str = "true" if apply_clamp else "false"
     alpha_str = "true" if apply_gemm1_alpha else "false"
+    flags = ["-use_fast_math"]
+    if round_sf:
+        flags.append("-DSGL_PER_TOKEN_QUANT_POW2")
     return load_jit(
-        "silu_and_mul_post_per_token_quant_fp8",
+        "silu_and_mul_post_per_token_quant_fp8" + ("_pow2" if round_sf else ""),
         clamp_str,
         alpha_str,
         cuda_files=["elementwise/silu_and_mul_post_per_token_quant_fp8.cuh"],
@@ -107,7 +112,7 @@ def _jit_fp8_module(apply_clamp: bool, apply_gemm1_alpha: bool) -> Module:
                 f"SiluMulFp8TP<{_FP8_BLOCK_THREADS},{clamp_str},{alpha_str}>::run",
             ),
         ],
-        extra_cuda_cflags=["-use_fast_math"],
+        extra_cuda_cflags=flags,
     )
 
 
@@ -116,6 +121,7 @@ def silu_and_mul_post_per_token_quant_fp8(
     swiglu_limit: Optional[float] = None,
     eps: float = 1e-10,
     *,
+    round_sf: bool = False,
     gemm1_alpha: Optional[float] = None,
     gemm1_clamp_limit: Optional[float] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -146,7 +152,7 @@ def silu_and_mul_post_per_token_quant_fp8(
     alpha_val = float(gemm1_alpha) if apply_gemm1_alpha else 0.0
     clamp_val = float(gemm1_clamp_limit) if apply_gemm1_alpha else 0.0
 
-    module = _jit_fp8_module(apply_clamp, apply_gemm1_alpha)
+    module = _jit_fp8_module(apply_clamp, apply_gemm1_alpha, round_sf)
     module.run(
         gateup, output, output_scale, limit_val, alpha_val, clamp_val, float(eps)
     )

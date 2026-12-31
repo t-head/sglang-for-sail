@@ -3,6 +3,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -299,7 +300,7 @@ __global__ __launch_bounds__(kBlockThreads, 2) void silu_and_mul_post_per_token_
 
   const float row_absmax = block_reduce_max<kBlockThreads>(local_absmax, smem_warp_max);
 
-  const float scale = fmaxf(row_absmax, params.eps) / kFp8E4M3Max;
+  const float scale = device::math::per_token_fp8_scale(fmaxf(row_absmax, params.eps));
   const float inv_scale = 1.0f / scale;
   if (tid == 0) params.output_scale[token_id] = scale;
 

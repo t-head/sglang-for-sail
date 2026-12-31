@@ -1225,6 +1225,24 @@ def update_deep_gemm_config(gpu_id: int):
     if envs.SGLANG_DEEPGEMM_PDL.get() and hasattr(deep_gemm, "set_pdl"):
         deep_gemm.set_pdl(True)
 
+    if is_sail():
+        pow2 = envs.SGLANG_OPT_DSV41_DENSE_POW2.get()
+        set_pow2 = getattr(deep_gemm, "set_dsv41_dense_pow2", None)
+        if set_pow2 is not None:
+            set_pow2(pow2)
+        elif pow2:
+            # Older wheels quantize internally without a rounding option.
+            # Only fall back for fused producers available on this release.
+            for name in (
+                "SGLANG_OPT_DSV41_MEGA_MHC_TOKEN_FP8",
+                "SGLANG_OPT_V41F_QKV_LORA",
+                "SGLANG_OPT_V41F_WV_O",
+            ):
+                flag = getattr(envs, name, None)
+                if flag is not None and flag.get():
+                    logger.warning("Disabling %s for power-of-two FP8 scales.", name)
+                    flag.set(False)
+
     compile_utils.update_deep_gemm_config(gpu_id)
 
 

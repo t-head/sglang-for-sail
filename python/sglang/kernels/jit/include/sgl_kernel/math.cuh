@@ -26,6 +26,16 @@ inline constexpr float loge2 = 0.693147180559945309417f;
 inline constexpr float FP8_E4M3_MAX = kFP8E4M3Max;
 static_assert(log2e * loge2 == 1.0f, "log2e * loge2 must be 1");
 
+// Keep the rounded scale in FP32 and use it for both quantization and GEMM.
+SGL_DEVICE float per_token_fp8_scale(float amax) {
+#ifdef SGL_PER_TOKEN_QUANT_POW2
+  const float scale = fmaxf(amax, 1e-4f) / FP8_E4M3_MAX;
+  return __uint_as_float((__float_as_uint(scale) + 0x7fffffu) & 0xff800000u);
+#else
+  return amax / FP8_E4M3_MAX;
+#endif
+}
+
 /// \brief Returns the larger of `a` and `b`.
 template <typename T>
 SGL_DEVICE T max(T a, T b) {

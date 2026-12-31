@@ -16,7 +16,9 @@ if TYPE_CHECKING:
 
 
 @cache_once
-def _jit_per_token_quant_fp8_module(dtype: torch.dtype) -> Module:
+def _jit_per_token_quant_fp8_module(
+    dtype: torch.dtype, round_sf: bool = False
+) -> Module:
     if dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise RuntimeError(
             f"Unsupported dtype {dtype}. Supported: float16, bfloat16, float32"
@@ -24,6 +26,9 @@ def _jit_per_token_quant_fp8_module(dtype: torch.dtype) -> Module:
     use_fast_math = is_sail_runtime() or current_arch().is_sm(9, 0)
     math_mode = "fast_math" if use_fast_math else "precise_math"
     cuda_cflags = ["--use_fast_math"] if use_fast_math else []
+    if round_sf:
+        cuda_cflags.append("-DSGL_PER_TOKEN_QUANT_POW2")
+        math_mode += "_pow2"
     include_paths = []
     if is_sail_runtime():
         cuda_cflags.append("-DSGL_PER_TOKEN_QUANT_SAIL")
@@ -53,7 +58,8 @@ def per_token_quant_fp8(
     input: torch.Tensor,
     output_q: torch.Tensor,
     output_s: torch.Tensor,
+    round_sf: bool = False,
 ) -> None:
     """Dynamically quantize each row to FP8 E4M3."""
-    module = _jit_per_token_quant_fp8_module(input.dtype)
+    module = _jit_per_token_quant_fp8_module(input.dtype, round_sf)
     module.per_token_quant_fp8(input, output_q, output_s.view(output_s.shape[0], 1))
