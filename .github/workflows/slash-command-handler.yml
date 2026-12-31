@@ -5,7 +5,7 @@ on:
     types: [created, edited]
   workflow_run:
     workflows: ["PR Test (PPU)"]
-    types: [completed]
+    types: [in_progress, completed]
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ concurrency:
 jobs:
   resume_ppu:
     if: >-
-      github.event_name == 'workflow_run' &&
+      github.event_name == 'workflow_run' && github.event.action == 'completed' &&
       github.repository == 't-head/sglang-for-sail' &&
       github.event.workflow_run.event == 'pull_request_target' &&
       startsWith(github.event.workflow_run.display_title, 'PPU CI for PR #')
@@ -42,6 +42,33 @@ jobs:
         with:
           script: |
             await require('./.github/scripts/ppu-slash-command.cjs').resumePending({github, context});
+
+  refresh_ppu_checks:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.repository == 't-head/sglang-for-sail' &&
+      github.event.workflow_run.event == 'pull_request_target' &&
+      github.event.workflow_run.path == '.github/workflows/pr-test-ppu.yml' &&
+      github.event.workflow_run.run_attempt > 1 &&
+      startsWith(github.event.workflow_run.display_title, 'PPU CI for PR #')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    concurrency:
+      group: ppu-command-${{ github.event.workflow_run.display_title }}
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/ppu
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./scripts/ci/ppu/ppu_refresh.cjs')({github, context});
 
   slash_command:
     concurrency:

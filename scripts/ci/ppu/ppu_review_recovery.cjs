@@ -151,4 +151,4 @@ async function resume({github, context, candidate}) {
   await github.rest.actions.reRunWorkflow({...repo, run_id: id});
 }
 
-module.exports = {snapshotMetadataApproval, acceptNoResponse, pending, resume};
+module.exports = {isMetadataReview, latestRuns, snapshotMetadataApproval, acceptNoResponse, pending, resume};
