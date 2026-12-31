@@ -18,7 +18,7 @@
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 
@@ -91,6 +91,10 @@ class ForwardMetadata:
     track_ssm_final_src: Optional[torch.Tensor] = None
     track_ssm_final_dst: Optional[torch.Tensor] = None
     track_chunk_idx: Optional[torch.Tensor] = None
+    # Host copy of track_chunk_idx (list[int]) avoiding GPU->CPU syncs on the
+    # SAIL PLA two-stage track split path, plus the per-batch cached split plan.
+    track_chunk_idx_cpu: Optional[list[int]] = None
+    pla_track_split_plan: Optional[Any] = None
     # Batch rows of the chunk-unaligned tracked seqs; indexes the fp32
     # h_track_buf snapshot (KDA path) with plain integer indexing, so the
     # copy into the track slots does not nonzero()-sync the stream.
