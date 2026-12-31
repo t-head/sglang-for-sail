@@ -34,6 +34,7 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatchOutput,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import get_device_sm
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -509,6 +510,34 @@ def deep_moe_impl_fused(
         hidden_states_scale = None
         block_k = K
 
+    is_capturing = hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
+    use_compact_mxfp4_buf = (
+        use_fused_path
+        and use_mxfp4
+        and not is_capturing
+        and num_tokens_padded >= 32768
+        and get_parallel().moe_ep_size > 1
+        and envs.SGLANG_SAIL_MOE_COMPACT_MXFP4_BUF.get()
+    )
+    if use_compact_mxfp4_buf:
+        # Pre-run alignment so out1/out3 are sized to active aligned rows
+        # instead of worst-case num_tokens * top_k on sparse EP dispatches.
+        (
+            compact_configs,
+            num_recv_tokens_per_expert,
+            compact_eic,
+            compact_sti,
+            compact_anmb,
+            inv_perm,
+            expert_ids,
+        ) = sail_entrypoint.moe_align_block_size(
+            hidden_states, w1, topk_ids, perchannel_quant=False
+        )
+        m_active = int(num_recv_tokens_per_expert.sum().item())
+        m_cap = expert_ids.shape[0]
+        num_tokens_padded = min(m_cap, max(128, ((m_active + 127) // 128) * 128))
+        expert_ids = expert_ids[:num_tokens_padded].contiguous()
+
     out1 = torch.empty(
         (num_tokens_padded, N), device=hidden_states.device, dtype=torch.bfloat16
     )
@@ -533,11 +562,23 @@ def deep_moe_impl_fused(
                 )
             )
         elif use_mxfp4:
-            num_recv_tokens_per_expert, inv_perm, expert_ids = (
-                grouped_gemm_nt_f4f4bf16_fused(
-                    hidden_states, hidden_states_scale, w1, w1_scale, out1, topk_ids
+            if use_compact_mxfp4_buf:
+                sail_entrypoint.grouped_gemm_nt_f4f4bf16_fused(
+                    (hidden_states, hidden_states_scale),
+                    (w1, w1_scale),
+                    out1,
+                    num_recv_tokens_per_expert,
+                    compact_eic,
+                    compact_sti,
+                    compact_anmb,
+                    compact_configs,
                 )
-            )
+            else:
+                num_recv_tokens_per_expert, inv_perm, expert_ids = (
+                    grouped_gemm_nt_f4f4bf16_fused(
+                        hidden_states, hidden_states_scale, w1, w1_scale, out1, topk_ids
+                    )
+                )
         elif use_w4a16:
             num_recv_tokens_per_expert, inv_perm, expert_ids = (
                 grouped_gemm_nt_bf16i4bf16_fused(
@@ -648,12 +689,14 @@ def deep_moe_impl_fused(
             a = out2
             a_scale = None
 
-    if use_w4a16:
+    if use_mxfp4 and K <= N and out1.is_contiguous() and not is_capturing:
+        out3 = out1.view(-1)[: num_tokens_padded * K].view(num_tokens_padded, K)
         del out1
-
-    out3 = torch.empty(
-        (num_tokens_padded, K), device=hidden_states.device, dtype=torch.bfloat16
-    )
+    else:
+        del out1
+        out3 = torch.empty(
+            (num_tokens_padded, K), device=hidden_states.device, dtype=torch.bfloat16
+        )
 
     if use_int8:
         grouped_gemm_nt_i8i8bf16_nopad(

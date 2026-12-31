@@ -1513,5 +1513,366 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                         )
 
 
+class TestSailMxfp4CompactBufferAndTileTuning(CustomTestCase):
+    def test_39sm_ep16_mxfp4_tile_override_and_fallbacks(self):
+        """39-SM M890P EP16 FP4 MoE selects tuned tiles across M buckets and
+        falls back cleanly on other shapes, SM counts, env off, or older APIs."""
+        from sglang.srt.environ import envs
+
+        weight = torch.empty((56, 6144, 1792), dtype=torch.uint8)
+        ids = torch.zeros((1, 1), dtype=torch.int32)
+        expected_by_m = (
+            (128, (39, 32, 256, 64, 32, 64, 3)),
+            (640, (39, 32, 256, 64, 32, 64, 3)),
+            (1024, (39, 64, 256, 64, 64, 64, 3)),
+            (2560, (39, 64, 256, 64, 64, 64, 3)),
+            (16384, (39, 128, 256, 64, 64, 64, 3)),
+            (20480, (39, 128, 256, 64, 64, 64, 3)),
+            (24576, None),
+            (0, None),
+        )
+        for m, expected_cfg in expected_by_m:
+            seen_kwargs = []
+
+            def align(a, b, topk_ids, perchannel_quant=False, config=None):
+                seen_kwargs.append(config)
+                return ("ok",)
+
+            vendor = SimpleNamespace(
+                get_num_sms=lambda: 39,
+                moe_align_block_size=align,
+                m_grouped_gemm_fp4_fp4_bf16_nt_fused=lambda *args, **kw: None,
+            )
+            with (
+                self.subTest(m=m),
+                envs.SGLANG_SAIL_MXFP4_MOE_TILE_TUNE.override(True),
+                patch.object(sail_entrypoint, "_is_sail", True),
+                patch.object(sail_entrypoint, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(sail_entrypoint, "deep_gemm", vendor, create=True),
+            ):
+                a = torch.empty((m, 1792), dtype=torch.uint8)
+                sail_entrypoint.moe_align_block_size(a, weight, ids)
+            self.assertEqual(seen_kwargs, [expected_cfg])
+
+        # Env opt-out, non-39 SM count, older signature without config=, and
+        # uninspectable native callable (must conservatively skip config=).
+        for tune_on, num_sms, mode in (
+            (False, 39, "modern"),
+            (True, 104, "modern"),
+            (True, 39, "legacy"),
+            (True, 39, "uninspectable"),
+        ):
+            called = []
+
+            def legacy_align(a, b, topk_ids, perchannel_quant=False):
+                called.append(perchannel_quant)
+                return ("legacy",)
+
+            def modern_align(a, b, topk_ids, perchannel_quant=False, config=None):
+                called.append(config)
+                return ("modern",)
+
+            align_fn = modern_align if mode == "modern" else legacy_align
+            vendor = SimpleNamespace(
+                get_num_sms=lambda sms=num_sms: sms,
+                moe_align_block_size=align_fn,
+                m_grouped_gemm_fp4_fp4_bf16_nt_fused=lambda *args, **kw: None,
+            )
+            sig_ctx = (
+                patch.object(
+                    sail_entrypoint.inspect,
+                    "signature",
+                    side_effect=ValueError("no signature"),
+                )
+                if mode == "uninspectable"
+                else patch.object(
+                    sail_entrypoint.inspect,
+                    "signature",
+                    wraps=sail_entrypoint.inspect.signature,
+                )
+            )
+            with (
+                self.subTest(tune_on=tune_on, num_sms=num_sms, mode=mode),
+                envs.SGLANG_SAIL_MXFP4_MOE_TILE_TUNE.override(tune_on),
+                patch.object(sail_entrypoint, "_is_sail", True),
+                patch.object(sail_entrypoint, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(sail_entrypoint, "deep_gemm", vendor, create=True),
+                sig_ctx,
+            ):
+                a = torch.empty((512, 1792), dtype=torch.uint8)
+                sail_entrypoint.moe_align_block_size(a, weight, ids)
+            self.assertEqual(called, [None if mode == "modern" else False])
+
+    def test_fused_warmup_uses_same_mxfp4_tile_config_as_runtime(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.sail.deep_gemm import warmup as sail_warmup
+
+        weight = torch.empty((56, 6144, 1792), dtype=torch.uint8)
+        ids = torch.zeros((20480, 1), dtype=torch.int32)
+        for m in (128, 640, 1024, 2560, 16384, 20480):
+            runtime_configs = []
+            warmup_configs = []
+
+            def make_vendor(sink):
+                def align(a, b, topk_ids, perchannel_quant=False, config=None):
+                    sink.append(config)
+                    return (config, None, None, None, None, None, None)
+
+                return SimpleNamespace(
+                    get_num_sms=lambda: 39,
+                    moe_align_block_size=align,
+                    m_grouped_gemm_fp4_fp4_bf16_nt_fused=lambda *args, **kw: None,
+                )
+
+            runtime_vendor = make_vendor(runtime_configs)
+            warmup_vendor = make_vendor(warmup_configs)
+            executor = sail_warmup._GroupedFusedWarmupExecutor_fp4.__new__(
+                sail_warmup._GroupedFusedWarmupExecutor_fp4
+            )
+            executor.dtype = "fp4"
+            executor.perchannel = False
+            executor.gemm_name = "m_grouped_gemm_fp4_fp4_bf16_nt_fused"
+            executor.lhs_q = torch.empty((m, 1792), dtype=torch.uint8)
+            executor.lhs_s = torch.empty((m, 1), dtype=torch.uint16)
+            executor.rhs_q = weight
+            executor.rhs_s = torch.empty((56, 6144, 1), dtype=torch.uint16)
+            executor.out = torch.empty((m, 6144), dtype=torch.bfloat16)
+            executor.topk_ids = ids
+
+            with (
+                self.subTest(m=m),
+                envs.SGLANG_SAIL_MXFP4_MOE_TILE_TUNE.override(True),
+                patch.object(sail_entrypoint, "_is_sail", True),
+                patch.object(sail_entrypoint, "ENABLE_JIT_DEEPGEMM", True),
+                patch.object(
+                    sail_entrypoint, "deep_gemm", runtime_vendor, create=True
+                ),
+                patch.object(sail_warmup, "deep_gemm", warmup_vendor, create=True),
+            ):
+                sail_entrypoint.moe_align_block_size(
+                    executor.lhs_q, weight, ids[:m], perchannel_quant=False
+                )
+                executor.execute(m)
+            self.assertEqual(warmup_configs, runtime_configs)
+            self.assertIsNotNone(runtime_configs[0])
+
+    def test_compact_mxfp4_buffer_numerical_parity_and_allocation_guards(self):
+        """Compaction-on matches compaction-off for mixed routes, 128-row
+        boundaries, and empty ranks, and skips compaction/aliasing on noncompact
+        MXFP4, K > N, and CUDA graph capture."""
+        from sglang.kernels.ops.quantization import sail_mxfp4
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.sail.moe import deepgemm_moe
+        from sglang.srt.runtime_context import get_parallel
+
+        def _run(
+            *,
+            compact_on: bool,
+            active_rows: int,
+            k: int,
+            n: int,
+            capturing: bool = False,
+        ):
+            num_tokens, num_experts, top_k = 4096, 4, 8
+            max_rows = num_tokens * top_k
+            gen = torch.Generator().manual_seed(active_rows + k * 10 + n)
+            hidden = torch.randn((num_tokens, k), dtype=torch.bfloat16, generator=gen)
+            w1 = torch.zeros((num_experts, n, k // 2), dtype=torch.uint8)
+            w2 = torch.zeros((num_experts, k, n // 4), dtype=torch.uint8)
+            w1_scale = torch.zeros((num_experts, n, k // 64), dtype=torch.uint16)
+            w2_scale = torch.zeros((num_experts, k, n // 128), dtype=torch.uint16)
+            topk_weights = torch.ones((num_tokens, top_k), dtype=torch.float32)
+            # Mix valid expert routes and -1 (remote/dropped) routes.
+            topk_ids = torch.full((num_tokens, top_k), -1, dtype=torch.int32)
+            live_routes = torch.arange(active_rows, dtype=torch.int32)
+            if active_rows > 0:
+                topk_ids.view(-1)[:active_rows] = live_routes % num_experts
+            out_hidden = torch.empty_like(hidden)
+
+            align_calls = 0
+            gemm1_ptrs, gemm1_shapes = [], []
+            gemm2_ptrs, gemm2_shapes = [], []
+
+            # Build a deterministic permutation & expert count vector.
+            inv_perm = torch.full((max_rows,), -1, dtype=torch.int32)
+            expert_ids = torch.full((max_rows,), -1, dtype=torch.int32)
+            m_rows = torch.zeros(num_experts, dtype=torch.int32)
+            if active_rows > 0:
+                inv_perm[:active_rows] = torch.arange(active_rows, dtype=torch.int32)
+                for r in range(active_rows):
+                    e = r % num_experts
+                    expert_ids[r] = e
+                    m_rows[e] += 1
+
+            def fake_downcast(x, axis=1, enable_fused_moe=False):
+                q = torch.zeros((x.shape[0], x.shape[1] // 2), dtype=torch.uint8)
+                s = torch.ones(
+                    (x.shape[0], max(1, x.shape[1] // 64)), dtype=torch.uint16
+                )
+                if capturing:
+                    # Report is_cuda=True so deep_moe_impl_fused exercises the
+                    # graph-capture branch on CPU-only CI runners.
+                    q = SimpleNamespace(
+                        is_cuda=True,
+                        device=q.device,
+                        dtype=q.dtype,
+                        shape=q.shape,
+                        is_contiguous=q.is_contiguous,
+                    )
+                return q, s
+
+            def fake_align(a, b, ids, perchannel_quant=False):
+                nonlocal align_calls
+                align_calls += 1
+                return (
+                    (39, 32, 256, 64, 32, 64, 3),
+                    m_rows.clone(),
+                    torch.zeros(num_experts, dtype=torch.int32),
+                    torch.zeros(max(1, active_rows), dtype=torch.int32),
+                    torch.tensor([num_experts], dtype=torch.int32),
+                    inv_perm.clone(),
+                    expert_ids.clone(),
+                )
+
+            def _compute_gemm1(out):
+                gemm1_shapes.append(tuple(out.shape))
+                gemm1_ptrs.append(out.data_ptr())
+                out.zero_()
+                if active_rows > 0:
+                    vals = torch.arange(
+                        1, active_rows + 1, dtype=torch.float32
+                    ).unsqueeze(1)
+                    out[:active_rows] = vals.to(torch.bfloat16)
+
+            def fake_gemm1_prealigned(lhs, rhs, out, mr, eic, sti, anmb, configs):
+                _compute_gemm1(out)
+
+            def fake_gemm1_fused(a, a_scale, w, ws, out, ids):
+                _compute_gemm1(out)
+                return m_rows.clone(), inv_perm.clone(), expert_ids.clone()
+
+            def fake_act(out1, swiglu_limit=None):
+                return (
+                    torch.zeros((out1.shape[0], max(1, n // 4)), dtype=torch.uint8),
+                    torch.ones((out1.shape[0], 1), dtype=torch.uint16),
+                )
+
+            def fake_gemm2_nopad(a, a_scale, w, ws, b, out3, eids, mr):
+                self.assertEqual(eids.shape[0], out3.shape[0])
+                gemm2_shapes.append(tuple(out3.shape))
+                gemm2_ptrs.append(out3.data_ptr())
+                out3.zero_()
+                if active_rows > 0:
+                    vals = torch.arange(
+                        1, active_rows + 1, dtype=torch.float32
+                    ).unsqueeze(1)
+                    out3[:active_rows] = (vals * 2.0).to(torch.bfloat16)
+
+            def fake_ep_gather(
+                *,
+                input_tensor,
+                recv_topk_ids,
+                recv_topk_weight,
+                input_index,
+                output_tensor,
+                routed_scaling_factor,
+            ):
+                output_tensor.zero_()
+                ids_flat = recv_topk_ids.view(-1)
+                w_flat = recv_topk_weight.view(-1)
+                idx_flat = input_index.view(-1)
+                for flat_pos in range(ids_flat.numel()):
+                    if int(ids_flat[flat_pos]) < 0:
+                        continue
+                    src_row = int(idx_flat[flat_pos])
+                    if src_row < 0 or src_row >= input_tensor.shape[0]:
+                        continue
+                    tok = flat_pos // top_k
+                    scale = float(w_flat[flat_pos]) * float(routed_scaling_factor or 1.0)
+                    output_tensor[tok] += (
+                        input_tensor[src_row].float() * scale
+                    ).to(output_tensor.dtype)
+
+            with (
+                envs.SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED.override(True),
+                envs.SGLANG_SAIL_MOE_COMPACT_MXFP4_BUF.override(compact_on),
+                get_parallel().override(moe_ep_size=8),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=capturing
+                ),
+                patch.object(sail_mxfp4, "downcast_to_mxfp4", fake_downcast),
+                patch.object(sail_entrypoint, "moe_align_block_size", fake_align),
+                patch.object(
+                    sail_entrypoint,
+                    "grouped_gemm_nt_f4f4bf16_fused",
+                    fake_gemm1_prealigned,
+                ),
+                patch.object(
+                    deepgemm_moe,
+                    "grouped_gemm_nt_f4f4bf16_fused",
+                    fake_gemm1_fused,
+                ),
+                patch.object(
+                    deepgemm_moe, "silu_and_mul_post_quant_mxfp4", fake_act
+                ),
+                patch.object(
+                    deepgemm_moe, "grouped_gemm_nt_f4f4bf16_nopad", fake_gemm2_nopad
+                ),
+                patch.object(deepgemm_moe, "ep_gather", fake_ep_gather),
+            ):
+                deepgemm_moe.deep_moe_impl_fused(
+                    hidden_states=hidden,
+                    w1=w1,
+                    w2=w2,
+                    w1_scale=w1_scale,
+                    w2_scale=w2_scale,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    block_shape=[32, 32],
+                    use_mxfp4=True,
+                    out_hidden_states=out_hidden,
+                )
+            return out_hidden, align_calls, gemm1_shapes, gemm1_ptrs, gemm2_shapes, gemm2_ptrs
+
+        # Numerical parity across empty rank and 128-row boundary counts.
+        for active_rows in (0, 127, 128, 129, 255):
+            expected_rows = max(128, ((active_rows + 127) // 128) * 128)
+            out_on, ac_on, s1_on, p1_on, s2_on, p2_on = _run(
+                compact_on=True, active_rows=active_rows, k=64, n=128
+            )
+            out_off, ac_off, s1_off, p1_off, s2_off, p2_off = _run(
+                compact_on=False, active_rows=active_rows, k=64, n=128
+            )
+            with self.subTest(active_rows=active_rows):
+                self.assertTrue(torch.equal(out_on, out_off))
+                self.assertEqual(ac_on, 1)
+                self.assertEqual(ac_off, 0)
+                self.assertEqual(s1_on, [(expected_rows, 128)])
+                self.assertEqual(s2_on, [(expected_rows, 64)])
+                self.assertEqual(p2_on, p1_on)
+                # Noncompact MXFP4 keeps worst-case allocation (still aliases out1 when K<=N).
+                self.assertEqual(s1_off, [(4096 * 8, 128)])
+                self.assertEqual(s2_off, [(4096 * 8, 64)])
+                self.assertEqual(p2_off, p1_off)
+
+        # K > N must not alias out1 into out3.
+        _, ac_kn, s1_kn, p1_kn, s2_kn, p2_kn = _run(
+            compact_on=True, active_rows=129, k=256, n=128
+        )
+        self.assertEqual(ac_kn, 1)
+        self.assertEqual(s1_kn, [(256, 128)])
+        self.assertEqual(s2_kn, [(256, 256)])
+        self.assertNotEqual(p2_kn, p1_kn)
+
+        # Graph capture disables both pre-alignment compaction and out1 aliasing.
+        _, ac_cap, s1_cap, p1_cap, s2_cap, p2_cap = _run(
+            compact_on=True, active_rows=128, k=64, n=128, capturing=True
+        )
+        self.assertEqual(ac_cap, 0)
+        self.assertEqual(s1_cap, [(4096 * 8, 128)])
+        self.assertEqual(s2_cap, [(4096 * 8, 64)])
+        self.assertNotEqual(p2_cap, p1_cap)
+
+
 if __name__ == "__main__":
     unittest.main()
