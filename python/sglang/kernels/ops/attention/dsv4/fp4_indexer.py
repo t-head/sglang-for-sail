@@ -25,6 +25,62 @@ _PAGED_BALANCED_MAX_BATCH = 4096
 
 
 @triton.jit
+def _prefill_k_slots_kernel(
+    table,
+    requests,
+    lengths,
+    starts,
+    out,
+    num_rows,
+    stride_row: tl.constexpr,
+    stride_col: tl.constexpr,
+    ratio: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(1)
+    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = pos < tl.load(lengths + req)
+    row = tl.load(requests + req).to(tl.int64)
+    # Match negative row indexing in the original PyTorch gather.
+    row = tl.where(row < 0, row + num_rows, row)
+    start = tl.load(starts + req)
+    offset = row * stride_row + pos.to(tl.int64) * ratio * stride_col
+    slots = tl.load(table + offset, mask=valid, other=0).to(tl.int64)
+    if ratio == 2:
+        slots = slots >> 1
+    tl.store(out + start + pos, slots, mask=valid)
+
+
+def build_prefill_k_slots(
+    table: torch.Tensor,
+    requests: torch.Tensor,
+    lengths: torch.Tensor,
+    starts: torch.Tensor,
+    columns: int,
+    longest: int,
+    ratio: int,
+) -> torch.Tensor:
+    """Gather packed index-K slots for nonempty batches with ratio 1 or 2."""
+    block = 256
+    out = torch.empty(columns, device=table.device, dtype=torch.int64)
+    grid = (triton.cdiv(longest, block), requests.numel())
+    _prefill_k_slots_kernel[grid](
+        table,
+        requests,
+        lengths,
+        starts,
+        out,
+        table.shape[0],
+        table.stride(0),
+        table.stride(1),
+        ratio,
+        block,
+        num_warps=1,
+    )
+    return out
+
+
+@triton.jit
 def _finish_paged_indexer_topk_kernel(
     Indices,
     Scores,
