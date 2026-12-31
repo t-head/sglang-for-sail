@@ -395,11 +395,9 @@ trusted checkout.
 
 Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to the absolute NAS
 directory containing `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
-`tilelang/` as siblings. An existing `PPU_CI_DEEPGEMM_SNAPSHOT_ROOT` ending
-in `/deepgemm` also works. Its parent is used when the generic root is unset.
-Leave both unset to retain the per-branch DeepGEMM cache. No private Cluster
-Run settings or configuration digest changes are required. Actions variables
-may appear in logs.
+`tilelang/` as siblings. Leave this variable unset to retain the per-branch
+DeepGEMM cache. No private Cluster Run settings or configuration digest
+changes are required. Actions variables may appear in logs.
 
 The CPU runner only prepares mounts and validates evidence. Compute Pods read
 snapshots from the read-only NAS root. They write to separate private
