@@ -20,13 +20,15 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsv4.indexer_quant import use_dsv41_int8_indexer
 from sglang.srt.layers.deep_gemm_wrapper import try_deepgemm_bf16_linear
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import try_ppu_indexer_weights
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import get_device_sm, is_gfx95_supported, is_sail
 
 
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
@@ -128,13 +130,15 @@ def rope_tail(
 
 
 def fused_low_ratio_compress_supported() -> bool:
-    """The fused c1 / c2 / index-K kernels support PPU sm89, CUDA sm90+, or
+    """The fused c1 / c2 / index-K kernels support PPU sm89/90, CUDA sm90+, or
     gfx950 on ROCm; the answer also fixes the ratio-2 weight layout
     (`wkv_gate`, or `wkv` plus `wgate`)."""
     if not torch.cuda.is_available():
         return False
     if torch.version.hip is not None:
         return is_gfx95_supported()
+    if is_sail():
+        return get_device_sm() in (89, 90)
     return torch.cuda.get_device_capability()[0] >= 9
 
 
@@ -203,6 +207,33 @@ class DeepseekV41Compressor(nn.Module):
         return (kv2 * score2.softmax(dim=1)).sum(dim=1)
 
 
+def _weights_proj_observed(proj: nn.Module) -> bool:
+    """Hooks, profiler/NVTX instrumentation, and kernel-API debug wrappers
+    observe the module call; the raw-weight fast path must not bypass them
+    (same guard as Engram WKV)."""
+    from torch.nn.modules import module as torch_module
+
+    # Kernel API logging wraps quant_method.apply on the instance; keep the
+    # module call so its logs and crash dumps still see this projection
+    # (the wrapped apply keeps the same indexer DeepGEMM route).
+    quant_apply = getattr(getattr(proj, "quant_method", None), "apply", None)
+    if (
+        getattr(proj, "_forward_hooks", None)
+        or getattr(proj, "_forward_pre_hooks", None)
+        or torch_module._global_forward_hooks
+        or torch_module._global_forward_pre_hooks
+        or torch_module._global_forward_hooks_with_kwargs
+        or torch_module._global_forward_hooks_always_called
+        or torch.autograd._profiler_enabled()
+        or envs.SGLANG_PROFILE_NVTX.get()
+        or getattr(quant_apply, "_debug_kernel_wrapped", False)
+    ):
+        return True
+    from sglang.srt.layers import linear as linear_layers
+
+    return bool(getattr(linear_layers, "SGLANG_PROFILE_NVTX", False))
+
+
 # Decode batches up to 32 rows take the tiny GEMM for the two shapes it was measured
 # on: weights_proj (32 heads x 5120) and wk (128 x 512).
 _TINY_GEMM_SHAPES = ((32, 5120), (128, 512))
@@ -265,6 +296,8 @@ class DeepseekV41Indexer(nn.Module):
             quant_config=None,
             prefix=add_prefix("weights_proj", prefix),
         )
+        self._ppu_sm = get_device_sm() if is_sail() else 0
+        self.weights_proj._dsv41_indexer_weights_proj = self._ppu_sm in (89, 90)
         # -1 off gfx950 or for shapes the split-K GEMV lacks
         self.weights_proj_hip_max_tokens = rocm_gemv_split_k_max_tokens(
             n=self.n_heads, k=config.hidden_size, weight_dtype=torch.bfloat16
@@ -281,8 +314,18 @@ class DeepseekV41Indexer(nn.Module):
             self.wk_small_max_m = _tiny_gemm_max_m(self.index_head_dim, head_dim)
 
     def forward_wk(self, latent: torch.Tensor) -> torch.Tensor:
+        if self._ppu_sm == 90 and (
+            type(self.wk) is not nn.Linear
+            or torch.compiler.is_compiling()
+            or _weights_proj_observed(self.wk)
+        ):
+            return self.wk(latent)
         if 0 < latent.shape[0] <= self.wk_small_max_m:
             return tiny_gemm_bf16(latent, self.wk.weight)
+        if self._ppu_sm == 90 and latent.shape[0] > 0:
+            projected = try_deepgemm_bf16_linear(latent, self.wk.weight)
+            if projected is not None:
+                return projected
         return self.wk(latent)
 
     def index_keys(self, latent: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
@@ -317,8 +360,20 @@ class DeepseekV41Indexer(nn.Module):
 
     def head_weights_raw(self, x: torch.Tensor) -> torch.Tensor:
         """`weights_proj(x)` before the scale, [tokens, n_heads] bf16."""
+        proj = self.weights_proj
+        if self._ppu_sm in (89, 90) and (
+            type(proj) is not ReplicatedLinear
+            or torch.compiler.is_compiling()
+            or _weights_proj_observed(proj)
+        ):
+            w, _ = proj(x)
+            return w
         if 0 < x.shape[0] <= self.weights_proj_small_max_m and x.is_cuda:
-            return tiny_gemm_bf16(x, self.weights_proj.weight)
+            return tiny_gemm_bf16(x, proj.weight)
+        if self._ppu_sm in (89, 90):
+            result = try_ppu_indexer_weights(x, proj.weight, proj.bias)
+            if result is not None:
+                return result
         w, _ = self.weights_proj(x)
         return w
 

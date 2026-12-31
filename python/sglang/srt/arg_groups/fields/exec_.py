@@ -415,8 +415,8 @@ class ExecKernel(msgspec.Struct):
             "switches the SWA/compressed KV pools to a "
             "uniform 512-dim FP8 layout and runs decode and sparse prefill "
             "through the flashinfer trtllm-gen sparse MLA kernel. "
-            "'flashmla_mega' (DeepSeek-V4.1 on SM100/SM103) runs the fused "
-            "Q-RoPE + sparse attention + inverse-RoPE + MXFP8 FlashMLA kernel. "
+            "'flashmla_mega' (DeepSeek-V4.1 on SM100/SM103 or SAIL SM89/SM90) "
+            "runs the fused Q-RoPE + sparse attention + inverse-RoPE + MXFP8 FlashMLA kernel. "
             "The backend choice is shared by prefill and decode.",
             choices=["auto", "flashmla", "flashmla_mega", "trtllm"],
             resolvable=True,

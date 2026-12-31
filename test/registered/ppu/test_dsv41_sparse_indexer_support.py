@@ -1074,12 +1074,18 @@ class TestDSV41SparseIndexerSupport(unittest.TestCase):
             "deep_gemm_fp4_paged_mqa_logits": Mock(return_value=fake_logits),
             "topk_transform_paged": naive_paged_topk,
             "topk_transform_paged_bf16": Mock(),
+            "is_sail_runtime": lambda: False,
             "candidate_row_lens": cand_lens,
             "amax_topk_blocks": amax_blocks,
             "sort_candidate_blocks": sort_blocks,
             "build_sparse_indexer_schedule": build_sched,
             "_SparseTable": SimpleNamespace,
         }
+        sparse_ns["select_decode_blocks"] = load_function(
+            ROOT / "python/sglang/kernels/ops/attention/dsv4/candidate_blocks.py",
+            "select_decode_blocks",
+            sparse_ns,
+        )
         publish_decode = load_method(
             sparse_tree,
             sparse_path,

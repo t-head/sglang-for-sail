@@ -28,6 +28,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.utils.custom_op import register_custom_op
@@ -114,10 +115,29 @@ def _supports_simt(n: int, k: int) -> bool:
     return subwarp or cta
 
 
+# PPU 1.7 uses the previous DSV4.1 small-GEMM tile sizes. The CUDA
+# MMA kernel uses st.async.shared::cluster, unavailable on this device.
+_PPU17_INDEXER_SIMT = {
+    (32, 5120): SIMTSchedule(n_tile=1, max_m_tile=8, rows_per_lane=1),
+    (128, 512): SIMTSchedule(n_tile=4, max_m_tile=8, rows_per_lane=1),
+}
+
+
+def _ppu17_indexer_schedule(n: int, k: int) -> Optional[SIMTSchedule]:
+    if (
+        (n, k) in _PPU17_INDEXER_SIMT
+        and is_sail_runtime()
+        and torch.cuda.get_device_capability() == (9, 0)
+    ):
+        return _PPU17_INDEXER_SIMT[n, k]
+    return None
+
+
 def _supports_mma(n: int, k: int, weight_dtype: torch.dtype) -> bool:
     return (
         weight_dtype == torch.bfloat16
         and _arch_family() in ("sm90", "sm100")
+        and _ppu17_indexer_schedule(n, k) is None
         and n % _MMA_TILE_N == 0
         and k % _MMA_CHUNK_K == 0
     )
@@ -127,6 +147,9 @@ def _supports_mma(n: int, k: int, weight_dtype: torch.dtype) -> bool:
 def _simt_schedule(n: int, k: int) -> SIMTSchedule:
     """A tuned CTA shape, else as few rows of w per CTA as fit one wave with up to
     16 rows of x."""
+    ppu_schedule = _ppu17_indexer_schedule(n, k)
+    if ppu_schedule is not None:
+        return ppu_schedule
     if (n, k) in _TUNED_SIMT_SCHEDULES:
         return _TUNED_SIMT_SCHEDULES[(n, k)]
     lanes = _simt_lanes(k)

@@ -330,6 +330,15 @@ def _ppu_engram_wkv_gemm_nt_bf16(
     )
 
 
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_indexer_weights_gemm_nt_bf16(
+    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
+) -> None:
+    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(
+        A, B, C, warmup_m_list=_engram_wkv_warmup_m_list()
+    )
+
+
 # Counters used as evidence for the DeepGEMM bf16 dense route:
 #   hit      - the DeepGEMM kernel was called successfully
 #   fallback - the switch is on but the shape/dtype gate did not match; every
@@ -349,6 +358,7 @@ def _ppu_bf16_dense_linear(
     *,
     decode_only: bool = False,
     engram_wkv: bool = False,
+    indexer_weights: bool = False,
 ) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
@@ -364,6 +374,8 @@ def _ppu_bf16_dense_linear(
     try:
         if decode_only:
             _ppu_decode_router_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        elif indexer_weights:
+            _ppu_indexer_weights_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
         elif engram_wkv:
             _ppu_engram_wkv_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
         else:
@@ -394,6 +406,8 @@ def _ppu_bf16_dense_linear(
         exc.__cause__ = None
         exc.__context__ = None
         return F.linear(x, weight)
+    if indexer_weights:
+        return out.view(*x_shapes[:-1], -1)
     _ppu_bf16_dense_stats()["hit"] += 1
     # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
     # validation; keep the message and cadence stable.
@@ -1190,6 +1204,26 @@ def try_ppu_engram_wkv_bf16(
     return None
 
 
+def try_ppu_indexer_weights(x, weight, bias=None):
+    """Shared by the direct projection and instrumented module calls."""
+    if not (
+        _PPU_BF16_DENSE_DEVICE_SM in (89, 90)
+        and envs.SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.ndim == 2
+        and x.shape[0] > 0
+        and _is_k_major_bf16_dense(x, weight, bias)
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    ):
+        return None
+    return _ppu_bf16_dense_linear(x, weight, indexer_weights=True)
+
+
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
@@ -1332,7 +1366,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             and not is_batch_invariant_mode_enabled()
         )
-        if _ppu_bf16_dense_enabled() or layer_opt_in:
+        if getattr(layer, "_dsv41_indexer_weights_proj", False):
+            result = try_ppu_indexer_weights(x, layer.weight, bias)
+            if result is not None:
+                return result
+        elif _ppu_bf16_dense_enabled() or layer_opt_in:
             if _is_k_major_bf16_dense(x, layer.weight, bias):
                 return _ppu_bf16_dense_linear(x, layer.weight, decode_only=layer_opt_in)
             _ppu_bf16_dense_stats()["fallback"] += 1

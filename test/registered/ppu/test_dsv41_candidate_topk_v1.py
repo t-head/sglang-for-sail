@@ -113,6 +113,11 @@ class TestCandidateTopkV1(unittest.TestCase):
                     "amax_topk_blocks",
                     namespace,
                 )
+                _load_definition(
+                    SOURCE / "kernels/ops/attention/dsv4/candidate_blocks.py",
+                    "select_decode_blocks",
+                    namespace,
+                )
                 cls = _load_definition(CANDIDATE_FILE, "SparseTableBackend", namespace)
                 publisher = cls.__new__(cls)
                 publisher.topk_blocks = 2048
@@ -232,6 +237,7 @@ class TestCandidateTopkV1(unittest.TestCase):
                     Event=Mock(),
                 ),
             ),
+            "is_sail_runtime": lambda: False,
             "get_deep_gemm_decode_data": lambda *args: data,
             "deep_gemm_fp4_paged_mqa_logits": score,
             "topk_transform_paged": topk,
@@ -243,6 +249,11 @@ class TestCandidateTopkV1(unittest.TestCase):
             "build_sparse_indexer_schedule": lambda *args: object(),
             "_SparseTable": SimpleNamespace,
         }
+        _load_definition(
+            SOURCE / "kernels/ops/attention/dsv4/candidate_blocks.py",
+            "select_decode_blocks",
+            namespace,
+        )
         cls = _load_definition(CANDIDATE_FILE, "SparseTableBackend", namespace)
         publisher = cls.__new__(cls)
         publisher.token_to_kv_pool = object()

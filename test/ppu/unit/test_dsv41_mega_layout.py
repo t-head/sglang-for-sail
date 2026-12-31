@@ -53,6 +53,237 @@ class TestMegaLayout(unittest.TestCase):
             flashmla_supports_v41_kv_layouts=self.supported,
         )
 
+    def test_ppu_indexer_tiles(self):
+        path = "../kernels/ops/gemm/tiny_gemm.py"
+        tree = ast.parse((ROOT / "srt" / path).read_text())
+        device = Mock()
+        scope = dict(
+            torch=NS(cuda=device, bfloat16="bf16"),
+            SIMTSchedule=NS,
+            is_sail_runtime=self.sail,
+            _arch_family=lambda: "sm90",
+            _MMA_TILE_N=16,
+            _MMA_CHUNK_K=64,
+        )
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and getattr(
+                node.targets[0], "id", ""
+            ) == "_PPU17_INDEXER_SIMT":
+                exec(ast.unparse(node), scope)
+        schedule = load_function(path, "_ppu17_indexer_schedule", **scope)
+        scope["_ppu17_indexer_schedule"] = schedule
+        mma = load_function(path, "_supports_mma", **scope)
+        device.get_device_capability.return_value = (9, 0)
+        for n, k, tile in [(32, 5120, 1), (128, 512, 4)]:
+            self.assertFalse(mma(n, k, "bf16"))
+            self.assertEqual(schedule(n, k), NS(n_tile=tile, max_m_tile=8, rows_per_lane=1))
+        self.assertIsNone(schedule(64, 5120))
+        self.sail.return_value = False
+        self.assertTrue(mma(32, 5120, "bf16"))
+        self.sail.return_value = True
+        device.get_device_capability.return_value = (8, 9)
+        self.assertIsNone(schedule(32, 5120))
+
+    def test_low_ratio_and_tiny_thresholds(self):
+        path = "layers/attention/dsv4/dsv41_sparse.py"
+        cuda = Mock()
+        cuda.is_available.return_value = True
+        for sm, sail, fused, limit in (
+            (80, True, False, -1),
+            (89, True, True, -1),
+            (90, True, True, 32),
+            (89, False, False, -1),
+            (90, False, True, 32),
+        ):
+            cuda.get_device_capability.return_value = divmod(sm, 10)
+            scope = dict(
+                is_sail=lambda: sail,
+                get_device_sm=lambda: sm,
+                torch=NS(cuda=cuda, version=NS(hip=None)),
+                _TINY_GEMM_SHAPES=((32, 5120), (128, 512)),
+            )
+            self.assertEqual(load_function(path, "fused_low_ratio_compress_supported", **scope)(), fused)
+            maximum = load_function(path, "_tiny_gemm_max_m", **scope)
+            self.assertEqual(maximum(32, 5120), limit)
+            self.assertEqual(maximum(128, 512), limit)
+            self.assertEqual(maximum(32, 4096), -1)
+
+    def test_indexer_projection_policy(self):
+        path = "layers/attention/dsv4/dsv41_sparse.py"
+        class Projection:
+            weight = object()
+            bias = None
+
+            def __call__(self, x):
+                return "module", None
+
+        tiny = Mock(return_value="simt")
+        dense = Mock(return_value="deepgemm")
+        observed = Mock(return_value=False)
+        project = load_function(
+            path, "head_weights_raw", ReplicatedLinear=Projection,
+            torch=NS(compiler=NS(is_compiling=lambda: False)),
+            _weights_proj_observed=observed, tiny_gemm_bf16=tiny,
+            try_ppu_indexer_weights=dense,
+        )
+        layer = NS(weights_proj=Projection(), _ppu_sm=89, weights_proj_small_max_m=-1)
+        x = NS(shape=(32, 5120), is_cuda=True)
+        self.assertEqual(project(layer, x), "deepgemm")
+        layer._ppu_sm, layer.weights_proj_small_max_m = 90, 32
+        self.assertEqual(project(layer, x), "simt")
+        observed.return_value = True
+        self.assertEqual(project(layer, x), "module")
+        observed.return_value = False
+        x.shape = (33, 5120)
+        self.assertEqual(project(layer, x), "deepgemm")
+        dense.return_value = None
+        self.assertEqual(project(layer, x), "module")
+        layer.weights_proj = type("Adapter", (Projection,), {})()
+        x.shape = (32, 5120)
+        self.assertEqual(project(layer, x), "module")
+
+    def test_indexer_weights_release_guards(self):
+        path = "layers/quantization/unquant.py"
+        enabled = Mock(return_value=True)
+        route = Mock(return_value="deepgemm")
+        x = Mock(ndim=2, shape=(33, 5120), is_cuda=True)
+        x.data_ptr.return_value = 16
+        w = Mock()
+        w.data_ptr.return_value = 32
+        for sm in (80, 89, 90):
+            project = load_function(
+                path, "try_ppu_indexer_weights",
+                _PPU_BF16_DENSE_DEVICE_SM=sm,
+                envs=NS(SGLANG_SAIL_OPT_DSV41_INDEXER_WEIGHTS_DEEPGEMM=NS(get=enabled)),
+                deep_gemm_wrapper=NS(ENABLE_JIT_DEEPGEMM=True),
+                get_bf16_gemm_backend=lambda: NS(is_auto=lambda: True),
+                is_batch_invariant_mode_enabled=lambda: False,
+                torch=NS(compiler=NS(is_compiling=lambda: False)),
+                _is_k_major_bf16_dense=lambda x, w, bias: bias is None,
+                _ppu_bf16_dense_linear=route,
+            )
+            enabled.return_value = True
+            self.assertEqual(project(x, w), None if sm == 80 else "deepgemm")
+            self.assertIsNone(project(x, w, object()))
+            x.data_ptr.return_value = 18
+            self.assertIsNone(project(x, w))
+            x.data_ptr.return_value = 16
+            enabled.return_value = False
+            self.assertIsNone(project(x, w))
+
+    def test_index_key_projection(self):
+        class Linear:
+            weight = object()
+
+            def __call__(self, x):
+                return "linear"
+
+        project = load_function(
+            "layers/attention/dsv4/dsv41_sparse.py", "forward_wk",
+            nn=NS(Linear=Linear), torch=NS(compiler=NS(is_compiling=lambda: False)),
+            _weights_proj_observed=lambda layer: False,
+            tiny_gemm_bf16=Mock(return_value="simt"),
+            try_deepgemm_bf16_linear=Mock(return_value="deepgemm"),
+        )
+        layer = NS(_ppu_sm=90, wk_small_max_m=32, wk=Linear())
+        self.assertEqual(project(layer, NS(shape=(32, 512))), "simt")
+        self.assertEqual(project(layer, NS(shape=(33, 512))), "deepgemm")
+        layer._ppu_sm, layer.wk_small_max_m = 89, -1
+        self.assertEqual(project(layer, NS(shape=(32, 512))), "linear")
+
+    def test_decode_blocks_fusion(self):
+        path = "layers/attention/dsv4/v41_indexer/sparse_table.py"
+        tree = ast.parse((ROOT / "srt" / path).read_text())
+        for name in ("publish_decode", "_publish_decode_chunked"):
+            fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name)
+            calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
+            self.assertEqual(calls.count("select_decode_blocks"), 1)
+            self.assertNotIn("candidate_row_lens", calls)
+        torch = MagicMock(bfloat16="bf16")
+        supports = load_function(
+            "hardware_backend/sail/dsv4/deep_select.py", "supports_v900_topk",
+            torch=torch, wheel_available=lambda: True,
+        )
+        for sm, dtype, fused in [(89, "bf16", False), (90, "bf16", True), (90, "fp32", False)]:
+            torch.cuda.get_device_capability.return_value = divmod(sm, 10)
+            module = NS(supports_v900_topk=supports, aligned_bf16_width=lambda n: n,
+                        sail_topk=Mock(return_value=(None, "blocks")))
+            jit, sort = Mock(), Mock()
+            lens = Mock(return_value=("nblocks", "valid"))
+            select = load_function(
+                "../kernels/ops/attention/dsv4/candidate_blocks.py", "select_decode_blocks",
+                is_sail_runtime=lambda: True, torch=torch, CANDIDATE_BLOCK_SIZE=8,
+                triton=Mock(), _jit_block_amax_module=jit, candidate_row_lens=lens,
+                amax_topk_blocks=Mock(), sort_candidate_blocks=sort,
+            )
+            with patch.dict(sys.modules, {"sglang.srt.hardware_backend.sail.dsv4.deep_select": module}):
+                select(Mock(dtype=dtype, shape=(128, 65536)), Mock(), 1024, Mock(), 64)
+            self.assertEqual(jit.return_value.with_lens.called, fused)
+            self.assertEqual(sort.call_args.kwargs.get("keep_newest", False), fused)
+            self.assertEqual(lens.called, not fused)
+
+    def test_prefill_fp8_widening_is_hopper_only(self):
+        platform = NS(is_sm90=True)
+        widen = load_function(
+            "../kernels/ops/attention/dsv4/index_logits.py",
+            "flat_index_logits_widen_to_fp8",
+            get_platform=lambda: platform,
+            is_sail=self.sail,
+        )
+        self.assertFalse(widen())
+        self.sail.return_value = False
+        self.assertTrue(widen())
+        platform.is_sm90 = False
+        self.assertFalse(widen())
+
+    def test_mega_backend_selection(self):
+        hook = "arg_groups/deepseek_v4_hook.py"
+        platform = NS(is_sail=True, device_sm=90)
+        supported = load_function(
+            hook, "_supports_dsv4_mega", get_platform=lambda: platform
+        )
+        model = NS(model_type="deepseek_v41")
+        cfg = NS(device="cuda", kv_cache_dtype="fp8_e4m3", disaggregation_mode="null")
+        layout = Mock()
+        layout.is_set.return_value = False
+        parallel = Mock(return_value=False)
+        choose = load_function(
+            hook,
+            "_default_dsv4_attention_backend",
+            resolving_view=lambda args: cfg,
+            model_config_of=lambda args: NS(hf_config=model),
+            envs=NS(SGLANG_DSV4_KV_LAYOUT=layout),
+            _attention_is_tensor_parallel=parallel,
+            _supports_dsv4_mega=supported,
+        )
+        for sm in (80, 89, 90, 100):
+            with self.subTest(sm=sm):
+                platform.device_sm = sm
+                self.assertEqual(supported(auto=False), sm in (89, 90))
+                self.assertEqual(choose(None), "flashmla_mega" if sm == 90 else "flashmla")
+        platform.device_sm = 90
+        for obj, field, value in (
+            (model, "model_type", "deepseek_v4"),
+            (cfg, "kv_cache_dtype", "bf16"),
+            (cfg, "device", "cpu"),
+        ):
+            with patch.object(obj, field, value):
+                self.assertEqual(choose(None), "flashmla")
+        parallel.return_value = True
+        self.assertEqual(choose(None), "flashmla")
+        parallel.return_value = False
+        layout.is_set.return_value = True
+        layout.get.return_value = "v4"
+        self.assertEqual(choose(None), "flashmla")
+        layout.get.return_value = "v41_new"
+        self.assertEqual(choose(None), "flashmla_mega")
+        platform.is_sail = False
+        for blackwell in (False, True):
+            device = NS(is_sm100_supported=lambda: blackwell)
+            with patch.dict(sys.modules, {"sglang.srt.utils.device": device}):
+                self.assertEqual(supported(auto=True), blackwell)
+                self.assertEqual(supported(auto=False), blackwell)
+
     def test_v41f_requires_sm90_qkv_interface(self):
         model = "models/deepseek_v4.py"
         probe = load_function(model, "_v41f_has_interface", inspect=inspect, re=re)
