@@ -1151,6 +1151,30 @@ def late_layer_whole_extend(
     )
 
 
+def late_layer_chunk_remaining(forward_batch: ForwardBatch) -> list[int] | None:
+    # Restrict the first implementation to eager SAIL CP1 EXTEND. Graph/CP,
+    # relabelled idle/decode, and synthetic batches keep their original geometry.
+    if (
+        not _is_sail
+        or get_parallel().attn_cp_size != 1
+        or get_parallel().attn_dp_size != 8
+        or get_parallel().attn_tp_size != 1
+        or get_parallel().moe_ep_group.device_group.size() != 8
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+        or forward_batch._original_forward_mode is not None
+        or forward_batch.can_run_dp_prefill_cuda_graph
+        or forward_batch.orig_seq_lens_cpu is None
+        or forward_batch.seq_lens_cpu is None
+    ):
+        return None
+    orig = forward_batch.orig_seq_lens_cpu
+    seq = forward_batch.seq_lens_cpu.tolist()
+    if len(orig) != len(seq) or len(orig) != len(forward_batch.extend_seq_lens_cpu):
+        return None
+    remaining = [max(0, end - current) for end, current in zip(orig, seq)]
+    return remaining if any(remaining) else None
+
+
 def late_layer_num_tokens(forward_batch: ForwardBatch, *, dspark: bool) -> int:
     """Rows a rank runs from late_layer_start on: an extend's tail rows, as
     late_layer_tail_layout picks them, and every row otherwise."""
@@ -1159,7 +1183,10 @@ def late_layer_num_tokens(forward_batch: ForwardBatch, *, dspark: bool) -> int:
     whole_extend = late_layer_whole_extend(forward_batch, dspark=dspark)
     return sum(
         late_layer_tail_lens(
-            forward_batch.extend_seq_lens_cpu, SWA_WINDOW, whole_extend
+            forward_batch.extend_seq_lens_cpu,
+            SWA_WINDOW,
+            whole_extend,
+            late_layer_chunk_remaining(forward_batch),
         )
     )
 
@@ -2105,6 +2132,9 @@ class DeepseekV4AttnBackend(
             device=device,
             whole_extend=late_layer_whole_extend(
                 forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
+            ),
+            remaining_lens_cpu=(
+                None if for_prefill_graph else late_layer_chunk_remaining(forward_batch)
             ),
         )
         if self.encoder_row_floor is not None:

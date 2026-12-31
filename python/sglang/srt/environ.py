@@ -748,6 +748,8 @@ class Envs:
 
     # ===================================================================
     # Scheduler token budgeting and admission
+    SGLANG_OPT_YOCO_PHASE_ALIGN = EnvBool(False)
+    SGLANG_OPT_YOCO_PHASE_LOG_INTERVAL = EnvInt(0)
     # ===================================================================
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
     # PD prefill: bootstrap-queued requests each refresh also touches; 0 skips them.

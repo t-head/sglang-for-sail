@@ -170,6 +170,7 @@ def _build_replay_batch(*, batch, runner, rows):
     replay.seq_lens_cpu = torch.tensor(ends, dtype=torch.int64)
     replay.seq_lens_sum = sum(ends)
     replay.orig_seq_lens = replay.seq_lens
+    replay.orig_seq_lens_cpu = None
     replay.out_cache_loc = torch.cat(
         [req_to_token[slots[k], s:e] for k, (s, e) in enumerate(zip(starts, ends))]
     ).long()
