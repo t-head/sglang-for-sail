@@ -1336,7 +1336,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
                     self.assertIn("launch_mode=each-node\n", output)
                     worker_dir = root / "worker-view" / raw.name
                     self.assertIn(
-                        f"host_volumes={raw}:{worker_dir}:rw,{root}/jit:/recipe-jit\n",
+                        f"host_volumes={root}/jit:/recipe-jit,{raw}:{worker_dir}:rw\n",
                         output,
                     )
                     self.assertIn(f"nnodes={nodes if nodes > 1 else 0}\n", output)

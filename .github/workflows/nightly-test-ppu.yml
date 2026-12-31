@@ -60,6 +60,10 @@ on:
       target_ref:
         type: string
         default: ''
+      source_branch:
+        description: Original approved branch when ref is pinned to a commit
+        type: string
+        default: ''
       pr_model_matrix:
         description: Frozen selection from the approved PR workflow only
         type: string
@@ -153,6 +157,8 @@ jobs:
            (github.event_name == 'pull_request_target' && inputs.tier == 'model_sanity' &&
             inputs.pr_model_matrix != '')) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
+      source_branch: ${{ inputs.source_branch || '' }}
+      dispatch_target: ${{ inputs.target_ref || '' }}
       allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   pr-gate-multinode:
@@ -169,6 +175,8 @@ jobs:
           startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
           'run-ci-ppu' || 'run-ci-ppu-multinode' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
+      source_branch: ${{ inputs.source_branch || '' }}
+      dispatch_target: ${{ inputs.target_ref || '' }}
       allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   cluster-preflight:
@@ -1590,17 +1598,17 @@ jobs:
           sparse-checkout: cluster-run
           path: .ppu-infra
           persist-credentials: false
-      - name: Resolve the trusted maintenance runtime and attempt
-        id: store
+      - name: Resolve the trusted maintenance runtime
+        id: runtime
         env:
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
           PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
           PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS: ${{ secrets.PPU_CI_RECIPE_ALLOWED_IMAGE_REPOS }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -I -B scripts/ci/ppu/prepare_deepgemm_maintenance.py
-          python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py setup
+        run: python3 -I -B scripts/ci/ppu/prepare_deepgemm_maintenance.py
+      - name: Prepare cache mounts for this attempt
+        id: store
+        if: steps.runtime.outputs.image != ''
+        run: python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py setup
       - name: Fetch checked recipe evidence for this attempt
         if: "!cancelled() && steps.store.outputs.eligible == 'true'"
         uses: actions/download-artifact@v4
@@ -1624,13 +1632,13 @@ jobs:
           namespace: ppu-sched
           node_selector: board-type=ZW-M890P
           job_suffix: dg-publish-${{ env.TIER }}
-          image: ${{ steps.store.outputs.image }}
+          image: ${{ steps.runtime.outputs.image }}
           source_dir: /workspace/source
           command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py publish
           timeout_minutes: '40'
           host_volumes: ${{ steps.store.outputs.publish_mount }}
           dmesg_policy: never
-          log_dir: ${{ steps.store.outputs.logs }}
+          log_dir: ${{ steps.runtime.outputs.logs }}
       - name: Remove only this tier's private directories even after cancellation
         id: clean
         if: always() && steps.store.outcome == 'success'
@@ -1642,13 +1650,13 @@ jobs:
           namespace: ppu-sched
           node_selector: board-type=ZW-M890P
           job_suffix: dg-clean-${{ env.TIER }}
-          image: ${{ steps.store.outputs.image }}
+          image: ${{ steps.runtime.outputs.image }}
           source_dir: /workspace/source
           command: cd /workspace/source && python3 -IB .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py clean
           timeout_minutes: '40'
           host_volumes: ${{ steps.store.outputs.cleanup_mount }}
           dmesg_policy: never
-          log_dir: ${{ steps.store.outputs.logs }}
+          log_dir: ${{ steps.runtime.outputs.logs }}
 
   recipe-sanity-finish:
     outputs:

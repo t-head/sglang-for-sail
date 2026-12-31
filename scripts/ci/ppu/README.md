@@ -483,14 +483,21 @@ failed restore disables export for that operator. Successful protected pushes
 can populate an empty store and add missing keys.
 
 Scheduled and manual jobs can also publish when the approval gate identifies
-the tested SHA as protected. A protected dispatcher alone is insufficient.
+the tested SHA as protected. Nested jobs recheck the approved branch and
+its pinned commit together. An ordinary branch cannot gain publication
+rights by sharing a commit with a protected branch. A protected dispatcher
+alone is insufficient.
 PRs, unprotected targets, image-only runs and externally supplied wheels
 cannot publish shared keys. A verified wheel from the same workflow run is
 eligible. Multi-node workers export to separate rank directories. After the
 matrix finishes, the maintenance job selects passing evidence from the
 current attempt and publishes only those deltas. Maintenance
 uses the default digest-pinned image and trusted code from the release workflow
-and default branch. Its outcome is separate from the recipe verdict.
+and default branch. Before requesting shared scratch, each worker launcher
+checks that the trusted default image is pinned by digest. An explicit test
+image cannot satisfy this check. Without a pinned maintenance image, tests
+use Pod-local JIT storage and skip shared restore, publication and cleanup.
+The maintenance outcome is separate from the recipe verdict.
 See the [shared snapshot guide](https://github.com/t-head/sglang-for-sail/blob/sail_ci_cd/scripts/ci/ppu/deepgemm/README.md)
 for storage permissions, runtime version detection, retention and rollback.
 

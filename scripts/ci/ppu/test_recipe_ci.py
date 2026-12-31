@@ -13518,6 +13518,49 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             expected.append(f"{env['PPU_CI_JIT_ROOT']}:/recipe-jit")
         self.assertCountEqual(outputs["host_volumes"].split(","), expected)
 
+    def test_unpinned_maintenance_uses_only_pod_local_jit(self):
+        for default in ("", "registry.internal/team/sglang:latest"):
+            with self.subTest(default=default), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                staging = root / "staging"
+                staging.mkdir()
+                ws, _, _, output, env, _ = self._setup_cluster_test_env(root, staging)
+                scripts = ws / "scripts/ci/ppu"
+                (scripts / "recipe_bundle.py").write_text('print("a"*64)\n')
+                (scripts / "deepgemm").mkdir()
+                (scripts / "deepgemm/runner.sh").write_text("exit 99\n")
+                env.update(
+                    GITHUB_EVENT_NAME="workflow_dispatch",
+                    PPU_CI_OPERATOR_CACHE_ROOT=str(root / "unmounted"),
+                    PPU_CI_DEEPGEMM_PODS="true",
+                    PPU_CI_K8S_RUNTIME_DIGEST=default,
+                )
+                # An explicit test digest must not qualify the maintenance image.
+                result = subprocess.run(
+                    ["bash", str(scripts / "run_recipe_cluster.sh"), "--prepare"],
+                    cwd=ws,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Pod-local JIT only", result.stdout)
+                fields = _parse_github_output(output)
+                self.assertEqual(fields["ready"], "true")
+                self.assertIn(env["PPU_CI_RUNTIME_IMAGE_DIGEST"], fields["image"])
+                self.assertIn("mkdir -p /recipe-jit && ", fields["command"])
+                worker = _parse_extra_env(fields["extra_env"])
+                self.assertNotIn("PPU_CI_DEEPGEMM_SEED_MODE", worker)
+                (evidence,) = fields["host_volumes"].split(",")
+                self.assertTrue(
+                    evidence.endswith(
+                        ":" + worker["PPU_CI_WORKER_ARTIFACT_DIR"] + ":rw"
+                    )
+                )
+                self.assertFalse((ws / ".ppu-deepgemm-seed").exists())
+                self.assertFalse((ws / ".ppu-deepgemm-runtime").exists())
+
     def test_snapshot_backend_mounts_worker_scratch_without_a_runner_mount(self):
         source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
         if not source or not (Path(source) / "snapshot_pod.py").is_file():

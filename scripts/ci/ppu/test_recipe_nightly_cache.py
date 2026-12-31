@@ -3,12 +3,14 @@
 
 import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
-from recipe_cluster_config import load_settings
+from recipe_cluster_config import CONFIG_NAME, load_settings
 from test_recipe_pd_workflow import job_enabled, rendered
 
 WORKFLOWS = Path(__file__).resolve().parents[3] / ".github/workflows"
@@ -42,6 +44,48 @@ class NightlyCacheTest(unittest.TestCase):
                 self.assertNotIn(key, job.get("env", {}))
                 for step in job["steps"]:
                     self.assertNotIn(key, step.get("env", {}))
+
+    def test_maintenance_uses_the_pinned_default_even_with_a_test_override(self):
+        script = Path(__file__).with_name("prepare_deepgemm_maintenance.py")
+        repo = "registry.example.org/team/runtime"
+        pinned = repo + "@sha256:" + "a" * 64
+        for default in ("", repo + ":latest", pinned):
+            with self.subTest(default=default), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                backend = root / ".ppu-infra/cluster-run"
+                backend.mkdir(parents=True)
+                (backend / "action.yml").write_text(
+                    f'STAGE_TARBALL="{root}/${{GITHUB_RUN_ID}}-test"\n'
+                )
+                settings = root / CONFIG_NAME
+                settings.mkdir(mode=0o700)
+                data = json.dumps(
+                    {"settings": {"PPU_CI_K8S_RUNTIME_DIGEST": default}}
+                ).encode()
+                config = settings / "config.json"
+                config.write_bytes(data)
+                config.chmod(0o600)
+                output = root / "output"
+                output.touch()
+                subprocess.run(
+                    [sys.executable, "-I", "-B", str(script)],
+                    cwd=root,
+                    env={
+                        "PPU_CI_K8S_CONFIG_SHA256": hashlib.sha256(data).hexdigest(),
+                        "PPU_CI_RECIPE_IMAGE_REPO": repo,
+                        "PPU_CI_RUNTIME_IMAGE_DIGEST": "sha256:" + "b" * 64,
+                        "GITHUB_OUTPUT": str(output),
+                        "RUNNER_TEMP": str(root),
+                    },
+                    capture_output=True,
+                    check=True,
+                    timeout=10,
+                )
+                if default == pinned:
+                    self.assertIn(f"image={pinned}", output.read_text().splitlines())
+                else:
+                    self.assertEqual(output.read_text(), "")
+                    self.assertFalse(list(root.glob("dg-maintenance-*")))
 
     def test_private_config_rejects_snapshot_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,6 +142,51 @@ class NightlyCacheTest(unittest.TestCase):
                     'mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"',
                     prepare["run"],
                 )
+
+    def test_nested_gate_preserves_the_approved_source_branch(self):
+        gate = workflow("ppu-approval.yml")
+        approval = gate["jobs"]["approval"]
+        self.assertEqual(
+            gate["on"]["workflow_call"]["outputs"]["source_branch"]["value"],
+            "${{ jobs.approval.outputs.source_branch }}",
+        )
+        self.assertEqual(
+            approval["outputs"]["source_branch"],
+            "${{ steps.policy.outputs.source_branch }}",
+        )
+        policy = next(s for s in approval["steps"] if s.get("id") == "policy")
+        self.assertEqual(policy["env"]["SOURCE_BRANCH"], "${{ inputs.source_branch }}")
+        self.assertIn(
+            "sourceBranch: process.env.SOURCE_BRANCH", policy["with"]["script"]
+        )
+        self.assertIn(
+            "core.setOutput('source_branch', res.sourceBranch", policy["with"]["script"]
+        )
+        caller = workflow("pr-test-ppu.yml")["jobs"]
+        for name, job in caller.items():
+            if job.get("uses") != "./.github/workflows/nightly-test-ppu.yml":
+                continue
+            with self.subTest(job=name):
+                gate_id = "pr-gate-perf" if name == "ppu-e2e-perf" else "pr-gate"
+                self.assertIn(gate_id, job["needs"])
+                self.assertEqual(
+                    job["with"]["ref"], "${{ needs.check-changes.outputs.source-sha }}"
+                )
+                self.assertEqual(
+                    job["with"]["source_branch"],
+                    "${{ needs." + gate_id + ".outputs.source_branch }}",
+                )
+        nightly = workflow("nightly-test-ppu.yml")
+        self.assertNotIn("source_branch", nightly["on"]["workflow_dispatch"]["inputs"])
+        for name in ("pr-gate", "pr-gate-multinode"):
+            inputs = nightly["jobs"][name]["with"]
+            self.assertEqual(
+                inputs["source_branch"], "${{ inputs.source_branch || '' }}"
+            )
+            self.assertEqual(
+                inputs["dispatch_target"], "${{ inputs.target_ref || '' }}"
+            )
+        self.assertEqual(policy["env"]["CALLER_WORKFLOW"], "${{ github.workflow_ref }}")
 
     def test_image_only_and_external_artifacts_cannot_authorize_publication(self):
         jobs = workflow("nightly-test-ppu.yml")["jobs"]
@@ -180,6 +269,8 @@ class NightlyCacheTest(unittest.TestCase):
         self.assertEqual(component["sparse-checkout"], "scripts/ci/ppu/deepgemm")
         entry = f"{component['path']}/{component['sparse-checkout']}/snapshot_pod.py"
         steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
+        self.assertIn("prepare_deepgemm_maintenance.py", steps["runtime"]["run"])
+        self.assertEqual(steps["store"]["if"], "steps.runtime.outputs.image != ''")
         self.assertIn("steps.store.outputs.eligible == 'true'", steps["approve"]["if"])
         self.assertIn("steps.approve.outputs.publish == 'true'", steps["publish"]["if"])
         self.assertIn("!cancelled()", steps["publish"]["if"])
@@ -192,6 +283,7 @@ class NightlyCacheTest(unittest.TestCase):
             self.assertEqual(
                 spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"
             )
-            self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
+            self.assertEqual(spec["image"], "${{ steps.runtime.outputs.image }}")
+            self.assertEqual(spec["log_dir"], "${{ steps.runtime.outputs.logs }}")
             self.assertTrue(spec["command"].endswith(f" {entry} {role}"))
             self.assertNotIn("model_filter", spec["command"])
