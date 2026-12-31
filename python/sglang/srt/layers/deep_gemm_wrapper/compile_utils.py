@@ -1228,6 +1228,7 @@ def deep_gemm_execution_hook(
     topk: int = 1,
     block_m: Optional[int] = None,
     with_bias: bool = False,
+    m_list: Tuple[int, ...] | None = None,
 ):
     if _is_musa:
         return nullcontext()
@@ -1241,6 +1242,7 @@ def deep_gemm_execution_hook(
         topk=topk,
         block_m=block_m,
         with_bias=with_bias,
+        m_list=m_list,
     )
 
 
@@ -1255,6 +1257,7 @@ def _deep_gemm_execution_hook(
     topk: int = 1,
     block_m: Optional[int] = None,
     with_bias: bool = False,
+    m_list: Tuple[int, ...] | None = None,
 ):
     if m > 0:
         _maybe_compile_deep_gemm_one_type_all(
@@ -1265,6 +1268,7 @@ def _deep_gemm_execution_hook(
             topk=topk,
             block_m=block_m,
             with_bias=with_bias,
+            m_list=m_list,
         )
     yield
 

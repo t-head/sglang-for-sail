@@ -268,8 +268,10 @@ class _MegaQueryLayer:
     head_dim = 512
     mega_wq_b_permuted = False
     _forward_mega = MQALayer._forward_mega
+    _mega_query_is_packed = MQALayer._mega_query_is_packed
 
     def __init__(self):
+        self.wq_b = SimpleNamespace()
         self.packed = []
 
     def _mega_core(
@@ -313,6 +315,16 @@ def padding_nonzero(backend, heads, padded_heads):
 
 
 class TestMegaPackedQueryBuffer(CustomTestCase):
+    def test_ppu_packed_query_skips_repacking(self):
+        layer = _MegaQueryLayer()
+        layer.wq_b.ppu_mega_query_packed = True
+        backend = mega_backend(8)
+        q = torch.randn(8, 64, 512, device="cuda", dtype=torch.bfloat16)
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+            with self.subTest(mode=mode):
+                self.assertIs(forward(layer, backend, q, 64, mode), q)
+                self.assertIsNone(backend._packed_query)
+
     def test_packs_match_fresh_zeros(self):
         torch.manual_seed(0)
         decode_tokens = (8, 48, 3, 64, 1)

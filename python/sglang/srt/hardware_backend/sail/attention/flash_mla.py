@@ -225,15 +225,11 @@ def flash_mla_sparse_fwd(
     )
 
 
-# PPU emits one FP32 scale per token / WV group, not packed per-32 UE8M0.
-_SAIL_MEGA_FIXED_PARAMS = dict(
-    is_rope_neox_style=False,
-    rope_dim=64,
-    num_per_channels=4096,
-    use_tma_aligned_col_major_sf=False,
-    round_sf=False,
-    use_packed_ue8m0=False,
-)
+def _sail_mega_params():
+    # Import lazily because the SAIL backend registers these ops at startup.
+    from sglang.kernels.ops.attention.flash_mla_interface import _MEGA_FIXED_PARAMS
+
+    return _MEGA_FIXED_PARAMS
 
 
 def _load_mega():
@@ -276,7 +272,7 @@ def flash_mla_mega_prefill(
         topk_length=topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
-        **_SAIL_MEGA_FIXED_PARAMS,
+        **_sail_mega_params(),
     )
 
 
@@ -296,10 +292,28 @@ def flash_mla_mega_decode(
     enable_q_norm: bool = False,
     rms_norm_eps: float = 0.0,
     use_legacy: bool = True,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    grouped_wo_a: bool = False,
+    _dense16_ticket=None,
+) -> Tuple[torch.Tensor, ...]:
     """MegaAttention decode over a paged cache: (out_fp8, out_sf, lse)."""
     _mega = _load_mega()
     # The SAIL wheel has one interleaved-cache kernel set, no use_legacy kwarg.
+    options = {}
+    if grouped_wo_a:
+        from sglang.kernels.ops.attention.flash_mla_interface import (
+            _DENSE16_DECODE704,
+            _accepted_kwargs,
+        )
+
+        accepted = _accepted_kwargs(_mega.decode) or ()
+        if "grouped_wo_a" in accepted:
+            options["grouped_wo_a"] = True
+            if (
+                _dense16_ticket is not None
+                and _mega.decode is _DENSE16_DECODE704
+                and "_dense16_ticket" in accepted
+            ):
+                options["_dense16_ticket"] = _dense16_ticket
     return _mega.decode(
         token_positions=positions,
         cos_sin_cache=cos_sin_cache,
@@ -315,7 +329,8 @@ def flash_mla_mega_decode(
         extra_topk_length=extra_topk_length,
         enable_q_norm=enable_q_norm,
         rms_norm_eps=rms_norm_eps,
-        **_SAIL_MEGA_FIXED_PARAMS,
+        **_sail_mega_params(),
+        **options,
     )
 
 

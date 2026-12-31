@@ -2355,7 +2355,7 @@ class MQALayer(MqaAttentionBase):
 
         if forward_batch.forward_mode.is_idle():
             return q.new_zeros(q.shape[0], self.n_local_groups, self.o_lora_rank)
-        if not self.mega_wq_b_permuted:
+        if not self._mega_query_is_packed():
             out = attn_backend.packed_query_buffer(
                 rows=q.shape[0], padded_heads=kernel_num_heads, dtype=q.dtype
             )
