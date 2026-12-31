@@ -452,9 +452,12 @@ trusted checkout.
 
 #### Shared snapshots
 
-Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to the absolute NAS
-directory containing `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
-`tilelang/` as siblings. Leave this variable unset to retain the per-branch
+Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to the absolute path
+of the common parent of `deepgemm/`, `rtc/`, `triton/`, `flashinfer/` and
+`tilelang/`. Choose a directory under one of the read-only NAS roots in the
+[pinned Cluster Run mount policy](https://github.com/t-head/ci-infra/blob/ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51/cluster-run/README.md).
+Compute Pods cannot restore snapshots outside those mounts. The workflow
+adds writable scratch mounts only. Leave the variable unset to retain the per-branch
 DeepGEMM cache. No private Cluster Run settings or configuration digest
 changes are required. Actions variables may appear in logs.
 
@@ -487,9 +490,15 @@ the tested SHA as protected. Nested jobs recheck the approved branch and
 its pinned commit together. An ordinary branch cannot gain publication
 rights by sharing a commit with a protected branch. A protected dispatcher
 alone is insufficient.
-PRs, unprotected targets, image-only runs and externally supplied wheels
-cannot publish shared keys. A verified wheel from the same workflow run is
-eligible. Multi-node workers export to separate rank directories. After the
+The gate checks the current protected branch head even on push and rerun.
+A stale same-branch rerun or a partial rerun reusing an earlier approval
+runs read-only. PRs, unprotected targets,
+image-only runs and externally supplied wheels cannot publish shared keys.
+Use a fresh build in this workflow or the `ppu-build` output passed directly
+by the protected `pr-test-ppu.yml` workflow for the same commit. A matching
+run ID alone is insufficient.
+
+Multi-node workers export to separate rank directories. After the
 matrix finishes, the maintenance job selects passing evidence from the
 current attempt and publishes only those deltas. Maintenance
 uses the default digest-pinned image and trusted code from the release workflow

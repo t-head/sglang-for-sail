@@ -274,6 +274,45 @@ test("same-repo dispatch binds the tested revision and checks both actors", asyn
   assert.equal(await approved(f), false);
 });
 
+test("same-branch reruns can publish only from the current protected head", async t => {
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  const protection = process.env.GITHUB_REF_PROTECTED;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+    if (protection === undefined) delete process.env.GITHUB_REF_PROTECTED;
+    else process.env.GITHUB_REF_PROTECTED = protection;
+  });
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  process.env.GITHUB_REF_PROTECTED = "true";
+  for (const eventName of ["workflow_dispatch", "schedule", "push"]) {
+    const f = fixture();
+    const branch = eventName === "schedule" ? f.repo.defaultBranch : base;
+    Object.assign(f.context, {eventName, actor: "maintainer", ref: `refs/heads/${branch}`, sha: head});
+    const live = {name: branch, protected: true, commit: {sha: head}};
+    f.github.rest.repos.getBranch = async args => {
+      assert.deepEqual(args, {...f.context.repo, branch});
+      return {data: live};
+    };
+    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, protectedTarget: true});
+
+    // A rerun retains the event's original SHA and protection flag.
+    const readOnly = {approved: true, sha: head};
+    live.commit.sha = other;
+    for (const ref of ["", head, branch, f.context.ref]) {
+      assert.deepEqual(await approved.resolve({...f, ref}), readOnly);
+    }
+    live.commit.sha = head;
+    live.protected = false;
+    assert.deepEqual(await approved.resolve(f), readOnly);
+    live.protected = true;
+    live.name = "renamed";
+    assert.deepEqual(await approved.resolve(f), readOnly);
+    f.github.rest.repos.getBranch = async () => { throw Object.assign(new Error(), {status: 404}); };
+    assert.deepEqual(await approved.resolve(f), readOnly);
+  }
+});
+
 test("a protected main schedule can call the protected release workflow", async t => {
   const f = fixture();
   const original = process.env.GITHUB_REF_PROTECTED;
@@ -548,7 +587,7 @@ test("manual unit tests and light perf can pin an approved release from a workfl
   assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
   for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
     const request = {...f, label, allowReleaseTarget: true};
-    await checkCallerProtection(request, other);
+    assert.deepEqual(await approved.resolve(request), {approved: true, sha: other});
     for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
       const result = await approved.resolve({...request, ref});
       assert.equal(result.approved, true);
