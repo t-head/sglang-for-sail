@@ -168,12 +168,18 @@ class NonCudaDecoderMixin:
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
+            next_boundary = self.local_boundary
+            if next_boundary.ppu_routed_mxfp4_target is not None:
+                next_boundary = next_boundary._replace(
+                    mega_moe_input=mhc.mega_moe_input_of(self, forward_batch),
+                    extend=mhc.is_local_extend(forward_batch),
+                )
             return mhc.run_attn_post(
                 self.attn_hc,
                 y,
                 residual,
                 stats_stream=stats_stream,
-                next=self.local_boundary,
+                next=next_boundary,
                 world_size=world_size,
                 precomputed=precomputed,
                 forward_batch=forward_batch,
@@ -221,6 +227,7 @@ class NonCudaDecoderMixin:
             self.post_attention_layernorm,
             accepts_mxfp8=False,
             hc=self.ffn_hc,
+            ppu_routed_mxfp4_target=mhc.ppu_routed_mxfp4_target_of(self),
             accepts_shared_token_fp8=mhc.accepts_shared_token_fp8(self),
         )
         # MOE[i] -> ATTN[i+1]
