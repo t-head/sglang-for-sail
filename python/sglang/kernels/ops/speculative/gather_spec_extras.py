@@ -115,3 +115,78 @@ def gather_spec_extras(
         BLOCK=block,
     )
     return topk_p, topk_index, bonus_tokens, hidden_states
+
+
+@triton.jit
+def _transfer_seq_lens_and_bonus(
+    Indices,
+    Lens,
+    Bonus,
+    LensBuf,
+    BonusBuf,
+    n,
+    IDX_STRIDE: tl.constexpr,
+    LENS_STRIDE: tl.constexpr,
+    BONUS_STRIDE: tl.constexpr,
+    SCATTER: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = row < n
+    slot = tl.load(Indices + row * IDX_STRIDE, live, 0).to(tl.int64)
+    if SCATTER:
+        tl.store(LensBuf + slot, tl.load(Lens + row * LENS_STRIDE, live, 0), live)
+        tl.store(BonusBuf + slot, tl.load(Bonus + row * BONUS_STRIDE, live, 0), live)
+    else:
+        tl.store(Lens + row, tl.load(LensBuf + slot, live, 0), live)
+        tl.store(Bonus + row, tl.load(BonusBuf + slot, live, 0), live)
+
+
+def scatter_seq_lens_and_bonus(indices, lengths, bonuses, lengths_buf, bonuses_buf):
+    """Publish two values per unique, live request slot with one launch."""
+    n = indices.numel()
+    if not n:
+        return
+    if not indices.is_cuda:
+        lengths_buf[indices] = lengths.to(lengths_buf.dtype)
+        bonuses_buf[indices] = bonuses.to(bonuses_buf.dtype)
+        return
+    _transfer_seq_lens_and_bonus[(triton.cdiv(n, 64),)](
+        indices,
+        lengths,
+        bonuses,
+        lengths_buf,
+        bonuses_buf,
+        n,
+        indices.stride(0),
+        lengths.stride(0),
+        bonuses.stride(0),
+        SCATTER=True,
+        BLOCK=64,
+        num_warps=1,
+    )
+
+
+def gather_seq_lens_and_bonus(indices, lengths_buf, bonuses_buf):
+    """Read the two relay values after the producer's publish event."""
+    if not indices.is_cuda:
+        return lengths_buf[indices], bonuses_buf[indices]
+    n = indices.numel()
+    lengths = _empty_like_rows(lengths_buf, n)
+    bonuses = _empty_like_rows(bonuses_buf, n)
+    if n:
+        _transfer_seq_lens_and_bonus[(triton.cdiv(n, 64),)](
+            indices,
+            lengths,
+            bonuses,
+            lengths_buf,
+            bonuses_buf,
+            n,
+            indices.stride(0),
+            1,
+            1,
+            SCATTER=False,
+            BLOCK=64,
+            num_warps=1,
+        )
+    return lengths, bonuses

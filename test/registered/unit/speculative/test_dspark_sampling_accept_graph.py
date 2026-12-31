@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import msgspec
 import pytest
 import torch
-
 from sglang.srt.speculative.dspark_components import dspark_sampling_accept_graph as sag
 from sglang.srt.speculative.dspark_components import (
     dspark_verify,
@@ -47,10 +46,11 @@ def _sampling_info(**overrides):
     return SimpleNamespace(**fields)
 
 
-def _worker(enabled=True, mode="static"):
+def _worker(enabled=True, mode="static", force_topk=0):
     worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
     worker._sampling_accept_graph = object() if enabled else None
     worker._verify_planner = SimpleNamespace(mode_value=mode)
+    worker._force_topk = force_topk
     return worker
 
 
@@ -66,6 +66,7 @@ def _eligible(worker, info, *, folded=True, grammar=False, sim_bonus=None):
 def test_routes_only_all_sampled_static_steps():
     worker = _worker()
     assert _eligible(worker, _sampling_info())
+    assert not _eligible(_worker(force_topk=1024), _sampling_info())
     # Greedy and mixed batches keep the greedy fold / the eager mixed accept.
     assert not _eligible(worker, None)
     assert not _eligible(worker, _sampling_info(is_any_greedy=True))

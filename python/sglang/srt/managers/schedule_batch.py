@@ -93,6 +93,7 @@ from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.managers.packed_output_logprobs import PackedTopLogprobHistory
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -247,6 +248,7 @@ class ReqLogprob:
     output_token_logprobs_idx: Optional[list] = None
     output_top_logprobs_val: Optional[list] = None
     output_top_logprobs_idx: Optional[list] = None
+    packed_output_top_logprobs: Optional[PackedTopLogprobHistory] = None
     # Can contain either lists or GPU tensors (delayed copy optimization for prefill-only scoring)
     output_token_ids_logprobs_val: Optional[List[Union[List[float], torch.Tensor]]] = (
         None

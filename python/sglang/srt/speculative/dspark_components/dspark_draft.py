@@ -8,10 +8,18 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark.compact_draft import CompactDraftProbs
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
-from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+from sglang.kernels.ops.speculative.dspark.markov_preselect import (
+    markov_preselected_step,
+    preselect_markov_candidates,
+)
+from sglang.kernels.ops.speculative.dspark.markov_sample import (
+    MarkovSampleStep,
+    markov_sample_topk,
+)
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.environ import envs
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -38,6 +46,7 @@ from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.speculative.dspark.draft_markov_w2_cache import MarkovW2Cache
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
 
 logger = logging.getLogger(__name__)
@@ -70,6 +79,7 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     vocab_shard: Optional[VocabShard] = None
     # The noise the block was drafted with; the sharded accept draws from it too.
     noise: Optional[DraftNoise] = None
+    compact_probs: Optional[CompactDraftProbs] = None
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -137,6 +147,8 @@ class DraftParams(NamedTuple):
     greedy_mask: torch.Tensor
     # The temperature each step samples at: 0 on argmax rows.
     step_temperatures: torch.Tensor
+    top_ks: Optional[torch.Tensor] = None
+    top_ps: Optional[torch.Tensor] = None
 
 
 @functools.cache
@@ -150,6 +162,7 @@ def resolve_draft_params(
     bs: int,
     device: Optional[torch.device] = None,
     out: Optional[DraftParams] = None,
+    force_topk: int = 0,
 ) -> DraftParams:
     """Written into the ``[:bs]`` rows of ``out`` when given (the graph's
     static buffers), else into fresh tensors on ``device``."""
@@ -160,21 +173,44 @@ def resolve_draft_params(
             temperatures=torch.empty(bs, dtype=torch.float32, device=device),
             greedy_mask=torch.empty(bs, dtype=torch.bool, device=device),
             step_temperatures=torch.empty(bs, dtype=torch.float32, device=device),
+            top_ks=(
+                torch.empty(bs, dtype=torch.int32, device=device)
+                if force_topk
+                else None
+            ),
+            top_ps=(
+                torch.empty(bs, dtype=torch.float32, device=device)
+                if force_topk
+                else None
+            ),
         )
-    temperatures, greedy_mask, step_temperatures = (buf[:bs] for buf in out)
+    temperatures = out.temperatures[:bs]
+    greedy_mask = out.greedy_mask[:bs]
+    step_temperatures = out.step_temperatures[:bs]
+    top_ks = None if out.top_ks is None else out.top_ks[:bs]
+    top_ps = None if out.top_ps is None else out.top_ps[:bs]
     if sampling_info is None:
         temperatures.fill_(1.0)
         greedy_mask.fill_(True)
         step_temperatures.zero_()
+        if top_ks is not None:
+            top_ks.fill_(1)
+        if top_ps is not None:
+            top_ps.fill_(1)
     else:
         torch.clamp(
             sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
             min=1e-5,
             out=temperatures,
         )
-        torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
+        request_top_ks = sampling_info.top_ks.view(-1)[:bs]
+        torch.le(request_top_ks, 1, out=greedy_mask)
         torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
-    return DraftParams(temperatures, greedy_mask, step_temperatures)
+        if top_ks is not None:
+            top_ks.copy_(request_top_ks)
+        if top_ps is not None:
+            top_ps.copy_(sampling_info.top_ps.view(-1)[:bs])
+    return DraftParams(temperatures, greedy_mask, step_temperatures, top_ks, top_ps)
 
 
 # Arbitrary; how often the proposer logs its restage-skip count, in graph steps.
@@ -217,8 +253,13 @@ def _draft_step(
     step: int,
     logits_out: Optional[torch.Tensor],
     sharded_accept: bool,
+    force_topk: int = 0,
+    top_ks: Optional[torch.Tensor] = None,
+    top_ps: Optional[torch.Tensor] = None,
+    compact_out: Optional[CompactDraftProbs] = None,
+    precomputed_bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    if logits_out is None and len(prev_tokens) == 1:
+    if not force_topk and logits_out is None and len(prev_tokens) == 1:
         # One greedy row, no logits kept: one kernel does the GEMV, add and argmax.
         w2_weight = markov_head.greedy_w2_weight()
         # The kernel reads one w2 row per base-logit column.
@@ -229,10 +270,42 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    bias, state = markov_head.step_bias(
-        prev_tokens, hidden_states=hidden_states, state=state
-    )
+    corrected = None
+    project = getattr(markov_head, "step_corrected_logits", None)
+    if (
+        precomputed_bias is None
+        and force_topk
+        and compact_out is not None
+        and project is not None
+    ):
+        corrected = project(prev_tokens, base_logits)
+    bias = precomputed_bias
+    if corrected is None and bias is None:
+        bias, state = markov_head.step_bias(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
     shard = markov_head.vocab_shard
+    if force_topk:
+        assert shard is None and (logits_out is not None or compact_out is not None)
+        assert top_ks is not None and top_ps is not None
+        return (
+            markov_sample_topk(
+                base_logits=base_logits,
+                bias=bias,
+                temperatures=temperatures,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                force_topk=force_topk,
+                key=noise.key,
+                offset=noise.offset,
+                step=step,
+                logits_out=logits_out,
+                compact_out=compact_out,
+                step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+                corrected_logits=corrected,
+            ),
+            state,
+        )
     sharded = (
         {}
         if shard is None
@@ -270,33 +343,83 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
+    force_topk: int = 0,
+    preselect_topk: bool = False,
+    top_ks: Optional[torch.Tensor] = None,
+    top_ps: Optional[torch.Tensor] = None,
+    compact_out: Optional[CompactDraftProbs] = None,
+    cached_bias: Optional[tuple[MarkovW2Cache, torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Returns the drafted tokens and the [bs, gamma, width] step logits, written
-    to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
-    shard with ``sharded_accept``. A greedy draft keeps no logits."""
+    """Return the drafted tokens and, for legacy sampling, the step logits.
+
+    When given ``compact_out``, write normalized shortlist probabilities
+    instead of retaining dense step logits. A greedy draft keeps neither.
+    """
     bs, gamma = base_logits.shape[:2]
-    if not greedy_draft and logits_out is None:
+    if cached_bias is not None:
+        assert not preselect_topk and not sharded_accept
+        assert not force_topk or (force_topk == 1024 and compact_out is not None)
+    if compact_out is not None:
+        assert force_topk and not (preselect_topk or greedy_draft or sharded_accept)
+        assert logits_out is None
+    if not greedy_draft and logits_out is None and compact_out is None:
         width = step_logits_width(markov_head, base_logits.shape[-1], sharded_accept)
         logits_out = torch.empty(
             (bs, gamma, width),
             dtype=markov_head.step_logits_dtype(base_logits.dtype),
             device=base_logits.device,
         )
-    state = markov_head.init_state(draft_hidden)
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
+    if preselect_topk:
+        assert force_topk > 0 and not (greedy_draft or sharded_accept)
+        assert logits_out is not None and top_ks is not None and top_ps is not None
+        values, ids = preselect_markov_candidates(base_logits, force_topk)
+        logits_out.fill_(-torch.inf)
+        for step in range(gamma):
+            prev_tokens = markov_preselected_step(
+                latent=markov_head.get_prev_embeddings(prev_tokens),
+                weight=markov_head.markov_w2.weight,
+                base_values=values[:, step],
+                candidate_ids=ids[:, step],
+                temperatures=step_temperatures,
+                top_ks=top_ks,
+                top_ps=top_ps,
+                key=noise.key,
+                offset=noise.offset,
+                step=step,
+                logits_out=logits_out[:, step],
+            )
+            prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
+            draft_tokens.append(prev_tokens)
+        noise.offset.add_(1)
+        return torch.stack(draft_tokens, dim=1), logits_out
+    state = markov_head.init_state(draft_hidden)
     for step in range(gamma):
+        bias = None
+        if step > 0 and cached_bias is not None:
+            cache, weight = cached_bias
+            bias, _ = cache.project(prev_tokens, markov_head.get_prev_embeddings, weight)
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
             base_logits[:, step],
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
+            precomputed_bias=bias,
             temperatures=step_temperatures,
             noise=noise,
             step=step,
-            logits_out=None if greedy_draft else logits_out[:, step],
+            logits_out=None
+            if greedy_draft or logits_out is None
+            else logits_out[:, step],
             sharded_accept=sharded_accept,
+            force_topk=force_topk,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            compact_out=None
+            if compact_out is None
+            else compact_out.take(slice(None), step),
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
@@ -318,9 +441,25 @@ def sample_draft_block(
     tp_sync: SpecTpSync,
     greedy_draft: bool,
     sharded_accept: bool = False,
+    force_topk: int = 0,
+    preselect_topk: bool = False,
+    compact_draft_probs: bool = False,
 ) -> DraftBlockResult:
     params = resolve_draft_params(
-        sampling_info=sampling_info, bs=base_logits.shape[0], device=device
+        sampling_info=sampling_info,
+        bs=base_logits.shape[0],
+        device=device,
+        force_topk=force_topk,
+    )
+    compact_out = (
+        CompactDraftProbs.empty(
+            base_logits.shape[0],
+            base_logits.shape[1],
+            min(force_topk, markov_head.vocab_size),
+            base_logits.device,
+        )
+        if compact_draft_probs
+        else None
     )
     draft_tokens, step_logits = draft_markov_block(
         markov_head=markov_head,
@@ -332,21 +471,29 @@ def sample_draft_block(
         tp_sync=tp_sync,
         greedy_draft=greedy_draft,
         sharded_accept=sharded_accept,
+        force_topk=force_topk,
+        preselect_topk=preselect_topk,
+        top_ks=params.top_ks,
+        top_ps=params.top_ps,
+        compact_out=compact_out,
     )
     return DraftBlockResult(
         draft_tokens=draft_tokens,
         corrected_logits=(
-            None if greedy_draft else expect(_DRAFT_STEP_LOGITS, step_logits)
+            None if step_logits is None else expect(_DRAFT_STEP_LOGITS, step_logits)
         ),
         greedy_mask=params.greedy_mask,
         temperatures=params.temperatures,
         greedy_draft=greedy_draft,
         vocab_shard=markov_head.vocab_shard if sharded_accept else None,
         noise=noise if sharded_accept else None,
+        compact_probs=compact_out,
     )
 
 
 class DraftBlockProposer:
+    _force_topk: int = 0
+    _preselect_topk: bool = False
     _staged_params_key = None
     num_staged_params_skips = 0
     num_staged_params_calls = 0
@@ -366,6 +513,9 @@ class DraftBlockProposer:
         sharded_accept: bool = False,
         dp_moe_sync: bool = False,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+        force_topk: int = 0,
+        preselect_topk: bool = False,
+        compact_draft_probs: bool = False,
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
@@ -378,6 +528,9 @@ class DraftBlockProposer:
         self._tp_sync = tp_sync
         self._greedy_draft = greedy_draft
         self._sharded_accept = sharded_accept
+        self._force_topk = force_topk
+        self._preselect_topk = preselect_topk
+        self._compact_draft_probs = compact_draft_probs
         self._noise = DraftNoise(
             key=draft_noise_key(random_seed),
             offset=torch.zeros(
@@ -401,8 +554,7 @@ class DraftBlockProposer:
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
-        # (sampler, bs, temperatures, top_ks) last staged: SamplingBatchInfo rebinds
-        # these tensors when the batch changes, never edits them in place
+        # Track tensor identities; SamplingBatchInfo rebinds tensors on batch changes.
         self._staged_params_key: Optional[tuple] = None
         self.num_staged_params_skips = 0
         self.num_staged_params_calls = 0
@@ -421,19 +573,22 @@ class DraftBlockProposer:
 
     def _stage_sampling_params(self, draft_sampler, *, bs: int, sampling_info) -> None:
         """The draft graph's sampling params, restaged only when the sampler, bs or
-        the batch's temperature / top-k tensors changed since the last stage."""
+        the batch's sampling tensors changed since the last stage."""
         key = (
             draft_sampler,
             bs,
             None if sampling_info is None else sampling_info.temperatures,
             None if sampling_info is None else sampling_info.top_ks,
+            sampling_info.top_ps
+            if sampling_info is not None and self._force_topk
+            else None,
         )
         staged = self._staged_params_key
         self.num_staged_params_calls += 1
         skip = (
             staged is not None
             and staged[1] == bs
-            and all(staged[i] is key[i] for i in (0, 2, 3))
+            and all(staged[i] is key[i] for i in (0, 2, 3, 4))
         )
         self.num_staged_params_skips += skip
         if self.num_staged_params_calls % STAGED_PARAMS_LOG_EVERY == 0:
@@ -461,6 +616,7 @@ class DraftBlockProposer:
         target_model,
         sampling_info,
         anchor_prepared: bool = False,
+        verify_ids_in_place: bool = False,
     ) -> DraftProposal:
         embed_module = unwrap_lora_layer(
             self.draft_model.embed_tokens
@@ -478,6 +634,7 @@ class DraftBlockProposer:
             draft_sampler=draft_sampler,
             sampling_info=sampling_info,
             anchor_prepared=anchor_prepared,
+            verify_ids_in_place=verify_ids_in_place,
         )
         draft_block_ids = fwd.draft_block_ids
 
@@ -492,7 +649,9 @@ class DraftBlockProposer:
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
-                    None if self._greedy_draft else draft_sampler.step_logits[:bs]
+                    None
+                    if draft_sampler.step_logits is None
+                    else draft_sampler.step_logits[:bs]
                 ),
                 greedy_mask=draft_sampler.params.greedy_mask[:bs],
                 temperatures=draft_sampler.params.temperatures[:bs],
@@ -503,6 +662,11 @@ class DraftBlockProposer:
                     else None
                 ),
                 noise=self._noise if self._sharded_accept else None,
+                compact_probs=(
+                    draft_sampler.compact_probs.take(slice(bs))
+                    if self._compact_draft_probs
+                    else None
+                ),
             )
             if draft_sampler.acceptance_features_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
@@ -510,7 +674,9 @@ class DraftBlockProposer:
             elif draft_sampler.confidence_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
                 confidence_raw = draft_sampler.confidence_raw_out[:bs]
-            if draft_sampler.verify_ids is not None:
+            if getattr(draft_sampler, "_verify_ids_graph_output", None) is not None:
+                verify_ids = draft_sampler.verify_ids_for_replay(bs)
+            elif draft_sampler.verify_ids is not None:
                 verify_ids = draft_sampler.verify_ids[:bs]
         else:
             with self._base_logits_context():
@@ -529,6 +695,9 @@ class DraftBlockProposer:
                 tp_sync=self._tp_sync,
                 greedy_draft=self._greedy_draft,
                 sharded_accept=self._sharded_accept,
+                force_topk=self._force_topk,
+                preselect_topk=self._preselect_topk,
+                compact_draft_probs=self._compact_draft_probs,
             )
             if self._acceptance_estimator is not None:
                 acceptance_features, confidence = self._acceptance_estimator.predict(
@@ -581,6 +750,8 @@ class DraftBlockProposer:
         # loc to the draft's kernel-facing ids (no-op on plain pools).
         self.draft_model_runner.runner_ids.bind_own_plan(idle_batch)
         self._fill_dp_moe_sync_metadata(idle_batch, batch)
+        if getattr(self._draft_sampler, "_verify_ids_graph_output", None) is not None:
+            self._draft_sampler.stage_verify_ids_destination(False)
         with torch.inference_mode():
             self.draft_model_runner.forward(idle_batch)
 
@@ -609,6 +780,7 @@ class DraftBlockProposer:
         draft_sampler=None,
         sampling_info=None,
         anchor_prepared: bool = False,
+        verify_ids_in_place: bool = False,
     ) -> DraftForwardResult:
         gamma = self.gamma
         query_token_num = self.query_token_num
@@ -673,6 +845,10 @@ class DraftBlockProposer:
             draft_forward_batch
         )
         if draft_sampler is not None and runs_graph:
+            if getattr(draft_sampler, "_verify_ids_graph_output", None) is not None:
+                draft_sampler.stage_verify_ids_destination(
+                    verify_ids_in_place and bs in graph_runner.capture_bs
+                )
             self._stage_sampling_params(
                 draft_sampler, bs=bs, sampling_info=sampling_info
             )
