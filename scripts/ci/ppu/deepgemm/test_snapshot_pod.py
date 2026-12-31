@@ -113,8 +113,11 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
             GITHUB_SHA=SHA,
             PPU_CI_SOURCE_SHA=SHA,
         )
+        self.assertFalse(pod.eligible(env))
+        env["PPU_CI_DEEPGEMM_PROTECTED_SHA"] = SHA
         self.assertTrue(pod.eligible(env))
         for override in (
+            dict(PPU_CI_DEEPGEMM_PROTECTED_SHA="c" * 40),
             dict(GITHUB_REF_PROTECTED="false"),
             dict(GITHUB_SHA="c" * 40),
             dict(GITHUB_REF="refs/tags/test"),
@@ -123,7 +126,7 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         ):
             self.assertFalse(pod.eligible({**env, **override}))
         for event in ("schedule", "workflow_dispatch"):
-            env.update(GITHUB_EVENT_NAME=event)
+            env.update(GITHUB_EVENT_NAME=event, PPU_CI_DEEPGEMM_PROTECTED_SHA="")
             self.assertFalse(pod.eligible(env))
             self.assertTrue(pod.eligible(dict(env, PPU_CI_DEEPGEMM_PROTECTED_SHA=SHA)))
 

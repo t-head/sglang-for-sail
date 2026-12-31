@@ -53,7 +53,11 @@ def from_env():
 
 def eligible(env):
     source = env["PPU_CI_SOURCE_SHA"]
-    if not re.fullmatch("[0-9a-f]{40}", source) or env.get("PPU_CI_EXTERNAL_WHEEL"):
+    if (
+        not re.fullmatch("[0-9a-f]{40}", source)
+        or env.get("PPU_CI_EXTERNAL_WHEEL")
+        or env.get("PPU_CI_DEEPGEMM_PROTECTED_SHA") != source
+    ):
         return False
     event = env["GITHUB_EVENT_NAME"]
     if event == "push":
@@ -62,10 +66,7 @@ def eligible(env):
             and env["GITHUB_REF"].startswith("refs/heads/")
             and env["GITHUB_SHA"] == source
         )
-    return (
-        event in ("schedule", "workflow_dispatch")
-        and env.get("PPU_CI_DEEPGEMM_PROTECTED_SHA") == source
-    )
+    return event in ("schedule", "workflow_dispatch")
 
 
 def outputs(**fields):

@@ -25,15 +25,14 @@ _deepgemm_snapshot_mode() {
 # Check the tested commit in both trusted runner phases. The default branch
 # can dispatch Nightly against a different branch, so its SHA is not proof.
 _deepgemm_shared_target() {
-    [[ "${PPU_CI_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || return 1
+    [[ -z "${PPU_CI_EXTERNAL_WHEEL:-}" && "${PPU_CI_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ &&
+       "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] || return 1
     case "${GITHUB_EVENT_NAME:-}" in
         push)
             [[ "${GITHUB_REF_PROTECTED:-}" == true && "${GITHUB_REF:-}" == refs/heads/?* &&
                "${GITHUB_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] || return 1
             ;;
-        schedule|workflow_dispatch)
-            [[ "${PPU_CI_DEEPGEMM_PROTECTED_SHA:-}" == "$PPU_CI_SOURCE_SHA" ]] || return 1
-            ;;
+        schedule|workflow_dispatch) ;;
         *) return 1 ;;
     esac
     [[ ( "${PPU_CI_DEEPGEMM_PODS:-}" == true || -d "${PPU_CI_OPERATOR_CACHE_ROOT:-}" ) &&

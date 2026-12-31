@@ -15,6 +15,33 @@ _deepgemm_private_workdir() {
     fi
 }
 
+# All mounts have to agree on the basename used by operator_cache.workspace.
+# A previous invocation may have left files on just one of the mounts.
+_deepgemm_pod_workdir() {
+    local parent=$1 rank=$2 primary op work attempt
+    local -a created
+    shift 2
+    (( $# )) || return 1
+    for ((attempt = 0; attempt < 3; attempt++)); do
+        primary=$(_deepgemm_private_workdir "$parent/$1" "$rank") || return 1
+        created=("$primary")
+        for op in "${@:2}"; do
+            work="$parent/$op/${primary##*/}"
+            if ! mkdir -m 700 -- "$work" 2>/dev/null; then
+                # Remove only empty directories claimed by this attempt.
+                rmdir -- "${created[@]}" || :
+                rank=""  # Retry with a random name on every mount.
+                continue 2
+            fi
+            created+=("$work")
+        done
+        printf '%s\n' "$primary"
+        return 0
+    done
+    echo 'Could not reserve a private workspace across operator mounts.' >&2
+    return 1
+}
+
 deepgemm_worker_prepare() {
     flashinfer_relocated=""
     local cache_work candidate_cache cache_parent=${TMPDIR:-/tmp} rank=""
@@ -28,7 +55,7 @@ deepgemm_worker_prepare() {
         if [[ -f "$source_dir/.ppu-deepgemm-seed/POD" ]]; then
             rank=${PPU_CI_NODE_RANK:-0}
             [[ "$rank" =~ ^[0-9]+$ ]] || return 1
-            local op work primary=""
+            local op work
             candidate_cache=""
             local -a operators
             IFS=, read -r -a operators < "$source_dir/.ppu-deepgemm-seed/OPERATORS" || return 1
@@ -37,13 +64,10 @@ deepgemm_worker_prepare() {
             for op in "${operators[@]}"; do
                 case "$op" in deepgemm|rtc|triton|flashinfer|tilelang) ;; *) return 1 ;; esac
                 [[ -d "$cache_parent/$op" && ! -L "$cache_parent/$op" ]] || return 1
-                if [[ -z "$primary" ]]; then
-                    primary=$(_deepgemm_private_workdir "$cache_parent/$op" "$rank${1:+-$1}") || return 1
-                    work=$primary
-                else
-                    work="$cache_parent/$op/${primary##*/}"
-                    mkdir -m 700 -- "$work" || return 1
-                fi
+            done
+            cache_work=$(_deepgemm_pod_workdir "$cache_parent" "$rank${1:+-$1}" "${operators[@]}") || return 1
+            for op in "${operators[@]}"; do
+                work="$cache_parent/$op/${cache_work##*/}"
                 cleanup_dirs+=("$work")
                 case "$op" in
                     deepgemm) candidate_cache=$work ;;
@@ -53,8 +77,6 @@ deepgemm_worker_prepare() {
                     tilelang) tilelang=$work ;;
                 esac
             done
-            [[ -n "$primary" ]] || return 1
-            cache_work=$primary
             touch "$cache_work/POD" || return 1
         else
             cache_work=$(_deepgemm_private_workdir "$cache_parent" "$rank") || return 1
@@ -126,18 +148,22 @@ deepgemm_worker_prepare() {
 
 deepgemm_worker_run() {
     python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
+    local -a export_args=(export)
     # Put the private workspace back before scanning for new keys. Leave
     # shared files and the other workers' scratch untouched.
     if [[ -n "${flashinfer_relocated:-}" ]]; then
         local native="${flashinfer_relocated%/*}/offline/native"
-        mv -T -- "$native/flashinfer" "$flashinfer_relocated/cache" || return 1
-        rmdir -- "$native" || return 1
-        export FLASHINFER_WORKSPACE_BASE="$flashinfer_relocated/cache"
-        flashinfer_relocated=""
+        if mv -T -- "$native/flashinfer" "$flashinfer_relocated/cache"; then
+            rmdir -- "$native" || echo 'FlashInfer workspace cleanup skipped.' >&2
+            export FLASHINFER_WORKSPACE_BASE="$flashinfer_relocated/cache"
+            flashinfer_relocated=""
+        else
+            echo 'FlashInfer workspace move failed. Skipping FlashInfer export.' >&2
+            export_args+=(--skip-flashinfer)
+        fi
     fi
-    local -a export_args
     if [[ "$seed_mode" == shared_update ]]; then
-        python3 -I -B "$_deepgemm_component/operator_cache.py" export \
+        python3 -I -B "$_deepgemm_component/operator_cache.py" "${export_args[@]}" \
             "$operator_work" "$cache_export" || echo 'Operator export skipped.'
         return 0
     elif [[ "$seed_mode" == record || "$seed_mode" == refresh ]]; then

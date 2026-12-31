@@ -9,7 +9,10 @@ When the shared root is unset, the existing DeepGEMM branch cache stays active.
 ## Configure the trusted Recipe runner
 
 Set the Actions variable `PPU_CI_OPERATOR_CACHE_ROOT` to an absolute directory
-on the read-only NAS mount. Use the common parent of `deepgemm/`, `rtc/`,
+under a NAS root that the pinned Cluster Run backend already mounts read-only
+in compute Pods. Adding writable scratch mounts does not expose the snapshot
+store. Check the mount policy of the release's pinned backend revision.
+Use the common parent of `deepgemm/`, `rtc/`,
 `triton/`, `flashinfer/` and `tilelang/`. The worker, publisher and cleanup
 Pods append each operator name once. Existing snapshots stay in place.
 
@@ -128,9 +131,11 @@ reads in a fresh process and check for recompilation and new files.
    build identifiers. The worker checks the versions again before export. A change
    skips export. No new keys means no export and no new revision.
 3. After the matrix finishes, the maintenance job checks the source SHA and
-   trigger again. A push must test the exact commit on a protected branch.
-   Scheduled and manual jobs require the approved protected SHA. A protected
-   dispatcher alone is insufficient. External wheels cannot authorize writes.
+   trigger again. For pushes, scheduled and manual jobs, the release gate must
+   confirm the tested SHA is the current head of a protected branch. Stale
+   same-branch reruns remain read-only. The release workflow must build its
+   own wheel or use the protected PR workflow's build for that same commit.
+   An artifact ID from the same run alone does not authorize publication.
 4. The CPU selects only successful, image-verified records uploaded for this
    attempt, matching the tier, model, board and source in the plan. Light
    Perf also requires a passing result for each selected case. The dedicated

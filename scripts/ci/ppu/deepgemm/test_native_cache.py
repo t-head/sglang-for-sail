@@ -471,6 +471,20 @@ test "$TILELANG_TMP_DIR" = "$2/tilelang/worker-2-prefill/tmp"
 test "${#cleanup_dirs[@]}" = 5
 deepgemm_worker_prepare decode
 test "$TILELANG_CACHE_DIR" = "$2/tilelang/worker-2-decode/cache"
+# A failed attempt left a directory only on the fourth mount.
+occupied="$2/flashinfer/worker-2-repeat"
+mkdir "$occupied"
+touch "$occupied/another-worker"
+deepgemm_worker_prepare repeat
+name=${operator_work##*/}
+test "$name" != worker-2-repeat
+test "$FLASHINFER_WORKSPACE_BASE" = "$2/flashinfer/$name/cache"
+test -e "$occupied/another-worker"
+test "${#cleanup_dirs[@]}" = 15
+for op in deepgemm rtc triton flashinfer tilelang; do
+    test -d "$2/$op/$name"
+    if [[ "$op" != flashinfer ]]; then test ! -e "$2/$op/worker-2-repeat"; fi
+done
 """
         subprocess.run(
             ["bash", "-euc", script, "test", component, mounts],
@@ -493,6 +507,70 @@ test "$TILELANG_CACHE_DIR" = "$2/tilelang/worker-2-decode/cache"
                 cache.export_dir(private, dest, name),
                 mounts / name / "exports/rank-2/prefill" / name,
             )
+
+    def test_flashinfer_teardown_preserves_workload_status_and_other_exports(self):
+        # Run the actual workload wrapper. Replay the exported argv in this
+        # process so the runtime build probe uses the same fake SDK as prepare.
+        script = r"""
+source "$1/worker.sh"
+seed_mode=shared_update
+operator_work=$PWD/work
+cache_export=$PWD/export
+flashinfer_relocated=$operator_work/flashinfer
+python3() {
+    if [[ "$3" == */operator_cache.py ]]; then
+        printf '%s\n' "${@:3}" > args
+    else
+        command python3 "$@"
+    fi
+}
+# BSD mv does not support -T. The target is absent on a successful move.
+mv() { [[ ! -e "$4" ]] && command mv "$3" "$4"; }
+deepgemm_worker_run -- bash -c "exit $2"
+"""
+        for failure in ("move", "rmdir", "workload"):
+            with self.subTest(failure=failure):
+                root = self.base / failure
+                private = root / "work"
+                private.mkdir(parents=True)
+                (private / "OPERATORS").write_text("flashinfer,triton")
+                for op in (snap.FlashInfer, snap.Triton):
+                    baseline = cache.baseline_dir(private, op.name)
+                    baseline.mkdir(parents=True)
+                    (baseline / "BUILD").write_text(build(op))
+                    (baseline / "CURRENT").touch()
+                    fixture(private / op.name, op, 1)
+                native = private / "offline/native"
+                native.mkdir(parents=True)
+                if failure == "rmdir":
+                    (private / "flashinfer/cache").rename(native / "flashinfer")
+                    (native / "busy").touch()
+                status = 17 if failure == "workload" else 0
+                result = subprocess.run(
+                    [
+                        "bash",
+                        "-euc",
+                        script,
+                        "test",
+                        Path(__file__).resolve().parent,
+                        str(status),
+                    ],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                args = root / "args"
+                if status:
+                    self.assertFalse(args.exists())
+                    continue
+                self.assertIn("FlashInfer", result.stderr)
+                with patch("sys.argv", args.read_text().splitlines()):
+                    cache.main()
+                self.assertTrue((root / "export/triton/BUILD").exists())
+                self.assertEqual(
+                    (root / "export/flashinfer/BUILD").exists(), failure == "rmdir"
+                )
 
     def test_maintenance_combines_only_approved_exports_by_namespace(self):
         plan = dict(

@@ -50,11 +50,18 @@ class DeepGEMM:
     @staticmethod
     def scan(cache, *, strict):
         for item in directory(cache).glob("kernel.*"):
-            files = {f.name for f in directory(item).iterdir()}
-            if not strict:
-                # The JIT may also leave locks or temporary compiler files.
-                files &= BINARIES | {"kernel.cu"}
-            DeepGEMM.validate(item.name, files)
+            try:
+                files = {f.name for f in directory(item).iterdir()}
+                if not strict:
+                    # A private JIT cache can contain locks and partial builds.
+                    files &= BINARIES | {"kernel.cu"}
+                    for name in files:
+                        regular(item / name)
+                DeepGEMM.validate(item.name, files)
+            except (ValueError, FileNotFoundError, NotADirectoryError):
+                if strict:
+                    raise
+                continue
             yield item.name, files
 
 

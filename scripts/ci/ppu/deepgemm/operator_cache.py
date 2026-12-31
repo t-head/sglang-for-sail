@@ -198,6 +198,7 @@ def main():
     cli.add_argument("action", choices=("prepare", "export", "publish"))
     cli.add_argument("source", type=Path)
     cli.add_argument("target", type=Path)
+    cli.add_argument("--skip-flashinfer", action="store_true")
     args = cli.parse_args()
     if args.action == "publish":
         # Compatibility path for callers without maintenance Pods.
@@ -230,6 +231,8 @@ def main():
                     elif issubclass(op, snapshot.DirectoryCache):
                         (target / "cache").mkdir(mode=0o700, exist_ok=True)
             else:
+                if op is snapshot.FlashInfer and args.skip_flashinfer:
+                    continue
                 if (
                     op is snapshot.RTC
                     and not (target / "config/acompute.cfg").is_file()

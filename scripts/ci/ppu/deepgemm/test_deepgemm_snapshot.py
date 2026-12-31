@@ -296,7 +296,8 @@ class SnapshotTest(unittest.TestCase):
             "PPU_CI_ARTIFACT_DIR": str(work),
             "PPU_CI_RECIPE_SOURCE_DIR": str(work),
             "GITHUB_EVENT_NAME": "push",
-            "PPU_CI_DEEPGEMM_PROTECTED_SHA": "",
+            "PPU_CI_EXTERNAL_WHEEL": "",
+            "PPU_CI_DEEPGEMM_PROTECTED_SHA": "b" * 40,
             "GITHUB_REF": "refs/heads/release/test",
             "GITHUB_REF_PROTECTED": "true",
             "GITHUB_SHA": "b" * 40,
@@ -366,6 +367,7 @@ fi
                 + WRITABLE
                 + """
 if [[ -n "${FINAL_EVENT:-}" ]]; then export GITHUB_EVENT_NAME="$FINAL_EVENT"; fi
+if [[ -n "${FINAL_WHEEL:-}" ]]; then export PPU_CI_EXTERNAL_WHEEL="$FINAL_WHEEL"; fi
 deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
 """,
                 "run",
@@ -445,8 +447,18 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
     def test_shared_snapshot_write_gates(self):
         for name, overrides in [
             ("pr", dict(GITHUB_EVENT_NAME="pull_request_target")),
-            ("manual", dict(GITHUB_EVENT_NAME="workflow_dispatch")),
-            ("scheduler_only", dict(GITHUB_EVENT_NAME="schedule")),
+            ("stale_push", dict(PPU_CI_DEEPGEMM_PROTECTED_SHA="")),
+            (
+                "manual",
+                dict(
+                    GITHUB_EVENT_NAME="workflow_dispatch",
+                    PPU_CI_DEEPGEMM_PROTECTED_SHA="",
+                ),
+            ),
+            (
+                "scheduler_only",
+                dict(GITHUB_EVENT_NAME="schedule", PPU_CI_DEEPGEMM_PROTECTED_SHA=""),
+            ),
             (
                 "wrong_target",
                 dict(
@@ -463,6 +475,15 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             ("unprotected", dict(GITHUB_REF_PROTECTED="false")),
             ("tag", dict(GITHUB_REF="refs/tags/test")),
             ("mismatch", dict(PPU_CI_SOURCE_SHA="c" * 40)),
+            ("external_push", dict(PPU_CI_EXTERNAL_WHEEL="123")),
+            (
+                "external_nightly",
+                dict(
+                    GITHUB_EVENT_NAME="schedule",
+                    PPU_CI_DEEPGEMM_PROTECTED_SHA="b" * 40,
+                    PPU_CI_EXTERNAL_WHEEL="123",
+                ),
+            ),
         ]:
             with self.subTest(name=name):
                 self.assertFalse(self.run_recipe(name, **overrides).exists())
@@ -470,6 +491,7 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
         self.assertTrue(
             self.run_recipe("changed", FINAL_EVENT="pull_request_target").exists()
         )
+        self.assertTrue(self.run_recipe("changed_wheel", FINAL_WHEEL="123").exists())
         self.assertFalse((self.dg_root / "v1").exists())
         self.assertFalse(self.run_recipe("empty", KEYS="").exists())
 
@@ -529,6 +551,36 @@ deepgemm_finalize "$2" "$PPU_CI_ARTIFACT_DIR" ""
             )
         store = dg.namespace(self.dg_root, "sdk", "1.0+test", "board")
         self.assertEqual(dg.restore(store, self.root / "check"), 1)
+
+    def test_private_jit_debris_does_not_suppress_complete_deltas(self):
+        src = self.source(1)
+        kernels = src / "cache"
+
+        def add(i, binary="kernel.cubin"):
+            entry = self.source(i, binary) / "cache" / key(i)
+            return entry.rename(kernels / key(i))
+
+        (add(2) / "kernel.cubin").unlink()
+        with self.assertRaises(ValueError):
+            writer.inspect_input(src)
+        (kernels / "kernel.lock").touch()
+        (kernels / "kernel.tmp").mkdir()
+        (kernels / key(3)).symlink_to(kernels / key(1), target_is_directory=True)
+        linked = add(4) / "kernel.cubin"
+        linked.unlink()
+        linked.symlink_to(kernels / key(1) / "kernel.cubin")
+        (add(5) / "kernel.cubin").write_bytes(b"")
+        (kernels / key(1) / "compile.lock").touch()
+        add(6, "kernel.hgbin")
+
+        baseline = self.root / "baseline"
+        baseline.mkdir()
+        (baseline / "CURRENT").write_text("")
+        (baseline / "BUILD").write_text("sdk\nlib\n")
+        delta = self.root / "delta"
+        with patch.object(cache, "runtime_build", return_value="sdk\nlib\n"):
+            cache.export_delta(src, delta, baseline, dg.DeepGEMM)
+        self.assertEqual(set(writer.inspect_input(delta)), {key(1), key(6)})
 
     def test_reject_invalid_or_changed_worker_build(self):
         src = self.source(1)
