@@ -6,6 +6,7 @@ tiers:
   model_sanity:
     benchmark: prefill
     ready_timeout_s: 6600
+    cuda_log_stderr: true
     devices: 4
     input_length: 4000
     output_length: 1
