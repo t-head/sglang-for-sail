@@ -129,7 +129,6 @@ sgl_kernel_cuda_flags = [
     "-O3",
     "-Xcompiler",
     "-fPIC",
-    "-std=c++17",
     "-DFLASHINFER_ENABLE_F16",
     "-DCUTE_USE_PACKED_TUPLE=1",
     "-DCUTLASS_ENABLE_TENSOR_CORE_MMA=1",
@@ -246,7 +245,7 @@ def _make_common_ops():
         include_dirs=include_dirs,
         extra_compile_args={
             "nvcc": nvcc_flags,
-            "cxx": ["-O3", "-std=c++17", abi_flag],
+            "cxx": ["-O3", abi_flag],
         },
         libraries=libraries,
         extra_link_args=extra_link_args,
