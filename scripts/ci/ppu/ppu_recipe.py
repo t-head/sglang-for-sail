@@ -3999,11 +3999,31 @@ def resolve_pd_deployment(
         )
     router = _check_keys(
         pd["router"],
-        allowed={"node", "port", "policy", "metrics_port", "worker_startup_timeout_s"},
+        allowed={
+            "node",
+            "port",
+            "policy",
+            "metrics_port",
+            "worker_startup_timeout_s",
+            "dp_aware",
+        },
         required={"node", "port", "policy"},
         context=f"{context}.router",
     )
-    router.setdefault("metrics_port", 8010)
+    # sgl-router discovers PD roles and ranks from /server_info. The separate
+    # metrics port and startup timeout belong to the legacy launcher only.
+    dp_aware = router.get("dp_aware", False)
+    if type(dp_aware) is not bool or (
+        dp_aware
+        and (
+            router["policy"] != "cache_aware"
+            or "metrics_port" in router
+            or "worker_startup_timeout_s" in router
+        )
+    ):
+        raise ValidationError(f"{context}: invalid DP-aware router settings")
+    if not dp_aware:
+        router.setdefault("metrics_port", 8010)
     if (
         not isinstance(router["node"], str)
         or router["node"] not in nodes
@@ -4021,7 +4041,7 @@ def resolve_pd_deployment(
         raise ValidationError(
             f"{context}: invalid router settings or router not on global rank zero"
         )
-    for key in ("port", "metrics_port"):
+    for key in ("port",) if dp_aware else ("port", "metrics_port"):
         port = router[key]
         if type(port) is not int:
             raise ValidationError(f"{context}: router ports must be integers")

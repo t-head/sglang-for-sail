@@ -401,6 +401,37 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
         return
     if (
+        envs.SGLANG_OPT_DSV41_MEGA_FP8.get()
+        and cfg.dsv4_attn_backend == "flashmla_mega"
+    ):
+        if cfg.enable_encoder_swa_bounded_replay:
+            raise ValueError(
+                "FP8 MegaAttention cannot use --enable-encoder-swa-bounded-replay"
+            )
+        if cfg.enable_decoder_swa_bounded_replay and (
+            cfg.enable_prefill_cp or cfg.attn_cp_size != 1
+        ):
+            raise ValueError(
+                "FP8 MegaAttention cannot use --enable-decoder-swa-bounded-replay with CP"
+            )
+        if (cfg.enable_prefill_cp or cfg.attn_cp_size != 1) and not (
+            _sail_sparse_prefill_cp_supported(cfg)
+        ):
+            raise ValueError(
+                "FP8 MegaAttention requires supported SAIL sparse prefill CP"
+            )
+        if envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
+            raise ValueError(
+                "FP8 MegaAttention cannot use SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE"
+            )
+        if (
+            envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+            and 128 in model_config_of(server_args).compress_ratios
+        ):
+            raise ValueError(
+                "FP8 MegaAttention cannot use SGLANG_OPT_USE_ONLINE_COMPRESS with C128"
+            )
+    if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
         not in (Backend.DISABLED, Backend.BREAKABLE)
