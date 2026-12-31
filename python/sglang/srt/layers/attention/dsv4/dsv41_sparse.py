@@ -113,7 +113,7 @@ def rope_tail(
 
 
 def fused_low_ratio_compress_supported() -> bool:
-    """Enable fused c1 / c2 / index-K on CUDA SM100+, PPU SM90+, ZW-V900P, and gfx950.
+    """Enable fused c1 / c2 / index-K on CUDA SM100+, PPU SM89/SM90+, ZW-V900P, and gfx950.
 
     This also selects the ratio-2 weight layout (`wkv_gate`, or `wkv` plus `wgate`).
     """
@@ -121,10 +121,15 @@ def fused_low_ratio_compress_supported() -> bool:
         return False
     if torch.version.hip is not None:
         return is_gfx95_supported()
-    return (
-        torch.cuda.get_device_capability()[0] >= (9 if is_sail() else 10)
-        or torch.cuda.get_device_name() == "ZW-V900P"
-    )
+    capability = torch.cuda.get_device_capability()
+    if is_sail():
+        # M890P uses software FP4. V900 keeps the PPU 1.7 packing path.
+        return (
+            capability == (8, 9)
+            or capability[0] >= 9
+            or torch.cuda.get_device_name() == "ZW-V900P"
+        )
+    return capability[0] >= 10
 
 
 class DeepseekV41Compressor(nn.Module):

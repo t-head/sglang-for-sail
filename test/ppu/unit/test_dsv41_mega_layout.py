@@ -53,6 +53,133 @@ class TestMegaLayout(unittest.TestCase):
             flashmla_supports_v41_kv_layouts=self.supported,
         )
 
+    def test_mega_backend_selection(self):
+        hook = "arg_groups/deepseek_v4_hook.py"
+        platform = NS(is_sail=True, device_sm=90)
+        supported = load_function(
+            hook, "_supports_dsv4_mega", get_platform=lambda: platform
+        )
+        model = NS(model_type="deepseek_v41")
+        cfg = NS(device="cuda", kv_cache_dtype="fp8_e4m3", disaggregation_mode="null")
+        layout = Mock()
+        layout.is_set.return_value = False
+        parallel = Mock(return_value=False)
+        choose = load_function(
+            hook,
+            "_default_dsv4_attention_backend",
+            resolving_view=lambda args: cfg,
+            model_config_of=lambda args: NS(hf_config=model),
+            envs=NS(SGLANG_DSV4_KV_LAYOUT=layout),
+            _attention_is_tensor_parallel=parallel,
+            _supports_dsv4_mega=supported,
+        )
+        for sm in (80, 89, 90, 100):
+            with self.subTest(sm=sm):
+                platform.device_sm = sm
+                self.assertEqual(supported(auto=False), sm >= 89)
+                self.assertEqual(choose(None), "flashmla_mega" if sm == 90 else "flashmla")
+        platform.device_sm = 90
+        for obj, field, value in (
+            (model, "model_type", "deepseek_v4"),
+            (cfg, "kv_cache_dtype", "bf16"),
+            (cfg, "device", "cpu"),
+        ):
+            with patch.object(obj, field, value):
+                self.assertEqual(choose(None), "flashmla")
+        parallel.return_value = True
+        self.assertEqual(choose(None), "flashmla")
+        parallel.return_value = False
+        layout.is_set.return_value = True
+        layout.get.return_value = "v4"
+        self.assertEqual(choose(None), "flashmla")
+        layout.get.return_value = "v41_new"
+        self.assertEqual(choose(None), "flashmla_mega")
+        platform.is_sail = False
+        for blackwell in (False, True):
+            device = NS(is_sm100_supported=lambda: blackwell)
+            with patch.dict(sys.modules, {"sglang.srt.utils.common": device}):
+                self.assertEqual(supported(auto=True), blackwell)
+                self.assertEqual(supported(auto=False), blackwell)
+
+    def test_low_ratio_compression_preserves_release_and_ppu17(self):
+        cuda = Mock()
+        cuda.is_available.return_value = True
+        sail = Mock()
+        select = load_function(
+            "layers/attention/dsv4/dsv41_sparse.py",
+            "fused_low_ratio_compress_supported",
+            torch=NS(cuda=cuda, version=NS(hip=None)),
+            is_sail=sail,
+        )
+        for name, capability, expected in (
+            ("ZW-810E", (8, 0), False),
+            ("ZW-M890P", (8, 9), True),
+            ("ZW-PPU", (9, 0), True),
+            ("ZW-V900P", (8, 0), True),
+            ("CUDA", (8, 9), False),
+            ("CUDA", (9, 0), False),
+            ("CUDA", (10, 0), True),
+        ):
+            with self.subTest(name=name, capability=capability):
+                cuda.get_device_name.return_value = name
+                cuda.get_device_capability.return_value = capability
+                sail.return_value = name.startswith("ZW")
+                self.assertEqual(select(), expected)
+
+    def test_decode_blocks_fusion(self):
+        path = "layers/attention/dsv4/v41_indexer/sparse_table.py"
+        tree = ast.parse((ROOT / "srt" / path).read_text())
+        for name in ("publish_decode", "_publish_decode_chunked"):
+            fn = next(
+                n for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == name
+            )
+            calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
+            self.assertEqual(calls.count("select_decode_blocks"), 1)
+            self.assertNotIn("candidate_row_lens", calls)
+        torch = MagicMock(bfloat16="bf16")
+        supports = load_function(
+            "hardware_backend/sail/dsv4/deep_select.py", "supports_v900_topk",
+            torch=torch, wheel_available=lambda: True,
+        )
+        for sm, dtype, fused in [(89, "bf16", False), (90, "bf16", True), (90, "fp32", False)]:
+            torch.cuda.get_device_capability.return_value = divmod(sm, 10)
+            module = NS(supports_v900_topk=supports, aligned_bf16_width=lambda n: n,
+                        sail_topk=Mock(return_value=(None, "blocks")))
+            jit, sort = Mock(), Mock()
+            lens = Mock(return_value=("nblocks", "valid"))
+            select = load_function(
+                "../kernels/ops/attention/dsv4/candidate_blocks.py", "select_decode_blocks",
+                is_sail_runtime=lambda: True, torch=torch, CANDIDATE_BLOCK_SIZE=8,
+                triton=Mock(), _jit_block_amax_module=jit, candidate_row_lens=lens,
+                amax_topk_blocks=Mock(), sort_candidate_blocks=sort,
+            )
+            with patch.dict(
+                sys.modules, {"sglang.srt.hardware_backend.sail.dsv4.deep_select": module}
+            ):
+                select(Mock(dtype=dtype, shape=(128, 65536)), Mock(), 1024, Mock(), 64)
+            self.assertEqual(jit.return_value.with_lens.called, fused)
+            self.assertEqual(sort.call_args.kwargs.get("keep_newest", False), fused)
+            self.assertEqual(lens.called, not fused)
+
+    def test_small_gemm_boundaries(self):
+        path = "../kernels/ops/gemm/small_gemm_bf16.py"
+        arch = NS(major=9)
+        supported = load_function(
+            path, "_arch_supported", is_hip_runtime=lambda: False,
+            get_jit_cuda_arch=lambda: arch, cache_once=lambda fn: fn,
+        )
+        for n, k in ((32, 5120), (128, 512)):
+            check = load_function(
+                path, f"can_use_n{n}k{k}_gemm", MAX_M=32, _arch_supported=supported
+            )
+            arch.major = 9
+            for rows in (0, 1, 32, 33):
+                self.assertEqual(check(n, k, rows), 1 <= rows <= 32)
+            self.assertFalse(check(n, k + 1, 32))
+            arch.major = 8
+            self.assertFalse(check(n, k, 32))
+
     def test_v41f_requires_sm90_qkv_interface(self):
         model = "models/deepseek_v4.py"
         probe = load_function(model, "_v41f_has_interface", inspect=inspect, re=re)

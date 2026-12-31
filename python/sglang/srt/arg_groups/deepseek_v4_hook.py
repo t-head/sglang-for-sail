@@ -42,15 +42,24 @@ def _attention_is_tensor_parallel(cfg) -> bool:
     return attn_tp_size > 1
 
 
-def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
+def _supports_dsv4_mega(*, auto: bool) -> bool:
+    platform = get_platform()
+    if platform.is_sail:
+        # V900 uses packed per-32 scales. Keep the release opt-in on M890P.
+        return platform.device_sm == 90 if auto else platform.device_sm >= 89
+
     from sglang.srt.utils.common import is_sm100_supported
 
+    return is_sm100_supported()
+
+
+def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     cfg = resolving_view(server_args)
     layout = envs.SGLANG_DSV4_KV_LAYOUT
     if (
         model_config_of(server_args).hf_config.model_type != "deepseek_v41"
         or cfg.device != "cuda"
-        or not is_sm100_supported()
+        or not _supports_dsv4_mega(auto=True)
         or cfg.kv_cache_dtype != "fp8_e4m3"
         # MegaAttention pads each rank to a 64-head tile under attention TP.
         or (cfg.disaggregation_mode == "null" and _attention_is_tensor_parallel(cfg))
@@ -113,14 +122,10 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         )
 
     if cfg.dsv4_attn_backend == "flashmla_mega":
-        from sglang.srt.utils.common import is_sail, is_sm100_supported
-
-        # The PPU MegaAttention kernels are built for SAIL sm89+ (890P family).
-        ppu_mega = is_sail() and get_platform().device_sm >= 89
         assert (
             model_config_of(server_args).hf_config.model_type == "deepseek_v41"
             and cfg.device == "cuda"
-            and (is_sm100_supported() or ppu_mega)
+            and _supports_dsv4_mega(auto=False)
         ), (
             "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on "
             "SM100/SM103 or SAIL (PPU) sm89+."
