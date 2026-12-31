@@ -2690,7 +2690,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
                     if tuple(self.quant_config.weight_block_size or ()) != (128, 128):
                         raise ValueError(
-                            "PPU1.7 FP8 MegaMoE requires 128x128 weight blocks"
+                            "V900 FP8 MegaMoE requires 128x128 weight blocks"
                         )
                     build_ppu_block_fp8_mega_weights(layer)
                     return

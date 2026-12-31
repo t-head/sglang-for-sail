@@ -35,7 +35,7 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardDispatchOutput,
 )
 
-# PPU1.7 uses SM90; SM89 keeps the legacy PPU1.5 interfaces.
+# V900 uses SM90; SM89 keeps the legacy PPU1.5 interfaces.
 _is_sail_sm90: bool = is_sail() and get_device_sm() == 90
 
 # Add for nvtx profiling
@@ -725,7 +725,7 @@ def deep_moe_impl_fused(
         w1_scale = w1_scale.unsqueeze(-1) if w1_scale.ndim != w1.ndim else w1_scale
         w2_scale = w2_scale.unsqueeze(-1) if w2_scale.ndim != w2.ndim else w2_scale
 
-    # PPU1.7 bf16/FP8/FP4 always use dual fused; the TP switch controls legacy paths.
+    # V900 bf16/FP8/FP4 always use dual fused; the TP switch controls legacy paths.
     use_sm90_fused = _is_sail_sm90 and not (
         use_int8 or use_int4_w4a8 or use_w4a16 or use_mxfp4_w4a8
     )
@@ -796,7 +796,7 @@ def deep_moe_impl_fused(
         _nvtx_moe_pushed = True
 
     if use_sm90_fused:
-        # PPU1.7 bf16, FP8 and opted-in FP4 share one align and BM across both
+        # V900 bf16, FP8 and opted-in FP4 share one align and BM across both
         # fused GEMMs.
         if use_mxfp4:
             fused_gemm = deep_gemm_wrapper.grouped_gemm_nt_f4f4bf16_fused

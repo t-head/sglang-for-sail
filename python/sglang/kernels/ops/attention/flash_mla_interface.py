@@ -53,7 +53,7 @@ _MEGA_IMPORT_ERROR = ImportError(
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
 _V32_NO_ROPE_BYTES_PER_TOKEN = 528
 
-# PPU1.7 and Blackwell emit packed per-32 UE8M0 scales. The earlier
+# V900 and Blackwell emit packed per-32 UE8M0 scales. The earlier
 # channelwise PPU build emits one fp32 scale per token and output group.
 _MEGA_FIXED_PARAMS = dict(
     is_rope_neox_style=False,

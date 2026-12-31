@@ -3560,7 +3560,7 @@ def pre_permute_deepep_ll_to_deep_gemm(
     if _is_sail and _device_sm == 90 and quant_info.use_mxfp4:
         num_groups, token_slots, packed_k = hidden_states.shape
         assert hidden_states_scale.dtype == torch.int32, (
-            "PPU1.7 W4A4 DeepEP LL requires native INT32 MXFP4 scales; "
+            "V900 W4A4 DeepEP LL requires native INT32 MXFP4 scales; "
             "enable mxfp4_scale_row_major in DeepEP dispatch"
         )
         assert hidden_states_scale.is_contiguous()
@@ -3568,7 +3568,7 @@ def pre_permute_deepep_ll_to_deep_gemm(
             num_groups,
             ((token_slots + 127) // 128) * 128,
             (packed_k * 2 + 127) // 128,
-        ), "Unexpected PPU1.7 DeepEP MXFP4 scale shape"
+        ), "Unexpected V900 DeepEP MXFP4 scale shape"
 
     running_state["topk_ids"] = topk_ids
     running_state["topk_weights"] = topk_weights
@@ -3612,7 +3612,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
 ) -> DeepGemmRunnerInput:
     if _is_sail and _device_sm == 90 and quant_info.act_gran_k == 32:
         raise NotImplementedError(
-            "PPU1.7 W4A8 EP requires masked dispatch; "
+            "V900 W4A8 EP requires masked dispatch; "
             "DeepEP normal uses the fused FP8/W4A4 GEMMs. Use low_latency mode."
         )
 
@@ -3636,7 +3636,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
             or quant_info.use_mxfp4
         )
     ):
-        # PPU1.7 BF16/FP8/W4A4 DeepEP normal: skip the expert-contiguous scatter and
+        # V900 BF16/FP8/W4A4 DeepEP normal: skip the expert-contiguous scatter and
         # reuse the TP dual-fused pipeline (moe_align + gather-read fused
         # GEMMs + route-order ep_gather). The dispatched recv layout -- [R, K]
         # rows plus topk_ids [R, topk] holding local expert ids and -1 for
@@ -3644,7 +3644,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
         # ep_gather filters expert_id < 0 slots, so the garbage rows the
         # fused GEMMs leave at inactive slots never reach the combine input.
         assert not quant_info.per_channel_quant, (
-            "PPU1.7 fused DeepEP normal requires block-wise activation quant"
+            "V900 fused DeepEP normal requires block-wise activation quant"
         )
         running_state["hidden_states_shape"] = hidden_states.shape
         running_state["hidden_states_device"] = hidden_states.device

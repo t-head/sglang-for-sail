@@ -1882,7 +1882,7 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
         from sglang.srt.utils import get_device_sm, is_sail
 
         if is_sail() and get_device_sm() == 90:
-            # The PPU1.7 MegaMoE FP4 experts are served by the W4A8 DeepGEMM
+            # The V900 MegaMoE FP4 experts are served by the W4A8 DeepGEMM
             # grouped GEMM when a layer overflows the mega token budget.
             moe_runner_backend = "deep_gemm"
     if moe_runner_backend != view.moe_runner_backend:
@@ -1922,7 +1922,7 @@ def _a2a_fusion_adjustments(view: Any) -> dict:
         from sglang.srt.utils import get_device_sm, is_sail
 
         if is_sail() and get_device_sm() == 90:
-            # The PPU1.7 mega kernels have no in-kernel shared expert; the
+            # The V900 mega kernels have no in-kernel shared expert; the
             # shared expert must stay a separate module added after the route.
             if view.enable_waterfill:
                 raise ValueError(

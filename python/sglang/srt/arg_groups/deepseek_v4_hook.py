@@ -51,7 +51,7 @@ def _attention_is_tensor_parallel(cfg) -> bool:
 def _supports_dsv4_mega(*, auto: bool) -> bool:
     platform = get_platform()
     if platform.is_sail:
-        # PPU 1.7 uses packed per-32 UE8M0 scales. SM89 retains its
+        # V900 uses packed per-32 UE8M0 scales. SM89 retains its
         # opt-in per-token FP32 path; other SAIL ABIs are not interchangeable.
         return platform.device_sm == 90 or (not auto and platform.device_sm == 89)
 

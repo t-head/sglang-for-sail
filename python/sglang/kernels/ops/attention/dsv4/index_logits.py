@@ -109,7 +109,7 @@ def flat_index_logits_rows_per_tile(
 def flat_index_logits_widen_to_fp8() -> bool:
     """Whether the flat logits run DeepGEMM's fp8 kernel on the operands widened
     to e4m3: Hopper, which has no fp4 MMA for ``fp8_fp4_mqa_logits``."""
-    # PPU 1.7 also reports SM90, but its MXFP4 kernel produces BF16 for DeepSelect.
+    # V900 also reports SM90, but its MXFP4 kernel produces BF16 for DeepSelect.
     return get_platform().is_sm90 and not is_sail()
 
 

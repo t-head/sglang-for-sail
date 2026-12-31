@@ -242,7 +242,7 @@ extra_link_args = ["-Wl,-rpath,$ORIGIN/../../torch/lib"]
 def _make_common_ops():
     """common_ops for PPU1.0/1.5/1.7 (SM80/SM89/SM90)."""
     nvcc_flags = sgl_kernel_cuda_flags + ["-use_fast_math", "-DSGL_KERNEL_SAIL"]
-    # The PPU 1.7 CUDA compatibility compiler can fail instruction selection
+    # The V900 CUDA compatibility compiler can fail instruction selection
     # for the FP8 persistent kernel's AIU load (VMEM_AIU_LD_TSM_KP_PREF).
     ppu_version = os.environ.get("PPU_VERSION", "").lower()
     if skip_sailify and re.match(r"ppu1\.7(?:[._-]|$)", ppu_version):

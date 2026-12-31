@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PPU Mega-MoE backend built on DeepGEMM PPU1.7 kernels.
+"""PPU Mega-MoE backend built on DeepGEMM V900 kernels.
 
 Blockwise FP8 x FP8 (K128), native MXFP4 x MXFP4 (``fp4xfp4``, W4A4) and MXFP8 x MXFP4
 (``fp8xfp4``, W4A8) are supported. The quant layer picks the family and packs
@@ -247,7 +247,7 @@ def build_ppu_block_fp8_mega_weights(experts):
         getattr(deep_gemm, "ppu0017_transform_weights_for_fp8_mega_moe", None)
     ):
         raise RuntimeError(
-            "PPU1.7 FP8 MegaMoE requires K128 pre-dispatch, weight transform and FP8 forward"
+            "V900 FP8 MegaMoE requires K128 pre-dispatch, weight transform and FP8 forward"
         )
     l1, l2 = deep_gemm.ppu0017_transform_weights_for_fp8_mega_moe(
         (experts.w13_weight.data, experts.w13_weight_scale_inv.data),
@@ -278,7 +278,7 @@ def _has_ppu_mega_moe_api(deep_gemm, mma_type):
 
 
 def build_ppu_mega_moe_experts_weights(experts) -> None:
-    """Repack this rank's FP4 experts into DeepGEMM's paired PPU1.7 layout.
+    """Repack this rank's FP4 experts into DeepGEMM's paired V900 layout.
 
     The paired gate/up row order is a real copy, so it takes over
     ``w13_weight``: keeping the pre-interleave storage would cost another

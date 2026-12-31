@@ -101,7 +101,7 @@ DEEPGEMM_PAGED_SPARSE_MQA_LOGITS = _supports_paged_sparse_mqa_logits()
 
 def _supports_sparse_mqa_logits() -> bool:
     # The contiguous (flattened-K) sparse MQA logits: SM90+ and, on PPU, the
-    # PPU1.7 kernels; the probe keeps older DeepGEMM builds on the dense path.
+    # V900 kernels; the probe keeps older DeepGEMM builds on the dense path.
     if not ENABLE_JIT_DEEPGEMM or get_device_sm() < 90:
         return False
     import deep_gemm

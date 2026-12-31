@@ -151,7 +151,7 @@ def grouped_gemm_nt_f8f8bf16_masked(
             if _is_sail and _device_sm == 90:
                 if overlap_args is not None or configs is not None:
                     raise NotImplementedError(
-                        "PPU 1.7 masked FP8 GEMM does not support overlap or configs"
+                        "V900 masked FP8 GEMM does not support overlap or configs"
                     )
                 return deep_gemm.ppu0017_m_grouped_fp8_fp4_gemm_nt_masked(
                     lhs,
@@ -399,7 +399,7 @@ def grouped_gemm_nt_bf16_masked(
         if _is_sail and _device_sm == 90:
             if overlap_args is not None or configs is not None:
                 raise NotImplementedError(
-                    "PPU 1.7 masked BF16 GEMM does not support overlap or configs"
+                    "V900 masked BF16 GEMM does not support overlap or configs"
                 )
             return deep_gemm.ppu0017_m_grouped_bf16_gemm_nt_masked(
                 a, b, d, masked_m, expected_m
@@ -743,7 +743,7 @@ def tf32_hc_prenorm_gemm_dual(
 def _ppu17_nopad_routing(a: torch.Tensor, b: torch.Tensor, m_indices: torch.Tensor):
     """Rebuild fused routing metadata for a compact (nopad) expert-sorted A.
 
-    PPU1.7 dropped the nopad kernels, so the compact layout is fed to the
+    V900 dropped the nopad kernels, so the compact layout is fed to the
     fused kernel as topk=1 routes: each A row is one route whose expert id is
     m_indices[row] (-1 for block-align padding). The fused kernel then skips
     the -1 rows, which reproduces the old m_rows bound, and scatters D back to
@@ -776,7 +776,7 @@ def grouped_gemm_nt_f8f8bf16_nopad(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         if _is_sail and _device_sm == 90:
-            # PPU1.7 has no nopad kernel; the fused one accepts the compact
+            # V900 has no nopad kernel; the fused one accepts the compact
             # expert-sorted A as topk=1 routes and gathers by the routing ids.
             # SFA stays raw per-token float, same as the old nopad contract.
             (
@@ -993,9 +993,9 @@ def grouped_gemm_nt_bf16_nopad(
 
 # mxfp4 implementation
 def _as_packed_fp4(t: torch.Tensor) -> torch.Tensor:
-    """View a uint8 packed-FP4 payload as int8 (kPackedFP4) for PPU1.7 kernels.
+    """View a uint8 packed-FP4 payload as int8 (kPackedFP4) for V900 kernels.
 
-    PPU1.7 DeepGemm asserts packed FP4 operands are torch::kInt8
+    V900 DeepGemm asserts packed FP4 operands are torch::kInt8
     (csrc/utils/math.hpp: kPackedFP4 = torch::kInt8), while the MXFP4 path
     produces uint8 payloads.  The view is bit-identical and zero cost.
     """
@@ -1023,7 +1023,7 @@ def gemm_nt_f4f4bf16(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         if _device_sm == 90:
-            # PPU1.7: gemm_fp4_fp4_bf16_nt is not available;
+            # V900: gemm_fp4_fp4_bf16_nt is not available;
             # route through ppu0017_fp8_fp4_gemm_nt for FP4xFP4.
             lhs_scale_fp32 = _unpack_mxfp4_scales_to_fp32(lhs[1])
             rhs_scale_fp32 = _unpack_mxfp4_scales_to_fp32(rhs[1])
@@ -1177,7 +1177,7 @@ def grouped_gemm_nt_f4f4bf16_nopad(
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         if _device_sm == 90:
-            # PPU1.7 has no FP4 nopad kernel; feed the compact expert-sorted A
+            # V900 has no FP4 nopad kernel; feed the compact expert-sorted A
             # to the fused kernel as topk=1 routes. Its FP4 branch
             # (csrc/apis/gemm.hpp) gathers A and SFA by the routing ids, so SFA
             # stays raw token-order at the true 1x32 granularity -- the old
@@ -1347,8 +1347,8 @@ def grouped_gemm_nt_bf16i4bf16_fused(
         )
 
 
-# fused variants (PPU1.7 FP8 gathers inputs and scatters routing slots)
-# PPU1.7 FP8 receives BM; PPU1.5 retains its config tuple.
+# fused variants (V900 FP8 gathers inputs and scatters routing slots)
+# V900 FP8 receives BM; PPU1.5 retains its config tuple.
 
 
 def grouped_gemm_nt_bf16bf16bf16_fused(
@@ -1416,7 +1416,7 @@ def grouped_gemm_nt_i8i8bf16_fused(
 
 
 if _is_sail and _device_sm == 90:
-    # PPU1.7: align returns BM; each GEMM selects its other kernel parameters.
+    # V900: align returns BM; each GEMM selects its other kernel parameters.
     def grouped_gemm_nt_f8f8bf16_fused(
         lhs: Tuple[torch.Tensor, torch.Tensor],
         rhs: Tuple[torch.Tensor, torch.Tensor],
@@ -1461,7 +1461,7 @@ if _is_sail and _device_sm == 90:
         perchannel_quant: bool = False,
     ):
         assert not perchannel_quant, (
-            "PPU1.7 moe_align_block_size does not support perchannel_quant"
+            "V900 moe_align_block_size does not support perchannel_quant"
         )
         if A.dtype == torch.uint8:
             A, B = _as_packed_fp4(A), _as_packed_fp4(B)

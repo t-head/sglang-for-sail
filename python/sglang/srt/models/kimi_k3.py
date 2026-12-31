@@ -1120,7 +1120,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             if use_ppu17:
                 if mma_type != "fp8xfp4":
-                    raise NotImplementedError("PPU1.7 Kimi SiTU MegaMoE requires W4A8")
+                    raise NotImplementedError("V900 Kimi SiTU MegaMoE requires W4A8")
                 mega_moe_kernel = deep_gemm.ppu0017_fp8_fp4_mega_moe
             elif is_sail():
                 mega_moe_kernel = {

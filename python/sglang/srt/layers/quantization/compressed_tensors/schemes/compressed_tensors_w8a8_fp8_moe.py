@@ -112,7 +112,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                     "PPU FP8 MegaMoE calls DeepGEMM directly; use "
                     "--moe-runner-backend auto or deep_gemm."
                 )
-            # PPU1.7 FP8 MegaMoE accepts blockwise or MXFP8 scales only.
+            # V900 FP8 MegaMoE accepts blockwise or MXFP8 scales only.
             if get_device_sm() == 90:
                 raise ValueError(
                     "SAIL SM90 DeepGEMM MegaMoE does not support channelwise FP8. "

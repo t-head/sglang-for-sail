@@ -1198,7 +1198,7 @@ class _BF16GroupedMaskedWarmupExecutor(_BaseWarmupExecutor):
         )
 
     def execute(self, m):
-        # PPU 1.7 exposes ppu0017_m_grouped_bf16_gemm_nt_masked; PPU 1.5 keeps
+        # V900 exposes ppu0017_m_grouped_bf16_gemm_nt_masked; PPU 1.5 keeps
         # the renamed m_grouped_bf16_gemm_nt_masked.
         if _is_sail:
             gemm_fn = (
@@ -1822,7 +1822,7 @@ class _GroupedMaskedWarmupExecutor_fp4(_BaseWarmupExecutor):
         self.lhs_q, self.lhs_s = _empty_token_uint8((num_groups, max_m, k))
         self.rhs_q, self.rhs_s = _empty_block_uint8((num_groups, n, k))
         if _is_sail and _device_sm == 90:
-            # PPU1.7: mirror runtime native int32 SFA/SFB at 1x32 granularity.
+            # V900: mirror runtime native int32 SFA/SFB at 1x32 granularity.
             # Packed FP4 operands must be int8 (kPackedFP4).
             self.lhs_q = self.lhs_q.view(torch.int8)
             self.rhs_q = self.rhs_q.view(torch.int8)
@@ -1876,7 +1876,7 @@ class _GroupedNopadWarmupExecutor_fp4(_BaseWarmupExecutor):
         self.lhs_q, self.lhs_s = _empty_token_uint8((max_m, k))
         self.rhs_q, self.rhs_s = _empty_block_uint8((num_groups, n, k))
         if _is_sail and _device_sm == 90:
-            # PPU1.7: the SM90 FP4xFP4 nopad kernel keeps A compact but requires
+            # V900: the SM90 FP4xFP4 nopad kernel keeps A compact but requires
             # fp32 SFA at gran_k 32 with 128-aligned rows (sfa_m >= align(m, 128)
             # and sfa_m % 128 == 0, csrc/apis/gemm.hpp); allocate the full
             # 128-aligned max_m so execute() can slice round_up(m, 128) rows.
@@ -2338,7 +2338,7 @@ class _GroupedFusedWarmupExecutor_fp8_channel(_BaseWarmupExecutor):
     def execute(self, m):
         if _is_sail and _device_sm == 90:
             raise NotImplementedError(
-                "PPU1.7 fused MoE requires FP8 blockwise quantization"
+                "V900 fused MoE requires FP8 blockwise quantization"
             )
         else:
             (

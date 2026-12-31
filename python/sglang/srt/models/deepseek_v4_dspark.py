@@ -281,7 +281,7 @@ class DSparkAttention(MqaAttentionBase):
 
         q_padded: Optional[torch.Tensor] = None
         q_out: Optional[torch.Tensor] = None
-        # PPU 1.7 (sm90) flashmla supports the standard padded path; older
+        # V900 (sm90) flashmla supports the standard padded path; older
         # PPU (!= sm90) skips q padding and lets the backend slice the full
         # attn_sink per TP rank, so q must keep its local head count there.
         _ppu_flashmla_unpadded = _is_sail and torch.cuda.get_device_capability() != (

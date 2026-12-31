@@ -505,7 +505,7 @@ class FusedMoE(torch.nn.Module):
         )
 
         self.quant_config = quant_config
-        # The PPU1.7 dual-fused MoE runs the down GEMM with K =
+        # The V900 dual-fused MoE runs the down GEMM with K =
         # intermediate_size / moe_tp_size and the arch-9 grouped fused bf16
         # kernel requires K % 64 == 0.  Keep the checkpoint value so weight
         # creation can zero the trailing pad the loader never writes.

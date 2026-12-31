@@ -1459,7 +1459,7 @@ class MqaAttentionBase(nn.Module):
             # Older PPU (!= sm90) FlashMLA accepts the native per-rank query
             # width; padding to 64 heads would mismatch the backend's PPU
             # attn_sink slice (attn_sink is sharded to n_local_heads there, not
-            # padded). btv1.7 (sm90) flashmla supports the standard padded path,
+            # padded). V900 (sm90) flashmla supports the standard padded path,
             # so it falls through to the padded default below.
             return self.n_local_heads
 
@@ -4359,7 +4359,7 @@ class MQALayer(MqaAttentionBase):
                     q_padded = x.new_empty(x.shape[0], kernel_num_heads, self.head_dim)
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
-        # PPU btv1.7 (sm90) flashmla supports the standard padded path; older
+        # V900 (sm90) flashmla supports the standard padded path; older
         # PPU (!= sm90) skips q padding and lets the backend slice attn_sink.
         _ppu_flashmla_unpadded = _is_sail and torch.cuda.get_device_capability() != (
             9,

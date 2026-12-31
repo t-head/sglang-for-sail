@@ -115,7 +115,7 @@ def _supports_simt(n: int, k: int) -> bool:
     return subwarp or cta
 
 
-# PPU 1.7 uses the previous DSV4.1 small-GEMM tile sizes. The CUDA
+# V900 uses the previous DSV4.1 small-GEMM tile sizes. The CUDA
 # MMA kernel uses st.async.shared::cluster, unavailable on this device.
 _PPU17_INDEXER_SIMT = {
     (32, 5120): SIMTSchedule(n_tile=1, max_m_tile=8, rows_per_lane=1),
