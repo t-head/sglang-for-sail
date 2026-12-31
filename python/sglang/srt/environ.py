@@ -2882,6 +2882,8 @@ class Envs:
     # or FP8 KV. Requires a flash_attn_interface build with QSA support;
     # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    # Fuse KV slot mapping for non-CP native FA3 QSA eager prefill.
+    SGLANG_SAIL_QSA_FA3_FUSED_SLOTS = EnvBool(False)
     # QSA (Qwen sparse attention) TileLang multi-query sparse-attention compute:
     # route eligible prefill (interleave CP and non-CP extend) and decode /
     # speculative-paged (DECODE, TARGET_VERIFY, DRAFT_EXTEND_V2) attention

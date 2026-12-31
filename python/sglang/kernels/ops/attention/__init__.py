@@ -1013,6 +1013,15 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="attention.resolve_qsa_physical_slots",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.qsa.prefill_slots:resolve_qsa_physical_slots",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qsa_fp8_avg_mqa_prefill",
         backend=KernelBackend.DEEPGEMM,
         target="sglang.kernels.ops.attention.qsa.deep_gemm_avg:deep_gemm_fp8_avg_mqa_prefill",
