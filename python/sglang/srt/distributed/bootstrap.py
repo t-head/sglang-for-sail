@@ -94,9 +94,10 @@ def init_parallel_runtime(
 ) -> None:
     """Initialize the parallel runtime once, after publishing configuration.
 
-    Set up CPU thread binding, the current device, and the shared Mooncake
-    engine before creating process groups. Draft workers reuse their target's
-    groups and must not call this function.
+    Defer the shared Mooncake engine until after process groups are created
+    when the BAREX pool or the explicit deferral flag is enabled. Keep engine
+    setup first when the process groups use the Mooncake backend.
+    Draft workers reuse their target's groups and must not call this function.
     """
     global _PARALLEL_INITIALISED
     if _PARALLEL_INITIALISED:
@@ -143,7 +144,13 @@ def init_parallel_runtime(
         from sglang.srt.distributed.bootstrap_rocm import reserve_runtime_memory
 
         reserve_runtime_memory(device=device, gpu_id=get_device().gpu_id)
-    maybe_init_shared_mooncake_transfer_engine(gpu_id=get_device().gpu_id)
+    # Mooncake process groups need the transfer engine registered before setup.
+    defer_mooncake = backend != "mooncake" and (
+        envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "BAREX"
+        or envs.SGLANG_DEFER_MOONCAKE_TRANSFER_ENGINE_INIT.get()
+    )
+    if not defer_mooncake:
+        maybe_init_shared_mooncake_transfer_engine(gpu_id=get_device().gpu_id)
 
     parallel = get_parallel()
     if device == "cpu":
@@ -158,6 +165,9 @@ def init_parallel_runtime(
         server_args=server_args,
         gpu_id=get_device().gpu_id,
     )
+
+    if defer_mooncake:
+        maybe_init_shared_mooncake_transfer_engine(gpu_id=get_device().gpu_id)
 
     # Pre-warm NCCL/RCCL/HCCL to eliminate cold-start latency in first request
     # Controlled by --pre-warm-nccl flag (default: enabled on AMD GPUs)
