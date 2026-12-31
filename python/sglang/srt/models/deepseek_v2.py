@@ -2146,6 +2146,21 @@ class DeepseekV2MoE(nn.Module):
         )
 
 
+# The methods that run attention over materialized K/V heads rather than the
+# absorbed latent, so they produce no DSA Top-K.
+_MHA_FORWARD_METHODS = frozenset(
+    {
+        AttnForwardMethod.MHA,
+        AttnForwardMethod.MHA_CHUNKED_KV,
+        AttnForwardMethod.MHA_ONE_SHOT,
+        AttnForwardMethod.MHA_NPU,
+        AttnForwardMethod.MHA_ROCM,
+        AttnForwardMethod.MHA_ONE_SHOT_ROCM,
+        AttnForwardMethod.MHA_CHUNKED_KV_ROCM,
+    }
+)
+
+
 class DeepseekV2AttentionMLA(
     nn.Module,
     DeepseekMHAForwardMixin,
@@ -2209,7 +2224,10 @@ class DeepseekV2AttentionMLA(
         self.kv_cache_dtype = get_model().kv_cache_dtype
 
         # NOTE modification to rope_scaling must be done early enough, b/c e.g. Indexer needs it
-        if rope_scaling:
+        # GLM multimodal checkpoints carry an MRoPE section in the same field;
+        # that layout is selected by the rope factory, not by DeepSeek YaRN.
+        is_mrope = bool(rope_scaling and "mrope_section" in rope_scaling)
+        if rope_scaling and not is_mrope:
             rope_scaling["rope_type"] = "deepseek_yarn"
 
         # For tensor parallel attention
@@ -2250,6 +2268,13 @@ class DeepseekV2AttentionMLA(
         self.skip_topk = None
         self.next_skip_topk = None
         self.indexer = None
+        # GLM LoopLM: a cycle-0 loop slot must run MLA and hand its Top-K to
+        # the paired later-cycle slot (see models/glm_loop).
+        self.loop_force_mla = False
+        self.loop_return_topk = False
+        # GLM LoopLM: the dsa_loop.PaddedQueryBuffer this slot assembles its
+        # MLA query in when the sparse kernel reads a head-padded one.
+        self.loop_query_buffer = None
         if self.use_dsa:
             # Refer: https://arxiv.org/abs/2603.12201 for more details.
             # skip_topk: when True, this layer will skip computation and reuse previous layer's topk indices.
@@ -2327,11 +2352,15 @@ class DeepseekV2AttentionMLA(
                 device=get_device().device,
             )
 
-            if rope_scaling and rope_scaling.get("apply_yarn_scaling", True):
+            if (
+                rope_scaling
+                and not is_mrope
+                and rope_scaling.get("apply_yarn_scaling", True)
+            ):
                 self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
         else:
             self.rotary_emb = None
-        self.use_deepseek_yarn_rope = rope_scaling is not None
+        self.use_deepseek_yarn_rope = rope_scaling is not None and not is_mrope
 
         self.attn_mqa = RadixAttention(
             self.num_local_heads,
@@ -2496,7 +2525,13 @@ class DeepseekV2AttentionMLA(
         self.current_attention_backend = attention_backend
 
         handler = AttentionBackendRegistry.get_handler(attention_backend)
-        return resolve_rocm_forward_method(handler(self, forward_batch))
+        forward_method = resolve_rocm_forward_method(handler(self, forward_batch))
+        if self.loop_force_mla and forward_method in _MHA_FORWARD_METHODS:
+            # A GLM LoopLM loop slot cannot take the backend's batch-level MHA
+            # one-shot: cycle 0 has to run the DSA indexer, and a later cycle
+            # has to read its two cache banks. Only this layer is overridden.
+            return resolve_rocm_forward_method(AttnForwardMethod.MLA)
+        return forward_method
 
     def op_prepare(self, state):
         state.attn_intermediate_state = self.forward_prepare(
@@ -2793,7 +2828,13 @@ class DeepseekV2DecoderLayer(nn.Module):
             rope_theta = config.rope_parameters["rope_theta"]
             assert rope_theta is not None, f"rope_theta not found in config: {config}"
             rope_type = config.rope_parameters.get("rope_type")
-            rope_scaling = config.rope_parameters if rope_type != "default" else None
+            # A default-typed MRoPE still carries the multimodal section/axis
+            # layout the rope factory selects on.
+            rope_scaling = (
+                config.rope_parameters
+                if rope_type != "default" or "mrope_section" in config.rope_parameters
+                else None
+            )
         else:
             rope_theta = config.rope_theta
             rope_scaling = config.rope_scaling

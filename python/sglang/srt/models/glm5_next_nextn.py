@@ -125,7 +125,11 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         if hasattr(raw, "to_dict"):
             raw = raw.to_dict()
         ignored = raw.get("ignore", []) if isinstance(raw, dict) else []
-        n = text_config.num_hidden_layers
+        # Whole-layer exclusions use checkpoint IDs, even for an expanded LoopLM.
+        n = (
+            getattr(text_config, "loop_physical_num_hidden_layers", None)
+            or text_config.num_hidden_layers
+        )
         if any(
             f"{prefix}.{n}.*" in ignored
             for prefix in ("model.layers", "model.language_model.layers")

@@ -124,6 +124,8 @@ class Sm80Int8ExpertCheckpointValidator:
         self.required = {}
         self.local_ids = {}
         self.weight_shapes = {}
+        leaves = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+        seen_parameters = set()
         for prefix, layer in modules:
             method = getattr(layer, "quant_method", None)
             if (
@@ -135,6 +137,18 @@ class Sm80Int8ExpertCheckpointValidator:
                 raise ValueError(
                     "Online weight updates cannot load packed INT8 MegaMoE experts."
                 )
+            # GLM LoopLM exposes later cycles as distinct modules over the
+            # cycle-0 Parameters. Only their owner has checkpoint keys and
+            # runs the quantization postprocess. Never fold a partial tie.
+            parameters = tuple(id(getattr(layer, leaf)) for leaf in leaves)
+            if getattr(layer, "quantized_parameters_are_shared", False) is True:
+                if parameters in seen_parameters:
+                    continue
+                raise ValueError(
+                    f"INT8 MegaMoE shared experts at {prefix} have no matching "
+                    "owner for all weights and scales."
+                )
+            seen_parameters.add(parameters)
             self.layers[prefix] = layer
             layer.w13_weight._sm80_int8_checkpoint_validated = False
             metadata = (
@@ -142,12 +156,7 @@ class Sm80Int8ExpertCheckpointValidator:
                 if layer.uses_expert_location
                 else None
             )
-            for leaf in (
-                "w13_weight",
-                "w2_weight",
-                "w13_weight_scale",
-                "w2_weight_scale",
-            ):
+            for leaf in leaves:
                 name = f"{prefix}.{leaf}"
                 param = getattr(layer, leaf)
                 require_global = getattr(param, "_sglang_require_global_experts", False)

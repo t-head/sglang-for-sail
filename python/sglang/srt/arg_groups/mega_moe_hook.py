@@ -96,6 +96,12 @@ _MINIMAX_M3_ARCHS = (
 )
 
 
+_GLM_LOOP_ARCHS = (
+    "GlmLoopForConditionalGeneration",
+    "GlmLoopForConditionalGenerationNextN",
+)
+
+
 # MoE blocks with no fused-MoE fallback under megamoe.
 MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
     {
@@ -104,6 +110,7 @@ MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
         "GlmMoeDsaForCausalLM",
         "GlmMoeDsaForCausalLMNextN",
         "Glm5NextForConditionalGeneration",
+        *_GLM_LOOP_ARCHS,
         "InternS2PreviewForConditionalGeneration",
         "MellumForCausalLM",
         *_MINIMAX_M3_ARCHS,
@@ -128,6 +135,44 @@ def mega_moe_needs_token_budget(
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 
+def _validate_sm80_glm_loop_runner(
+    server_args: ServerArgs, cfg, model, *, draft: bool
+) -> None:
+    # A NextN runner may use its own loader, checkpoint and quantization even
+    # when its communication backend is inherited from the target.
+    path, fmt = cfg.model_path, cfg.load_format
+    if draft:
+        path = cfg.speculative_draft_model_path or path
+        fmt = cfg.speculative_draft_load_format or fmt
+    connector = parse_connector_type(path)
+    if connector == ConnectorType.INSTANCE or fmt == "remote_instance":
+        raise ValueError(
+            "PPU SM80 INT8 MegaMoE does not support remote instance loading."
+        )
+    if connector or fmt in ("dummy", "remote", "presharded", "sharded_state"):
+        raise ValueError(
+            "GLM-5.4 SM80 INT8 MegaMoE requires an original local INT8 checkpoint."
+        )
+    if draft:
+        from sglang.srt.configs.model_config import ModelConfig
+
+        model = ModelConfig.from_server_args(
+            server_args,
+            model_path=path,
+            model_revision=cfg.speculative_draft_model_revision,
+            is_draft_model=True,
+        )
+    if (
+        model.hf_config.architectures[0] not in _GLM_LOOP_ARCHS
+        or model.quantization != "w8a8_int8"
+        or model.is_fp4_experts
+    ):
+        raise ValueError(
+            "MegaMoE on PPU SM80 requires GLM-5.4 LoopLM or NextN "
+            "with INT8 experts and --quantization w8a8_int8."
+        )
+
+
 def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
     cfg = resolving_view(server_args)
@@ -139,23 +184,46 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     validate_flydsl_decode_capacity(server_args)
     platform = get_platform()
     sm80_int8 = platform.is_sail and platform.device_sm == 80
+    target_megamoe = cfg.moe_a2a_backend == "megamoe"
     remote_instance = parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
-    if sm80_int8 and (remote_instance or cfg.load_format == "remote_instance"):
-        raise ValueError(
-            "PPU SM80 INT8 MegaMoE does not support remote instance loading."
-        )
-    if sm80_int8 and cfg.load_format in ("presharded", "sharded_state"):
-        raise ValueError(
-            "PPU SM80 INT8 MegaMoE does not support postprocessed sharded "
-            "checkpoints. Use --load-format auto or safetensors with the "
-            "original INT8 checkpoint."
-        )
-    if remote_instance:
+    if not sm80_int8 and remote_instance:
         return
-    model_config = model_config_of(server_args)
+    # With a separate LoopLM draft, only the runner that packs INT8 experts
+    # requires an original checkpoint. Keep the target's early loader checks
+    # for all other models and for MegaMoE targets.
+    model_config = None
+    if sm80_int8 and not target_megamoe:
+        model_config = model_config_of(server_args)
+    if sm80_int8 and (
+        target_megamoe or model_config.hf_config.architectures[0] not in _GLM_LOOP_ARCHS
+    ):
+        if remote_instance or cfg.load_format == "remote_instance":
+            raise ValueError(
+                "PPU SM80 INT8 MegaMoE does not support remote instance loading."
+            )
+        if cfg.load_format in ("presharded", "sharded_state"):
+            raise ValueError(
+                "PPU SM80 INT8 MegaMoE does not support postprocessed sharded "
+                "checkpoints. Use --load-format auto or safetensors with the "
+                "original INT8 checkpoint."
+            )
+    if model_config is None:
+        model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
     if sm80_int8:
-        if not (
+        if model_arch in _GLM_LOOP_ARCHS:
+            if target_megamoe:
+                _validate_sm80_glm_loop_runner(
+                    server_args, cfg, model_config, draft=False
+                )
+            if draft_megamoe or (
+                getattr(cfg, "speculative_algorithm", None)
+                and getattr(cfg, "speculative_moe_a2a_backend", None) is None
+            ):
+                _validate_sm80_glm_loop_runner(
+                    server_args, cfg, model_config, draft=True
+                )
+        elif not (
             (
                 model_arch
                 in (
@@ -375,6 +443,23 @@ def validate_mega_moe_token_budget(
         local_chunked_prefill_size = (
             prefill_tokens + token_partition_size - 1
         ) // token_partition_size
+        if require_eager_decode_bound and model_label in _GLM_LOOP_ARCHS:
+            # Match CP physical padding. One short sequence can disable
+            # zigzag for the full batch. Interleave only skips short batches.
+            zigzag = cfg.cp_strategy == "zigzag"
+            token_alignment = token_partition_size * (2 if zigzag else 1)
+            unsharded = (
+                prefill_tokens
+                if zigzag
+                else min(prefill_tokens, token_partition_size - 1)
+            )
+            padded = (
+                ceil_align(local_chunked_prefill_size, token_alignment)
+                if prefill_tokens >= token_alignment
+                else 0
+            )
+            local_chunked_prefill_size = max(padded, unsharded)
+            token_alignment = 1
     elif attn_dp_enabled_of(cfg):
         token_partition_size = cfg.attn_dp_size
         token_partition_name = "attn_dp_size (already applied)"

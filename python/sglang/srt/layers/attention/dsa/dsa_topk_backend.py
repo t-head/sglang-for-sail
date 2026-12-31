@@ -654,6 +654,8 @@ def _topk_transform_v2_packed(
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if num_rows == 0:
+        return out
     topk_transform_packed_v2(
         logits,
         lengths,

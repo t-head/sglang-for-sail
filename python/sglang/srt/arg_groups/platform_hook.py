@@ -45,11 +45,17 @@ def handle_ppu_backends(server_args: Any):
     # DSA FlashMLA decode compute stays non-FP8 on PPU by default.
     if not envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.is_set():
         envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.set(False)
-    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    if is_deepseek_dsa(model_config_of(server_args).hf_config):
-        if cfg.dsa_decode_backend is None:
+    hf_config = model_config_of(server_args).hf_config
+    if is_deepseek_dsa(hf_config):
+        # Repeated LoopLM selects its paired backends in the model override.
+        text_config = getattr(hf_config, "text_config", hf_config)
+        loop_owns_defaults = (
+            is_glm_loop_config(hf_config) and text_config.loop_cycles > 1
+        )
+        if cfg.dsa_decode_backend is None and not loop_owns_defaults:
             declare_resolution(
                 server_args,
                 "_handle_ppu_backends",
@@ -84,10 +90,9 @@ def handle_ppu_backends(server_args: Any):
     # Disable shared experts fusion for mxfp4: those models use a different
     # quant method for routed experts and shared experts, so the fused
     # shared-expert path cannot run.
-    from sglang.srt.arg_groups.model_override_base import model_config_of
     from sglang.srt.configs.quant_utils import get_quantization_config
 
-    quant_method = get_quantization_config(model_config_of(server_args).hf_config)
+    quant_method = get_quantization_config(hf_config)
     if quant_method == "mxfp4":
         declare_resolution(
             server_args,
@@ -395,6 +400,16 @@ def _draft_flashmla_reads_target_fp8_pool(view: Any) -> bool:
     return True
 
 
+def _sail_dsa_rope_head_dim(view: Any):
+    # LoopLM keeps the DSA dimensions on the nested text configuration.
+    # Keep the top-level lookup for existing flat configurations.
+    model = model_config_of(view)
+    hf_config = model.hf_config
+    if getattr(hf_config, "model_type", None) == "glm_loop":
+        return getattr(model, "qk_rope_head_dim", None)
+    return getattr(hf_config, "qk_rope_head_dim", None)
+
+
 @register_post_process
 def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
     if not get_platform().is_sail or view.kv_cache_dtype not in (
@@ -459,7 +474,7 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         and not getattr(view, "enable_mixed_chunk", False)
         and not getattr(view, "enable_hisparse", False)
         and not getattr(view, "enable_pdmux", False)
-        and getattr(model_config_of(view).hf_config, "qk_rope_head_dim", None) == 64
+        and _sail_dsa_rope_head_dim(view) == 64
         and view.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
         and view.dsa_decode_backend == "flashmla_kv"
         # The draft-flashmla incompatibility below stays in force: SailFlashMLA

@@ -1,0 +1,93 @@
+# GLM-5.4 LoopLM on PPU
+
+GLM-5.4 shares weights between loop cycles. Each later cycle attends to
+the first cycle's selected tokens and its own sliding window. Use a local
+checkpoint with the original layer numbering, including NextN weights
+when using speculative decoding.
+
+Repeated cycles need a full checkpoint at startup. Dummy loading, online
+weight updates and asynchronous expert rebalancing cannot preserve shared
+layer state. Use synchronous EPLB for shared experts. Set both attention
+phases to DSA if specifying per-phase overrides.
+
+## MXFP4 with BF16 KV on eight SM89 devices
+
+Use MXFP4 routed experts and per-channel FP8 dense weights. The example
+uses DeepEP and a PPU FlashMLA build with BF16 dual-cache sparse decode.
+Use `flashmla_sparse` for both phases to run the reference path.
+
+```bash
+MODEL_PATH=/path/to/glm-5.4-mxfp4
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+python3 -m sglang.launch_server \
+  --model-path "$MODEL_PATH" --host 127.0.0.1 --port 30000 \
+  --tp-size 8 --dp-size 1 --attn-dp-size 8 --enable-dp-lm-head \
+  --ep-size 8 --moe-a2a-backend deepep --attention-backend dsa \
+  --kv-cache-dtype bfloat16 --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv --page-size 64 \
+  --mem-fraction-static 0.9 --max-running-requests 160 \
+  --cuda-graph-bs-decode 1 2 4 8 16 24 32 \
+  --disable-prefill-cuda-graph --disable-radix-cache --disable-custom-all-reduce \
+  --disable-shared-experts-fusion --trust-remote-code \
+  --reasoning-parser glm45 --tool-call-parser glm47
+```
+
+BF16 `flashmla_kv` requires 64 query heads per attention rank, 576 values
+per cache row, 64-token pages and an unpooled DSA index. To exercise NextN,
+append `--speculative-algorithm EAGLE --speculative-num-steps 3`,
+`--speculative-eagle-topk 1 --speculative-num-draft-tokens 4` and
+`--speculative-attention-mode decode` to the server command.
+
+## Long prompts on 16 PPU 810E devices with INT8 MegaMoE
+
+Use a local GLM-5.4 W8A8 checkpoint with per-channel expert scales and a
+PPU DeepGEMM build with `int8_int8_mega_moe`. Start from the original INT8
+checkpoint. MegaMoE packs the routed experts in place at load time, so this
+path does not support online weight updates or prepacked checkpoints.
+
+```bash
+MODEL_PATH=/path/to/glm-5.4-w8a8-int8
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=4096
+export DG_MEGAMOE_SCATTER_WAIT=1
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0 SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+  --model-path "$MODEL_PATH" --host 127.0.0.1 --port 30541 \
+  --tp-size 16 --ep-size 16 --quantization w8a8_int8 --load-format auto --trust-remote-code \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_sparse \
+  --kv-cache-dtype bfloat16 --chunked-prefill-size 32768 --disable-prefill-cuda-graph \
+  --disable-radix-cache --disable-custom-all-reduce --disable-shared-experts-fusion \
+  --disable-overlap-schedule --num-continuous-decode-steps 1 --deepep-mode auto \
+  --enforce-disable-flashinfer-allreduce-fusion --enable-metrics --moe-a2a-backend megamoe \
+  --reasoning-parser glm45 --tool-call-parser glm47 --dist-timeout 24000 --watchdog-timeout 24000 \
+  --enable-prefill-cp --attn-cp-size 16 --cp-strategy interleave \
+  --mem-fraction-static 0.85 --max-prefill-tokens 16384 --max-running-requests 16 \
+  --cuda-graph-max-bs-decode 16
+```
+
+CP16 splits a 32,768-token chunk into 2,048 rows per rank. The 4,096-row
+limit leaves headroom for each forward pass. Each rank still stores the
+entire prompt's KV. MegaMoE reserves its symmetric buffer before the server
+sizes the KV pools. An oversized buffer can therefore cause
+`Request prompt exceeds the KV memory budget` even when the device reports
+free memory.
+
+Check `full size` in `SWAKVPool mem usage` on each rank. Allow space for the
+prompt, output, page alignment and other active requests.
+
+Check the available KV capacity after warmup. Test 64,000, 65,536 and
+100,000 input tokens one request at a time, with room for the output.
+The per-rank MegaMoE limit covers physical rows in a forward pass, including
+padding. Recalculate it before changing the chunk size, CP degree, batch
+limit or speculative settings.
+
+## Limitations
+
+Use a single pipeline stage and local KV banks. Repeated cycles do not
+support HiSparse, unified memory, hierarchical caching or disaggregated
+prefill and decode in this implementation. Prefill CP uses interleaved
+queries with complete KV layers on each rank. Keep draft Top-K at one.
