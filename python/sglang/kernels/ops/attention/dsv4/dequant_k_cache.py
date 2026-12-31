@@ -204,13 +204,33 @@ def dequantize_k_cache_paged_v41(
             raise ValueError("E4M3 workspace rows must be contiguous")
         if n > 1 and out.stride(0) < 512:
             raise ValueError("E4M3 rows must not overlap")
-        if n:
-            _gather_uniform_fp8[(n,)](
-                quant_k_cache.view(torch.float8_e4m3fn),
-                ids.contiguous(),
-                out,
-                out.stride(0),
+        if not n:
+            return out
+        ids = ids.contiguous()
+        if out.dtype == torch.float8_e4m3fn and is_sail_runtime():
+            # Both the pointers and the outer strides must allow a word view.
+            alignment = (
+                quant_k_cache.data_ptr()
+                | out.data_ptr()
+                | out.stride(0)
+                | out.stride(1)
             )
+            if alignment % 4 == 0:
+                size = 8 if alignment % 8 == 0 else 4
+                dtype = torch.int64 if size == 8 else torch.int32
+                _gather_uniform_fp8_raw_pairs[(triton.cdiv(n, 2),)](
+                    quant_k_cache.view(dtype),
+                    ids,
+                    out.view(dtype),
+                    n,
+                    out.stride(0) // size,
+                    WORDS=512 // size,
+                    num_warps=1,
+                )
+                return out
+        _gather_uniform_fp8[(n,)](
+            quant_k_cache.view(torch.float8_e4m3fn), ids, out, out.stride(0)
+        )
         return out
     assert layout.encoding in (KVLayout.V41, KVLayout.V41_FP4), layout
     if is_hip_runtime():
@@ -433,6 +453,30 @@ def _dequantize_k_cache_paged_kernel(
         rope_data,
         mask=tmask[:, None],
     )
+
+
+@triton.jit(do_not_specialize=["N", "STRIDE"])
+def _gather_uniform_fp8_raw_pairs(CACHE, IDS, OUT, N, STRIDE, WORDS: tl.constexpr):
+    # Finite E4M3 bytes are unchanged by the BF16 round trip. On SAIL the
+    # sole exception is negative NaN (0xff), which becomes 0x7f.
+    rows = tl.program_id(0).to(tl.int64) * 2 + tl.arange(0, 2)
+    valid = rows < N
+    ids = tl.load(IDS + rows, mask=valid, other=0).to(tl.int64)
+    cols = tl.arange(0, WORDS)
+    values = tl.load(
+        CACHE + ids[:, None] * WORDS + cols[None, :], mask=valid[:, None], other=0
+    )
+    if WORDS == 64:
+        u = values.to(tl.uint64)
+        lo7 = u & 0x7F7F7F7F7F7F7F7F
+        hi1 = u & 0x8080808080808080
+        u = u ^ ((lo7 + 0x0101010101010101) & hi1)
+    else:
+        u = values.to(tl.uint32)
+        lo7 = u & 0x7F7F7F7F
+        hi1 = u & 0x80808080
+        u = u ^ ((lo7 + 0x01010101) & hi1)
+    tl.store(OUT + rows[:, None] * STRIDE + cols[None, :], u, mask=valid[:, None])
 
 
 @triton.jit(do_not_specialize=["STRIDE"])

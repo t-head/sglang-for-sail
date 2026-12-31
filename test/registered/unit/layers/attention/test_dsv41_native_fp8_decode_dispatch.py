@@ -74,6 +74,7 @@ def test_mega_fp8_dispatch_checks_prefill_capability(
         extra_indices=None,
         extra_topk_lengths=None,
         forward_batch=batch,
+        compress_ratio=0,
     )
     with (
         base.envs.SGLANG_OPT_DSV41_MEGA_FP8.override(enabled),
@@ -382,6 +383,57 @@ def test_reject_unsupported_uniform_swa_replay(
         pytest.raises(ValueError, match=f"{mode}-swa-bounded-replay"),
     ):
         hook.validate_deepseek_v41_features(cfg)
+
+
+@pytest.mark.parametrize("rows", [32, 256, 1024])
+def test_verify_snapshot_lifetime(rows):
+    from sglang.kernels.ops import attention
+    from sglang.srt.layers.attention import deepseek_v4_mega_backend as mega
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    b = object.__new__(mega.DeepseekV4MegaAttnBackend)
+    b.native_fp8 = True
+    b.model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_source_layer_ids=[0, 2])
+        )
+    )
+    b.forward_metadata = SimpleNamespace()
+    fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+    q = torch.empty(rows, 64, 512, dtype=torch.bfloat16)
+    cache = torch.empty(2, 128, 1, 512, dtype=torch.float8_e4m3fn)
+    sw = torch.empty(rows, 128, dtype=torch.int32)
+    ids = torch.empty(rows, 512, dtype=torch.int32)
+    lens = torch.ones(rows, dtype=torch.int32)
+
+    def call(i):
+        return b._native_verify_sparse_rows(
+            q, i, fb, 2, cache, cache, sw, ids, lens, lens
+        )
+
+    with (
+        mock.patch.object(attention, "flash_mla_interface", create=True) as api,
+        mock.patch.object(
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=7)
+        ) as stream,
+    ):
+        api.native_fp8_row_capture.return_value = (123, object)
+        assert call(0) is None
+        api.native_fp8_row_capture.assert_not_called()
+        q = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+        r0, r1, r2, r3 = [call(i) for i in range(4)]
+        assert r0 is not None and r0 is r1 and r1 is not r2 and r2 is r3
+        ids = ids.clone()
+        r4 = call(4)
+        assert r4 is not r3
+        api.native_fp8_row_capture.return_value = (124, object)
+        r5 = call(5)
+        assert r5 is not r4 and call(7) is not r5
+        r8 = call(8)
+        stream.return_value.cuda_stream = 8
+        assert call(9) is not r8
+        api.native_fp8_row_capture.return_value = (0, None)
+        assert call(10) is None
 
 
 if __name__ == "__main__":

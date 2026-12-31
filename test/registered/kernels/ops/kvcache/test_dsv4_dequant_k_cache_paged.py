@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4 as dequantize_k_cache_paged,
 )
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.kvcache.dsv4_dequant import (
     dequantize_k_cache_paged_cuda,
     dequantize_k_cache_paged_v2_cuda,
@@ -542,6 +543,61 @@ class TestDequantKCachePagedVectorized(CustomTestCase):
                 self.assertBitsEqual(actual, expected, f"large cache tpt={tpt}")
         del cache
         torch.cuda.empty_cache()
+
+
+@unittest.skipUnless(is_sail() and torch.cuda.is_available(), "requires SAIL PPU")
+class TestUniformFP8Gather(CustomTestCase):
+    def test_e4m3_gather_into_padded_slice(self):
+        ids = [63, 64, 129, 0, 64]
+        self._check_padded_gather(ids)
+        for n in (32767, 32768, 32769):
+            with self.subTest(num_tokens=n):
+                self._check_padded_gather((ids * (n // len(ids) + 1))[:n])
+
+    def _check_padded_gather(self, ids):
+        page_size = 64
+        n = len(ids)
+        # Distinguish rows and columns, using only finite, exactly represented values.
+        rows = torch.arange(3 * page_size, dtype=torch.int32)[:, None]
+        cols = torch.arange(512, dtype=torch.int32)[None, :]
+        values = ((rows * 31 + cols * 7) % 127 - 63).float() / 8
+        quant = values.to(torch.float8_e4m3fn)
+        cache = quant.view(torch.uint8).reshape(3, page_size * 512).cuda()
+        expected = (
+            quant.to(torch.bfloat16)[ids].to(torch.float8_e4m3fn).view(torch.uint8)
+        )
+        for dtype in (torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                table_storage = torch.zeros(2 * n, dtype=dtype, device="cuda")
+                table = table_storage[::2]
+                table.copy_(torch.tensor(ids, dtype=dtype, device="cuda"))
+                self.assertFalse(table.is_contiguous())
+                storage = torch.full(
+                    (n + 2, 528), 0xA5, dtype=torch.uint8, device="cuda"
+                )
+                out = storage[1 : n + 1, :512].unsqueeze(1).view(torch.float8_e4m3fn)
+                self.assertIs(
+                    dequantize_k_cache_paged(
+                        cache, table, page_size, out=out, layout=KVLayout.UNIFORM_FP8
+                    ),
+                    out,
+                )
+                expected_storage = torch.full((n + 2, 528), 0xA5, dtype=torch.uint8)
+                expected_storage[1 : n + 1, :512] = expected
+                self.assertTrue(torch.equal(storage.cpu(), expected_storage))
+
+                empty = out[:0]
+                self.assertIs(
+                    dequantize_k_cache_paged(
+                        cache,
+                        table[:0],
+                        page_size,
+                        out=empty,
+                        layout=KVLayout.UNIFORM_FP8,
+                    ),
+                    empty,
+                )
+                self.assertTrue(torch.equal(storage.cpu(), expected_storage))
 
 
 if __name__ == "__main__":

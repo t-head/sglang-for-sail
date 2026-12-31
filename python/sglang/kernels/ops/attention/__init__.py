@@ -81,6 +81,22 @@ for _mod, _fn in _TRITON_KERNELS:
     _register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_kernel(
+    KernelSpec(
+        op="attention.compact_paged_swa_indices",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels:compact_paged_swa_indices",
+        # Paged tail compaction is enabled only for SAIL MegaAttention.
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), require_sail=True
+                )
+            }
+        ),
+    )
+)
+
 for _fn in (
     "sail_uniform_verify_layout",
     "sail_prepare_indexer_rows",

@@ -3499,6 +3499,13 @@ class DeepseekV4AttnBackend(
             paged_swa=paged_swa,
             query_lens_cpu=query_lens_cpu,
             swa_first=swa_first,
+            compact_paged_swa=(
+                swa_first
+                and paged_swa is not None
+                and num_queries == num_qo_tokens
+                and tail.cp_metadata is None
+                and tail.scatter_indices is None
+            ),
         )
 
     @staticmethod
@@ -5073,6 +5080,8 @@ class DeepseekV4AttnBackend(
             if cos_sin_cache is not None:
                 return self._forward_mega_decode(
                     forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    compress_ratio=compress_ratio,
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),

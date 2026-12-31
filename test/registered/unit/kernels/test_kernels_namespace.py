@@ -200,6 +200,30 @@ def test_sail_verify_meta_helpers_require_sail_sm89(op):
     assert not spec.is_available(_HIP)
 
 
+def test_compact_paged_swa_indices_requires_sail_mega_attention():
+    spec = K.registry.get_backend(
+        "attention.compact_paged_swa_indices", KernelBackend.TRITON
+    )
+    assert (
+        spec.target
+        == "sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels:compact_paged_swa_indices"
+    )
+    module, name = spec.target.split(":", 1)
+    assert name in _module_level_names(module)
+    assert spec.is_available(_SM89_SAIL)
+    for platform in (_CPU, _HIP, _SM89, _SM90):
+        assert not spec.is_available(platform)
+    for major in (8, 9):
+        assert not spec.is_available(
+            PlatformInfo(
+                device_type="cuda",
+                cuda_arch_major=major,
+                cuda_arch_minor=0,
+                is_sail=True,
+            )
+        )
+
+
 def test_unknown_op_or_backend_raises():
     with pytest.raises(KeyError):
         K.select_kernel("does_not.exist")
@@ -568,6 +592,7 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.attention.dllm_kv_pack', "
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
+        "'sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels', "
         "'sglang.kernels.ops.attention.gemma_qkv_norm_rope', "
         "'sglang.kernels.ops.layernorm.rmsnorm_fanout', "
         "'sglang.kernels.ops.speculative.row_argmax')) or any("

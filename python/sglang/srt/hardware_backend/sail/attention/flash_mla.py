@@ -415,6 +415,7 @@ def flash_mla_mega_decode(
     use_legacy: bool = True,
     bf16_output: bool = False,
     use_fp8_compute: bool = False,
+    sparse_rows=None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """MegaAttention decode over a paged cache: (out, out_sf, lse)."""
     _mega = _load_mega()
@@ -428,6 +429,10 @@ def flash_mla_mega_decode(
                 "Native FP8 MegaAttention requires a compatible SAIL wheel"
             )
         fixed["use_fp8_compute"] = True
+        if sparse_rows is not None:
+            fixed["sparse_rows"] = sparse_rows
+    elif sparse_rows is not None:
+        raise ValueError("Sparse row snapshots require native FP8 MegaAttention")
     n_wv_group = q.shape[1] // 8
     if use_fp8_compute and q.dtype == torch.float8_e4m3fn:
         q = q.view(q.shape[0], 32, 64, 16)
