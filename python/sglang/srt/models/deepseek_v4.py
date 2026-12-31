@@ -5233,7 +5233,9 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             return y, post, comb, norm is not None
 
-        if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
+        # FlashInfer and the large-prefill shortcut both require TF32 prenorm.
+        allow_tf32 = not (_is_sail and get_platform().device_sm == 90)
+        if allow_tf32 and envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
             y, post, comb = _flashinfer_hc_pre(
                 x,
                 hc_fn,
@@ -5288,6 +5290,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         if (
             envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get()
             and not _is_hip
+            and allow_tf32
             and x.shape[0] >= _HC_PRENORM_DEEPGEMM_MIN_TOKENS
         ):
             from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
@@ -7320,13 +7323,19 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if _is_npu or _is_xpu:
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
             None,
         )
         if layer is None:
+            return
+
+        warm_stats = (
+            _is_sail and get_platform().device_sm == 90 and layer.attn_hc is not None
+        )
+        if not warm_stats and not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
             return
 
         from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
@@ -7337,36 +7346,55 @@ class DeepseekV4ForCausalLM(
             dtype=torch.bfloat16,
             device=layer.hc_attn_fn.device,
         )
-        prewarm_mhc_pre(
-            # Template carrying dtype/device; buckets allocate their own sizes.
-            residual=residual,
-            fn=layer.hc_attn_fn,
-            hc_scale=layer.hc_attn_scale,
-            hc_base=layer.hc_attn_base,
-            rms_eps=layer.rms_norm_eps,
-            hc_pre_eps=layer.hc_eps,
-            hc_sinkhorn_eps=layer.hc_eps,
-            hc_post_mult_value=MHC_POST_MULT_VALUE,
-            sinkhorn_repeat=layer.hc_sinkhorn_iters,
-            n_splits=1,
-            n_splits_pre=32,
-            norm_weight=layer.input_layernorm.weight.data,
-            norm_eps=layer.input_layernorm.variance_epsilon,
-        )
-        mhc_post(
-            x=residual.new_zeros((1, layer.hidden_size)),
-            residual=residual,
-            post_layer_mix=torch.zeros(
-                (1, layer.hc_mult, 1),
-                dtype=torch.float32,
-                device=residual.device,
-            ),
-            comb_res_mix=torch.zeros(
-                (1, layer.hc_mult, layer.hc_mult),
-                dtype=torch.float32,
-                device=residual.device,
-            ),
-        )
+        if warm_stats:
+            # V4.1 predicts coefficients independently. Exercise the same dispatch
+            # as forward, including both BF16x3 BLOCK_M specializations.
+            with torch.inference_mode():
+                _, post, comb = mhc.mix_stats(layer.attn_hc, residual)
+                mhc.post(
+                    layer.attn_hc.cfg,
+                    residual.new_zeros((1, layer.hidden_size)),
+                    residual,
+                    post,
+                    comb,
+                )
+                if layer.attn_hc.bf16_parts is not None:
+                    for rows in (1024, 4096):
+                        mhc.mix_stats(
+                            layer.attn_hc,
+                            residual.new_zeros((rows, layer.hc_mult, layer.hidden_size)),
+                        )
+        else:
+            prewarm_mhc_pre(
+                # Template carrying dtype/device; buckets allocate their own sizes.
+                residual=residual,
+                fn=layer.hc_attn_fn,
+                hc_scale=layer.hc_attn_scale,
+                hc_base=layer.hc_attn_base,
+                rms_eps=layer.rms_norm_eps,
+                hc_pre_eps=layer.hc_eps,
+                hc_sinkhorn_eps=layer.hc_eps,
+                hc_post_mult_value=MHC_POST_MULT_VALUE,
+                sinkhorn_repeat=layer.hc_sinkhorn_iters,
+                n_splits=1,
+                n_splits_pre=32,
+                norm_weight=layer.input_layernorm.weight.data,
+                norm_eps=layer.input_layernorm.variance_epsilon,
+            )
+            mhc_post(
+                x=residual.new_zeros((1, layer.hidden_size)),
+                residual=residual,
+                post_layer_mix=torch.zeros(
+                    (1, layer.hc_mult, 1),
+                    dtype=torch.float32,
+                    device=residual.device,
+                ),
+                comb_res_mix=torch.zeros(
+                    (1, layer.hc_mult, layer.hc_mult),
+                    dtype=torch.float32,
+                    device=residual.device,
+                ),
+            )
         torch.cuda.synchronize()
         compile_secs = time.perf_counter() - tic
         # Runs before init_memory_pool(); don't let transients skew pool sizing.

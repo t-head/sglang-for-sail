@@ -224,6 +224,10 @@ pass_configs = {
 
 
 def _use_deep_gemm_hc_prenorm() -> bool:
+    # Both standalone and fused TileLang pre call DeepGEMM's TF32 kernel.
+    # V900P uses BF16x3 for independent stats and TileLang otherwise.
+    if is_sail() and get_device_sm() == 90:
+        return False
     if is_hip() or not envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get():
         return False
 
@@ -1129,10 +1133,7 @@ def mhc_pre(
         )
 
     if _use_deep_gemm_hc_prenorm():
-        # Split-k capability differs across PPU deep_gemm builds: only pre-SM90
-        # PPU (e.g. SM80) lacks split-k support in tf32_hc_prenorm_gemm, so
-        # n_splits must stay 1 there. PPU SM90 supports split-k like CUDA and
-        # falls through to the regular heuristic below.
+        # Older PPU builds only support a single TF32 split.
         if is_sail() and get_device_sm() < 90:
             assert n_splits == 1, (
                 "PPU version deep_gemm.tf32_hc_prenorm_gemm doesn't support split-k"
@@ -1164,7 +1165,7 @@ def mhc_pre(
             assert n_splits == 1
             if hc_hidden_size == 16384:
                 hidden_block = 256
-            elif hc_hidden_size == 28672:
+            elif hc_hidden_size in (20480, 28672):
                 hidden_block = 128
             elif hc_hidden_size == 14336:
                 # 14336 = 4 * 3584 (xing4_0). hidden_block=256 -> 14336/256=56.
@@ -1173,7 +1174,8 @@ def mhc_pre(
                 hidden_block = 256
             else:
                 raise NotImplementedError(
-                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672, 14336}}, "
+                    "mhc_pre splitk kernel only supports hc_hidden_size in "
+                    "{14336, 16384, 20480, 28672}, "
                     f"got {hc_hidden_size}"
                 )
             kernel_0 = mhc_pre_gemm_sqrsum_splitk_kernel(
@@ -1750,9 +1752,7 @@ def mhc_fused_post_pre(
         tile_n = 2 if num_tokens < 8 else 3
         n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
     elif is_sail() and get_device_sm() < 90 and _use_deep_gemm_hc_prenorm():
-        # Only pre-SM90 PPU (e.g. SM80) builds of deep_gemm lack split-k support
-        # in tf32_hc_prenorm_gemm; force a single split there. PPU SM90 supports
-        # split-k and takes the heuristic in the else branch, same as CUDA.
+        # Older PPU builds only support a single TF32 split.
         n_splits = 1
     else:
         n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
@@ -2738,7 +2738,10 @@ def hc_mix_stats_sinkhorn_bf16x3(
 ):
     m, k = x.shape
     mix = (2 + hc_mult) * hc_mult
-    hopper_medium = get_platform().is_sm90 and 32 <= m < 4096
+    platform = get_platform()
+    hopper_medium = (
+        platform.is_sm90 or (platform.is_sail and platform.device_sm == 90)
+    ) and 32 <= m < 4096
     if decode_grid:
         slices, block_m = 64, 64
     else:

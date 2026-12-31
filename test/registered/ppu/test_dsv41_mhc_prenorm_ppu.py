@@ -33,11 +33,14 @@ class TestMhcPrenormPPU(CustomTestCase):
             raise unittest.SkipTest("PPU is required")
         from sglang.srt.utils import get_device_sm, is_sail
 
-        if not is_sail() or get_device_sm() // 10 != 8:
+        cls.sm = get_device_sm() if is_sail() else 0
+        if cls.sm // 10 != 8 and cls.sm != 90:
             raise unittest.SkipTest("SAIL SM89+ is required")
         cls.torch = torch
 
     def require_tf32(self):
+        if self.sm == 90:
+            self.skipTest("V900P uses BF16x3")
         from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 
         if not ENABLE_JIT_DEEPGEMM:
@@ -134,7 +137,7 @@ class TestMhcPrenormPPU(CustomTestCase):
         from sglang.srt.layers.deep_gemm_wrapper import entrypoint
 
         if not ppu_single_call_hc_prenorm_supported():
-            self.skipTest("PPU SM89 or SM90 is required")
+            self.skipTest("PPU SM89 is required")
         for rows in (1024, 4096, 16384):
             with self.subTest(rows=rows):
                 x, fn, scale, base = self.make_inputs(rows)
@@ -148,6 +151,56 @@ class TestMhcPrenormPPU(CustomTestCase):
                     )
                 gemm.assert_called_once()
                 self.assert_triplet_close(actual, self.reference(x, fn, scale, base))
+
+    def test_v900p_prewarm(self):
+        if self.sm != 90:
+            self.skipTest("V900P is required")
+        from sglang.kernels.ops.layernorm import mhc as kernels
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.sail.attention import (  # noqa: F401
+            ppu_mhc_prenorm_hooks,
+        )
+        from sglang.srt.models import deepseek_v4 as model
+        from sglang.srt.models import deepseek_v4_mhc as mhc
+        from sglang.srt.plugins.hook_registry import HookRegistry
+
+        HookRegistry.apply_hooks()
+        _, fn, scale, base = self.make_inputs(1)
+        hc = mhc.HcSubLayer(
+            mhc.HcConfig(HC, ITERS, EPS, RMS_EPS, HIDDEN, True, False),
+            fn,
+            scale,
+            base,
+            None,
+            bf16_parts=kernels.split_bf16_hc_weight(fn),
+        )
+        layer = SimpleNamespace(
+            attn_hc=hc, hc_mult=HC, hidden_size=HIDDEN, hc_attn_fn=fn
+        )
+        runner = SimpleNamespace(
+            model=SimpleNamespace(layers=[layer]), _mhc_prewarmed_at_load=False
+        )
+        with (
+            envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.override(True),
+            patch.object(model, "DeepseekV4DecoderLayer", SimpleNamespace),
+            patch.object(model, "get_parallel") as parallel,
+            patch.object(mhc, "post"),
+            patch.object(kernels, "prewarm_mhc_pre") as generic,
+            patch.object(
+                kernels,
+                "hc_mix_stats_sinkhorn_bf16x3",
+                wraps=kernels.hc_mix_stats_sinkhorn_bf16x3,
+            ) as project,
+        ):
+            self.assertFalse(kernels._use_deep_gemm_hc_prenorm())
+            for _ in range(2):
+                model.DeepseekV4ForCausalLM._prewarm_mhc_kernels(runner)
+            generic.assert_not_called()
+            self.assertEqual(
+                [call.args[0].shape[0] for call in project.call_args_list], [1024, 4096]
+            )
+            parallel.return_value.tp_group.barrier.assert_called_once()
 
     def test_v900p_attention_and_ffn_bf16x3(self):
         from sglang.kernels.ops.layernorm import mhc as kernels
