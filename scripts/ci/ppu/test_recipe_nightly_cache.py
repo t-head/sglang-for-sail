@@ -178,6 +178,10 @@ class NightlyCacheTest(unittest.TestCase):
             ["${{ job.workflow_sha }}", "refs/heads/sail_ci_cd", BACKEND_SHA],
         )
         self.assertTrue(all(x["persist-credentials"] == "false" for x in checkouts))
+        component = checkouts[1]
+        self.assertEqual(component["repository"], "t-head/sglang-for-sail")
+        self.assertEqual(component["sparse-checkout"], "scripts/ci/ppu/deepgemm")
+        entry = f"{component['path']}/{component['sparse-checkout']}/snapshot_pod.py"
         steps = {s["id"]: s for s in maintenance["steps"] if "id" in s}
         self.assertIn("steps.store.outputs.eligible == 'true'", steps["approve"]["if"])
         self.assertIn("steps.approve.outputs.publish == 'true'", steps["publish"]["if"])
@@ -192,5 +196,5 @@ class NightlyCacheTest(unittest.TestCase):
                 spec["host_volumes"], "${{ steps.store.outputs." + mount + " }}"
             )
             self.assertEqual(spec["image"], "${{ steps.store.outputs.image }}")
-            self.assertTrue(spec["command"].endswith("snapshot_pod.py " + role))
+            self.assertTrue(spec["command"].endswith(f" {entry} {role}"))
             self.assertNotIn("model_filter", spec["command"])
