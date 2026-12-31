@@ -1332,6 +1332,23 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             self.assertFalse(result["selection"], change)
             self.assertEqual(result["matrix"], "", change)
 
+    def test_policy_gate_runs_for_every_ci_branch_pr(self):
+        workflow = yaml.load(
+            (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
+            Loader=WorkflowLoader,
+        )
+        self.assertEqual(workflow["on"]["pull_request"]["branches"], ["sail_ci_cd"])
+        self.assertNotIn("paths", workflow["on"]["pull_request"])
+        gate = workflow["jobs"]["policy-gate"]
+        self.assertEqual(gate["name"], "PPU CI policy gate")
+        self.assertEqual(gate["needs"], "test-selection")
+        self.assertIn("always()", gate["if"])
+        self.assertIn("github.base_ref == 'sail_ci_cd'", gate["if"])
+        self.assertEqual(
+            gate["steps"][0]["env"]["RESULT"], "${{ needs.test-selection.result }}"
+        )
+        self.assertIn('"$RESULT" != success', gate["steps"][0]["run"])
+
     def test_review_scope_is_independent_of_ppu_executor_support(self):
         selection = yaml.load(
             (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),

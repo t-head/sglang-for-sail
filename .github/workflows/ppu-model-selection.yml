@@ -12,23 +12,6 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, edited]
   pull_request:
     branches: [sail_ci_cd]
-    paths:
-      - '.github/workflows/ppu-model-selection.yml'
-      - '.github/workflows/pr-test-ppu.yml'
-      - '.github/workflows/ppu-approval.yml'
-      - '.github/workflows/ppu-review-recovery.yml'
-      - '.github/workflows/slash-command-handler.yml'
-      - 'scripts/ci/ppu/ppu_review_recovery.cjs'
-      - 'scripts/ci/ppu/ppu_reuse.cjs'
-      - 'scripts/ci/ppu/ppu_refresh.cjs'
-      - 'scripts/ci/ppu/test_ppu_refresh.cjs'
-      - 'scripts/ci/ppu/ppu_approval.cjs'
-      - 'scripts/ci/ppu/*copilot_*.py'
-      - 'scripts/ci/ppu/test_workflow_triggers.py'
-      - 'scripts/ci/ppu/*model_sanity*'
-      - 'scripts/ci/ppu/ppu_pr_result.cjs'
-      - 'scripts/ci/ppu/ppu_targets.cjs'
-      - 'scripts/ci/ppu/test_ppu_approval.cjs'
 
 permissions:
   contents: read
@@ -144,3 +127,19 @@ jobs:
       - run: PYTHONPATH=release/scripts/ci/ppu python3 -B -m unittest discover -s scripts/ci/ppu -p test_pr_model_sanity.py
       - run: node --test scripts/ci/ppu/test_ppu_approval.cjs
       - run: node --test scripts/ci/ppu/test_ppu_refresh.cjs
+
+  policy-gate:
+    name: PPU CI policy gate
+    needs: test-selection
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'sail_ci_cd' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful policy tests
+        env:
+          RESULT: ${{ needs.test-selection.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error::PPU policy tests did not pass: $RESULT"
+            exit 1
+          fi
