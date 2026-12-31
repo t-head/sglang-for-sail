@@ -156,6 +156,157 @@ class TestOnlineChannelwiseFp8(CustomTestCase):
             ).item()
             self.assertGreater(cos, 0.995)
 
+    def test_apply_prequantized_and_kimi_k3_latent_norm_up_proj(self):
+        from types import SimpleNamespace
+
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+        from sglang.srt.layers.layernorm import RMSNorm
+        from sglang.srt.models.kimi_k3 import KimiK3MoE
+
+        device = _device()
+        torch.manual_seed(23)
+        k_dim, n_dim = 3584, 7168
+
+        class _ReplicatedOnlineLinear(nn.Module):
+            def __init__(self, *, with_bias: bool, skip_bias_add: bool = False):
+                super().__init__()
+                self.weight = nn.Parameter(
+                    torch.randn((n_dim, k_dim), device=device, dtype=torch.bfloat16)
+                    * 0.02,
+                    requires_grad=False,
+                )
+                self.bias = (
+                    nn.Parameter(
+                        torch.randn((n_dim,), device=device, dtype=torch.bfloat16)
+                        * 0.05,
+                        requires_grad=False,
+                    )
+                    if with_bias
+                    else None
+                )
+                self.skip_bias_add = skip_bias_add
+                self.quant_method = OnlineChannelwiseFp8LinearMethod()
+                self.quant_method.process_weights_after_loading(self)
+
+            def forward(self, x):
+                bias = None if self.skip_bias_add else self.bias
+                return self.quant_method.apply(self, x, bias=bias), (
+                    self.bias if self.skip_bias_add else None
+                )
+
+        # 1. Direct apply_prequantized parity (2D, 3D, with/without bias, empty).
+        for with_bias in (False, True):
+            layer = _ReplicatedOnlineLinear(with_bias=with_bias)
+            qm = layer.quant_method
+            for shape in ((16, k_dim), (2, 8, k_dim)):
+                x = torch.randn(shape, device=device, dtype=torch.bfloat16)
+                expected = qm.apply(layer, x, bias=layer.bias)
+                q, scale = sglang_per_token_quant_fp8(x.reshape(-1, k_dim))
+                actual = qm.apply_prequantized(
+                    layer, q, scale, (*shape[:-1], n_dim), bias=layer.bias
+                )
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertEqual(actual.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(actual, expected))
+
+            empty_q = torch.empty((0, k_dim), device=device, dtype=torch.float8_e4m3fn)
+            empty_s = torch.empty((0, 1), device=device, dtype=torch.float32)
+            empty_out = qm.apply_prequantized(
+                layer, empty_q, empty_s, (0, n_dim), bias=layer.bias
+            )
+            self.assertEqual(empty_out.shape, (0, n_dim))
+            self.assertEqual(empty_out.dtype, torch.bfloat16)
+
+        # 2. KimiK3MoE._latent_norm_up_proj fused path parity (with/without bias,
+        # skip_bias_add, 3D input, and misaligned row stride).
+        norm = RMSNorm(k_dim, eps=1e-6).to(device=device, dtype=torch.bfloat16)
+        norm.weight.data.copy_(
+            torch.randn((k_dim,), device=device, dtype=torch.bfloat16) * 0.1 + 1.0
+        )
+        for with_bias, skip_bias_add in (
+            (False, False),
+            (True, False),
+            (True, True),
+        ):
+            up_proj = _ReplicatedOnlineLinear(
+                with_bias=with_bias, skip_bias_add=skip_bias_add
+            )
+            owner = SimpleNamespace(
+                routed_expert_norm=norm,
+                routed_expert_up_proj=up_proj,
+            )
+            owner._latent_norm = lambda value: KimiK3MoE._latent_norm(owner, value)
+
+            for x in (
+                torch.randn((16, k_dim), device=device, dtype=torch.bfloat16),
+                torch.randn((2, 8, k_dim), device=device, dtype=torch.bfloat16),
+                torch.randn((4, k_dim + 1), device=device, dtype=torch.bfloat16)[
+                    :, :k_dim
+                ],
+            ):
+                fused_out = KimiK3MoE._latent_norm_up_proj(owner, x)
+                ref_out, _ = up_proj(norm(x.contiguous()))
+                self.assertEqual(fused_out.shape, ref_out.shape)
+                cos = torch.nn.functional.cosine_similarity(
+                    fused_out.float().flatten(), ref_out.float().flatten(), dim=0
+                ).item()
+                self.assertGreater(cos, 0.9999)
+                torch.testing.assert_close(fused_out, ref_out, rtol=2e-2, atol=2e-2)
+
+        # 3. Fallback paths (no norm, non-online linear, empty batch, H % 16 != 0).
+        up_proj = _ReplicatedOnlineLinear(with_bias=False)
+        x_small = torch.randn((8, k_dim), device=device, dtype=torch.bfloat16)
+        no_norm_owner = SimpleNamespace(
+            routed_expert_norm=None, routed_expert_up_proj=up_proj
+        )
+        no_norm_owner._latent_norm = lambda value: KimiK3MoE._latent_norm(
+            no_norm_owner, value
+        )
+        expected_no_norm, _ = up_proj(x_small)
+        self.assertTrue(
+            torch.equal(
+                KimiK3MoE._latent_norm_up_proj(no_norm_owner, x_small), expected_no_norm
+            )
+        )
+
+        empty_owner = SimpleNamespace(
+            routed_expert_norm=norm, routed_expert_up_proj=up_proj
+        )
+        empty_owner._latent_norm = lambda value: KimiK3MoE._latent_norm(
+            empty_owner, value
+        )
+        empty_x = torch.empty((0, k_dim), device=device, dtype=torch.bfloat16)
+        empty_fused = KimiK3MoE._latent_norm_up_proj(empty_owner, empty_x)
+        self.assertEqual(empty_fused.shape, (0, n_dim))
+
+        unquant_proj = nn.Linear(
+            k_dim, 64, bias=False, device=device, dtype=torch.bfloat16
+        )
+
+        class _WrapLinear(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, inp):
+                return self.inner(inp), None
+
+        wrap_proj = _WrapLinear(unquant_proj)
+        fallback_owner = SimpleNamespace(
+            routed_expert_norm=norm, routed_expert_up_proj=wrap_proj
+        )
+        fallback_owner._latent_norm = lambda value: KimiK3MoE._latent_norm(
+            fallback_owner, value
+        )
+        expected_fb, _ = wrap_proj(norm(x_small))
+        self.assertTrue(
+            torch.equal(
+                KimiK3MoE._latent_norm_up_proj(fallback_owner, x_small), expected_fb
+            )
+        )
+
     def test_host_staged_reload_rolls_back_on_exception(self):
         device = _device()
         torch.manual_seed(11)

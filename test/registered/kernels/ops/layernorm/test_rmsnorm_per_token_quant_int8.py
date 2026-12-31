@@ -270,5 +270,42 @@ def test_apply_consumes_the_prequantized_pair(num_tokens):
     )
 
 
+@pytest.mark.parametrize("num_tokens", [1, 8, 64], ids=lambda n: f"m{n}")
+@pytest.mark.parametrize("hidden", [3584, 7168, 8208, 16384], ids=lambda h: f"h{h}")
+@pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
+def test_small_batch_wide_and_strided_matches_cpu_reference(
+    num_tokens, hidden, strided
+):
+    """Cover 256-thread small-batch INT8 variants (including 4-iter H>8192) and
+    padded decode row strides against the CPU float64 reference."""
+    if strided:
+        fused_width = hidden + 512
+        x_backing, _ = _make_input(
+            num_tokens, fused_width, seed=num_tokens * 31 + hidden
+        )
+        x_backing[:, hidden:] = 1024.0
+        x = x_backing[:, :hidden]
+        _, weight = _make_input(1, hidden, seed=hidden + 7)
+    else:
+        x, weight = _make_input(num_tokens, hidden, seed=num_tokens * 31 + hidden)
+
+    y_ref, q_ref, scale_ref = _cpu_reference(x, weight, EPS)
+    y, q, scale = fused_rmsnorm_per_token_quant_int8(x, weight, EPS)
+
+    assert not torch.isnan(y).any() and not torch.isinf(y).any()
+    _assert_within_ulp(y.cpu(), y_ref)
+    _assert_scale_matches_row(y, scale)
+    torch.testing.assert_close(scale.cpu(), scale_ref, rtol=1e-6, atol=0)
+    _assert_payload_close(q.cpu(), q_ref)
+
+
+def test_rejects_misaligned_row_stride():
+    base = torch.randn((2, 3585), dtype=torch.bfloat16, device="cuda")
+    x = base[:, :3584]
+    weight = torch.ones((3584,), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(Exception, match="16-byte aligned"):
+        fused_rmsnorm_per_token_quant_int8(x, weight, EPS)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

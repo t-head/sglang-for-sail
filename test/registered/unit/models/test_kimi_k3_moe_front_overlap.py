@@ -83,7 +83,12 @@ class TestKimiK3FrontOverlapScope(CustomTestCase):
             routed_expert_down_proj=Mock(),
             experts=Mock(return_value=latent),
             _reduce_latent=lambda value: value,
+            routed_expert_norm=None,
+            _latent_norm=lambda value: value,
             routed_expert_up_proj=Mock(return_value=(hidden, None)),
+        )
+        owner._latent_norm_up_proj = lambda value: KimiK3MoE._latent_norm_up_proj(
+            owner, value
         )
         actual = KimiK3MoE._forward_unfused(owner, hidden, prefix_sum=None)
         self.assertIs(actual, hidden)

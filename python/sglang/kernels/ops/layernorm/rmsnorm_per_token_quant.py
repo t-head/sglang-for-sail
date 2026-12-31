@@ -26,7 +26,11 @@ def _jit_per_token_quant_fp8_module(dtype):
         cuda_files=["gemm/per_token_quant_fp8.cuh"],
         cuda_wrappers=[
             (name, f"{name}<{args}>")
-            for name in ("rmsnorm_per_token_quant_fp8", "rmsnorm_per_token_quant_int8")
+            for name in (
+                "rmsnorm_per_token_quant_fp8",
+                "rmsnorm_per_token_quant_fp8_only",
+                "rmsnorm_per_token_quant_int8",
+            )
         ],
         extra_cuda_cflags=flags,
     )
@@ -137,3 +141,44 @@ def fused_rmsnorm_per_token_quant_int8(
     )
     rmsnorm_per_token_quant_int8(input, weight, output_y, output_q, output_s, eps)
     return output_y, output_q, output_s
+
+
+@register_custom_op(
+    op_name="rmsnorm_per_token_quant_fp8_only",
+    mutates_args=["output_q", "output_s"],
+)
+def rmsnorm_per_token_quant_fp8_only(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+    eps: float,
+) -> None:
+    """RMSNorm each row and quantize to FP8 E4M3 without materializing output_y."""
+    module = _jit_per_token_quant_fp8_module(input.dtype)
+    module.rmsnorm_per_token_quant_fp8_only(
+        input,
+        weight,
+        output_q,
+        output_s.view(output_s.shape[0], 1),
+        eps,
+    )
+
+
+def fused_rmsnorm_per_token_quant_fp8_only(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """RMSNorm + per-token FP8 quantize without writing the normalized BF16 row."""
+    output_q = torch.empty(
+        input.shape,
+        dtype=torch.float8_e4m3fn,
+        device=input.device,
+        memory_format=torch.contiguous_format,
+    )
+    output_s = torch.empty(
+        (input.shape[0], 1), dtype=torch.float32, device=input.device
+    )
+    rmsnorm_per_token_quant_fp8_only(input, weight, output_q, output_s, eps)
+    return output_q, output_s
