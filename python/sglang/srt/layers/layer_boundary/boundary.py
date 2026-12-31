@@ -359,6 +359,7 @@ def _bind_entry_path(
         input_move=entry.input_move,
         input_gather_declared=entry.input_gather_declared,
         input_retainable=entry.input_retainable,
+        capture_gathers_attn_tp=edge.need.capture_gathers_attn_tp,
         attn_input_adapter=attn_input_adapter,
         capture_move=capture_move,
         capture_move_allocates=capture_move_allocates,

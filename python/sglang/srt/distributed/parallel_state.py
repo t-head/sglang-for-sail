@@ -2371,6 +2371,12 @@ class GroupCoordinator:
         # Must precede destroy_process_group(): workspace teardown collectives
         # on the group it was built with.
         if _is_sail:
+            if self.device_group is not None:
+                from sglang.srt.layers.deep_gemm_wrapper import (
+                    close_all_gather_gemm_workspaces,
+                )
+
+                close_all_gather_gemm_workspaces(self.device_group)
             _get_sail_ipc_manager().close_group(self)
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()

@@ -2060,6 +2060,14 @@ class Envs:
     # Exceeding the threshold prints (rank, tile, epoch, peer, observed) and calls
     # __trap() instead of hanging silently. Set <= 0 to disable timeout trapping.
     SGLANG_SAIL_IPC_SYNC_TIMEOUT_MS = EnvInt(3_600_000)
+    # Fuse SP AllGather with FP8/BF16 input projection on Sail/PPU:
+    # small/decode M uses DeepGEMM inline BF16->FP8 AllGather+GEMM when available;
+    # medium/large M quantizes locally to FP8 before AllGather + dense GEMM;
+    # BF16 LayerNorm SP uses DeepGEMM BF16 AllGather+GEMM for large M.
+    SGLANG_SAIL_SP_AG_GEMM = EnvBool(False)
+    # Fuse RowParallelLinear GEMM with attention-TP / TP ReduceScatter on Sail/PPU
+    # via deep_gemm.bf16_gemm_nt_reduce_scatter (Kimi-K3 o_proj & LayerNorm SP).
+    SGLANG_SAIL_SP_GEMM_RS = EnvBool(False)
 
     # ===================================================================
     # RoPE cache

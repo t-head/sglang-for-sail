@@ -566,6 +566,42 @@ def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
         o_proj.forward = _sp_o_proj_forward
 
 
+def _sail_o_proj_reduce_scatter(
+    o_proj: RowParallelLinear,
+    x: torch.Tensor,
+    orig_forward,
+    *args,
+    **kwargs,
+):
+    """Run o_proj with fused BF16 GEMM+ReduceScatter on Sail/PPU when eligible,
+    falling back to plain o_proj + attn_tp reduce_scatter to preserve the
+    ``[M // attn_tp, hidden_size]`` output contract."""
+    attn_tp_group = get_parallel().attn_tp_group
+    if (
+        o_proj.bias is None
+        and getattr(o_proj, "weight", None) is not None
+        and o_proj.weight.dtype == torch.bfloat16
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+    ):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if isinstance(o_proj.quant_method, UnquantizedLinearMethod):
+            from sglang.srt.layers.deep_gemm_wrapper import (
+                try_bf16_gemm_nt_reduce_scatter,
+            )
+
+            out = try_bf16_gemm_nt_reduce_scatter(x, o_proj.weight, group=attn_tp_group)
+            if out is not None:
+                return out, None
+    partial, bias = orig_forward(x, *args, **kwargs)
+    if partial.shape[0] == 0:
+        return partial, bias
+    from sglang.srt.layers.layer_boundary.ops import attn_tp_reduce_scatter
+
+    return attn_tp_reduce_scatter(partial), bias
+
+
 def _uses_latent_moe(config: KimiLinearConfig) -> bool:
     """Whether the MoE layers' routed experts run in a latent space narrower
     than the hidden size (Latent MoE)."""
@@ -2587,7 +2623,7 @@ class KimiK3DeltaAttention(nn.Module):
         self.attn._k3_fused_decode_args = None
         self._kda_fused_decode_ready = False
         self._kda_hip_fused_decode_ready = False
-        if sp_moe:
+        if sp_moe and not (is_sail() and envs.SGLANG_SAIL_SP_GEMM_RS.get()):
             _route_sp_o_proj_output(self.o_proj)
         self._dense_dwdp = dense_dwdp is not None and dense_dwdp.kda is not None
         if self._dense_dwdp:
@@ -2962,25 +2998,45 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_fused_decode_ready = True
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, defer_f_b: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        defer_f_b: bool = False,
+        input_on_attn_tp_slices: bool = False,
     ):
         if self.use_full_rank_gate:
             if self._bfa_scale is not None and hidden_states.dtype == torch.bfloat16:
-                from sglang.kernels.ops.quantization.fp8_kernel import (
-                    sglang_per_token_quant_fp8,
-                )
-                from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
-                    gemm_nt_f8f8bf16,
-                )
+                if input_on_attn_tp_slices:
+                    from sglang.srt.layers.deep_gemm_wrapper import (
+                        fp8_channelwise_all_gather_gemm_nt,
+                    )
 
-                fused = hidden_states.new_empty(
-                    (hidden_states.shape[0], self._bfa_w.shape[0])
-                )
-                gemm_nt_f8f8bf16(
-                    sglang_per_token_quant_fp8(hidden_states),
-                    (self._bfa_w, self._bfa_scale),
-                    fused,
-                )
+                    attn_tp_group = get_parallel().attn_tp_group
+                    fused = hidden_states.new_empty(
+                        (
+                            hidden_states.shape[0] * attn_tp_group.world_size,
+                            self._bfa_w.shape[0],
+                        )
+                    )
+                    fp8_channelwise_all_gather_gemm_nt(
+                        hidden_states,
+                        (self._bfa_w, self._bfa_scale),
+                        fused,
+                        group=attn_tp_group,
+                    )
+                else:
+                    from sglang.kernels.ops.quantization.fp8_kernel import (
+                        sglang_per_token_quant_fp8,
+                    )
+                    from sglang.srt.layers.deep_gemm_wrapper import gemm_nt_f8f8bf16
+
+                    fused = hidden_states.new_empty(
+                        (hidden_states.shape[0], self._bfa_w.shape[0])
+                    )
+                    gemm_nt_f8f8bf16(
+                        sglang_per_token_quant_fp8(hidden_states),
+                        (self._bfa_w, self._bfa_scale),
+                        fused,
+                    )
                 qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                 f_a_end = qkvg_end + self._bfa_fa_size
                 f_a = fused[:, qkvg_end:f_a_end].contiguous()
@@ -2997,7 +3053,31 @@ class KimiK3DeltaAttention(nn.Module):
                 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
                 if getattr(self, "_bfa_includes_qkvg", self.use_fused_input_projection):
-                    fused_states = gemm(hidden_states, w)
+                    if input_on_attn_tp_slices:
+                        from sglang.srt.layers.deep_gemm_wrapper import (
+                            try_bf16_all_gather_gemm_nt,
+                        )
+
+                        attn_tp_group = get_parallel().attn_tp_group
+                        fused_states = try_bf16_all_gather_gemm_nt(
+                            hidden_states,
+                            w,
+                            group=attn_tp_group,
+                            include_decode=True,
+                        )
+                        if fused_states is None:
+                            gathered = hidden_states.new_empty(
+                                (
+                                    hidden_states.shape[0] * attn_tp_group.world_size,
+                                    *hidden_states.shape[1:],
+                                )
+                            )
+                            attn_tp_group.all_gather_into_tensor(
+                                gathered, hidden_states.contiguous()
+                            )
+                            fused_states = gemm(gathered, w)
+                    else:
+                        fused_states = gemm(hidden_states, w)
                     qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                     f_a_end = qkvg_end + n_fa
                     qkv = fused_states[..., :qkv_end]
@@ -3088,17 +3168,49 @@ class KimiK3DeltaAttention(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        input_on_attn_tp_slices: bool = False,
     ) -> torch.Tensor:
+        bf16_fused_kda = (
+            self._bfa_w is not None
+            and self._bfa_scale is None
+            and getattr(self, "_bfa_includes_qkvg", self.use_fused_input_projection)
+        )
+        use_sharded_ag_gemm = (
+            input_on_attn_tp_slices
+            and self.use_full_rank_gate
+            and (self._bfa_scale is not None or bf16_fused_kda)
+            and hidden_states.dtype == torch.bfloat16
+            and not is_interleave_extend(forward_batch)
+        )
+        if input_on_attn_tp_slices and not use_sharded_ag_gemm:
+            attn_tp_group = get_parallel().attn_tp_group
+            gathered = hidden_states.new_empty(
+                (
+                    hidden_states.shape[0] * attn_tp_group.world_size,
+                    *hidden_states.shape[1:],
+                )
+            )
+            attn_tp_group.all_gather_into_tensor(gathered, hidden_states.contiguous())
+            hidden_states = gathered
         # Under interleave prefill CP the boundary hands the CP shards
         # gathered rank-major; the recurrence needs sequence order.
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        gathered_rows = (
+            hidden_states.shape[0] * get_parallel().attn_tp_size
+            if use_sharded_ag_gemm
+            else hidden_states.shape[0]
+        )
+        if not use_sharded_ag_gemm:
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, defer_f_b=defer_f_b
+                hidden_states,
+                defer_f_b=defer_f_b,
+                input_on_attn_tp_slices=use_sharded_ag_gemm,
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
@@ -3153,13 +3265,19 @@ class KimiK3DeltaAttention(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        input_on_attn_tp_slices: bool = False,
     ) -> torch.Tensor:
         core_attn_out = self.forward_pre_o_proj(
             hidden_states=hidden_states,
             positions=positions,
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
+            input_on_attn_tp_slices=input_on_attn_tp_slices,
         )
+        if getattr(self, "_scatter_o_proj_output", False):
+            return _sail_o_proj_reduce_scatter(
+                self.o_proj, core_attn_out, self.o_proj.forward
+            )[0]
         if self._o_proj_out_buffer is not None:
             out = self._o_proj_out_buffer.rows(
                 core_attn_out.shape[0], core_attn_out.dtype
@@ -3290,6 +3408,19 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # Allocate o_proj's output in the attention-TP group's symmetric
             # memory, where the stage boundary sums it.
             self.o_proj.use_dp_attention_reduce = True
+        self._scatter_o_proj_output = False
+        if sp_moe and is_sail() and envs.SGLANG_SAIL_SP_GEMM_RS.get():
+            _rs_inner_o_proj_forward = self.o_proj.forward
+            _rs_o_proj = self.o_proj
+
+            def _rs_o_proj_forward(x, *args, **kwargs):
+                if self._scatter_o_proj_output:
+                    return _sail_o_proj_reduce_scatter(
+                        _rs_o_proj, x, _rs_inner_o_proj_forward, *args, **kwargs
+                    )
+                return _rs_inner_o_proj_forward(x, *args, **kwargs)
+
+            self.o_proj.forward = _rs_o_proj_forward
         if self.use_output_gate:
             projection_size = config.num_attention_heads * config.v_head_dim
             # Shard by attn-TP to match the attention output (DSV2 MLA shards
@@ -3356,7 +3487,7 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 return _orig_o_proj_forward(x, *args, **kwargs)
 
             self.o_proj.forward = _gated_o_proj_forward
-        if sp_moe:
+        if sp_moe and not (is_sail() and envs.SGLANG_SAIL_SP_GEMM_RS.get()):
             _route_sp_o_proj_output(self.o_proj)
         if dense_dwdp is not None and dense_dwdp.mla is not None:
             par = get_parallel()
@@ -3585,9 +3716,31 @@ def _stage_facts(
         # partitions them over), which is the prefill-CP group: the layer
         # reads full context and its output sums over TP.
         attn_ops["tp_group"] = SumGroup.TP
+    sharded_moe_step = (
+        is_sail()
+        and layer_idx > 0
+        and _is_moe_layer(config, layer_idx - 1)
+        and _carries_bank_slices(config)
+        and get_parallel().attn_cp_size == 1
+        and get_parallel().attn_tp_size > 1
+    )
+    kda_ag_gemm = (
+        sharded_moe_step
+        and envs.SGLANG_SAIL_SP_AG_GEMM.get()
+        and config.is_kda_layer(layer_idx)
+        and bool((config.linear_attn_config or {}).get("use_full_rank_gate", False))
+    )
+    attn_gemm_rs = (
+        sharded_moe_step
+        and is_moe
+        and envs.SGLANG_SAIL_SP_GEMM_RS.get()
+        and not _fuses_attn_all_reduce(config)
+    )
     return (
         declare_attn(
             **attn_ops,
+            gathers_attn_tp_input_on_ordinary=kda_ag_gemm,
+            scatters_attn_tp_output_on_ordinary=attn_gemm_rs,
             # Interleave KDA restores sequence order inside the attention;
             # zigzag delegates that transport to the stage boundary.
             in_token_order=config.is_kda_layer(layer_idx)
@@ -3803,7 +3956,9 @@ class KimiK3DecoderLayer(nn.Module):
         if after_gather is not None:
             after_gather()
         with get_forward().scoped(sp_active=False):
-            partial = self._attend(rows, positions, forward_batch, zero_allocator)
+            partial = self._attend(
+                rows, positions, forward_batch, zero_allocator, sp_gathered=True
+            )
         return k3_sp_collective.sp_reduce_scatter(partial)
 
     def _attend(
@@ -3812,16 +3967,40 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        *,
+        sp_gathered: bool = False,
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
         # (matching the idle skip in other DP-attention models). Hybrid
         # speculative sync temporarily rewrites IDLE to TARGET_VERIFY, so use
         # the saved logical mode as well as the physical routing mode.
+        input_on_attn_tp_slices = (
+            not sp_gathered
+            and self.attn_boundary.input_on_attn_tp_slices_for(forward_batch)
+        )
+        scatter_attn_tp_output = (
+            not sp_gathered
+            and self.attn_boundary.output_on_attn_tp_slices_for(forward_batch)
+        )
         original_mode = getattr(forward_batch, "_original_forward_mode", None)
         if forward_batch.forward_mode.is_idle() or (
             original_mode is not None and original_mode.is_idle()
         ):
+            if input_on_attn_tp_slices and not scatter_attn_tp_output:
+                return hidden_states.new_zeros(
+                    (
+                        hidden_states.shape[0] * get_parallel().attn_tp_size,
+                        *hidden_states.shape[1:],
+                    )
+                )
+            if not input_on_attn_tp_slices and scatter_attn_tp_output:
+                return hidden_states.new_zeros(
+                    (
+                        hidden_states.shape[0] // get_parallel().attn_tp_size,
+                        *hidden_states.shape[1:],
+                    )
+                )
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the
@@ -3836,12 +4015,25 @@ class KimiK3DecoderLayer(nn.Module):
             attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
-            hidden_states=hidden_states,
-            positions=positions,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
+        attn_kwargs = (
+            {"input_on_attn_tp_slices": True}
+            if input_on_attn_tp_slices
+            and isinstance(self.self_attn, KimiK3DeltaAttention)
+            else {}
         )
+        if scatter_attn_tp_output:
+            self.self_attn._scatter_o_proj_output = True
+        try:
+            result = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                **attn_kwargs,
+            )
+        finally:
+            if scatter_attn_tp_output:
+                self.self_attn._scatter_o_proj_output = False
         if isinstance(result, tuple):
             result = result[0]
 

@@ -40,8 +40,9 @@ from typing import Callable, Optional
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_flags, get_forward, get_parallel
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_sail
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import get_device
 
@@ -384,6 +385,26 @@ def column_parallel_g_matmul(
     tile-gated all-gather; other models retain their existing implementation.
     """
     num_tokens = sp_num_tokens()
+    if (
+        is_sail()
+        and envs.SGLANG_SAIL_SP_AG_GEMM.get()
+        and linear.bias is None
+        and linear.weight.dtype == torch.bfloat16
+        and linear.weight.ndim == 2
+    ):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if isinstance(linear.quant_method, UnquantizedLinearMethod):
+            from sglang.srt.layers.deep_gemm_wrapper import try_bf16_all_gather_gemm_nt
+
+            out = try_bf16_all_gather_gemm_nt(
+                input_parallel,
+                linear.weight,
+                group=get_parallel().tp_group,
+                num_tokens=num_tokens,
+            )
+            if out is not None:
+                return out
     if num_tokens >= getattr(
         linear, "_sp_fused_min_tokens", 0
     ) and sp_fused_matmul_eligible(linear):
@@ -453,6 +474,28 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
+    if (
+        is_sail()
+        and envs.SGLANG_SAIL_SP_GEMM_RS.get()
+        and bias is None
+        and linear.tp_group is not None
+        and linear.weight.dtype == torch.bfloat16
+        and linear.weight.ndim == 2
+    ):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if isinstance(linear.quant_method, UnquantizedLinearMethod):
+            from sglang.srt.layers.deep_gemm_wrapper import (
+                try_bf16_gemm_nt_reduce_scatter,
+            )
+
+            out = try_bf16_gemm_nt_reduce_scatter(
+                x,
+                linear.weight,
+                group=linear.tp_group,
+            )
+            if out is not None:
+                return out
     if num_tokens >= getattr(
         linear, "_sp_fused_min_tokens", 0
     ) and sp_fused_matmul_eligible(linear):
