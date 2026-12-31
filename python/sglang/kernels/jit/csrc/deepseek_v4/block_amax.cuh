@@ -20,12 +20,13 @@ namespace sglang {
 /// Level-one keys of the two-level indexer: the max of each kBlockTokens-score
 /// block, the row's newest block forced to +inf. Scores and keys are each fp32
 /// or bf16; a bf16 score's max is exact in either key type. Contract: BlockAmaxKernel.
-template <typename InT, typename OutT>
+template <typename InT, typename OutT, bool kWideDecode = false>
 struct BlockAmaxConfig {
   using DType = InT;
   using KeyT = OutT;
   static constexpr uint32_t kBlockTokens = 8;  // scores per key
-  static constexpr uint32_t kBlockSize = 512;
+  static constexpr bool kTilesAlongX = kWideDecode;
+  static constexpr uint32_t kBlockSize = kWideDecode ? 256 : 512;
   static constexpr uint32_t kOccupancy = 4;
   // One fp32 block is 32 B: a single load on Blackwell, two 16 B loads before it.
   // A bf16 block is one 16 B load anywhere.
@@ -33,7 +34,7 @@ struct BlockAmaxConfig {
   static constexpr uint32_t kVecBytes = std::min<uint32_t>(kBlockBytes, device::kMaxVecBytes);
   static constexpr uint32_t kVecSize = kVecBytes / sizeof(DType);
   static constexpr uint32_t kVecsPerBlock = kBlockTokens / kVecSize;
-  static constexpr uint32_t kNumItems = 64 / kBlockBytes;  // 64B scores (16 registers) per thread
+  static constexpr uint32_t kNumItems = (kWideDecode ? 128 : 64) / kBlockBytes;
   static constexpr uint32_t kKeysPerCTA = kBlockSize * kNumItems;
   // grid.y covers this many waves of resident CTAs; 2 is unswept (56-84% faster than the full-width grid on CC 10.7).
   static constexpr uint32_t kWaves = 2;
@@ -56,16 +57,15 @@ struct BlockAmaxParams {
   uint32_t topk;               // rows with <= topk blocks are skipped, 0 = never skip
 };
 
-/// grid = (rows, <= ceil(max_keys / kKeysPerCTA)); a CTA owns chunks blockIdx.y, blockIdx.y + gridDim.y, ...
-/// of kKeysPerCTA consecutive keys of one row, a thread kNumItems keys kBlockSize apart (coalesced loads).
-template <bool kUsePDL, typename InT, typename OutT>
-__global__ __launch_bounds__(BlockAmaxConfig<InT, OutT>::kBlockSize, BlockAmaxConfig<InT, OutT>::kOccupancy)  //
+/// Generic grids stride over tiles along Y. Wide PPU decode assigns one
+/// tile per CTA along X and uses Y for rows.
+template <bool kUsePDL, typename InT, typename OutT, typename C = BlockAmaxConfig<InT, OutT>>
+__global__ __launch_bounds__(C::kBlockSize, C::kOccupancy)  //
     void amax8_varlen_kernel(const __grid_constant__ BlockAmaxParams<InT, OutT> params) {
   using namespace device;
-  using C = BlockAmaxConfig<InT, OutT>;
   using vec_t = typename C::vec_t;
-  const auto bx = blockIdx.x;
-  const auto by = blockIdx.y;
+  const auto bx = C::kTilesAlongX ? blockIdx.y : blockIdx.x;
+  const auto by = C::kTilesAlongX ? blockIdx.x : blockIdx.y;
   const auto tx = threadIdx.x;
 
   PDLWaitPrimary<kUsePDL>();  // seq_len and scores are the previous kernels' outputs
@@ -86,11 +86,12 @@ __global__ __launch_bounds__(BlockAmaxConfig<InT, OutT>::kBlockSize, BlockAmaxCo
   const auto* __restrict__ in = params.scores + bx * params.stride_scores;
   auto* __restrict__ out = params.amax_scores + bx * params.stride_amax_scores;
 
-  for (uint32_t first_key = by * C::kKeysPerCTA; first_key < num_keys; first_key += gridDim.y * C::kKeysPerCTA) {
+  const auto tile_stride = C::kTilesAlongX ? gridDim.x : gridDim.y;
+  for (uint32_t start = first_key; start < num_keys; start += tile_stride * C::kKeysPerCTA) {
     vec_t vec[C::kNumItems][C::kVecsPerBlock];
 #pragma unroll
     for (uint32_t i = 0; i < C::kNumItems; ++i) {
-      const auto idx = first_key + tx + i * C::kBlockSize;
+      const auto idx = start + tx + i * C::kBlockSize;
       if (idx < num_keys) {
 #pragma unroll
         for (uint32_t v = 0; v < C::kVecsPerBlock; ++v) {
@@ -104,7 +105,7 @@ __global__ __launch_bounds__(BlockAmaxConfig<InT, OutT>::kBlockSize, BlockAmaxCo
 
 #pragma unroll
     for (uint32_t i = 0; i < C::kNumItems; ++i) {
-      const auto idx = first_key + tx + i * C::kBlockSize;
+      const auto idx = start + tx + i * C::kBlockSize;
       if (idx < num_keys) {
         // fmaxf and __hmax2 ignore a NaN score, torch.amax would propagate it
         if constexpr (std::is_same_v<InT, float>) {
@@ -230,6 +231,21 @@ struct BlockAmaxKernel {
     };
     const auto rows = static_cast<uint32_t>(B.unwrap());
     const auto chunks = static_cast<uint32_t>(div_ceil(max_keys, static_cast<int64_t>(C::kKeysPerCTA)));
+#if defined(SGL_SAIL) || defined(__HGGCCC__)
+    // V900 decode captures the context capacity, often far beyond the live keys.
+    // Use fewer threads per tile and schedule adjacent tiles of a row together.
+    // Transposing the grid requires the row count to fit the grid.y limit.
+    if constexpr (std::is_same_v<InT, bf16_t> && std::is_same_v<OutT, bf16_t>) {
+      if (nblocks && rows >= 128 && rows <= 65535 && chunks >= 32) {
+        using Wide = BlockAmaxConfig<InT, OutT, true>;
+        static_assert(Wide::kKeysPerCTA == C::kKeysPerCTA);
+        LaunchKernel(dim3(chunks, rows), Wide::kBlockSize, device_.unwrap())
+            .config({.use_pdl = kPDL})
+            .launch(amax8_varlen_kernel<kPDL, InT, OutT, Wide>, params);
+        return;
+      }
+    }
+#endif
     const auto grid = dim3(rows, std::min(chunks, max_grid_y(device_.unwrap().device_id, rows)));
     LaunchKernel(grid, C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
