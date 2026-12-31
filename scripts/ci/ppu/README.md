@@ -437,6 +437,10 @@ its pinned commit together. An ordinary branch cannot gain publication
 rights by sharing a commit with a protected branch. A protected dispatcher
 alone is insufficient.
 The gate checks the current protected branch head even on push and rerun.
+After a successful evidence download, maintenance selects passing cases and
+rechecks that same branch immediately before starting the publisher. A moved
+head, lost protection, failed lookup or failed download skips publication
+without disabling cleanup.
 A stale same-branch rerun or a partial rerun reusing an earlier approval
 runs read-only. If the branch lookup fails, an already authorized same-ref
 job can still run read-only. Cross-branch jobs still require approval.

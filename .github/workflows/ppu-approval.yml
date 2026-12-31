@@ -29,6 +29,9 @@ on:
       source_branch:
         description: Named source approved for the pinned revision
         value: ${{ jobs.approval.outputs.source_branch }}
+      protected_branch:
+        description: Exact protected branch to recheck before cache publication
+        value: ${{ jobs.approval.outputs.protected_branch }}
       protected_sha:
         description: Current protected head approved for push, scheduled and manual runs
         value: ${{ jobs.approval.outputs.protected_sha }}
@@ -54,6 +57,7 @@ jobs:
       cooldown-attempt: ${{ steps.cooldown.outcome == 'success' && github.run_attempt || '' }}
       sha: ${{ steps.policy.outputs.sha }}
       source_branch: ${{ steps.policy.outputs.source_branch }}
+      protected_branch: ${{ steps.policy.outputs.protected_branch }}
       protected_sha: ${{ steps.policy.outputs.protected_sha }}
       protected_attempt: ${{ github.run_attempt }}
       target_branch: ${{ steps.policy.outputs.target_branch }}
@@ -88,6 +92,7 @@ jobs:
             });
             core.setOutput('sha', res.sha);
             core.setOutput('source_branch', res.sourceBranch || '');
+            core.setOutput('protected_branch', res.approved && res.protectedTarget ? res.protectedBranch : '');
             core.setOutput('protected_sha', res.approved && res.protectedTarget ? res.sha : '');
             core.setOutput('target_branch', res.targetBranch || '');
             return res.approved;

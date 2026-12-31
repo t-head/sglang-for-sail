@@ -261,6 +261,39 @@ test("same-repo dispatch binds the tested revision and checks both actors", asyn
   assert.equal(await approved(f), false);
 });
 
+test("publication rechecks the approved branch within the same attempt", async t => {
+  const f = fixture();
+  const branch = "release/v1.0.0";
+  const live = {name: branch, protected: true, commit: {sha: head}};
+  f.repo.defaultBranch = "sail_ci_cd";
+  Object.assign(f.context, {ref: "refs/heads/sail_ci_cd", eventName: "schedule"});
+  const getBranch = t.mock.method(f.github.rest.repos, "getBranch", async () => ({data: live}));
+  const plan = await approved.resolve({...f, ref: branch});
+  const request = {
+    github: f.github, repo: f.context.repo, branch: plan.protectedBranch,
+    sha: head, protectedSha: plan.sha,
+  };
+  assert.equal(await approved.canPublishCache(request), true);
+  assert.deepEqual(getBranch.mock.calls.at(-1).arguments, [{...f.context.repo, branch}]);
+  assert.equal(await approved.canPublishCache({...request, branch: ""}), false);
+  assert.equal(await approved.canPublishCache({...request, sha: other}), false);
+  assert.equal(await approved.canPublishCache({...request, protectedSha: ""}), false);
+
+  // Keep the saved approval unchanged throughout the matrix.
+  live.commit.sha = other;
+  assert.equal(await approved.canPublishCache(request), false);
+  live.commit.sha = head;
+  live.protected = false;
+  assert.equal(await approved.canPublishCache(request), false);
+  live.protected = true;
+  live.name = base;
+  assert.equal(await approved.canPublishCache(request), false);
+  for (const status of [403, 404, 429, 503]) {
+    f.github.rest.repos.getBranch = async () => { throw Object.assign(new Error(), {status}); };
+    assert.equal(await approved.canPublishCache(request), false);
+  }
+});
+
 test("same-branch reruns can publish only from the current protected head", async t => {
   const original = process.env.GITHUB_TRIGGERING_ACTOR;
   const protection = process.env.GITHUB_REF_PROTECTED;
@@ -281,7 +314,7 @@ test("same-branch reruns can publish only from the current protected head", asyn
       assert.deepEqual(args, {...f.context.repo, branch});
       return {data: live};
     };
-    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, protectedTarget: true});
+    assert.deepEqual(await approved.resolve(f), {approved: true, sha: head, protectedTarget: true, protectedBranch: branch});
 
     // A rerun retains the event's original SHA and protection flag.
     const readOnly = {approved: true, sha: head};
@@ -378,13 +411,28 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
   assert.deepEqual(nestedGate, {approved: true, sha: yuheSha});
 
   const releaseGate = await approved.resolve({...f, ref: "release/v1.0.0"});
-  assert.deepEqual(releaseGate, {approved: true, sha: head, protectedTarget: true, sourceBranch: "release/v1.0.0"});
-  const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
-  assert.deepEqual(nestedReleaseGate, {approved: true, sha: head, protectedTarget: true});
-
+  assert.deepEqual(releaseGate, {
+    approved: true, sha: head, protectedTarget: true,
+    protectedBranch: "release/v1.0.0", sourceBranch: "release/v1.0.0",
+  });
   // Unapproved 40-char SHA must fail closed.
   const unapprovedSha = "d".repeat(40);
   assert.deepEqual(await approved.resolve({...f, ref: unapprovedSha}), {approved: false, sha: ""});
+
+  // Two protected branches contain this SHA. Only a named source or a
+  // unique match can identify which head to recheck after the matrix.
+  const pinned = {...f, ref: releaseGate.sha};
+  assert.deepEqual(await approved.resolve(pinned), {approved: true, sha: head});
+  const expected = {approved: true, sha: head, protectedTarget: true, protectedBranch: releaseGate.sourceBranch};
+  assert.deepEqual(await approved.resolve({...pinned, sourceBranch: releaseGate.sourceBranch}), expected);
+  f.github.paginate = async () => [{name: releaseGate.sourceBranch, protected: true, commit: {sha: head}}];
+  assert.deepEqual(await approved.resolve(pinned), releaseGate);
+
+  const yuhe = {name: "yuhe/v1.0.0", protected: true, commit: {sha: head}};
+  f.github.rest.repos.getBranch = async () => ({data: yuhe});
+  assert.deepEqual(await approved.resolve(pinned), {approved: true, sha: head});
+  f.github.paginate = async () => { throw new Error("unavailable"); };
+  assert.deepEqual(await approved.resolve(pinned), {approved: true, sha: head});
 });
 
 test("a pinned head shared by a release and an ordinary branch keeps its original approval", async t => {
@@ -449,6 +497,7 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
     approved: true,
     sha: head,
     protectedTarget: true,
+    protectedBranch: "release/v1.0.0",
     sourceBranch: "release/v1.0.0",
   });
   assert.deepEqual(await approved.resolve({...f, ref: "feature/untrusted"}), {
@@ -488,7 +537,9 @@ async function checkCallerProtection(request, sha) {
     process.env.GITHUB_REF_PROTECTED = "false";
     assert.deepEqual(await approved.resolve(request), {approved: true, sha});
     process.env.GITHUB_REF_PROTECTED = "true";
-    assert.deepEqual(await approved.resolve(request), {approved: true, sha, protectedTarget: true});
+    assert.deepEqual(await approved.resolve(request), {
+      approved: true, sha, protectedTarget: true, protectedBranch: request.context.ref.slice("refs/heads/".length),
+    });
   } finally {
     if (original === undefined) delete process.env.GITHUB_REF_PROTECTED;
     else process.env.GITHUB_REF_PROTECTED = original;
@@ -524,7 +575,7 @@ test("manual E2E performance pins full SHAs from protected release history only"
   };
   // A historical release can run, but only a protected head can publish.
   assert.deepEqual(await approved.resolve(request()), {approved: true, sha});
-  assert.deepEqual(await approved.resolve(request(head)), {approved: true, sha: head, protectedTarget: true});
+  assert.deepEqual(await approved.resolve(request(head)), {approved: true, sha: head, protectedTarget: true, protectedBranch: branch});
   await checkCallerProtection(request(""), head);
   for (const status of ["diverged", "ahead"]) {
     comparison = {status, merge_base_commit: {sha: head}};
@@ -579,7 +630,7 @@ test("manual unit tests and light perf can pin an approved release from a workfl
       const result = await approved.resolve({...request, ref});
       assert.equal(result.approved, true);
       assert.equal(result.sha, sha);
-      assert.equal(result.protectedTarget === true, sha === head);
+      assert.equal(result.protectedTarget === true, ref === base);
     }
     for (const ref of ["feature/untrusted", "release/unprotected", "d".repeat(40)]) {
       assert.deepEqual(await approved.resolve({...request, ref}), denied);
@@ -633,7 +684,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   );
   assert.deepEqual(
     await approved.resolve({...f, ref: "release/v1.0.0", allowedDispatchBots: allowlist}),
-    {approved: true, sha: head, protectedTarget: true, sourceBranch: "release/v1.0.0"},
+    {approved: true, sha: head, protectedTarget: true, protectedBranch: "release/v1.0.0", sourceBranch: "release/v1.0.0"},
   );
   // Still denied for untrusted cross-branch target.
   assert.deepEqual(
@@ -681,7 +732,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   f.context.sha = head;
   assert.deepEqual(
     await approved.resolve({...f, ref: "", allowedDispatchBots: allowlist}),
-    {approved: true, sha: head, protectedTarget: true},
+    {approved: true, sha: head, protectedTarget: true, protectedBranch: "release/v1.0.0"},
   );
   f.context.ref = "refs/heads/feature/untrusted";
   f.context.sha = head;
