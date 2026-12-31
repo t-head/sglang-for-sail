@@ -122,10 +122,12 @@ async function approvedPullRequest(github, context, label, ref) {
 }
 
 // Keep permission to run a job separate from permission to publish its kernels.
-function approvedCaller(context) {
-  return process.env.GITHUB_REF_PROTECTED === "true"
-    ? {approved: true, sha: context.sha, protectedTarget: true}
-    : {approved: true, sha: context.sha};
+async function approvedCaller(github, context, branch) {
+  const readOnly = {approved: true, sha: context.sha};
+  if (process.env.GITHUB_REF_PROTECTED !== "true") return readOnly;
+  // GitHub reruns keep the original event SHA even if the branch has moved.
+  const target = await approvedTargetBranch(github, context.repo, branch);
+  return target.protectedTarget && target.sha === context.sha ? target : readOnly;
 }
 
 async function approvedTargetBranch(github, repo, branch) {
@@ -233,7 +235,7 @@ async function resolve({
     }
     if (ownRef) {
       if (!actorAuth.isBot && !rerunnerIsBot) {
-        return approvedCaller(context);
+        return approvedCaller(github, context, branch);
       }
       if (!isTrustedReleaseBranchName(branch)) return DENIED;
       const target = await approvedTargetBranch(github, context.repo, branch);
@@ -254,7 +256,7 @@ async function resolve({
   if (context.eventName === "push") {
     if (!ownRef) return DENIED;
     if (isProtectedCaller || (branch === "sail_ci_cd" && await trustedBranchHead(github, context.repo, branch, context.sha))) {
-      return {approved: true, sha: context.sha};
+      return approvedCaller(github, context, branch);
     }
     return DENIED;
   }
@@ -265,7 +267,7 @@ async function resolve({
       !(branch === "sail_ci_cd" && await trustedBranchHead(github, context.repo, branch, context.sha))) {
     return DENIED;
   }
-  if (ownRef) return approvedCaller(context);
+  if (ownRef) return approvedCaller(github, context, branch);
   return approvedCrossBranchTarget(github, context.repo, ref, workflowSha, sourceBranch);
 }
 

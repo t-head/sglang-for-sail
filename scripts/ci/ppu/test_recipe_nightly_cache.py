@@ -125,7 +125,9 @@ class NightlyCacheTest(unittest.TestCase):
                 job = jobs[name]
                 self.assertEqual(
                     job["env"]["PPU_CI_DEEPGEMM_PROTECTED_SHA"],
-                    "${{ needs.plan.outputs.protected-source-sha }}",
+                    jobs["deepgemm-maintenance"]["env"][
+                        "PPU_CI_DEEPGEMM_PROTECTED_SHA"
+                    ],
                 )
                 (component,) = [
                     s
@@ -184,41 +186,134 @@ class NightlyCacheTest(unittest.TestCase):
                 inputs["source_branch"], "${{ inputs.source_branch || '' }}"
             )
 
-    def test_image_only_and_external_artifacts_cannot_authorize_publication(self):
+    def test_only_trusted_builds_can_authorize_publication(self):
         jobs = workflow("nightly-test-ppu.yml")["jobs"]
         gate = jobs["plan"]["outputs"]["protected-source-sha"]
         maintenance = jobs["deepgemm-maintenance"]["env"]
         sha = "a" * 40
-        for skip, artifact, run, protected, expected in (
-            ("false", "", "", sha, sha),
-            ("false", "17", "42", sha, sha),
-            ("false", "17", "41", sha, ""),
-            ("false", "", "", "", ""),
-            ("true", "", "", sha, ""),
+        ref = "refs/heads/release/test"
+        caller = f"t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@{ref}"
+        for name, changes, expected in (
+            ("protected producer", {}, sha),
+            ("local build", dict(artifact="", run="", wheel="", trusted=False), sha),
+            ("image only", dict(artifact="", run="", wheel="", skip="true"), ""),
+            ("same run, unprotected caller", dict(trusted=False), ""),
+            (
+                "same run, unknown producer",
+                dict(workflow=caller.replace("pr-test", "other")),
+                "",
+            ),
+            ("different workflow revision", dict(revision="b" * 40), ""),
+            ("different build source", dict(build="b" * 40), ""),
+            ("different artifact", dict(wheel="18"), ""),
+            ("different run", dict(run="41"), ""),
+            ("explicit run lookup", dict(lookup="42"), ""),
+            ("unapproved or stale push", dict(protected=""), ""),
+            ("unapproved local build", dict(protected="", artifact="", wheel=""), ""),
+            ("wrong approval", dict(protected="b" * 40), ""),
         ):
-            with self.subTest(skip=skip, run=run, protected=protected):
-                outputs = dict(skip_wheel_install=skip, artifact=artifact, run_id=run)
+            with self.subTest(name=name):
+                artifact = changes.get("artifact", "17")
                 context = {
-                    "github": {"run_id": "42"},
-                    "steps": {"plan": {"outputs": outputs}},
-                    "needs": {"pr-gate": {"outputs": {"protected_sha": protected}}},
+                    "github": {
+                        "run_id": "42",
+                        "run_attempt": "2",
+                        "ref_protected": changes.get("trusted", True),
+                        "ref": ref,
+                        "workflow_ref": changes.get("workflow", caller),
+                        "workflow_sha": changes.get("revision", sha),
+                    },
+                    "inputs": {
+                        "ref": changes.get("build", sha),
+                        "wheel_artifact_id": changes.get("wheel", "17"),
+                        "wheel_artifact_run_id": changes.get("lookup", ""),
+                    },
+                    "steps": {
+                        "plan": {
+                            "outputs": {
+                                "skip_wheel_install": changes.get("skip", "false"),
+                                "source": sha,
+                                "artifact": artifact,
+                                "run_id": changes.get("run", "42"),
+                            }
+                        }
+                    },
+                    "needs": {
+                        "pr-gate": {
+                            "outputs": {
+                                "protected_sha": changes.get("protected", sha),
+                            }
+                        }
+                    },
                 }
-                self.assertEqual(rendered(gate, context), expected)
+                approved = rendered(gate, context)
+                self.assertEqual(approved, expected)
                 context["needs"]["plan"] = {
                     "outputs": {
-                        "source-sha": sha,
-                        "skip-wheel-install": skip,
-                        "input-run-id": run,
+                        "protected-source-sha": approved,
+                        "protected-attempt": "2",
                         "input-artifact-id": artifact,
                     }
                 }
-                self.assertEqual(
-                    rendered(maintenance["PPU_CI_SOURCE_SHA"], context),
-                    sha if skip == "false" else "",
-                )
+                for key in ("PPU_CI_SOURCE_SHA", "PPU_CI_DEEPGEMM_PROTECTED_SHA"):
+                    self.assertEqual(rendered(maintenance[key], context), expected)
                 self.assertEqual(
                     rendered(maintenance["PPU_CI_EXTERNAL_WHEEL"], context),
-                    artifact if run == "41" else "",
+                    "" if expected else artifact,
+                )
+
+    def test_partial_rerun_cannot_reuse_an_old_approval(self):
+        policy = workflow("ppu-approval.yml")
+        output = policy["on"]["workflow_call"]["outputs"]["protected_attempt"]
+        self.assertEqual(
+            output["value"], "${{ jobs.approval.outputs.protected_attempt }}"
+        )
+        self.assertEqual(
+            policy["jobs"]["approval"]["outputs"]["protected_attempt"],
+            "${{ github.run_attempt }}",
+        )
+        jobs = workflow("nightly-test-ppu.yml")["jobs"]
+        self.assertEqual(
+            jobs["plan"]["outputs"]["protected-attempt"],
+            "${{ needs.pr-gate.outputs.protected_attempt }}",
+        )
+        ctx = {
+            "github": {"run_attempt": "2"},
+            "needs": {
+                "plan": {
+                    "outputs": {
+                        "protected-source-sha": "a" * 40,
+                        "protected-attempt": "1",
+                    }
+                }
+            },
+        }
+        env = jobs["deepgemm-maintenance"]["env"]
+        for key in ("PPU_CI_SOURCE_SHA", "PPU_CI_DEEPGEMM_PROTECTED_SHA"):
+            self.assertEqual(rendered(env[key], ctx), "")
+
+    def test_pr_workflow_uses_its_own_build_for_the_approved_commit(self):
+        jobs = workflow("pr-test-ppu.yml")["jobs"]
+        build = jobs["ppu-build"]
+        source = "${{ needs.check-changes.outputs.source-sha }}"
+        self.assertEqual(build["env"]["PPU_CI_SOURCE_SHA"], source)
+        self.assertEqual(
+            build["outputs"]["wheel-artifact-id"],
+            "${{ steps.wheels.outputs.artifact-id }}",
+        )
+        for name in (
+            "ppu-fast-sanity",
+            "ppu-model-sanity",
+            "ppu-light-perf",
+            "ppu-e2e-perf",
+        ):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn("ppu-build", job["needs"])
+                self.assertEqual(job["with"]["ref"], source)
+                self.assertEqual(
+                    job["with"]["wheel_artifact_id"],
+                    "${{ needs.ppu-build.outputs.wheel-artifact-id }}",
                 )
 
     def test_maintenance_is_separate_and_cleanup_does_not_depend_on_publication(self):
