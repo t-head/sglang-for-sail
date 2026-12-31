@@ -981,6 +981,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             layer.w2_weight.data = l2_pair[0]
             layer.w2_weight_scale.data = l2_pair[1]
             layer._mega_moe_mma_type = mma_type
+            if mma_type == "mxf4xmxf4" and getattr(layer, "_kimi_ultra_ep", False):
+                from sglang.srt.hardware_backend.sail.kimi_k3 import register_weights
+
+                register_weights(layer)
             layer._mega_moe_weights_built = True
             layer._mxfp4_backend = "deep_gemm"
             torch.cuda.empty_cache()

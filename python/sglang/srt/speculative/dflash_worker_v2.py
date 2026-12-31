@@ -179,6 +179,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
+    is_sail,
     is_xpu,
 )
 
@@ -915,6 +916,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
         )
         self._target_logits_processor = self._defer_target_verify_gather()
+        self._sail_verify = None
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.get()
+            and self.selector is not None
+            and not self._block_verification
+            and SIMULATE_ACC_LEN <= 0
+        ):
+            from sglang.srt.hardware_backend.sail.kimi_k3 import SailDFlashVerify
+
+            self._sail_verify = SailDFlashVerify.create(
+                self._target_logits_processor,
+                unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
+                get_parallel().tp_group,
+            )
         # LiLiCorr stages the same candidate ids and q rows as the selector.
         self._sparse_verify = DFlashSparseVerify.create(
             logits_processor=self._target_logits_processor,
@@ -4102,6 +4118,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Deferred vocab shard: the accept reads its argmax only, or its top-k
         # support (sparse verify), or the gather finishes.
         argmax_on_shard = False
+        sail_on_shard = False
         sparse_on_shard = False
         logits_layout = logits_output.next_token_logits_layout
         if (
@@ -4122,7 +4139,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                     shard_width=logits_output.next_token_logits.shape[1],
                 )
             )
-            if not (argmax_on_shard or sparse_on_shard):
+            sail_on_shard = (
+                self._sail_verify is not None
+                and not (argmax_on_shard or sparse_on_shard)
+                and layout is None
+                and self._selector_sample is not None
+                and self._sail_verify.eligible(
+                    verify.batch, logits_output, draft_tokens, self._selector_sample
+                )
+            )
+            if not (argmax_on_shard or sparse_on_shard or sail_on_shard):
                 target_lp.materialize_deferred_logits(logits_output)
 
         logits, info = verify.adjust(
@@ -4145,21 +4171,30 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = target_lp.deferred_argmax(logits).view(
                     bs, int(self.block_size)
                 )
-        accept = self._accept_block(
-            candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
-            sampling_info=info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-            sparse_support=sparse_support,
-        )
+        if sail_on_shard:
+            accept = self._sail_verify.accept(
+                logits=logits,
+                sampling_info=info,
+                candidates=draft_tokens,
+                sample=self._selector_sample,
+                prefix_lens=prefix_lens,
+                outputs=self._next_accept_bonus_buffers(bs),
+            )
+        else:
+            accept = self._accept_block(
+                candidates=draft_tokens,
+                next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+                sparse_support=sparse_support,
+            )
         accept = verify.commit(accept, logits_output=logits_output)
-        if argmax_on_shard or sparse_on_shard:
-            # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
-            # `DFlashSparseVerify.eligible`).
+        if argmax_on_shard or sparse_on_shard or sail_on_shard:
+            # Sharded accepts never serve logprobs or sampling masks.
             logits_output.replace_next_token_logits(None)
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
