@@ -746,15 +746,13 @@ def _get_k_and_s_triton(
     # Launch kernel with one thread per token
     BLOCK_SIZE = 256
     BLOCK_SIZE_K = 128
+    BLOCK_SEQ = 64
 
     num_token_blocks = (max_seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     num_k_threads = (index_head_dim + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
 
     seq_num = seq_lens.shape[0]
     grid = (seq_num, num_token_blocks, num_k_threads)
-    seq_num_pow2 = 1
-    while seq_num_pow2 < seq_num:
-        seq_num_pow2 *= 2
 
     _get_k_and_s_triton_kernel[grid](
         buf_ptr=buf,
@@ -762,7 +760,6 @@ def _get_k_and_s_triton(
         k_out_ptr=k_out,
         s_out_ptr=s_out,
         seq_len_ptr=seq_lens,
-        seq_len_num_pow=seq_num_pow2,
         page_size=page_size,
         buf_page_stride=buf_page_stride,
         index_head_dim=index_head_dim,
@@ -770,6 +767,7 @@ def _get_k_and_s_triton(
         page_indice_batch_offset=page_indice_batch_offset,
         BLOCK_SIZE=BLOCK_SIZE,
         BLOCK_SIZE_K=BLOCK_SIZE_K,
+        BLOCK_SEQ=BLOCK_SEQ,
     )
 
     return k_out, s_out
@@ -782,7 +780,6 @@ def _get_k_and_s_triton_kernel(
     k_out_ptr,
     s_out_ptr,
     seq_len_ptr,
-    seq_len_num_pow: tl.constexpr,
     page_size: tl.constexpr,
     buf_page_stride: tl.constexpr,
     index_head_dim: tl.constexpr,
@@ -790,6 +787,7 @@ def _get_k_and_s_triton_kernel(
     page_indice_batch_offset,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_SEQ: tl.constexpr = 64,
 ):
     """
     Fused kernel that gathers both K and S data in a single pass.
@@ -811,10 +809,17 @@ def _get_k_and_s_triton_kernel(
         return
     token_valid_mask = token_ids < seq_len
 
-    pre_batch_idx = tl.arange(0, seq_len_num_pow)
-    mask_pre_batch_idx = pre_batch_idx < batch_id
-    prev_seq_lens = tl.load(seq_len_ptr + pre_batch_idx, mask=mask_pre_batch_idx)
-    batch_token_offset = tl.sum(prev_seq_lens)
+    # Compute exclusive prefix sum sum(seq_lens[0:batch_id]) in fixed BLOCK_SEQ
+    # tiles so Triton compiles a single kernel across all batch sizes.
+    batch_token_offset = tl.zeros((), dtype=tl.int64)
+    seq_offs = tl.arange(0, BLOCK_SEQ)
+    for start in range(0, batch_id, BLOCK_SEQ):
+        pre_batch_idx = start + seq_offs
+        mask_pre_batch_idx = pre_batch_idx < batch_id
+        prev_seq_lens = tl.load(
+            seq_len_ptr + pre_batch_idx, mask=mask_pre_batch_idx, other=0
+        )
+        batch_token_offset += tl.sum(prev_seq_lens.to(tl.int64))
 
     # Batch calculate the page index and in-page offset of each token.
     page_idx = token_ids // page_size

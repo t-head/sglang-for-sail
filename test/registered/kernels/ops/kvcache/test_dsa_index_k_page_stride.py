@@ -21,7 +21,10 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
     can_use_dsa_fused_store,
     fused_store_index_k_cache,
 )
-from sglang.kernels.ops.kvcache.dsa_index_k_cache import _get_k_and_s_triton
+from sglang.kernels.ops.kvcache.dsa_index_k_cache import (
+    _get_k_and_s_triton,
+    _get_k_and_s_triton_kernel,
+)
 from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
     gather_fp4_index_k,
     store_fp4_index_k_cache,
@@ -270,6 +273,81 @@ def test_get_k_and_s_past_int32_offsets():
     assert torch.equal(k_out, k_ref)
     assert torch.equal(s_out, s_ref)
     _assert_outside_untouched(entries, offset, page_bytes)
+
+
+@pytest.mark.parametrize("seq_len_dtype", [torch.int32, torch.int64])
+def test_get_k_and_s_triton_no_batch_size_recompilation(seq_len_dtype):
+    """Varying batch size (seq_num) must not trigger Triton recompilation."""
+    _skip_if_unavailable()
+    num_pages = 300
+    buf = torch.randint(
+        0, 256, (num_pages, FP8_PAGE_BYTES), dtype=torch.uint8, device="cuda"
+    )
+    k_pages = buf[:, : PAGE_SIZE * HEAD_DIM].reshape(num_pages, PAGE_SIZE, HEAD_DIM)
+    s_pages = buf[:, PAGE_SIZE * HEAD_DIM :].reshape(num_pages, PAGE_SIZE, 4)
+
+    def _ref(page_table: torch.Tensor, seq_lens: torch.Tensor):
+        ks, ss = [], []
+        for b, sl in enumerate(seq_lens.tolist()):
+            if sl == 0:
+                continue
+            rem = sl
+            for p_idx in range((sl + PAGE_SIZE - 1) // PAGE_SIZE):
+                p = int(page_table[b, p_idx].item())
+                take = min(rem, PAGE_SIZE)
+                ks.append(k_pages[p, :take])
+                ss.append(s_pages[p, :take])
+                rem -= take
+        return torch.cat(ks, dim=0), torch.cat(ss, dim=0)
+
+    def _cache_size() -> int:
+        # Triton 3.x stores per-device compiled kernels in device_caches[dev][0];
+        # older Triton uses kernel.cache[dev].
+        dc = getattr(_get_k_and_s_triton_kernel, "device_caches", None)
+        if isinstance(dc, dict) and dc:
+            return sum(len(entry[0]) for entry in dc.values() if isinstance(entry[0], dict))
+        cache = getattr(_get_k_and_s_triton_kernel, "cache", None)
+        if isinstance(cache, dict):
+            return sum(len(v) if isinstance(v, dict) else 1 for v in cache.values())
+        return 0
+
+    gen = torch.Generator(device="cpu").manual_seed(42)
+    cache_after_first = None
+    # Span multiple powers of 2 and exceed BLOCK_SEQ (64), including 0-len seqs.
+    for seq_num in (1, 2, 3, 5, 7, 16, 64, 65, 130):
+        lens = torch.randint(1, 3 * PAGE_SIZE + 5, (seq_num,), generator=gen)
+        if seq_num >= 5:
+            lens[2] = 0
+        max_len = int(lens.max().item())
+        max_pages = (max_len + PAGE_SIZE - 1) // PAGE_SIZE
+        page_table = torch.randint(
+            0, num_pages, (seq_num, max_pages), dtype=torch.int32, generator=gen
+        ).cuda()
+        seq_lens = lens.to(dtype=seq_len_dtype, device="cuda")
+
+        k_out, s_out = _get_k_and_s_triton(
+            buf=buf,
+            page_indices=page_table,
+            seq_lens=seq_lens,
+            seq_len_sum=int(lens.sum().item()),
+            max_seq_len=max_len,
+            page_size=PAGE_SIZE,
+            index_head_dim=HEAD_DIM,
+        )
+        torch.cuda.synchronize()
+
+        k_ref, s_ref = _ref(page_table, seq_lens)
+        assert torch.equal(k_out, k_ref), f"k mismatch at seq_num={seq_num}"
+        assert torch.equal(s_out, s_ref), f"s mismatch at seq_num={seq_num}"
+
+        cur_cache = _cache_size()
+        assert cur_cache > 0, "failed to inspect Triton compiled kernel cache"
+        if cache_after_first is None:
+            cache_after_first = cur_cache
+        else:
+            assert cur_cache == cache_after_first, (
+                f"recompiled at seq_num={seq_num}: cache {cache_after_first} -> {cur_cache}"
+            )
 
 
 @pytest.mark.parametrize("writer", ["fused_store", "fp4_store"])
