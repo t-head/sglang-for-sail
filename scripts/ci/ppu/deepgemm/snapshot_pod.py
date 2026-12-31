@@ -239,8 +239,13 @@ def publish(plan):
 def clean(plan, mount=Path("/dg-ci-runs")):
     # This Pod has no writable snapshot mount. Refuse symlinks and remove
     # only the current tier, including outputs of failed or cancelled workers.
+    failed = []
     for op, base in scratch_paths(plan).items():
-        clean_tier(mount / op.name, base)
+        try:
+            clean_tier(mount / op.name, base)
+        except (OSError, ValueError, RuntimeError) as exc:
+            failed.append(f"{op.name} ({type(exc).__name__})")
+    require(not failed, f"operator cache cleanup failed: {', '.join(failed)}")
 
 
 def clean_tier(mount, base):

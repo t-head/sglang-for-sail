@@ -307,6 +307,13 @@ def restore_entries(store: Path, private: Path, op=DeepGEMM) -> dict:
                 if op is FlashInfer:
                     # Choose one workspace for the whole verified snapshot.
                     op.prepare_workspace(staged, private, entries)
+                    # Reuse verified Ninja inputs, but leave an unfinished
+                    # module eligible for export once its library is built.
+                    entries = {
+                        key: files
+                        for key, files in entries.items()
+                        if not op.incomplete_module(key, files)
+                    }
                 staged.rename(private / "cache")
             return entries
         except OSError:

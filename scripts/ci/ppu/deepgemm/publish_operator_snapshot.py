@@ -181,6 +181,14 @@ def commit(batch: Batch, *, skip_unchanged: bool = False) -> str | None:
             # Independent builds can embed different temporary filenames.
             # Keep both the published files and their manifest digests.
             for key in sorted(previous.keys() & incoming.keys()):
+                if op is snapshot.FlashInfer and op.incomplete_module(
+                    key, previous[key]
+                ):
+                    # Only a legacy, unlinked module may be superseded. Validate
+                    # the old inputs and leave its rollback revision untouched.
+                    verify(old, {key: previous[key]}, op)
+                    del previous[key]
+                    continue
                 warn_conflict(op, key, previous[key], incoming.pop(key))
             # Another publisher may have committed the entire worker delta.
             # Only a no-op may skip walking old aliases and hashing payloads.

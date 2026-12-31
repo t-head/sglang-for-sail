@@ -96,6 +96,11 @@ adjusting paths in their own writable copy.
   objects only. Neither shared files nor source and header timestamps change.
   If the build path is occupied, the worker uses the normal private workspace and
   rebases the text paths. Ninja may then rebuild. No new snapshot is required.
+  Workers export a `cached_ops/<module>` directory only after linking a
+  nonempty regular `.so`. Older snapshots can supply verified Ninja inputs
+  without reserving an unfinished module's key. The next eligible build can
+  publish the complete module in a new revision. Previous revisions and
+  complete modules stay intact. Generated sources keep their own keys.
   Existing seed locks and logs are readable. Live locks and transient files
   do not create new keys.
 * TileLang uses `TILELANG_CACHE_DIR` and a separate temporary directory.
@@ -133,8 +138,10 @@ reads in a fresh process and check for recompilation and new files.
 3. After the matrix finishes, the maintenance job checks the source SHA and
    trigger again. For pushes, scheduled and manual jobs, the release gate must
    confirm the tested SHA is the current head of a protected branch. Stale
-   same-branch reruns remain read-only. The release workflow must build its
-   own wheel or use the protected PR workflow's build for that same commit.
+   same-branch reruns and authorized same-ref jobs with an unavailable branch
+   lookup remain read-only. The release workflow must run at the approved
+   commit and build its own wheel or use the protected PR workflow's build
+   for that same commit.
    An artifact ID from the same run alone does not authorize publication.
 4. The CPU selects only successful, image-verified records uploaded for this
    attempt, matching the tier, model, board and source in the plan. Light
@@ -142,7 +149,8 @@ reads in a fresh process and check for recompilation and new files.
    publisher reads those ranks' exports from the read-only scratch tree. It
    never discovers new publication candidates by scanning worker output.
    A separate cleanup step runs even on failure or cancellation and removes
-   only this attempt's tier. Other tiers, reruns and snapshots are preserved.
+   only this attempt's tier. It tries every operator before reporting failures.
+   Other tiers, reruns and snapshots are preserved.
 5. The publisher groups approved deltas by operator, SDK, package version
    and board. Each group builds at most one revision per maintenance job.
    The Pod commits up to two operator libraries concurrently. Stores for the
@@ -194,7 +202,7 @@ native=(python3 -IB scripts/ci/ppu/deepgemm/publish_operator_snapshot.py
 The filesystem must support exclusive directory creation across nodes, hard links,
 relative symlinks and atomic rename within one mount. Under the namespace lock,
 the writer re-reads the active revision and adds only missing native keys.
-For an existing key it keeps the original files and checksums, even if an
+For a complete key it keeps the original files and checksums, even if an
 independent compiler invocation produced a different binary. A different
 DeepGEMM `kernel.cu` digest, RTC `.bin` digest or native directory manifest
 emits a warning naming the skipped key. Other new keys still publish. With

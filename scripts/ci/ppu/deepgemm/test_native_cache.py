@@ -180,6 +180,82 @@ class NativeCacheTest(unittest.TestCase):
         self.assertNotEqual(allocate("0"), primary)
         self.assertTrue(primary.is_symlink())
 
+    def test_flashinfer_partial_module_can_finish_on_a_later_worker(self):
+        op = snap.FlashInfer
+        store = self.store(op)
+        self.root.mkdir()
+        cold = self.base / "cold"
+        self.prepare(cold, op)
+        key = fixture(cold, op, 1)
+        binary = cold / "cache" / key / "a.so"
+        binary.unlink()
+        delta = self.base / "partial"
+        cache.export_delta(cold, delta, cold / "baseline", op)
+        self.assertFalse(delta.exists())
+        with self.assertRaisesRegex(ValueError, "no kernels"):
+            writer.publish(store, cold, op)
+
+        binary.symlink_to("build.ninja")
+        cache.export_delta(cold, delta, cold / "baseline", op)
+        self.assertFalse(delta.exists())
+        binary.unlink()
+        binary.touch()
+        good = fixture(cold, op, 2)
+        generated = key.replace("cached_ops", "generated")
+        (cold / "cache" / generated).mkdir(parents=True)
+        (cold / "cache" / generated / "a.cu").write_text("source")
+        cache.export_delta(cold, delta, cold / "baseline", op)
+        self.assertEqual(set(writer.inspect_input(delta, op)), {good, generated})
+        writer.publish(store, delta, op)
+
+        second = self.base / "second"
+        self.prepare(second, op)
+        self.assertEqual(fixture(second, op, 1), key)
+        complete = self.base / "complete"
+        cache.export_delta(second, complete, second / "baseline", op)
+        self.assertEqual(set(writer.inspect_input(complete, op)), {key})
+        writer.publish(store, complete, op)
+        self.prepare(self.base / "hot", op)
+        self.assertEqual((self.base / "hot/cache" / key / "a.so").read_bytes(), b"data")
+
+    def test_flashinfer_repairs_only_unfinished_legacy_modules(self):
+        op = snap.FlashInfer
+        store = self.store(op)
+        seed = self.base / "seed"
+        key = fixture(seed, op, 1)
+        good = fixture(seed, op, 2)
+        initial = writer.publish(store, seed, op)
+        # Reproduce an offline revision recorded before Ninja finished linking.
+        old = store / "snapshots" / initial
+        index = old / "manifest.json"
+        entries = json.loads(index.read_bytes())
+        del entries[key]["a.so"]
+        (old / "cache" / key / "a.so").unlink()
+        index.write_text(json.dumps(entries))
+        private = self.base / "worker"
+        self.prepare(private, op)
+        self.assertEqual((private / "baseline/CURRENT").read_text(), good)
+        (private / "cache" / key / "a.so").write_bytes(b"linked")
+        delta = self.base / "delta"
+        cache.export_delta(private, delta, private / "baseline", op)
+        batch = writer.Batch(store, op)
+        batch.add(delta)
+        self.assertEqual(set(batch.entries), {key})
+        revision = writer.commit(batch, skip_unchanged=True)
+        self.assertNotEqual(initial, revision)
+        self.assertIsNone(writer.commit(batch, skip_unchanged=True))
+        self.assertFalse((old / "cache" / key / "a.so").exists())
+        self.assertTrue(
+            (old / "cache" / good / "a.so").samefile(
+                store / "current/cache" / good / "a.so"
+            )
+        )
+        hot = self.base / "hot"
+        self.prepare(hot, op)
+        self.assertEqual((hot / "cache" / key / "a.so").read_bytes(), b"linked")
+        cache.export_delta(hot, self.base / "redundant", hot / "baseline", op)
+        self.assertFalse((self.base / "redundant").exists())
+
     def test_flashinfer_preserves_build_times_through_all_three_copies(self):
         self.root.mkdir()
         op = snap.FlashInfer

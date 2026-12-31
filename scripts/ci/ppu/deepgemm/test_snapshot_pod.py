@@ -254,6 +254,37 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
             self.assertTrue((scratch / name / "42-3/light_perf/residue").is_dir())
             self.assertTrue((scratch / name / "42-2/model_sanity/residue").is_dir())
 
+    def test_cleanup_reports_all_failures_after_cleaning_other_operators(self):
+        self.plan["operators"] = ",".join(dg.OPERATORS)
+        scratch = self.work / "cleanup"
+        paths = {name: scratch / name / "42-3/model_sanity" for name in dg.OPERATORS}
+        for name, path in paths.items():
+            path.parent.mkdir(parents=True)
+            if name == "deepgemm":
+                path.symlink_to(self.work)
+            else:
+                path.mkdir()
+        clean_tier = pod.clean_tier
+
+        def deny_rtc(mount, base):
+            if mount.name == "rtc":
+                raise PermissionError("private mount details")
+            clean_tier(mount, base)
+
+        with (
+            patch.object(pod, "clean_tier", side_effect=deny_rtc),
+            self.assertRaises(ValueError) as error,
+        ):
+            pod.clean(self.plan, scratch)
+        self.assertEqual(
+            str(error.exception),
+            "operator cache cleanup failed: deepgemm (ValueError), rtc (PermissionError)",
+        )
+        self.assertTrue(paths["deepgemm"].is_symlink())
+        self.assertTrue(paths["rtc"].is_dir())
+        for name in ("triton", "flashinfer", "tilelang"):
+            self.assertFalse(paths[name].exists())
+
     def test_maintenance_mounts_are_disjoint(self):
         names = list(dg.OPERATORS)
         env = dict(

@@ -151,9 +151,37 @@ class FlashInfer(DirectoryCache):
             return all(name.endswith(".lock") for name in files)
         if parts[4] == "generated":
             return True
+        # Legacy offline manifests may contain Ninja inputs without a linked
+        # library. Keep those revisions readable without reserving the key.
         return parts[4] == "cached_ops" and (
             "build.ninja" in files or any(name.endswith(".so") for name in files)
         )
+
+    @staticmethod
+    def incomplete_module(key, files, folder=None):
+        parts = key.split("/")
+        if len(parts) != 6 or parts[4] != "cached_ops" or parts[5] == "tmp":
+            return False
+        libraries = [name for name in files if name.endswith(".so")]
+        if not libraries:
+            return True
+        # Snapshot payloads are checked by the reader/writer. In a live
+        # workspace skip just this module if the linker hasn't finished.
+        if folder is not None:
+            for name in libraries:
+                try:
+                    info = (folder / name).lstat()
+                except FileNotFoundError:
+                    return True
+                if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                    return True
+        return False
+
+    @classmethod
+    def scan(cls, cache, *, strict):
+        for key, files in super().scan(cache, strict=strict):
+            if not cls.incomplete_module(key, files, None if strict else cache / key):
+                yield key, files
 
     @staticmethod
     def object_times(data, target, files):
