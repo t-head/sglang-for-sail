@@ -2318,6 +2318,7 @@ class Envs:
     # candidate structure (block maxima, then only the kept blocks) instead of a
     # full-width pass. 0 restores the dense top-k for A/B.
     SGLANG_OPT_DSV41_TOPK_CANDIDATES = EnvBool(True)
+    SGLANG_EXPERIMENT_PPU_DSV41_TARGET_WEIGHT_CACHE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # Force the Q8KV8 sparse prefill on/off regardless of --dsv4-prefill-backend.

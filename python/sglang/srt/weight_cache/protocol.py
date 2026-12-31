@@ -54,13 +54,17 @@ class CacheConfig(msgspec.Struct):
     # Comparing these turns that into a clean mismatch. See compute_env_stamp().
     device_capability: str  # local compute capability, e.g. "8.0" ("" if N/A)
     torch_version: str  # torch.__version__ of the process that built the weights
+    model_state_layout: str = ""
 
     def matches(self, other: "CacheConfig") -> bool:
         """Check if two configs are compatible for weight sharing."""
         return self == other
 
     def to_dict(self) -> Dict[str, Any]:
-        return {f: getattr(self, f) for f in self.__struct_fields__}
+        result = {f: getattr(self, f) for f in self.__struct_fields__}
+        if not self.model_state_layout:
+            result.pop("model_state_layout")
+        return result
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CacheConfig":

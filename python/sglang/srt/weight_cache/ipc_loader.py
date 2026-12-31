@@ -23,7 +23,7 @@ from sglang.srt.model_loader.loader import (
     _initialize_model,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
 from .protocol import (
     CacheConfig,
@@ -102,7 +102,17 @@ class IpcModelLoader(BaseModelLoader):
         # (client mode) or serving wrong-numerics IPC weights. Checked here so
         # it applies regardless of whether the daemon is reachable.
         quant_method, engine_quant_config = self._resolve_engine_quant(model_config)
-        check_ipc_quant_support(quant_method, engine_quant_config, where="client")
+        from .dsv41_post_load import STATE_ENTRY, cache_layout_id, fetch_target_state
+
+        state_layout = cache_layout_id(
+            model_config,
+            quant_method,
+            get_parallel(),
+            get_exec(),
+            get_spec().speculative_algorithm,
+        )
+        if not state_layout:
+            check_ipc_quant_support(quant_method, engine_quant_config, where="client")
         from sglang.srt.environ import envs
 
         if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
@@ -113,7 +123,13 @@ class IpcModelLoader(BaseModelLoader):
             sail_reject_kimi_w8a8_ipc(model_config, where="client")
 
         # Try to fetch state from daemon
-        cache_data = self._fetch_from_cache(model_config, device_config)
+        if state_layout:
+            cache_data = fetch_target_state(
+                lambda: self._fetch_from_cache(model_config, device_config),
+                get_parallel().tp_group,
+            )
+        else:
+            cache_data = self._fetch_from_cache(model_config, device_config)
 
         if cache_data is None:
             if self.weight_cache_mode == "daemon":
@@ -132,6 +148,10 @@ class IpcModelLoader(BaseModelLoader):
             return self._fallback_load(model_config, device_config)
 
         entries = cache_data["entries"]
+        if bool(state_layout) != (STATE_ENTRY in entries):
+            raise ValueError(
+                "Daemon does not match the DSV4.1 post-load state contract"
+            )
         # Older daemons omit this field; missing metadata means no correction.
         preloaded_weights_bytes = cache_data.get("preloaded_weights_bytes", 0)
         if preloaded_weights_bytes is None:
@@ -284,7 +304,7 @@ class IpcModelLoader(BaseModelLoader):
             logger.info(f"[IpcModelLoader] Rebuilt {count} stale conv_weights views")
 
     @staticmethod
-    def _set_module_tensor(model, name, tensor, is_param=True):
+    def _set_module_tensor(model, name, tensor, is_param=True, *, preserve_attrs=False):
         """Replace or register a parameter/buffer in the model by its full dotted name.
 
         This is necessary because setting param.data on a meta-device tensor
@@ -305,6 +325,9 @@ class IpcModelLoader(BaseModelLoader):
             # requires_grad=False: the IPC memory is shared/read-only and SGLang
             # is inference-only, so autograd must never write into it.
             new_param = nn.Parameter(tensor, requires_grad=False)
+            old_param = obj._parameters.get(leaf_name)
+            if preserve_attrs and old_param is not None:
+                new_param.__dict__.update(old_param.__dict__)
             setattr(obj, leaf_name, new_param)
         else:
             # register_buffer raises KeyError if the name already exists as a
@@ -330,12 +353,33 @@ class IpcModelLoader(BaseModelLoader):
         then each parameter's data is replaced with the IPC-mapped GPU tensor.
         The engine and daemon share the same physical GPU memory via CUDA IPC.
         """
+        from contextlib import nullcontext
+
         from sglang.srt.model_loader.utils import set_default_torch_dtype
+
+        from .dsv41_post_load import (
+            PAYLOAD_PREFIX,
+            STATE_ENTRY,
+            engram_restore_scope,
+            named_tensor_schema,
+            packet_q_b_project,
+            reconnect_local_references,
+            restore_post_load_state,
+        )
+
+        state = entries.get(STATE_ENTRY)
+        peer_scope = (
+            engram_restore_scope(
+                state["engram"], get_parallel().tp_group, torch.cuda.current_device()
+            )
+            if state is not None
+            else nullcontext()
+        )
 
         # Initialize model on meta device to avoid any GPU/CPU memory allocation.
         # This creates the model structure with the correct parameter shapes/dtypes
         # but without allocating actual storage.
-        with set_default_torch_dtype(model_config.dtype):
+        with peer_scope, set_default_torch_dtype(model_config.dtype):
             with torch.device("meta"):
                 model = _initialize_model(
                     model_config,
@@ -357,7 +401,7 @@ class IpcModelLoader(BaseModelLoader):
             name: param
             for name, param in model.named_parameters(remove_duplicate=False)
         }
-        existing_buffers = {name: buf for name, buf in model.named_buffers()}
+        existing_buffers = dict(model.named_buffers(remove_duplicate=state is None))
         existing_names = set(existing_params) | set(existing_buffers)
 
         imported_refs = []
@@ -365,13 +409,27 @@ class IpcModelLoader(BaseModelLoader):
         mismatched = []
         new_params_count = 0
         map_tic = time.perf_counter()
+        payloads = {}
+        observed = set()
 
         # Iterate over ALL daemon entries (not just model params/buffers).
         # This ensures post-quantization parameters (weight_scale, etc.)
         # that were created by process_weights_after_loading are also mapped.
         for name, entry in entries.items():
+            if name == STATE_ENTRY:
+                continue
             imported_tensor = self._transport_backend.import_tensor(entry)
             is_param = entry.get("is_param", True)
+            if state is not None:
+                if name.startswith(PAYLOAD_PREFIX):
+                    payloads[name.removeprefix(PAYLOAD_PREFIX)] = imported_tensor
+                    imported_refs.append(imported_tensor)
+                    continue
+                if state["schema"].get(name) != named_tensor_schema(
+                    imported_tensor, is_param
+                ):
+                    raise ValueError(f"Cached DSV4.1 tensor layout mismatch: {name}")
+                observed.add(name)
 
             if name in existing_names:
                 # Existing parameter/buffer — validate shape/dtype
@@ -379,7 +437,7 @@ class IpcModelLoader(BaseModelLoader):
                     ref_param = existing_params[name]
                 else:
                     ref_param = existing_buffers[name]
-                if (
+                if state is None and (
                     imported_tensor.shape != ref_param.shape
                     or imported_tensor.dtype != ref_param.dtype
                 ):
@@ -391,13 +449,21 @@ class IpcModelLoader(BaseModelLoader):
                     continue
 
             # Replace or register the tensor in the model
-            self._set_module_tensor(model, name, imported_tensor, is_param=is_param)
+            self._set_module_tensor(
+                model,
+                name,
+                imported_tensor,
+                is_param=is_param,
+                preserve_attrs=state is not None,
+            )
             imported_refs.append(imported_tensor)
             imported_count += 1
 
             if name not in existing_names:
                 new_params_count += 1
 
+        if state is not None and observed != set(state["schema"]):
+            raise ValueError("Missing tensors in the DSV4.1 IPC manifest")
         if mismatched:
             raise RuntimeError(
                 f"[IpcModelLoader] {len(mismatched)} tensor(s) have shape/dtype "
@@ -443,6 +509,12 @@ class IpcModelLoader(BaseModelLoader):
                 f"  buffers: {still_on_meta_buffers[:10]}"
                 f"{'...' if len(still_on_meta_buffers) > 10 else ''}"
             )
+
+        if state is not None:
+            restore_post_load_state(
+                model, state["manifest"], payloads, packet_project=packet_q_b_project()
+            )
+            reconnect_local_references(model)
 
         map_elapsed = time.perf_counter() - map_tic
 
@@ -528,6 +600,7 @@ class IpcModelLoader(BaseModelLoader):
             moe_ep_rank = parallel.moe_ep_rank
 
             quant_method, quant_config = self._resolve_engine_quant(model_config)
+            from .dsv41_post_load import cache_layout_id
 
             engine_config = CacheConfig(
                 model_path=model_config.model_path,
@@ -554,6 +627,13 @@ class IpcModelLoader(BaseModelLoader):
                 quant_config_hash=hash_quant_config(quant_config),
                 dtype=str(model_config.dtype),
                 revision=model_config.revision or "",
+                model_state_layout=cache_layout_id(
+                    model_config,
+                    quant_method,
+                    parallel,
+                    get_exec(),
+                    get_spec().speculative_algorithm,
+                ),
                 **compute_env_stamp(),
             )
 

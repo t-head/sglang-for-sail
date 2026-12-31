@@ -882,6 +882,48 @@ class _PeerShards:
         raw = tensor_from_pointer(self.base, self.size, device_id=self.device_id)
         return _table_views(raw, self.rows, self.dim, self.mxfp4)
 
+    @classmethod
+    def from_weight_cache(
+        cls,
+        rows,
+        dim,
+        group,
+        *,
+        mxfp4,
+        device_id,
+        publications,
+        local_rank,
+    ):
+        from sglang.srt.weight_cache.dsv41_post_load import (
+            bind_peer_shard_views,
+            map_published_shards,
+        )
+
+        peer = cls.__new__(cls)
+        peer.rows, peer.dim, peer.mxfp4 = rows, dim, mxfp4
+        peer.group, peer.device_id = group, device_id
+        peer.row_bytes = _table_row_bytes(dim, mxfp4)
+        peer.starts = peer.w_bias = peer.s_bias = None
+        peer.handle = None
+        peer.size = publications[local_rank].shard.alloc_bytes
+        mappings = map_published_shards(publications, device_id=device_id)
+        try:
+            peer.local = mappings[local_rank]
+            peer.base = peer.local.base
+            bind_peer_shard_views(
+                peer,
+                [item.shard for item in publications],
+                [mapping.base for mapping in mappings],
+                local_rank=local_rank,
+                scale_bytes_per_row=dim // FP8_BLOCK_SIZE,
+            )
+        except BaseException:
+            for mapping in reversed(mappings):
+                mapping.close()
+            raise
+        peer._weight_cache_mappings = mappings
+        return peer
+
     @property
     def ready(self) -> bool:
         return self.starts is not None
@@ -1303,6 +1345,7 @@ class EngramEmbedding(nn.Module):
         super().__init__()
         self.dim = dim
         self.mxfp4 = mxfp4
+        self._weight_cache_engram_layer_id = layer_id
         self.row_bytes = _table_row_bytes(dim, mxfp4)
         self.tp_size = get_parallel().tp_size
         tp_rank = get_parallel().tp_rank
@@ -1339,9 +1382,20 @@ class EngramEmbedding(nn.Module):
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
         elif config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
-            self.peer = _PeerShards(
-                self.rows, dim, get_parallel().tp_group, mxfp4=mxfp4
+            from sglang.srt.weight_cache.dsv41_post_load import restore_engram_peer
+
+            group = get_parallel().tp_group
+            self.peer = restore_engram_peer(
+                _PeerShards,
+                layer_id,
+                self.rows,
+                dim,
+                group,
+                mxfp4=mxfp4,
+                row_start=self.row_start,
             )
+            if self.peer is None:
+                self.peer = _PeerShards(self.rows, dim, group, mxfp4=mxfp4)
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)

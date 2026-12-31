@@ -298,13 +298,18 @@ class WeightCacheDaemon:
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
         # Build model config first, then init distributed
-        model_config = ModelConfig(
-            model_path=self.model_path,
-            trust_remote_code=self.trust_remote_code,
-            revision=self.revision,
-            dtype=self.dtype,
-            quantization=self.quantization,
-        )
+        algorithm = resolving_view(server_args).speculative_algorithm
+        if algorithm == "DSPARK":
+            # Match the Target runner's context length and model overrides.
+            model_config = ModelConfig.from_server_args(server_args)
+        else:
+            model_config = ModelConfig(
+                model_path=self.model_path,
+                trust_remote_code=self.trust_remote_code,
+                revision=self.revision,
+                dtype=self.dtype,
+                quantization=self.quantization,
+            )
 
         # Build cache config fingerprint before loading the model.
         # Loading may mutate hf_config.quantization_config (e.g. via
@@ -321,7 +326,13 @@ class WeightCacheDaemon:
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
-        check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        from .dsv41_post_load import cache_layout_id
+
+        model_state_layout = cache_layout_id(
+            model_config, quant_method, get_parallel(), get_exec(), algorithm
+        )
+        if not model_state_layout:
+            check_ipc_quant_support(quant_method, quant_config, where="daemon")
         from sglang.srt.environ import envs
 
         if envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get():
@@ -334,7 +345,9 @@ class WeightCacheDaemon:
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
         self._init_distributed(server_args, model_config)
-        self._initialize_eplb_expert_location_metadata(model_config)
+        self._initialize_eplb_expert_location_metadata(
+            model_config, fixed_replica_layout=bool(model_state_layout)
+        )
         moe_dp_rank = get_parallel().moe_dp_rank
         moe_ep_rank = get_parallel().moe_ep_rank
         self.config = CacheConfig(
@@ -362,6 +375,7 @@ class WeightCacheDaemon:
             quant_config_hash=hash_quant_config(quant_config),
             dtype=str(model_config.dtype),
             revision=self.revision or "",
+            model_state_layout=model_state_layout,
             **compute_env_stamp(),
         )
 
@@ -463,13 +477,52 @@ class WeightCacheDaemon:
         # Also export non-persistent buffers (not in state_dict but needed
         # for inference, e.g. rotary embedding cos_sin_cache)
         non_persistent_count = 0
-        for name, buf in self.model.named_buffers():
+        for name, buf in self.model.named_buffers(
+            remove_duplicate=not bool(self.config.model_state_layout)
+        ):
             if name not in state_dict_names:
                 state_tensors[name] = (buf.data, False)
                 non_persistent_count += 1
 
+        dsv41_state = None
+        if self.config.model_state_layout:
+            from .dsv41_post_load import (
+                PAYLOAD_PREFIX,
+                export_engram_shards,
+                export_post_load_state,
+                named_tensor_schema,
+                packet_q_b_project,
+            )
+
+            # NonCudaDecoderMixin registers the next-layer seam as an alias.
+            # Its owning module is already exported and bind_next runs in the client.
+            state_tensors = {
+                name: item
+                for name, item in state_tensors.items()
+                if "._next_layer." not in name
+            }
+            shards = export_engram_shards(self.model, state_tensors)
+            manifest, derived = export_post_load_state(
+                self.model, packet_project=packet_q_b_project()
+            )
+            schema = {
+                name: named_tensor_schema(tensor, is_param)
+                for name, (tensor, is_param) in state_tensors.items()
+            }
+            dsv41_state = {"schema": schema, "manifest": manifest, "engram": shards}
+            state_tensors.update(
+                {
+                    PAYLOAD_PREFIX + name: (tensor, False)
+                    for name, tensor in derived.items()
+                }
+            )
+
         self.transport_backend = choose_daemon_transport_backend(state_tensors)
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        if dsv41_state is not None:
+            from .dsv41_post_load import STATE_ENTRY
+
+            self.state_entries[STATE_ENTRY] = dsv41_state
 
         # Log approximate serialized metadata size (not payload-backed bytes).
         # Only the handle blob carries real weight, so measure it directly:
@@ -487,9 +540,11 @@ class WeightCacheDaemon:
             f"metadata size ~{total_bytes / 1024 / 1024:.1f} MB"
         )
 
-    def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
+    def _initialize_eplb_expert_location_metadata(
+        self, model_config, *, fixed_replica_layout=False
+    ) -> None:
         """Build the same initial physical expert layout as the engine."""
-        if not get_exec().moe.enable_eplb:
+        if not (get_exec().moe.enable_eplb or fixed_replica_layout):
             return
 
         from sglang.srt.eplb.expert_location import (
