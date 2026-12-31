@@ -245,9 +245,63 @@ def test_fa3_slot_mapping_handles_metadata_and_padding(monkeypatch, per_query):
     expected = torch.tensor([[7, -1, -1], [5, 2, -1], [8, 1, -1]], dtype=torch.int32)
     torch.testing.assert_close(captured["page_table"], expected.unsqueeze(1))
     assert captured["qsa_allow_aiu"] is False
-    assert captured["cache_seqlens"] is lengths
+    if per_query:
+        assert captured["cache_seqlens"].tolist() == [1, 2, 2]
+    else:
+        assert captured["cache_seqlens"] is lengths
     assert captured["cu_seqlens_q"] is cu_q
     assert out.shape == (3, 1024)
+
+
+def test_fa3_chunked_prefill_masks_sparse_padding(monkeypatch):
+    """A long prefix must not expose padding, even for a mixed prefill batch."""
+    if not is_sail() or backend_module._resolve_ppu_fa3_qsa_with_kvcache() is None:
+        pytest.skip("requires a QSA-enabled SAIL FA3 build")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN", "0")
+    q = torch.zeros(6, 16, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(64, 2, 256, device=q.device, dtype=q.dtype)
+    v = torch.full_like(k, 9)
+    v[16:20] = 1
+    v[32] = 3
+    table = torch.arange(48, device=q.device, dtype=torch.int32).view(3, 16)
+    backend = QwenSparseAttnBackend()
+    backend.req_to_token = table
+    backend.token_to_kv_pool = SimpleNamespace(
+        layer_router=SimpleNamespace(read=lambda _: SimpleNamespace(kv=lambda: (k, v)))
+    )
+    backend.forward_metadata = QwenSparseAttnMetadata(
+        sequence_lengths=torch.tensor([12, 1], device=q.device, dtype=torch.int32),
+        token_to_batch_idx=torch.tensor(
+            [0, 0, 0, 0, 1], device=q.device, dtype=torch.int32
+        ),
+        row_req_pool_indices=torch.tensor([1, 2], device=q.device, dtype=torch.int32),
+        token_slot_table=table[1:],
+        indexer_metadata=None,
+    )
+    batch = SimpleNamespace(
+        forward_mode=backend_module.ForwardMode.EXTEND,
+        extend_seq_lens_cpu=[4, 1],
+        seq_lens_cpu=[12, 1],
+        extend_seq_lens=torch.tensor([4, 1], device=q.device, dtype=torch.int32),
+    )
+    layer = SimpleNamespace(layer_id=0, scaling=1 / 16, tp_q_head_num=16, head_dim=256)
+    indices = torch.tensor(
+        [[0, -1, -1, -1], [0, -1, 1, -1], [0, 1, 2, -1], [0, 1, 2, 3], [0, -1, -1, -1]],
+        device=q.device,
+        dtype=torch.int32,
+    )
+    with patch.object(
+        backend, "_forward_fa3_qsa_sparse", wraps=backend._forward_fa3_qsa_sparse
+    ) as fa3:
+        out = backend._forward_extend(
+            q, k, v, layer, batch, save_kv_cache=False, topk_indices=indices
+        )
+    fa3.assert_called_once()
+    expected = torch.ones_like(q)
+    expected[4] = 3
+    expected[5] = 0
+    torch.testing.assert_close(out, expected.flatten(1))
 
 
 def test_fa3_quantized_cache_uses_original_backend(monkeypatch):
@@ -379,7 +433,7 @@ def test_fa3_sparse_matches_reference(mode, fused_slots, heads, monkeypatch):
     device = "cuda"
     rows = 1 if mode in ("chunk", "pseudo") else 3
     q = torch.randn(rows, heads, 256, device=device, dtype=torch.bfloat16)
-    k = torch.randn(11, 1, 256, device=device, dtype=q.dtype)
+    k = torch.randn(64, 1, 256, device=device, dtype=q.dtype)
     v = torch.randn_like(k)
     indices = torch.tensor(
         [[0, -1, -1], [1, 0, -1], [2, 0, 1]], device=device, dtype=torch.int32
@@ -533,6 +587,96 @@ def test_fa3_sparse_padded_production_width(rows):
             json.dumps(diagnostics, indent=2)
         )
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.parametrize("mode", ["decode", "verify", "draft"])
+def test_fa3_paged_graph_replay(monkeypatch, mode):
+    """Exercise live request mapping and sparse counts through paged dispatch."""
+    if not is_sail() or get_device_sm() not in (80, 89):
+        pytest.skip("requires a supported PPU")
+    native = backend_module._resolve_ppu_fa3_qsa_with_kvcache()
+    if native is None:
+        pytest.skip("installed FA3 is not built with QSA support")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN", "0")
+    torch.manual_seed(42)
+    backend = QwenSparseAttnBackend()
+    rows = 8
+    batch = 4 if mode == "verify" else rows
+    req = torch.arange(batch, device="cuda", dtype=torch.int32)
+    req = req.repeat_interleave(rows // batch)
+    lengths = torch.full((rows,), 4097, device="cuda", dtype=torch.int32)
+    if mode == "verify":
+        lengths[::2] -= 1
+    table = torch.randperm(batch * 4112, device="cuda", dtype=torch.int32).view(
+        batch, -1
+    )
+    mapping = torch.arange(rows, device="cuda", dtype=torch.int32)
+    backend.forward_metadata = SimpleNamespace(
+        is_cuda_graph=True,
+        sequence_lengths=lengths,
+        token_to_batch_idx=mapping,
+        row_req_pool_indices=req,
+        req_to_token=table,
+        fa2_cu_seqlens_q=torch.arange(rows + 1, device="cuda", dtype=torch.int32),
+    )
+    layer = SimpleNamespace(scaling=1 / 16, layer_id=0, head_dim=256, tp_q_head_num=16)
+    width = 2055 if mode == "draft" else 2051
+    indices = torch.full((rows, width), -1, device="cuda", dtype=torch.int32)
+    indices[:, :2048] = torch.arange(2048, device="cuda")
+    indices[:, 2048] = 4096
+    if mode == "verify":
+        indices[::2, 2048] = -1
+    q = torch.randn(rows, 16, 256, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(table.numel(), 2, 256, dtype=q.dtype, device="cuda")
+    v = torch.randn_like(k)
+    backend.token_to_kv_pool = SimpleNamespace(
+        layer_router=SimpleNamespace(
+            read=lambda _: SimpleNamespace(key=lambda: k, value=lambda: v)
+        )
+    )
+    calls = []
+
+    def trace(*args, **kwargs):
+        calls.append(kwargs["cache_seqlens"])
+        assert kwargs["max_seqlen_k"] == width
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(
+        backend_module, "_resolve_ppu_fa3_qsa_with_kvcache", lambda: trace
+    )
+
+    def forward():
+        return backend._forward_paged_attention(q, layer, None, indices)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = forward()
+
+    for count in (2049, 2050):
+        if count == 2050:
+            req.copy_(req.flip(0))
+            table.copy_(table.roll(17, dims=1))
+            lengths.add_(1)
+            indices[:, 2049] = lengths - 1
+        graph.replay()
+        assert torch.equal(calls[-1], (indices >= 0).sum(1).int())
+        slots = table[req.long()[:, None], indices.clamp_min(0).long()].long()
+        keys = k[slots].float().transpose(1, 2)
+        values = v[slots].float().transpose(1, 2)
+        scores = q.float().view(rows, 2, 8, 256) @ keys.transpose(2, 3)
+        scores.masked_fill_((indices < 0)[:, None, None, :], -torch.inf)
+        ref = (scores * layer.scaling).softmax(-1) @ values
+        actual = output.float().view_as(ref)
+        assert torch.isfinite(actual).all()
+        error = (actual - ref).flatten(1).norm(dim=1)
+        assert (error < 0.02 * ref.flatten(1).norm(dim=1)).all()
 
 
 if __name__ == "__main__":
