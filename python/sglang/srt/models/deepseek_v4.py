@@ -47,7 +47,9 @@ from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
-    sglang_per_token_quant_fp8,
+)
+from sglang.kernels.ops.quantization.fp8_kernel import (
+    sglang_per_token_quant_fp8 as _per_token_quant_fp8,
 )
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.compilation.compilation_config import register_split_op
@@ -309,6 +311,13 @@ def get_mhc_ops() -> MhcOps:
 
 
 logger = logging.getLogger(__name__)
+
+# Only the model's direct projection inputs use this policy. Weight loading
+# and the routed expert quantizers keep their own scale contracts.
+sglang_per_token_quant_fp8 = functools.partial(
+    _per_token_quant_fp8,
+    round_sf=_is_sail and envs.SGLANG_OPT_DSV41_DENSE_POW2.get(),
+)
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0

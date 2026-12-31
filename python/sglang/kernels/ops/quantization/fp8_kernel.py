@@ -775,6 +775,7 @@ def sglang_per_token_quant_fp8(
     x: torch.Tensor,
     dtype: torch.dtype = fp8_dtype,
     *,
+    round_sf: bool = False,
     output_q: Optional[torch.Tensor] = None,
     output_s: Optional[torch.Tensor] = None,
 ):
@@ -796,7 +797,10 @@ def sglang_per_token_quant_fp8(
         )
     )
 
-    sgl_per_token_quant_fp8(x, x_q, x_s)
+    if round_sf:
+        sgl_per_token_quant_fp8(x, x_q, x_s, round_sf=True)
+    else:
+        sgl_per_token_quant_fp8(x, x_q, x_s)
 
     return x_q, x_s
 
