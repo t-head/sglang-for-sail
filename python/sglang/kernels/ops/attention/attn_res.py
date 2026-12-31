@@ -355,7 +355,8 @@ def attn_res_fused_sm8x(
     prefix = torch.empty_like(prefix_sum) if delta is not None else prefix_sum
     block_rows = 1 if T >= 256 or nvb <= 1 else 4
     num_warps = 8 if block_rows > 1 else 4
-    if T >= 256 and (nvb >= 4 or nvb == 1):
+    if T >= 256:
+        # num_warps=4 hits the 256-reg ceiling and spills to local memory on nvb=2,3.
         num_warps = 8
     _aggregate_sm8x_kernel[(T,)](
         prefix_sum,
