@@ -21,6 +21,64 @@ def workflow(name):
 
 
 class NightlyCacheTest(unittest.TestCase):
+    def test_failed_evidence_download_skips_approval_but_not_cleanup(self):
+        from test_recipe_pd_workflow import expression, step
+
+        job = workflow("nightly-test-ppu.yml")["jobs"]["deepgemm-maintenance"]
+        download = next(
+            s
+            for s in job["steps"]
+            if s.get("uses", "").startswith("actions/download-artifact@")
+        )
+        for outcome, cancelled, approved in (
+            ("failure", False, False),
+            ("skipped", False, False),
+            ("success", True, False),
+            ("success", False, True),
+        ):
+            with self.subTest(download=outcome, cancelled=cancelled):
+                steps = {
+                    "store": {"outcome": "success", "outputs": {"eligible": "true"}},
+                    download.get("id"): {"outcome": outcome},
+                }
+                context = {"cancelled": cancelled, "steps": steps}
+                self.assertEqual(
+                    expression(step(job, "approve")["if"], context), approved
+                )
+                self.assertTrue(expression(step(job, "clean")["if"], context))
+
+    def test_downloaded_evidence_can_contain_failed_recipes(self):
+        import os
+        from unittest.mock import patch
+
+        component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
+        if not component or not (Path(component) / "snapshot_pod.py").is_file():
+            self.skipTest("Snapshot Pod component checkout is unavailable")
+        with patch.object(sys, "path", [component, *sys.path]), patch.dict(sys.modules):
+            import snapshot_pod
+
+        plan = dict(eligible=True, source="a" * 40, run="42-2", tier="fast_sanity")
+        matrix = {"include": [{"model": "model-a"}, {"model": "model-b"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp)
+            for model, outcome in (("model-a", "pass"), ("model-b", "fail")):
+                row = dict(
+                    source_sha=plan["source"],
+                    tier=plan["tier"],
+                    model=model,
+                    outcome=outcome,
+                    runtime_image="@sha256:" + "b" * 64,
+                )
+                if outcome == "pass":
+                    row["cache_invocation"] = "c" * 32
+                folder = evidence / f"fast_sanity-{model}-2"
+                folder.mkdir()
+                (folder / "recipe.json").write_text(json.dumps(row))
+                # A partial download and a fully downloaded mixed matrix both
+                # select A. Only the workflow knows if the transfer succeeded.
+                cases = snapshot_pod.approved(plan, matrix, evidence)
+                self.assertEqual([case[1] for case in cases], ["model-a"])
+
     def test_operator_cache_root_comes_from_the_actions_variable(self):
         nightly = workflow("nightly-test-ppu.yml")
         self.assertEqual(
@@ -313,17 +371,81 @@ class NightlyCacheTest(unittest.TestCase):
                 self.assertEqual(approved, expected)
                 context["needs"]["plan"] = {
                     "outputs": {
+                        "source-sha": sha,
                         "protected-source-sha": approved,
                         "protected-attempt": "2",
                         "input-artifact-id": artifact,
                     }
                 }
-                for key in ("PPU_CI_SOURCE_SHA", "PPU_CI_DEEPGEMM_PROTECTED_SHA"):
-                    self.assertEqual(rendered(maintenance[key], context), expected)
+                self.assertEqual(
+                    rendered(maintenance["PPU_CI_SOURCE_SHA"], context), sha
+                )
+                self.assertEqual(
+                    rendered(maintenance["PPU_CI_DEEPGEMM_PROTECTED_SHA"], context),
+                    expected,
+                )
                 self.assertEqual(
                     rendered(maintenance["PPU_CI_EXTERNAL_WHEEL"], context),
                     "" if expected else artifact,
                 )
+
+    def test_publication_requires_a_fresh_check_of_the_original_branch(self):
+        from test_recipe_pd_workflow import expression, step
+
+        gate = workflow("ppu-approval.yml")
+        approval = gate["jobs"]["approval"]
+        self.assertIn(
+            "res.approved && res.protectedTarget ? res.protectedBranch : ''",
+            step(approval, "policy")["with"]["script"],
+        )
+        self.assertEqual(
+            approval["outputs"]["protected_branch"],
+            "${{ steps.policy.outputs.protected_branch }}",
+        )
+        self.assertEqual(
+            gate["on"]["workflow_call"]["outputs"]["protected_branch"]["value"],
+            "${{ jobs.approval.outputs.protected_branch }}",
+        )
+        jobs = workflow("nightly-test-ppu.yml")["jobs"]
+        self.assertEqual(
+            jobs["plan"]["outputs"]["protected-branch"],
+            "${{ needs.pr-gate.outputs.protected_branch }}",
+        )
+        job = jobs["deepgemm-maintenance"]
+        check = step(job, "revalidate")
+        publish = step(job, "publish")
+        self.assertIs(job["steps"][job["steps"].index(publish) - 1], check)
+        self.assertEqual(
+            check["env"]["APPROVED_CACHE_BRANCH"],
+            "${{ needs.plan.outputs.protected-branch }}",
+        )
+        script = check["with"]["script"]
+        self.assertIn("await approved.canPublishCache(", script)
+        self.assertIn("branch: process.env.APPROVED_CACHE_BRANCH", script)
+        self.assertIn("sha: process.env.PPU_CI_SOURCE_SHA", script)
+        self.assertIn("protectedSha: process.env.PPU_CI_DEEPGEMM_PROTECTED_SHA", script)
+        for ready, outcome, result, cancelled, allowed in (
+            ("true", "success", "true", False, True),
+            ("true", "success", "false", False, False),
+            ("true", "failure", "true", False, False),
+            ("true", "skipped", "", False, False),
+            ("true", "success", "true", True, False),
+            ("false", "skipped", "", False, False),
+        ):
+            with self.subTest(
+                ready=ready, outcome=outcome, result=result, cancelled=cancelled
+            ):
+                steps = {
+                    "store": {"outcome": "success"},
+                    "approve": {"outcome": "success", "outputs": {"publish": ready}},
+                    "revalidate": {"outcome": outcome, "outputs": {"result": result}},
+                }
+                context = {"steps": steps, "cancelled": cancelled}
+                self.assertEqual(
+                    expression(check["if"], context), not cancelled and ready == "true"
+                )
+                self.assertEqual(expression(publish["if"], context), allowed)
+                self.assertTrue(expression(step(job, "clean")["if"], context))
 
     def test_partial_rerun_cannot_reuse_an_old_approval(self):
         policy = workflow("ppu-approval.yml")
@@ -345,6 +467,7 @@ class NightlyCacheTest(unittest.TestCase):
             "needs": {
                 "plan": {
                     "outputs": {
+                        "source-sha": "a" * 40,
                         "protected-source-sha": "a" * 40,
                         "protected-attempt": "1",
                     }
@@ -352,8 +475,8 @@ class NightlyCacheTest(unittest.TestCase):
             },
         }
         env = jobs["deepgemm-maintenance"]["env"]
-        for key in ("PPU_CI_SOURCE_SHA", "PPU_CI_DEEPGEMM_PROTECTED_SHA"):
-            self.assertEqual(rendered(env[key], ctx), "")
+        self.assertEqual(rendered(env["PPU_CI_SOURCE_SHA"], ctx), "a" * 40)
+        self.assertEqual(rendered(env["PPU_CI_DEEPGEMM_PROTECTED_SHA"], ctx), "")
 
     def test_pr_workflow_uses_its_own_build_for_the_approved_commit(self):
         jobs = workflow("pr-test-ppu.yml")["jobs"]

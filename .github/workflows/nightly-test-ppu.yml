@@ -222,6 +222,7 @@ jobs:
       cooldown-attempt: ${{ needs.pr-gate.outputs.cooldown-attempt }}
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
+      protected-branch: ${{ needs.pr-gate.outputs.protected_branch }}
       # A partial rerun can reuse both the plan and an earlier approval.
       protected-attempt: ${{ needs.pr-gate.outputs.protected_attempt }}
       # The workflow defining the build and maintenance jobs must itself come
@@ -1592,8 +1593,8 @@ jobs:
       contents: read
       actions: read
     env:
-      # A push also needs verified sources. An empty SHA permits cleanup only.
-      PPU_CI_SOURCE_SHA: *approved-cache-source
+      # Keep the tested commit separate from the attempt-scoped approval.
+      PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_DEEPGEMM_PROTECTED_SHA: *approved-cache-source
       PPU_CI_EXTERNAL_WHEEL: ${{ needs.plan.outputs.protected-source-sha == '' && needs.plan.outputs.input-artifact-id || '' }}
     steps:
@@ -1630,6 +1631,7 @@ jobs:
         if: steps.runtime.outputs.image != ''
         run: python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py setup
       - name: Fetch checked recipe evidence for this attempt
+        id: download_evidence
         if: "!cancelled() && steps.store.outputs.eligible == 'true'"
         uses: actions/download-artifact@v4
         with:
@@ -1637,13 +1639,33 @@ jobs:
           path: evidence
       - name: Select passing models, ranks and Light Perf cases
         id: approve
-        if: "!cancelled() && steps.store.outputs.eligible == 'true' && steps.store.outcome == 'success'"
+        if: >-
+          !cancelled() && steps.store.outputs.eligible == 'true' &&
+          steps.store.outcome == 'success' && steps.download_evidence.outcome == 'success'
         env:
           DG_MODELS: ${{ needs.plan.outputs.all-models }}
         run: python3 -I -B .cache-component/scripts/ci/ppu/deepgemm/snapshot_pod.py approve
+      - name: Recheck the protected source immediately before cache publication
+        id: revalidate
+        if: "!cancelled() && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true'"
+        uses: actions/github-script@v8
+        env:
+          APPROVED_CACHE_BRANCH: ${{ needs.plan.outputs.protected-branch }}
+        with:
+          script: |
+            const approved = require('./scripts/ci/ppu/ppu_approval.cjs');
+            const allowed = await approved.canPublishCache({
+              github, repo: context.repo, branch: process.env.APPROVED_CACHE_BRANCH,
+              sha: process.env.PPU_CI_SOURCE_SHA,
+              protectedSha: process.env.PPU_CI_DEEPGEMM_PROTECTED_SHA,
+            });
+            if (!allowed) core.warning('Could not confirm the protected source head. Skipping cache publication.');
+            return allowed;
       - name: Publish verified deltas from read-only worker output
         id: publish
-        if: "!cancelled() && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true'"
+        if: >-
+          !cancelled() && steps.approve.outcome == 'success' && steps.approve.outputs.publish == 'true' &&
+          steps.revalidate.outcome == 'success' && steps.revalidate.outputs.result == 'true'
         uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
         with:
           launch_mode: each-node

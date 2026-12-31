@@ -149,7 +149,9 @@ async function approvedTargetBranch(github, repo, branch, {forCache = false} = {
   const sha = target.commit?.sha || "";
   if (target.name !== branch || !isSha(sha)) return DENIED;
   if (target.protected === true) {
-    return forCache ? {approved: true, sha, protectedTarget: true} : {approved: true, sha};
+    return forCache
+      ? {approved: true, sha, protectedTarget: true, protectedBranch: target.name}
+      : {approved: true, sha};
   }
   return branch === "yuhe/v1.0.0" && await trustedBranchHead(github, repo, branch, sha)
     ? {approved: true, sha}
@@ -174,16 +176,29 @@ async function approvedCrossBranchTarget(github, repo, ref, workflowSha, sourceB
   }
   if (!isSha(ref)) return DENIED;
   const yuhe = await approvedTargetBranch(github, repo, "yuhe/v1.0.0", {forCache: true});
-  if (yuhe.approved && yuhe.sha === ref) return yuhe;
-  if (workflowSha === ref && await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
-    return {approved: true, sha: ref};
+  const matchesYuhe = yuhe.approved && yuhe.sha === ref;
+  if (matchesYuhe && !yuhe.protectedTarget) return yuhe;
+  const readOnly = {approved: true, sha: ref};
+  if (!matchesYuhe && workflowSha === ref && await trustedBranchHead(github, repo, "yuhe/v1.0.0", ref, 30)) {
+    return readOnly;
   }
-  const protectedBranches = await github.paginate(github.rest.repos.listBranches, {
-    ...repo, protected: true, per_page: 100,
-  });
-  return protectedBranches.some(item => (item.name === "sail/v1.0.1" || item.name.startsWith("release/")) && item.commit?.sha === ref)
-    ? {approved: true, sha: ref, protectedTarget: true}
-    : DENIED;
+  // A bare SHA can authorize execution without identifying a unique publisher.
+  let protectedBranches;
+  try {
+    protectedBranches = await github.paginate(github.rest.repos.listBranches, {
+      ...repo, protected: true, per_page: 100,
+    });
+  } catch (error) {
+    if (matchesYuhe) return readOnly;
+    throw error;
+  }
+  const matching = protectedBranches.filter(item =>
+    isTrustedReleaseBranchName(item.name) && item.commit?.sha === ref &&
+    (item.name !== "yuhe/v1.0.0" || matchesYuhe));
+  if (!matching.length && !matchesYuhe) return DENIED;
+  if (matching.length !== 1 || (matchesYuhe && matching[0].name !== yuhe.protectedBranch)) return readOnly;
+  const branch = matching[0].name;
+  return {approved: true, sha: ref, protectedTarget: true, protectedBranch: branch, sourceBranch: branch};
 }
 
 async function approvedReleaseHistoryTarget(github, repo, branch, sha) {
@@ -298,5 +313,18 @@ async function ppuApproved(args) {
   return (await resolve(args)).approved;
 }
 
+// The matrix may outlive the approval. Check only the original branch, never
+// another branch that happens to point to the same commit.
+async function canPublishCache({github, repo, branch, sha, protectedSha}) {
+  if (!branch || !isSha(sha) || sha !== protectedSha) return false;
+  try {
+    const {data} = await github.rest.repos.getBranch({...repo, branch});
+    return data.name === branch && data.protected === true && data.commit?.sha === sha;
+  } catch {
+    return false;
+  }
+}
+
+ppuApproved.canPublishCache = canPublishCache;
 ppuApproved.resolve = resolve;
 module.exports = ppuApproved;
