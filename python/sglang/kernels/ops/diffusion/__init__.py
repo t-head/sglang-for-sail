@@ -32,8 +32,10 @@ from typing import Any
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
+    CUDA_OR_HIP,
     CUDA_SM10X,
     CUDA_SM89_PLUS,
+    CUDA_SM90_ONLY,
     CUDA_SM90_PLUS,
     CUDA_SM100_PLUS,
     HIP_ONLY,
@@ -43,6 +45,13 @@ from sglang.kernels.spec import (
 )
 
 _CPU = frozenset({CapabilityRequirement.CPU})
+_NPU = frozenset({CapabilityRequirement.NPU})
+_CUDA_SM100_OR_SM103 = frozenset(
+    {
+        CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0)),
+        CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3)),
+    }
+)
 # The registry describes SM limits. Runtime dispatch also requires SAIL.
 _SAIL_NORM_SM89_MAX = frozenset({CapabilityRequirement.cuda(max_sm=(8, 9))})
 # Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
@@ -614,16 +623,150 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         CUDA_ONLY,
     ),
     (
+        "diffusion.magi2_bf16x3_linear",
+        KernelBackend.TRITON,
+        "magi2_bf16x3_linear",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_base_rmsnorm",
+        KernelBackend.TRITON,
+        "magi2_base_rmsnorm",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_sm103_router_logits",
+        KernelBackend.TRITON,
+        "magi2_sm103_router_logits",
+        CUDA_ONLY,
+    ),
+    (
+        "diffusion.magi2_route_post_exact",
+        KernelBackend.TRITON,
+        "magi2_route_post_exact",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.quantize_magi2_experts_nvfp4",
+        KernelBackend.FLASHINFER,
+        "quantize_magi2_experts_nvfp4",
+        _CUDA_SM100_OR_SM103,
+    ),
+    (
         "diffusion.magi2_route_tokens",
         KernelBackend.TRITON,
         "magi2_route_tokens",
-        CUDA_ONLY,
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_modality_rmsnorm",
+        KernelBackend.TRITON,
+        "magi2_modality_rmsnorm",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_mhc_pre_mix",
+        KernelBackend.TRITON,
+        "magi2_mhc_pre_mix",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_mhc_pre_mix_rmsnorm",
+        KernelBackend.TRITON,
+        "magi2_mhc_pre_mix_rmsnorm",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_mhc_sinkhorn_pre_mix",
+        KernelBackend.TRITON,
+        "magi2_mhc_sinkhorn_pre_mix",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_mhc_post_mix",
+        KernelBackend.TRITON,
+        "magi2_mhc_post_mix",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_unmerge_perm_head_gate",
+        KernelBackend.TRITON,
+        "magi2_unmerge_perm_head_gate",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_unmerge_perm_head_gate_from_sdma_fp8",
+        KernelBackend.TRITON,
+        "magi2_unmerge_perm_head_gate_from_sdma_fp8",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_qkv_norm_rope_perm",
+        KernelBackend.TRITON,
+        "magi2_qkv_norm_rope_perm",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_swiglu7_contiguous",
+        KernelBackend.TRITON,
+        "magi2_swiglu7_contiguous",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_swiglu7_contiguous_fp8",
+        KernelBackend.TRITON,
+        "magi2_swiglu7_contiguous_fp8",
+        CUDA_OR_HIP,
+    ),
+    (
+        "diffusion.magi2_moe_unpack_scatter_head_major_fp8",
+        KernelBackend.TRITON,
+        "magi2_moe_unpack_scatter_head_major_fp8",
+        CUDA_OR_HIP,
     ),
     (
         "diffusion.magi2_moe_bf16_ranked",
         KernelBackend.TRITON,
         "magi2_moe_bf16_ranked",
-        _CUDA_SM9X_SM10X,
+        _CUDA_SM9X_SM10X
+        | HIP_ONLY
+        | frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+    ),
+    (
+        "diffusion.magi2_moe_sm103_fp8_ranked",
+        KernelBackend.TRITON,
+        "magi2_moe_sm103_fp8_ranked",
+        CUDA_SM10X | CUDA_SM90_ONLY,
+    ),
+    (
+        "diffusion.magi2_moe_fp8_ranked",
+        KernelBackend.TRITON,
+        "magi2_moe_fp8_ranked",
+        HIP_ONLY,
+    ),
+    (
+        "diffusion.magi2_moe_gfx950_fp8_ranked",
+        KernelBackend.JIT,
+        "magi2_moe_gfx950_fp8_ranked",
+        HIP_ONLY,
+    ),
+    (
+        "diffusion.magi2_moe_gfx950_mxfp4_a8w4_ranked",
+        KernelBackend.JIT,
+        "magi2_moe_gfx950_mxfp4_a8w4_ranked",
+        HIP_ONLY,
+    ),
+    (
+        "diffusion.npu_grouped_experts",
+        KernelBackend.TORCH_NPU,
+        "npu_grouped_experts",
+        _NPU,
+    ),
+    (
+        "diffusion.magi2_unpack_bf16",
+        KernelBackend.TRITON,
+        "magi2_unpack_bf16",
+        CUDA_OR_HIP,
     ),
     ("diffusion.usp_merge_heads", KernelBackend.JIT, "usp_merge_heads", CUDA_ONLY),
     (
@@ -892,6 +1035,16 @@ _EXPORTS: dict[str, str] = {
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
+    "magi2_base_rmsnorm": "norm.magi2_modality_rmsnorm_triton",
+    "magi2_modality_rmsnorm": "norm.magi2_modality_rmsnorm_triton",
+    "magi2_prenorm_bypass": "norm.magi2_modality_rmsnorm_triton",
+    "magi2_mhc_post_mix": "modulate.magi2_mhc_triton",
+    "magi2_mhc_pre_mix": "modulate.magi2_mhc_triton",
+    "magi2_mhc_pre_mix_rmsnorm": "modulate.magi2_mhc_triton",
+    "magi2_mhc_sinkhorn_pre_mix": "modulate.magi2_mhc_triton",
+    "magi2_unmerge_perm_head_gate": "modulate.magi2_mhc_triton",
+    "magi2_qkv_norm_rope_perm": "rope.magi2_qkv_norm_rope_triton",
+    "magi2_unmerge_perm_head_gate_from_sdma_fp8": "rope.magi2_unmerge_gate_triton",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
     # Activation-function fusions
@@ -904,6 +1057,8 @@ _EXPORTS: dict[str, str] = {
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
     "can_use_fused_situ_softcap_mul": "activation.situ_softcap_mul_bitexact",
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
+    "magi2_swiglu7_contiguous": "activation.magi2_swiglu7_triton",
+    "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
@@ -917,6 +1072,8 @@ _EXPORTS: dict[str, str] = {
     # MoE routing
     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
     "group_limited_topk": "routing.group_limited_topk_triton",
+    "magi2_sm103_router_logits": "routing.magi2_route_triton",
+    "magi2_route_post_exact": "routing.magi2_route_triton",
     "magi2_route_tokens": "routing.magi2_route_triton",
     "magi2_split_bf16x3": "routing.magi2_route_triton",
     # GEMMs with fused epilogues
@@ -933,8 +1090,25 @@ _EXPORTS: dict[str, str] = {
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
     "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
+    "magi2_bf16x3_linear": "gemm.magi2_bf16x3_linear_triton",
+    "prepare_magi2_bf16x3_weight": "gemm.magi2_bf16x3_linear_triton",
+    "magi2_pack_bf16": "gemm.magi2_expert_pack_triton",
+    "magi2_unpack_bf16": "gemm.magi2_expert_pack_triton",
+    "npu_combine_routes": "gemm.grouped_moe_npu",
+    "npu_grouped_experts": "gemm.grouped_moe_npu",
+    "can_use_magi2_moe_gfx950": "gemm.magi2_moe_gfx950",
+    "magi2_moe_gfx950_fp8_ranked": "gemm.magi2_moe_gfx950",
+    "magi2_moe_gfx950_mxfp4_a8w4_ranked": "gemm.magi2_moe_gfx950",
+    "magi2_prepare_gfx950_mxfp4_weights": "gemm.magi2_moe_gfx950",
+    "magi2_preshuffle_gfx950_fp8_weights": "gemm.magi2_moe_gfx950",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
+    "magi2_moe_fp8_ranked": "gemm.magi2_moe_triton",
+    "quantize_magi2_experts_nvfp4": "gemm.magi2_moe_fp4_blackwell",
+    "magi2_moe_sm103_fp8_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
+    "magi2_moe_unpack_scatter_head_major_fp8": "gemm.magi2_moe_triton",
+    "magi2_quantize_w13_fp8": "gemm.magi2_moe_triton",
+    "magi2_quantize_w2_fp8": "gemm.magi2_moe_triton",
     # Data movement: bitwise identical to the aten chains they replace
     "can_use_fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
@@ -943,6 +1117,7 @@ _EXPORTS: dict[str, str] = {
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "merge_ring_pair": "attention.ring_merge_triton",
     "sail_bf16_linear": "gemm.sail_bf16",
+    "Magi2EP8Exchange": "layout.magi2_ep8_triton",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",

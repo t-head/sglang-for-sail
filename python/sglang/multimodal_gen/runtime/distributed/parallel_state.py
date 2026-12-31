@@ -58,6 +58,9 @@ logger = init_logger(__name__)
 _WORLD: GroupCoordinator | None = None
 _TP: GroupCoordinator | None = None
 _SP: SequenceParallelGroupCoordinator | None = None
+# Per-branch TP x SP slice (excludes PP, CFG, and DP) for collectives that must
+# stay consistent across TP and SP shards without crossing CFG/DP/PP boundaries.
+_TP_SP: GroupCoordinator | None = None
 _PP: GroupCoordinator | None = None
 _CFG: GroupCoordinator | None = None
 _DP: GroupCoordinator | None = None
@@ -74,6 +77,7 @@ _VAE_DECODE: GroupCoordinator | None = None
 _CFG_SP: SequenceParallelGroupCoordinator | None = None
 _DIT: ProcessGroup | None = None
 _VAE: ProcessGroup | None = None
+_TP_SP_PARALLEL_AXES = "tp-sp"
 _VAE_DECODE_PARALLEL_AXES = "tp-sp-pp-cfg"
 _REPLICA_PARALLEL_AXES = "tp-sp-pp-cfg"
 _ENCODER_DP_PARALLEL_AXES = "sp-pp-cfg"
@@ -356,6 +360,11 @@ def get_sp_group() -> SequenceParallelGroupCoordinator:
     return _SP
 
 
+def get_tp_sp_group() -> GroupCoordinator:
+    assert _TP_SP is not None, "tp-sp model parallel group is not initialized"
+    return _TP_SP
+
+
 def get_dp_group() -> GroupCoordinator:
     assert _DP is not None, "data parallel group is not initialized"
     return _DP
@@ -392,12 +401,12 @@ def get_encoder_data_parallel_group() -> GroupCoordinator | None:
 
 def _init_single_rank_model_parallel() -> None:
     """Every parallel axis spans the same worker and borrows the world's groups."""
-    global _DP, _CFG, _PP, _SP, _TP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
+    global _DP, _CFG, _PP, _SP, _TP, _TP_SP, _REPLICA, _ENCODER_DP, _VAE_DECODE, _DIT
     from .parallel_groups import PROCESS_GROUP
 
     world = get_world_group()
     assert _DP is None, "data parallel group is already initialized"
-    _DP = _CFG = _PP = _TP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
+    _DP = _CFG = _PP = _TP = _TP_SP = _REPLICA = _ENCODER_DP = _VAE_DECODE = world
     _DIT = PROCESS_GROUP.ULYSSES_PG = PROCESS_GROUP.RING_PG = world.device_group
     _SP = SequenceParallelGroupCoordinator.over_group(world, world.device_group)
     _sync_srt_tp_group()
@@ -591,6 +600,27 @@ def initialize_model_parallel(
                 backend=backend,
                 parallel_mode="replica",
             )
+
+    global _TP_SP
+    assert _TP_SP is None, "tp-sp model parallel group is already initialized"
+    if tensor_parallel_degree > 1 and sequence_parallel_degree > 1:
+        if (
+            pipeline_parallel_degree == 1
+            and classifier_free_guidance_degree == 1
+            and vae_parallel_size == 0
+        ):
+            _TP_SP = _REPLICA
+        else:
+            _TP_SP = init_parallel_group_coordinator(
+                group_ranks=rank_generator.get_ranks(_TP_SP_PARALLEL_AXES),
+                local_rank=get_world_group().local_rank,
+                backend=backend,
+                parallel_mode="tp_sp",
+            )
+    elif sequence_parallel_degree > 1:
+        _TP_SP = _SP
+    else:
+        _TP_SP = _TP
 
     global _ENCODER_DP
     assert _ENCODER_DP is None, "encoder data parallel group is already initialized"
@@ -954,7 +984,7 @@ def init_vae_group(
 
 def destroy_model_parallel() -> None:
     """Set the groups to none and destroy them."""
-    global _TP, _SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE, _REPLICA, _ENCODER_DP
+    global _TP, _SP, _TP_SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE, _REPLICA, _ENCODER_DP
     global _CFG_SP
 
     _clear_srt_tp_group()
@@ -970,6 +1000,12 @@ def destroy_model_parallel() -> None:
     IPC_A2A_MULTI.reset()
     import sys
 
+    sdma_mod = sys.modules.get(
+        "sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a"
+    )
+    if sdma_mod is not None:
+        sdma_mod.SDMA_A2A.reset()
+
     prepared_sage = sys.modules.get(
         "sglang.multimodal_gen.runtime.distributed.sage_ulysses"
     )
@@ -984,6 +1020,7 @@ def destroy_model_parallel() -> None:
     for group in (
         _TP,
         _SP,
+        _TP_SP,
         _DP,
         _CFG,
         _PP,
@@ -1020,8 +1057,18 @@ def destroy_model_parallel() -> None:
         if group is not None:
             torch.distributed.destroy_process_group(group)
 
-    _TP, _SP, _DP, _CFG, _PP, _VAE_DECODE, _DIT, _VAE, _REPLICA, _ENCODER_DP = (
-        None,
-    ) * 10
+    (
+        _TP,
+        _SP,
+        _TP_SP,
+        _DP,
+        _CFG,
+        _PP,
+        _VAE_DECODE,
+        _DIT,
+        _VAE,
+        _REPLICA,
+        _ENCODER_DP,
+    ) = (None,) * 11
     # a view over _CFG's communicators, released with it
     _CFG_SP = None

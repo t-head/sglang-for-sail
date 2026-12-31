@@ -4,6 +4,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/envs.py
 
 import os
+import sys
 import warnings
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -77,6 +78,12 @@ if TYPE_CHECKING:
     # Set identically on every rank. Uneven sequence shards retain their transport.
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES: bool
     SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND: str
+    SGLANG_DIFFUSION_SDMA_A2A: bool | None
+    SGLANG_DIFFUSION_SDMA_ENGINES_PER_PEER: int
+    SGLANG_DIFFUSION_SDMA_STRIPE_PAIRING: str
+    SGLANG_DIFFUSION_SDMA_STRIPE_MIN_BYTES: int
+    SGLANG_DIFFUSION_SDMA_TIMEOUT_MS: float
+    SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN: bool | None
     # head groups for pipelining the Ulysses exchange against dense attention
     # over the copy-engine transport (MiniMax-H3, and USPAttention's plain path),
     # or over the collective one for MiniMax-H3 on aiter, and for USPAttention's
@@ -170,6 +177,43 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D: bool
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool
     SGLANG_USE_ROCM_AITER_TGEMM: bool
+    SGLANG_MAGI2_SM103_BF16X3_ROUTER: bool
+    SGLANG_MAGI2_ROCM_VAE_WARMUP: bool
+    SGLANG_MAGI2_FP8_ATTN: str
+    SGLANG_MAGI2_SM90_EP_OVERLAP: bool
+    SGLANG_MAGI2_SM90_EP_DIRECT: bool
+    SGLANG_MAGI2_SOL_ATTN_BETA: str
+    SGLANG_MAGI2_SM103_EP_OVERLAP: bool
+    SGLANG_MAGI2_BASE_TIER: str
+    SGLANG_MAGI2_SM103_FP8_MOE: bool
+    SGLANG_MAGI2_FAST_LOAD: bool
+    SGLANG_MAGI2_CPU_PARALLEL_LOAD: bool
+    SGLANG_MAGI2_LOAD_THREADS: int
+    SGLANG_MAGI2_LOAD_DIRECT_IO: str
+    SGLANG_MAGI2_AUDIO_OVERLAP: bool
+    SGLANG_MAGI2_QWEN_FAST: bool
+    SGLANG_MAGI2_QWEN_FLA_GDN: bool
+    SGLANG_MAGI2_QWEN_PREFIX_CACHE: bool
+    SGLANG_MAGI2_QWEN_PREFIX_POLICY: str
+    SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB: float | None
+    SGLANG_MAGI2_QWEN_TP: bool
+    SGLANG_MAGI2_TURBO_VAE_FAST: bool
+    SGLANG_MAGI2_EAR_FAST: bool
+    SGLANG_MAGI2_ASYM_KV_MAX_GIB: str | None
+    SGLANG_MAGI2_EXPERT_MXFP4: str
+    SGLANG_MAGI2_MHMOE: str
+    SGLANG_MAGI2_MXFP8_ULYSSES: bool
+    SGLANG_MAGI2_NPU_MHC_BACKEND: str
+    SGLANG_MAGI2_NPU_PACKED_QKV: bool
+    SGLANG_MAGI2_NPU_QKV_FUSION: bool
+    SGLANG_MAGI2_PROJECTION_PREFETCH: bool
+    SGLANG_MAGI2_QWEN_NPU_GDN: str
+    SGLANG_MAGI2_SHARD_TEXT: bool
+    SGLANG_MAGI2_SHARED_EXPERT_OVERLAP: bool
+    SGLANG_MAGI2_STRIPED_PREFETCH: bool
+    SGLANG_MAGI2_W4A8: bool
+    SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB: str | None
+    SGLANG_MAGI2_ASYM_KV_OFFLOAD: str
     SGLANG_USE_NVENC: bool
 
 
@@ -504,6 +548,54 @@ _register_bool("SGLANG_USE_ROCM_VAE_CONV2D_BF16")
 # ROCm: route unquantized bf16/fp16 linears through aiter tgemm, which picks
 # the backend per (M, N, K) from aiter's bf16_tuned_gemm CSVs
 _register_bool("SGLANG_USE_ROCM_AITER_TGEMM")
+# ROCm SDMA A2A transport options (used by MAGI-2 Base)
+_register_bool("SGLANG_DIFFUSION_SDMA_A2A", None)
+_register_number("SGLANG_DIFFUSION_SDMA_ENGINES_PER_PEER", int, 1)
+_register_str("SGLANG_DIFFUSION_SDMA_STRIPE_PAIRING", "strided")
+_register_number("SGLANG_DIFFUSION_SDMA_STRIPE_MIN_BYTES", int, 262144)
+_register_number("SGLANG_DIFFUSION_SDMA_TIMEOUT_MS", float, 60000.0)
+_register_bool("SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", None)
+# MAGI-2 Base loading, precision and kernel selection
+_register_str("SGLANG_MAGI2_EXPERT_MXFP4", "off")
+_register_str("SGLANG_MAGI2_MHMOE", "auto")
+_register_bool("SGLANG_MAGI2_MXFP8_ULYSSES")
+_register_str("SGLANG_MAGI2_NPU_MHC_BACKEND", "torch")
+_register_bool("SGLANG_MAGI2_NPU_PACKED_QKV")
+_register_bool("SGLANG_MAGI2_NPU_QKV_FUSION")
+_register_bool("SGLANG_MAGI2_PROJECTION_PREFETCH")
+_register_str("SGLANG_MAGI2_QWEN_NPU_GDN", "auto")
+_register_bool("SGLANG_MAGI2_SHARD_TEXT", "true")
+_register_bool("SGLANG_MAGI2_SHARED_EXPERT_OVERLAP")
+_register_bool("SGLANG_MAGI2_STRIPED_PREFETCH")
+_register_bool("SGLANG_MAGI2_W4A8")
+_register_bool("SGLANG_MAGI2_SM103_BF16X3_ROUTER", default=False)
+_register_str("SGLANG_MAGI2_FP8_ATTN", "")
+_register_bool("SGLANG_MAGI2_SM90_EP_OVERLAP")
+_register_bool("SGLANG_MAGI2_SM90_EP_DIRECT")
+_register_str("SGLANG_MAGI2_SOL_ATTN_BETA", "")
+_register_bool("SGLANG_MAGI2_SM103_EP_OVERLAP")
+_register_str("SGLANG_MAGI2_BASE_TIER", "")
+_register_bool("SGLANG_MAGI2_SM103_FP8_MOE", default=False)
+_register_bool("SGLANG_MAGI2_FAST_LOAD", default=True)
+_register_bool(
+    "SGLANG_MAGI2_CPU_PARALLEL_LOAD",
+    default=sys.platform.startswith("linux") and hasattr(os, "preadv"),
+)
+_register_number("SGLANG_MAGI2_LOAD_THREADS", int, default=0)
+_register_str("SGLANG_MAGI2_LOAD_DIRECT_IO", "auto")
+_register_bool("SGLANG_MAGI2_AUDIO_OVERLAP", "true")
+_register_bool("SGLANG_MAGI2_QWEN_FAST", "true")
+_register_bool("SGLANG_MAGI2_QWEN_FLA_GDN", "true")
+_register_bool("SGLANG_MAGI2_QWEN_PREFIX_CACHE", "true")
+_register_str("SGLANG_MAGI2_QWEN_PREFIX_POLICY", "aligned")
+_register_number("SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB", float, None)
+_register_bool("SGLANG_MAGI2_QWEN_TP", default=False)
+_register_bool("SGLANG_MAGI2_TURBO_VAE_FAST", "true")
+_register_bool("SGLANG_MAGI2_EAR_FAST", "true")
+_register_str("SGLANG_MAGI2_ASYM_KV_MAX_GIB")
+_register_str("SGLANG_MAGI2_ASYM_KV_HEADROOM_GIB")
+_register_str("SGLANG_MAGI2_ASYM_KV_OFFLOAD", "")
+_register_bool("SGLANG_MAGI2_ROCM_VAE_WARMUP", default="true")
 # Use NVENC to accelerate video output encoding on the GPU.
 _register_bool("SGLANG_USE_NVENC")
 
