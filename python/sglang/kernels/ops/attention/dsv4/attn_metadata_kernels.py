@@ -26,6 +26,65 @@ class ExpandPrefillCausallyResult(msgspec.Struct):
     req_pool_indices_repeated: torch.Tensor
 
 
+@triton.jit(
+    do_not_specialize=["num_rows"],
+    do_not_specialize_on_alignment=["num_rows"],
+)
+def _expand_uniform_causal_rows(
+    seq_lens,
+    req_pool_indices,
+    out_lens,
+    out_reqs,
+    num_rows,
+    LENS_STRIDE: tl.constexpr,
+    REQS_STRIDE: tl.constexpr,
+    ROWS_PER_REQ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = row < num_rows
+    request = row // ROWS_PER_REQ
+    offset = row % ROWS_PER_REQ - (ROWS_PER_REQ - 1)
+    length = tl.load(seq_lens + request * LENS_STRIDE, mask=valid, other=0)
+    owner = tl.load(req_pool_indices + request * REQS_STRIDE, mask=valid, other=0)
+    tl.store(out_lens + row, length + offset, mask=valid)
+    tl.store(out_reqs + row, owner, mask=valid)
+
+
+def try_expand_uniform_causal_rows(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    bs: int,
+    rows_per_request: int,
+) -> Optional[ExpandPrefillCausallyResult]:
+    if not (
+        bs > 0
+        and rows_per_request > 0
+        and seq_lens.is_cuda
+        and seq_lens.device == req_pool_indices.device
+        and seq_lens.shape == req_pool_indices.shape == (bs,)
+        and seq_lens.dtype in (torch.int32, torch.int64)
+        and req_pool_indices.dtype in (torch.int32, torch.int64)
+    ):
+        return None
+    num_rows = bs * rows_per_request
+    out_lens = seq_lens.new_empty((num_rows,))
+    out_reqs = req_pool_indices.new_empty((num_rows,))
+    block = 128
+    _expand_uniform_causal_rows[(triton.cdiv(num_rows, block),)](
+        seq_lens,
+        req_pool_indices,
+        out_lens,
+        out_reqs,
+        num_rows,
+        seq_lens.stride(0),
+        req_pool_indices.stride(0),
+        rows_per_request,
+        block,
+    )
+    return ExpandPrefillCausallyResult(out_lens, out_reqs)
+
+
 class ExpandPrefillCausally:
     @classmethod
     def execute(cls, *args, **kwargs) -> ExpandPrefillCausallyResult:
@@ -246,6 +305,7 @@ class PageTablePositionsResult(msgspec.Struct):
     positions_casual: torch.Tensor
     page_table: torch.Tensor
     swa_topk_lengths: torch.Tensor
+    indexer_page_table: Optional[torch.Tensor] = None
 
 
 class BuildPageTablePositions:
@@ -675,6 +735,64 @@ def _small_page_table(
     tl.store(PAGES + row * NUM_PAGES + p, slot // PAGE_SIZE, mask=p < NUM_PAGES)
 
 
+@triton.jit
+def _small_page_table_four_rows(
+    REQ_TO_TOKEN,
+    REQS,
+    LENS,
+    OUT_LENS,
+    POS,
+    PAGES,
+    SWA,
+    INDEX_PAGES,
+    STRIDE: tl.constexpr,
+    NUM_PAGES: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    WINDOW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WRITE_INDEX_PAGES: tl.constexpr,
+):
+    group, tile = tl.program_id(0) * 4, tl.program_id(1)
+    p = tile * BLOCK + tl.arange(0, BLOCK)
+    valid = p < NUM_PAGES
+    offset = p.to(tl.int64) * PAGE_SIZE
+    owner0 = tl.load(REQS + group).to(tl.int64)
+    slot0 = tl.load(REQ_TO_TOKEN + owner0 * STRIDE + offset, mask=valid, other=0).to(
+        tl.int32
+    )
+    page0 = slot0 // PAGE_SIZE
+
+    for i in tl.static_range(4):
+        row = group + i
+        if tile == 0:
+            length = tl.load(LENS + row).to(tl.int32)
+            tl.store(OUT_LENS + row, length)
+            tl.store(POS + row, length - 1)
+            tl.store(SWA + row, tl.minimum(length, WINDOW))
+        if i == 0:
+            page = page0
+        else:
+            owner = tl.load(REQS + row).to(tl.int64)
+            # Check the current owners on every replay, including padded rows.
+            if owner == owner0:
+                page = page0
+            else:
+                slot = tl.load(
+                    REQ_TO_TOKEN + owner * STRIDE + offset, mask=valid, other=0
+                ).to(tl.int32)
+                page = slot // PAGE_SIZE
+        offset_out = row * NUM_PAGES + p
+        tl.store(PAGES + offset_out, page, mask=valid)
+        if WRITE_INDEX_PAGES:
+            # Each full 256-slot page covers two C1 Indexer pages of 128 slots.
+            sub = tl.arange(0, 2)
+            tl.store(
+                INDEX_PAGES + 2 * offset_out[:, None] + sub[None, :],
+                2 * page[:, None] + sub[None, :],
+                mask=valid[:, None],
+            )
+
+
 def build_page_table_positions_small(
     *,
     req_to_token,
@@ -683,6 +801,8 @@ def build_page_table_positions_small(
     max_seq_len,
     page_size,
     swa_window,
+    reuse_request_pages=False,
+    write_c1_indexer_pages=False,
 ):
     assert page_size > 0 and page_size & (page_size - 1) == 0
     rows = seq_lens_casual.numel()
@@ -690,7 +810,13 @@ def build_page_table_positions_small(
     kw = dict(device=seq_lens_casual.device, dtype=torch.int32)
     lengths, positions, swa = [torch.empty(rows, **kw) for _ in range(3)]
     table = torch.empty((rows, pages), **kw)
-    _small_page_table[(rows, triton.cdiv(pages, 256))](
+    grouped = reuse_request_pages and rows >= 32 and rows % 4 == 0 and pages >= 2048
+    indexer_table = None
+    if write_c1_indexer_pages and grouped:
+        assert page_size == 256
+        indexer_table = torch.empty((rows, pages * 2), **kw)
+    block = 128 if grouped and (indexer_table is None or rows < 128) else 256
+    tensors = (
         req_to_token,
         req_pool_indices_repeated,
         seq_lens_casual,
@@ -698,15 +824,28 @@ def build_page_table_positions_small(
         positions,
         table,
         swa,
+    )
+    layout = (
         req_to_token.stride(0),
         pages,
         page_size,
         swa_window,
-        256,
+        block,
     )
+    tiles = triton.cdiv(pages, block)
+    if grouped:
+        _small_page_table_four_rows[(rows // 4, tiles)](
+            *tensors,
+            table if indexer_table is None else indexer_table,
+            *layout,
+            indexer_table is not None,
+        )
+    else:
+        _small_page_table[(rows, tiles)](*tensors, *layout)
     return PageTablePositionsResult(
         seq_lens_casual=lengths,
         positions_casual=positions,
         page_table=table,
         swa_topk_lengths=swa,
+        indexer_page_table=indexer_table,
     )
