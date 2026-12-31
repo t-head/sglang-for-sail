@@ -1212,6 +1212,64 @@ class TestLightPerf(unittest.TestCase):
                                     argv,
                                 )
 
+    def test_light_perf_handoff_lives_on_private_pod_mount_until_decode(self):
+        policy = DEFAULT_POLICY_ROOT / "models/fixture-loader.yaml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            pod = root / ".ppu-deepgemm-seed/POD"
+            pod.parent.mkdir()
+            mount = root / "recipe-jit/deepgemm"
+            jit = mount / "sglang-ci/model/deepgemm"
+            jit.mkdir(parents=True)
+            local = root / "tmp"
+            local.mkdir()
+            with (
+                patch("recipe_runner.REPO_ROOT", root),
+                patch("recipe_runner.RESULTS", root / "results"),
+                patch("tempfile.tempdir", str(local)),
+                patch.dict(
+                    os.environ,
+                    {
+                        "PPU_CI_DEEPGEMM_SEED_MODE": "per_case",
+                        "DG_JIT_CACHE_DIR": str(jit),
+                        "RECIPE_PPU_COUNT": "1",
+                    },
+                ),
+                patch(
+                    "recipe_runner.cached_model_path",
+                    return_value=(directory, "a" * 40),
+                ),
+                patch("recipe_runner._run_light_perf_cases") as run,
+            ):
+                # A legacy worker keeps its case caches under TMPDIR.
+                run_light_perf(policy, None, 0)
+                self.assertEqual(run.call_args.args[3].parent, local)
+                pod.write_text("operator-mounts\n")
+                run_light_perf(policy, None, 0)
+                first = run.call_args.args[3]
+                self.assertEqual(first.parent, jit)
+                self.assertFalse(first.exists())
+
+                sibling = mount / "worker-0-prefill"
+                sibling.mkdir()
+                binary = sibling / "kernel.cubin"
+                binary.write_bytes(b"compiled")
+
+                def fail_decode(cases, plans, queue_s, handoff):
+                    (handoff / "0").mkdir()
+                    os.link(binary, handoff / "0/kernel.cubin")
+                    raise RuntimeError("decode failed")
+
+                run.side_effect = fail_decode
+                with self.assertRaisesRegex(RuntimeError, "decode failed"):
+                    run_light_perf(policy, None, 0)
+                second = run.call_args.args[3]
+                self.assertEqual(second.parent, jit)
+                self.assertNotEqual(first, second)
+                self.assertFalse(second.exists())
+                self.assertEqual(binary.stat().st_nlink, 1)
+                self.assertTrue(jit.is_dir())
+
     def _run_deepgemm_case(self, root, artifacts, case, code):
         return subprocess.check_output(
             [
@@ -1279,7 +1337,9 @@ for name in ("shared", "needed", "unused"):
                 "decode",
                 """
 assert (cache / "kernel.shared/kernel.cubin").read_text() == "decode"
-assert (cache / "kernel.needed/kernel.cubin").read_text() == "prefill"
+borrowed = cache / "kernel.needed/kernel.cubin"
+assert borrowed.samefile("handoff/cache/kernel.needed/kernel.cubin")
+assert borrowed.read_text() == "prefill"
 """,
             )
             if publishing:

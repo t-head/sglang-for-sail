@@ -295,8 +295,10 @@ test("same-branch reruns can publish only from the current protected head", asyn
     live.protected = true;
     live.name = "renamed";
     assert.deepEqual(await approved.resolve(f), readOnly);
-    f.github.rest.repos.getBranch = async () => { throw Object.assign(new Error(), {status: 404}); };
-    assert.deepEqual(await approved.resolve(f), readOnly);
+    for (const status of [404, 429, 503, undefined]) {
+      f.github.rest.repos.getBranch = async () => { throw Object.assign(new Error(), {status}); };
+      assert.deepEqual(await approved.resolve(f), readOnly);
+    }
   }
 });
 
@@ -312,6 +314,12 @@ test("a protected main schedule can call the protected release workflow", async 
   process.env.GITHUB_REF_PROTECTED = "true";
   assert.equal(await approved({...f, ref: base}), true);
   assert.equal(await approved({...f, ref: "release/unprotected"}), false);
+  // Cross-branch callers need a successful lookup to authorize the job itself.
+  const getBranch = f.github.rest.repos.getBranch;
+  const outage = Object.assign(new Error("unavailable"), {status: 503});
+  f.github.rest.repos.getBranch = async () => { throw outage; };
+  await assert.rejects(approved.resolve({...f, ref: base}), outage);
+  f.github.rest.repos.getBranch = getBranch;
   f.context.eventName = "push";
   assert.equal(await approved({...f, ref: f.context.sha}), true);
   assert.equal(await approved({...f, ref: base}), false);
