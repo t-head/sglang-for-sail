@@ -336,6 +336,8 @@ def resolve_test_from_doc(
                 )
             if tier_cfg.get("cuda_log_stderr") is True:
                 result["server_env"]["CUDA_LOG_FILE"] = "stderr"
+            if tier_cfg.get("cuda_graph_sync") is True:
+                result["server_env"]["SGLANG_DEBUG_CUDA_GRAPH_SYNC"] = "1"
             result["online_bench"] = tier_cfg
             result["gsm8k"] = tier_cfg["benchmark"] == "decode"
         if (
@@ -1205,6 +1207,7 @@ def _validate_bound_policy(
                     "preset",
                     "ready_timeout_s",
                     "cuda_log_stderr",
+                    "cuda_graph_sync",
                     "performance_baseline_established",
                     "devices",
                     "accuracy_baseline_established",
@@ -1218,8 +1221,9 @@ def _validate_bound_policy(
                 raise ValidationError(
                     f"{context}: online benchmarks require a Nightly recipe policy"
                 )
-            if "cuda_log_stderr" in ms and type(ms["cuda_log_stderr"]) is not bool:
-                raise ValidationError(f"{context}: cuda_log_stderr must be a boolean")
+            for key in ("cuda_log_stderr", "cuda_graph_sync"):
+                if key in ms and type(ms[key]) is not bool:
+                    raise ValidationError(f"{context}: {key} must be a boolean")
             if "accuracy_baseline_established" in ms and (
                 ms["benchmark"] != "decode"
                 or ms["accuracy_baseline_established"] is not False

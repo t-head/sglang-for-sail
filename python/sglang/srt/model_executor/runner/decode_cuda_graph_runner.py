@@ -327,6 +327,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         record_nolora_graph: bool = False,
     ):
         super().__init__(model_runner)
+        self._debug_capture_sync = envs.SGLANG_DEBUG_CUDA_GRAPH_SYNC.get()
+        self._sync_capture_stage("runner_entry")
         # The env only opts in to the automatic LoRA variant pair; explicit
         # requests (the UNO runner) are honoured regardless.
         self.record_nolora_graph = _should_record_nolora_graph(
@@ -515,6 +517,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else self.max_bs * self.captured_req_width
         )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
+        self._sync_capture_stage("attention_state")
 
         self.seq_len_fill_value = (
             self.attn_backend.get_cuda_graph_seq_len_fill_value()
@@ -1159,6 +1162,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return f"Draft{name}"
         return name
 
+    def _sync_capture_stage(self, stage: str, *, bs: Optional[int] = None) -> None:
+        if not self._debug_capture_sync:
+            return
+        # Synchronize only during preparation, outside the recorded graph.
+        logger.info(
+            "[graph-sync] begin stage=%s device=%s bs=%s", stage, self.device, bs
+        )
+        self.device_module.synchronize()
+        logger.info("[graph-sync] done stage=%s bs=%s", stage, bs)
+
     def capture_prepare(
         self,
         size: int,
@@ -1176,6 +1189,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """
         bs = size
         buffers: DecodeInputBuffers = self.buffers
+        self._sync_capture_stage("prepare_entry", bs=bs)
         if num_tokens is None:
             num_tokens = bs * self.captured_req_width
 
@@ -1221,6 +1235,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     sharded=True,
                 )
                 buffers.num_token_non_padded.copy_(local)
+            self._sync_capture_stage("token_count", bs=bs)
 
         pp_proxy_tensors = None
         # pipeline parallelism
@@ -1242,9 +1257,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             global_dp_buffer_len = None
 
         capture_ragged_verify_layout = self._capture_ragged_verify_layout(num_tokens)
+        self._sync_capture_stage("before_spec_info", bs=bs)
         spec_info = self.get_spec_info(
             num_tokens, ragged_verify_layout=capture_ragged_verify_layout
         )
+        self._sync_capture_stage("after_spec_info", bs=bs)
         self.capture_hidden_mode = get_required_capture_hidden_mode(
             self.capture_hidden_mode,
             spec_info,
@@ -1269,6 +1286,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         attn_backend = self.attn_backend
 
+        self._sync_capture_stage("before_seq_lens_sum", bs=bs)
         forward_batch = ForwardBatch(
             forward_mode=self.capture_forward_mode,
             batch_size=bs,
@@ -1311,6 +1329,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
+        self._sync_capture_stage("forward_batch", bs=bs)
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 
         # Trip the coordinator so the hisparse code path is captured into the
@@ -1341,7 +1360,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _capture(self) -> None:
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
+        self._sync_capture_stage("before_warmup")
         self.warmup()
+        self._sync_capture_stage("after_warmup")
         # warmup() may disable torch.compile for a model whose _can_torch_compile
         # is False; recompute the compile bucket so capture matches.
         if self.enable_torch_compile and not (get_flags().capture.enable_torch_compile):
@@ -1375,6 +1396,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # and write KV -- through the previous batch's live values. Replay is
         # already covered by the registry's padding policy.
         self.buffers.reset_index_buffers()
+        self._sync_capture_stage("reset_buffers")
 
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes
@@ -1592,6 +1614,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     post_warmup_hook=post_warmup_hook,
                 )
                 self.deepep_adapter.capture_complete()
+                self._sync_capture_stage("shape_complete", bs=bs)
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach

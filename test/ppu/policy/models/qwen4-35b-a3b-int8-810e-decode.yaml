@@ -9,6 +9,7 @@ tiers:
     preset: decode
     ready_timeout_s: 6600
     cuda_log_stderr: true
+    cuda_graph_sync: true
     devices: 1
     input_length: 4000
     output_length: 1500
