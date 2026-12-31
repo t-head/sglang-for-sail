@@ -529,11 +529,20 @@ class _GroupedFusedWarmupExecutor(_BaseWarmupExecutor):
         )
 
     def execute(self, m):
-        config, rows, experts, tokens, blocks, _, _ = deep_gemm.moe_align_block_size(
-            self.lhs_q[:m],
-            self.rhs_q,
-            self.topk_ids[:m],
-            perchannel_quant=self.perchannel,
+        from sglang.srt.hardware_backend.sail.deep_gemm import (
+            entrypoint as sail_entrypoint,
+        )
+
+        config, rows, experts, tokens, blocks, _, _ = (
+            sail_entrypoint.align_moe_block_size(
+                deep_gemm.moe_align_block_size,
+                self.lhs_q[:m],
+                self.rhs_q,
+                self.topk_ids[:m],
+                gemm_name=self.gemm_name,
+                perchannel_quant=self.perchannel,
+                vendor=deep_gemm,
+            )
         )
         lhs = self.lhs_q[:m]
         rhs = self.rhs_q

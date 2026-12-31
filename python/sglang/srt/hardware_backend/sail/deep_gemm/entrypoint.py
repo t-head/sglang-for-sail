@@ -18,10 +18,12 @@ runners import from this module directly. Routing them through
 re-export cannot host these functions without a package-level import cycle.
 """
 
+import inspect
 from typing import Any, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.deep_gemm.kernel_types import (
     SailDeepGemmKernelType,
 )
@@ -466,6 +468,75 @@ def _require_sail_fused_api(gemm_name: str) -> None:
             )
 
 
+_KIMI_K31_EP16_39SM_FP4_SHAPE = (56, 6144, 1792)
+
+
+def _select_mxfp4_moe_align_config(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    gemm_name: str,
+    *,
+    vendor: Any = None,
+) -> Optional[Tuple[int, ...]]:
+    """Return a tuned 39-SM M890P tile config for Kimi-K3.1 EP16 FP4 MoE, or None.
+
+    Empirically swept on 39-SM ZW-M890P for E=56, N=6144, K_packed=1792 (K=3584):
+    the default heuristic jumps to (256, 256, 128) at M >= 480, causing a
+    1.60-1.64x regression cliff (550 us -> 335-349 us).
+    """
+    if (
+        gemm_name != "m_grouped_gemm_fp4_fp4_bf16_nt_fused"
+        or not envs.SGLANG_SAIL_MXFP4_MOE_TILE_TUNE.get()
+        or B.ndim != 3
+        or tuple(B.shape) != _KIMI_K31_EP16_39SM_FP4_SHAPE
+    ):
+        return None
+    if vendor is None:
+        vendor = deep_gemm
+    get_num_sms = getattr(vendor, "get_num_sms", None)
+    if not callable(get_num_sms) or get_num_sms() != 39:
+        return None
+    m = A.shape[0]
+    if m <= 0:
+        return None
+    if m <= 640:
+        return (39, 32, 256, 64, 32, 64, 3)
+    if m <= 2560:
+        return (39, 64, 256, 64, 64, 64, 3)
+    if m <= 20480:
+        return (39, 128, 256, 64, 64, 64, 3)
+    return None
+
+
+def _moe_align_accepts_config(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD or name == "config"
+        for name, param in sig.parameters.items()
+    )
+
+
+def align_moe_block_size(
+    align_fn: Any,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    gemm_name: str,
+    perchannel_quant: bool = False,
+    vendor: Any = None,
+):
+    best_config = _select_mxfp4_moe_align_config(A, B, gemm_name, vendor=vendor)
+    if best_config is not None and _moe_align_accepts_config(align_fn):
+        return align_fn(
+            A, B, topk_ids, perchannel_quant=perchannel_quant, config=best_config
+        )
+    return align_fn(A, B, topk_ids, perchannel_quant=perchannel_quant)
+
+
 def moe_align_block_size(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -484,8 +555,14 @@ def moe_align_block_size(
     if A.dtype == torch.bfloat16 and B.dtype in (torch.int32, torch.uint8):
         gemm_name = "m_grouped_gemm_w4a16_fused"
     _require_sail_fused_api(gemm_name)
-    return deep_gemm.moe_align_block_size(
-        A, B, topk_ids, perchannel_quant=perchannel_quant
+    return align_moe_block_size(
+        deep_gemm.moe_align_block_size,
+        A,
+        B,
+        topk_ids,
+        gemm_name=gemm_name,
+        perchannel_quant=perchannel_quant,
+        vendor=deep_gemm,
     )
 
 

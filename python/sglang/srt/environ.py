@@ -1774,6 +1774,12 @@ class Envs:
     SGLANG_TEST_PPU_W4A8 = EnvBool(False)
     # Use gather-read for GEMM1 in TP MoE; the physical scatter path stays the default.
     SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED = EnvBool(True)
+    # Pre-run moe_align_block_size on sparse EP MXFP4 MoE to allocate compact
+    # out1/out3 buffers instead of worst-case num_tokens * top_k rows.
+    SGLANG_SAIL_MOE_COMPACT_MXFP4_BUF = EnvBool(True)
+    # Apply empirically tuned 39-SM M890P tile configs for Kimi-K3.1 EP16 FP4
+    # fused MoE to avoid the default M >= 480 latency regression cliff.
+    SGLANG_SAIL_MXFP4_MOE_TILE_TUNE = EnvBool(True)
     # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
     # SiLU+Mul with per-token fp8 quantization; set to 0 to fall back to Triton.
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
