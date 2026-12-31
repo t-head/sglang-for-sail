@@ -102,7 +102,12 @@ def mask_topk_ids(topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor):
 def mask_topk_ids_to_int64(
     topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor
 ) -> torch.Tensor:
-    """Fused (mask padded region + cast int32->int64) for EP dispatchers."""
+    """Fused (mask padded region + cast int32->int64) for EP dispatchers.
+
+    This is the narrow TopK postprocess path (contiguous int32 IDs, top-k <= 32,
+    weights already scaled). MegaMoE route preparation uses
+    ``prepare_megamoe_routes`` for its broader ID/weight/scale/out contract.
+    """
     out = torch.empty_like(topk_ids, dtype=torch.int64)
     if out.numel() == 0:
         return out

@@ -792,13 +792,14 @@ class TestPrepareServerArgs(CustomTestCase):
                 else:
                     hook.validate_mega_moe_token_budget_for_model(None)
 
-    def test_minimax_megamoe_eager_and_prefill_graph_capacity(self):
+    def test_ppu_fp8_megamoe_eager_and_prefill_graph_capacity(self):
         from sglang.srt.arg_groups import mega_moe_hook as hook
         from sglang.srt.environ import envs
 
-        for architecture in (
-            "MiniMaxM3SparseForCausalLM",
-            "MiniMaxM3SparseForConditionalGeneration",
+        for architecture, channelwise_fp8 in (
+            ("MiniMaxM3SparseForCausalLM", False),
+            ("MiniMaxM3SparseForConditionalGeneration", False),
+            ("Glm5NextForConditionalGeneration", True),
         ):
             cfg = SimpleNamespace(
                 moe_a2a_backend="megamoe",
@@ -826,21 +827,364 @@ class TestPrepareServerArgs(CustomTestCase):
                 envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
             ):
                 with self.assertRaisesRegex(ValueError, "max-running-requests"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
                 cfg.max_running_requests = 65
                 with self.assertRaisesRegex(ValueError, "largest decode"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
                 cfg.max_running_requests = 64
-                hook.validate_mega_moe_token_budget(None, architecture)
+                hook.validate_mega_moe_token_budget(
+                    None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                )
                 cfg.max_prefill_tokens = 65
                 with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
                 cfg.max_prefill_tokens = 64
                 cfg.cuda_graph_config.prefill = SimpleNamespace(
                     backend="full", max_bs=32, bs=[32, 65]
                 )
                 with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
-                    hook.validate_mega_moe_token_budget(None, architecture)
+                    hook.validate_mega_moe_token_budget(
+                        None, architecture, ppu_channelwise_fp8=channelwise_fp8
+                    )
+
+    def test_ppu_channelwise_fp8_dp_budget_covers_largest_prefill_graph_bucket(self):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+
+        for attn_dp_size, reject_cap, accept_cap in (
+            (8, 4096, 8192),
+            (4, 4095, 4096),
+        ):
+            cfg = SimpleNamespace(
+                moe_a2a_backend="megamoe",
+                disaggregation_mode="null",
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(max_bs=128),
+                    prefill=SimpleNamespace(
+                        backend="full", max_bs=4096, bs=[4096, 8192]
+                    ),
+                ),
+                max_running_requests=128,
+                attn_dp_size=attn_dp_size,
+                tp_size=8,
+                speculative_algorithm=None,
+                speculative_num_draft_tokens=None,
+                pp_size=1,
+                enable_dynamic_chunking=False,
+                chunked_prefill_size=4096,
+                max_prefill_tokens=8192,
+                enable_prefill_cp=False,
+                attn_cp_size=1,
+            )
+            with (
+                self.subTest(attn_dp_size=attn_dp_size),
+                patch.object(hook, "resolving_view", return_value=cfg),
+                patch.object(hook, "attn_dp_enabled_of", return_value=True),
+                override_platform(is_hip=False),
+            ):
+                with (
+                    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                        reject_cap
+                    ),
+                    self.assertRaisesRegex(
+                        ValueError, f"required_per_rank={accept_cap}"
+                    ),
+                ):
+                    hook.validate_mega_moe_token_budget(
+                        None,
+                        "Glm5NextForConditionalGeneration",
+                        ppu_channelwise_fp8=True,
+                    )
+                with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                    accept_cap
+                ):
+                    hook.validate_mega_moe_token_budget(
+                        None,
+                        "Glm5NextForConditionalGeneration",
+                        ppu_channelwise_fp8=True,
+                    )
+
+    def test_ppu_channelwise_fp8_pp2_dynamic_and_static_chunking(self):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            disaggregation_mode="null",
+            cuda_graph_config=SimpleNamespace(
+                decode=SimpleNamespace(max_bs=0),
+                prefill=SimpleNamespace(backend="disabled", max_bs=0, bs=[]),
+            ),
+            max_running_requests=128,
+            attn_dp_size=1,
+            tp_size=8,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+            pp_size=2,
+            enable_dynamic_chunking=False,
+            chunked_prefill_size=8192,
+            max_prefill_tokens=8192,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+        )
+        with (
+            patch.object(hook, "resolving_view", return_value=cfg),
+            patch.object(hook, "attn_dp_enabled_of", return_value=False),
+            override_platform(is_hip=False),
+        ):
+            with (
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                    4096
+                ),
+                self.assertRaisesRegex(ValueError, "required_per_rank=8192"),
+            ):
+                hook.validate_mega_moe_token_budget(
+                    None,
+                    "Glm5NextForConditionalGeneration",
+                    ppu_channelwise_fp8=True,
+                )
+            with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                8192
+            ):
+                hook.validate_mega_moe_token_budget(
+                    None,
+                    "Glm5NextForConditionalGeneration",
+                    ppu_channelwise_fp8=True,
+                )
+
+            cfg.enable_dynamic_chunking = True
+            for cap in (4096, 8192):
+                with (
+                    self.subTest(cap=cap),
+                    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                        cap
+                    ),
+                    self.assertRaisesRegex(ValueError, "PP dynamic chunking"),
+                ):
+                    hook.validate_mega_moe_token_budget(
+                        None,
+                        "Glm5NextForConditionalGeneration",
+                        ppu_channelwise_fp8=True,
+                    )
+
+    def test_ppu_channelwise_fp8_admits_decode_cuda_graph(self):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            encoder_only=False,
+            model_path="dummy",
+            quantization=None,
+            disaggregation_mode="decode",
+            pp_size=1,
+            tp_size=1,
+            ep_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            nnodes=1,
+            enable_dynamic_chunking=False,
+            enable_prefill_cp=False,
+            cp_strategy=None,
+            max_running_requests=16,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=Backend.DISABLED, max_bs=0, bs=[]),
+                decode=SimpleNamespace(backend=Backend.FULL, max_bs=16),
+            ),
+        )
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Glm5NextForConditionalGeneration"],
+                num_hidden_layers=2,
+            ),
+            hf_quant_config={
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "ignore": ["model.layers.0.mlp.experts.0.gate_proj"],
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": {
+                            "num_bits": 8,
+                            "type": "float",
+                            "strategy": "channel",
+                            "dynamic": False,
+                            "symmetric": True,
+                        },
+                        "input_activations": {
+                            "num_bits": 8,
+                            "type": "float",
+                            "strategy": "token",
+                            "dynamic": True,
+                            "symmetric": True,
+                        },
+                    }
+                },
+            },
+            quantization="compressed-tensors",
+            is_fp4_experts=False,
+        )
+        self.assertTrue(hook._ppu_channelwise_fp8_routed_experts(model))
+        with (
+            patch.object(hook, "resolving_view", return_value=cfg),
+            patch.object(hook, "model_config_of", return_value=model),
+            patch.object(hook, "attn_dp_enabled_of", return_value=False),
+            override_platform(is_sail=True, device_sm=89, is_hip=False),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
+        ):
+            hook.validate_mega_moe_token_budget_for_model(None)
+
+        # Draft-decode width (speculative_eagle_topk) must also be covered.
+        cfg.speculative_algorithm = "EAGLE"
+        cfg.speculative_num_draft_tokens = 4
+        cfg.speculative_eagle_topk = 8
+        with (
+            patch.object(hook, "resolving_view", return_value=cfg),
+            patch.object(hook, "model_config_of", return_value=model),
+            patch.object(hook, "attn_dp_enabled_of", return_value=False),
+            patch.object(hook, "max_speculative_num_draft_tokens", return_value=4),
+            override_platform(is_sail=True, device_sm=89, is_hip=False),
+        ):
+            with (
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(64),
+                self.assertRaisesRegex(ValueError, "required_per_rank=128"),
+            ):
+                hook.validate_mega_moe_token_budget_for_model(None)
+            with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                128
+            ):
+                hook.validate_mega_moe_token_budget_for_model(None)
+
+    def test_ppu_channelwise_fp8_budget_resolves_quantization_and_compression_config(
+        self,
+    ):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+
+        fp8_meta = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "channel",
+                        "dynamic": False,
+                        "symmetric": True,
+                    },
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "token",
+                        "dynamic": True,
+                        "symmetric": True,
+                    },
+                }
+            },
+        }
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            encoder_only=False,
+            model_path="dummy",
+            quantization=None,
+            disaggregation_mode="null",
+            pp_size=1,
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=8,
+            attn_cp_size=1,
+            nnodes=1,
+            enable_dynamic_chunking=False,
+            enable_prefill_cp=False,
+            cp_strategy=None,
+            max_running_requests=1024,
+            chunked_prefill_size=64,
+            max_prefill_tokens=64,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=Backend.FULL, max_bs=128, bs=[64, 128]),
+                decode=SimpleNamespace(backend=Backend.FULL, max_bs=16),
+            ),
+        )
+
+        for key in (
+            "quantization_config",
+            "text_config.quantization_config",
+            "compression_config",
+        ):
+            for variant_name, raw_method, resolved_quant, cli_quant in (
+                ("lowercase", "compressed-tensors", "compressed-tensors", None),
+                (
+                    "omitted_with_explicit_quant",
+                    None,
+                    "compressed-tensors",
+                    "compressed-tensors",
+                ),
+                ("uppercase_quant_method", "COMPRESSED-TENSORS", None, None),
+            ):
+                meta = dict(fp8_meta)
+                if raw_method is None:
+                    meta.pop("quant_method", None)
+                else:
+                    meta["quant_method"] = raw_method
+
+                if key == "text_config.quantization_config":
+                    hf_config = SimpleNamespace(
+                        architectures=["Glm5NextForConditionalGeneration"],
+                        text_config=SimpleNamespace(
+                            num_hidden_layers=2,
+                            quantization_config=meta,
+                        ),
+                    )
+                else:
+                    hf_config = SimpleNamespace(
+                        architectures=["Glm5NextForConditionalGeneration"],
+                        num_hidden_layers=2,
+                        **{key: meta},
+                    )
+                model = SimpleNamespace(
+                    hf_config=hf_config,
+                    hf_quant_config=(meta if key == "quantization_config" else {}),
+                    quantization=resolved_quant,
+                    is_fp4_experts=False,
+                )
+                for mode in ("decode", "prefill"):
+                    with self.subTest(
+                        metadata_key=key, variant=variant_name, mode=mode
+                    ):
+                        cfg.disaggregation_mode = mode
+                        cfg.quantization = cli_quant
+                        self.assertTrue(
+                            hook._ppu_channelwise_fp8_routed_experts(
+                                model, cfg.quantization
+                            )
+                        )
+                        with (
+                            patch.object(hook, "resolving_view", return_value=cfg),
+                            patch.object(hook, "model_config_of", return_value=model),
+                            patch.object(hook, "attn_dp_enabled_of", return_value=True),
+                            override_platform(is_sail=True, device_sm=89, is_hip=False),
+                        ):
+                            with (
+                                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                                    64
+                                ),
+                                self.assertRaisesRegex(
+                                    ValueError, "required_per_rank=128"
+                                ),
+                            ):
+                                hook.validate_mega_moe_token_budget_for_model(None)
+                            with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                                128
+                            ):
+                                hook.validate_mega_moe_token_budget_for_model(None)
 
     def test_megamoe_token_budget_uses_resolved_dp_chunked_prefill(self):
         from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
