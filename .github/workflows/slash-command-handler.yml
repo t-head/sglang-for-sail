@@ -14,11 +14,13 @@ permissions:
   issues: write        # Required for comment reactions in some contexts
 
 # Queue PR comments by author before parsing. Raw text can contain invisible
-# format characters that the command parser removes. Keep the per-PR job queue.
+# format characters that the command parser removes. Source and metadata
+# completions have different titles, so serialize them by head as well.
 concurrency:
   group: >-
     ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request &&
         format('ppu-retry-user-{0}', github.event.comment.user.id) ||
+        github.event_name == 'workflow_run' && format('ppu-refresh-{0}', github.event.workflow_run.head_sha) ||
         format('slash-command-run-{0}', github.run_id) }}
   queue: max
 
@@ -49,8 +51,10 @@ jobs:
       github.repository == 't-head/sglang-for-sail' &&
       github.event.workflow_run.event == 'pull_request_target' &&
       github.event.workflow_run.path == '.github/workflows/pr-test-ppu.yml' &&
-      github.event.workflow_run.run_attempt > 1 &&
-      startsWith(github.event.workflow_run.display_title, 'PPU CI for PR #')
+      ((github.event.workflow_run.run_attempt > 1 &&
+        startsWith(github.event.workflow_run.display_title, 'PPU CI for PR #')) ||
+       (github.event.action == 'completed' &&
+        startsWith(github.event.workflow_run.display_title, 'PPU checks for PR #')))
     runs-on: ubuntu-latest
     permissions:
       actions: write

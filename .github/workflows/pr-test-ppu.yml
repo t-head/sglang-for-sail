@@ -658,12 +658,14 @@ jobs:
         timeout-minutes: 330
         env:
           REVIEW_RESULT: ${{ needs.copilot-review-gate.result }}
+          CHECK_ADVICE: ${{ needs.copilot-review-gate.outputs.copilot_advice }}
           TIMEOUT_PUSH_ID: ${{ needs.copilot-review-gate.outputs.timeout_push_id }}
         with:
           retries: 3
           script: |
             const reuse = require('./scripts/ci/ppu/ppu_reuse.cjs');
             return await reuse({github, context, core, review: process.env.REVIEW_RESULT,
+              checkAdvice: process.env.CHECK_ADVICE !== 'false',
               timeoutPushId: process.env.TIMEOUT_PUSH_ID});
       - name: Check for a documentation-only PR
         id: docs
@@ -750,3 +752,16 @@ jobs:
           ADVICE_CATALOG: ${{ needs.plan-model-sanity.outputs.advice_catalog }}
           REUSED_PPU_RESULT: ${{ steps.reuse.outputs.result }}
         run: python3 -B scripts/ci/ppu/copilot_review.py
+      # A retry can finish while we are checking reviews. The completion
+      # handler also compares this marker if a retry races the final API read.
+      - name: Verified PPU source / ${{ steps.reuse.outputs.run_id }} / ${{ steps.reuse.outputs.attempt }}
+        if: needs.pr-gate.result == 'skipped'
+        uses: actions/github-script@v8
+        env:
+          SOURCE_RUN_ID: ${{ steps.reuse.outputs.run_id }}
+          SOURCE_ATTEMPT: ${{ steps.reuse.outputs.attempt }}
+        with:
+          retries: 3
+          script: |
+            const {assertCurrent} = require('./scripts/ci/ppu/ppu_reuse.cjs');
+            await assertCurrent({github, context}, Number(process.env.SOURCE_RUN_ID), Number(process.env.SOURCE_ATTEMPT));

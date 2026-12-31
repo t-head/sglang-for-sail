@@ -1364,7 +1364,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             gate["outputs"]["timeout_push_id"],
             "${{ steps.no_response.outputs.push_id }}",
         )
-        finish = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"][-1]
+        finish = self.workflows["pr"]["jobs"]["pr-test-ppu-finish"]["steps"][-2]
         self.assertEqual(
             finish["env"]["COPILOT_TIMEOUT_SHA"],
             "${{ needs.copilot-review-gate.outputs.timeout_sha }}",
@@ -1468,7 +1468,18 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             reuse["env"]["REVIEW_RESULT"], "${{ needs.copilot-review-gate.result }}"
         )
         self.assertNotIn("continue-on-error", reuse)
-        self.assertIn("github.event.pull_request.head.sha", steps[-1]["env"]["PR_HEAD"])
+        self.assertIn("github.event.pull_request.head.sha", steps[-2]["env"]["PR_HEAD"])
+        self.assertEqual(
+            reuse["env"]["CHECK_ADVICE"],
+            "${{ needs.copilot-review-gate.outputs.copilot_advice }}",
+        )
+        final = steps[-1]
+        self.assertEqual(
+            final["name"],
+            "Verified PPU source / ${{ steps.reuse.outputs.run_id }} / ${{ steps.reuse.outputs.attempt }}",
+        )
+        self.assertIn("assertCurrent", final["with"]["script"])
+        self.assertNotIn("continue-on-error", final)
         self.assertEqual(
             reuse["env"]["TIMEOUT_PUSH_ID"],
             "${{ needs.copilot-review-gate.outputs.timeout_push_id }}",
@@ -1480,10 +1491,11 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 for step in steps
                 if step.get("name") == "Require lane results for the approved PR head"
             ),
-            "recheck": steps[-1]["if"],
+            "recheck": steps[-2]["if"],
+            "final": final["if"],
         }
         for gate, docs, expected in (
-            ("skipped", "", {"reuse", "recheck"}),
+            ("skipped", "", {"reuse", "recheck", "final"}),
             ("success", "false", {"lane", "recheck"}),
             ("failure", "false", {"lane", "recheck"}),
             ("cancelled", "false", {"lane", "recheck"}),
@@ -1497,7 +1509,7 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
                 values = self.evaluate_workflow(checks, scope)
                 self.assertEqual({key for key, run in values.items() if run}, expected)
 
-    def test_only_real_ppu_retries_can_refresh_a_metadata_run(self):
+    def test_ppu_retries_and_metadata_completion_reconcile_the_latest_attempt(self):
         workflow = yaml.load(
             (ROOT / ".github/workflows/slash-command-handler.yml").read_text(),
             Loader=WorkflowLoader,
@@ -1517,6 +1529,11 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
         self.assertIn("github.event.action == 'completed'", jobs["resume_ppu"]["if"])
         self.assertIn("github.event.workflow_run.run_attempt > 1", job["if"])
         self.assertIn("'PPU CI for PR #'", job["if"])
+        self.assertIn("'PPU checks for PR #'", job["if"])
+        self.assertIn("github.event.action == 'completed'", job["if"])
+        self.assertIn(
+            "github.event.workflow_run.head_sha", workflow["concurrency"]["group"]
+        )
 
     def test_review_only_timeout_forwards_the_verified_push_to_finish(self):
         gate = self.workflows["pr"]["jobs"]["copilot-review-gate"]
@@ -1647,7 +1664,7 @@ const run = (script, env) => new AsyncFunction('require', 'core', 'github', 'con
             "${{ needs.pr-gate.outputs.sha }}",
         )
         self.assertIn(
-            "copilot_review.py", jobs["pr-test-ppu-finish"]["steps"][-1]["run"]
+            "copilot_review.py", jobs["pr-test-ppu-finish"]["steps"][-2]["run"]
         )
         for branch, target in (
             ("release/v0.5.23", "v0523"),
@@ -1748,7 +1765,7 @@ const run = (script, env) => new AsyncFunction('require', 'core', 'github', 'con
             "${{ steps.plan.outputs.advice_catalog }}",
         )
         steps = jobs["pr-test-ppu-finish"]["steps"]
-        install, recheck = steps[-2:]
+        install, recheck = steps[-3:-1]
         self.assertIn("markdown-it-py", install["run"])
         self.assertIn("copilot_review.py", recheck["run"])
         for name, expr in {

@@ -468,6 +468,21 @@ test("a validated cross-PR receipt finds a missing attempt by ID or fails closed
   assert.match(await f.manual(), /14:02:00/);
 });
 
+test("bot refreshes of metadata checks never reserve the author's cross-PR retry slot", async () => {
+  const other = attempt(2, 0, {
+    id: 9, triggering_actor: {login: "github-actions[bot]"}, status: "in_progress", conclusion: null,
+    display_title: "PPU checks for PR #43", pull_requests: [{number: 43}], jobs: [],
+  });
+  const f = fixture([attempt(1, -180)], [other]);
+  f.github.rest.pulls = {get: async () => ({data: {user: pr.user}})};
+  assert.equal(await f.history(time(5)), undefined);
+  assert.equal(await f.history(time(121)), undefined);
+  assert.deepEqual(f.inspected, []);
+
+  other.display_title = "PPU CI for PR #43";
+  assert.match(await f.history(time(121)), /pending.*run 9, attempt 2/);
+});
+
 test("an idle reservation outlives the interval and is released on a no-work completion", async t => {
   const login = "ppu-test-queue";
   permissions[login] = {cooldown_interval_minutes: 15};

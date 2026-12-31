@@ -61,6 +61,23 @@ function latestExecutions(jobs, target) {
   return latest;
 }
 
+// The finish and metadata checks must agree on the execution that supplied
+// each model, including jobs copied into a partial retry by GitHub.
+function laneEvidence(jobs, target) {
+  const latestByName = latestExecutions(jobs, target);
+  const passed = job => job?.status === "completed" && job.conclusion === "success" && Number.isInteger(job.executedIn);
+  const stepPassed = (job, name) => job.steps?.some(step => step.name === name && step.conclusion === "success");
+  // v1.0.1 retries incomplete artifact transfers once, using the same ID.
+  const fetched = job => {
+    const first = stepPassed(job, "Fetch exact candidate bundle");
+    if (target !== "sail-v101") return first;
+    return stepPassed(job, "Check candidate download") &&
+      (first || stepPassed(job, "Retry fetching the exact candidate bundle"));
+  };
+  const build = latestByName.get(target + " / ppu-build");
+  return {latestByName, passed, stepPassed, fetched, build};
+}
+
 async function verifyCurrentApproval({github, context, pr, gate, config}) {
   const current = await approval.resolve({
     github, context, label: config.label, ref: pr.head.sha, includeReason: true,
@@ -123,18 +140,9 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
   // rerun, successful upstream jobs may belong to an earlier attempt of this run.
   // Fetch per attempt to avoid GitHub 502s on filter=all with many rerun attempts.
   const jobs = await listRunJobs(github, context, runAttempt);
-  const latestByName = latestExecutions(jobs, target);
-  const passed = job => job?.status === "completed" && job.conclusion === "success" && Number.isInteger(job.executedIn);
-  const stepPassed = (job, name) => job.steps?.some(step => step.name === name && step.conclusion === "success");
-  // v1.0.1 retries incomplete artifact transfers once, using the same ID.
-  const fetched = job => {
-    const first = stepPassed(job, "Fetch exact candidate bundle");
-    if (target !== "sail-v101") return first;
-    return stepPassed(job, "Check candidate download") &&
-      (first || stepPassed(job, "Retry fetching the exact candidate bundle"));
-  };
+  const evidence = laneEvidence(jobs, target);
+  const {latestByName, passed, stepPassed, fetched, build} = evidence;
   const sanity = target + " / " + config.workflow;
-  const build = latestByName.get(target + " / ppu-build");
   const plan = latestByName.get(sanity + " / plan");
   const summary = latestByName.get(target + " / " + config.finish);
   // A skipped reusable workflow is recorded under its bare name, with no child jobs.
@@ -159,7 +167,7 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
   }
 
   if (lane === "fast_sanity" && supportsModelSanity(targetBranch)) {
-    requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed, fetched});
+    requireModelSanity({context, needs, target, ...evidence});
   }
 
   // Both callees upload an immutable wheel bundle named for the checkout SHA
@@ -174,3 +182,6 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
 
   await verifyCurrentApproval({github, context, pr, gate, config});
 };
+
+module.exports.listRunJobs = listRunJobs;
+module.exports.laneEvidence = laneEvidence;

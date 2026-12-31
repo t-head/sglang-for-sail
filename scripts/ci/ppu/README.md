@@ -57,12 +57,17 @@ The original finish must have passed for the same PR, head, target and
 approved push. A newer failure or cancellation takes precedence over an
 older pass. The check revalidates approval and blocking reviews. A
 documentation-only exemption also requires a fresh check of the diff.
+For blocking review rounds, the check reads the original selection and
+eligible policies from the trusted finish job's log and verifies the selected
+cases against the approved build. A cleanup-only retry can carry the previous
+finish forward if all relevant job executions are unchanged.
 
-If the original CI is retried, the dispatcher refreshes the newer checks
-run. If verification times out or GitHub cannot return the evidence,
-rerun **PPU checks for PR #…** after the original run completes. Retargeting
-the PR, pushing code and changing the PPU approval label still use the normal
-dispatch path.
+If the original CI is retried, the dispatcher checks the source attempt
+again after review and when the checks run completes. It refreshes stale
+checks without reserving a PPU retry slot. If verification times out, rerun
+**PPU checks for PR #…** after the original run completes. If the required
+source logs have expired, request a fresh PPU run. Retargeting the PR, pushing
+code and changing the PPU approval label still use the normal dispatch path.
 
 ## Copilot review for release and sail branches
 

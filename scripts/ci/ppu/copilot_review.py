@@ -10,7 +10,6 @@ import time
 
 from copilot_policy import (
     BLOCKING_ROUNDS,
-    COPILOT,
     PLAN,
     blocking_reviews,
     parse_selection,
@@ -177,15 +176,7 @@ class ReviewPending(SystemExit):
 
 
 def check(
-    repo,
-    pr,
-    sha,
-    wait_seconds,
-    *,
-    advice_catalog=(),
-    executed=(),
-    allow_missing=False,
-    verified_at=None,
+    repo, pr, sha, wait_seconds, *, advice_catalog=(), executed=(), allow_missing=False
 ):
     """Return True/False for blocking/advisory, or None for a verified no-response."""
     deadline = time.monotonic() + wait_seconds
@@ -204,29 +195,13 @@ def check(
         # Re-read the review IDs before accepting either a clean review or silence.
         if no_response and not (allow_missing or (wait_seconds > 0 and remaining <= 0)):
             blockers.append(f"Waiting for Copilot review of {sha} (round {number}).")
-        # The source finish already checked the frozen catalog and matrix.
-        # A later review can add requirements. Without that original catalog,
-        # require evidence for every well-formed new recommendation.
-        late_review = verified_at and any(
-            (r.get("user") or {}).get("id") == COPILOT
-            and r.get("commit_id") == sha
-            and (r.get("submitted_at") or "") >= verified_at
-            for r in reviews
-        )
-        if (
-            not blockers
-            and required
-            and not no_response
-            and (advice_catalog or late_review)
-        ):
+        if not blockers and required and not no_response and advice_catalog:
             # Only the finish job has a verified execution matrix. Read inline
             # recommendations inside the same review snapshot as the threads.
             from pr_model_sanity import copilot_advice
 
             comments = pull_items(repo, pr, "comments")
-            advice = copilot_advice(
-                sha, reviews, comments, None if late_review else advice_catalog
-            )
+            advice = copilot_advice(sha, reviews, comments, advice_catalog)
             missing = advice.keys() - executed
             if missing:
                 raise SystemExit(
@@ -295,14 +270,16 @@ def main():
     sha = os.environ["PR_HEAD"]
     catalog = set()
     executed = set()
-    reused = json.loads(os.environ.get("REUSED_PPU_RESULT") or "null")
     if os.environ.get("MODEL_SANITY_RESULT") == "success":
         catalog = set(json.loads(os.environ["ADVICE_CATALOG"]))
         executed = {
             row["model"] for row in json.loads(os.environ["MODEL_SANITY_MATRIX"])
         }
-    elif reused:
-        executed = set(reused["executed"])
+    elif os.environ.get("REUSED_PPU_RESULT"):
+        reused = json.loads(os.environ["REUSED_PPU_RESULT"])
+        if reused is not None:
+            catalog = set(reused["advice_catalog"])
+            executed = set(reused["executed"])
     try:
         use_advice = check(
             os.environ["GITHUB_REPOSITORY"],
@@ -311,7 +288,6 @@ def main():
             args.wait_seconds,
             advice_catalog=catalog,
             executed=executed,
-            verified_at=reused["verified_at"] if reused else None,
             # Only probe runs with a proven previous timeout. Finish may reuse
             # a service timeout only for the exact head approved at dispatch.
             allow_missing=args.probe or os.environ.get("COPILOT_TIMEOUT_SHA") == sha,
