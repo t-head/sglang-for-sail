@@ -192,6 +192,8 @@ presets:
   # INT8 Prefill keeps the plain TP1 variant. Only Decode enables MTP.
   decode:
     variants: [int8_810e]
+    env:
+      SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK: "1"
     args:
       - --speculative-algorithm
       - NEXTN
