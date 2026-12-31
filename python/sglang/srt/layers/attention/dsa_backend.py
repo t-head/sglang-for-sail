@@ -362,7 +362,7 @@ def _adjacent_absorbed_q(
 
 
 def _flashmla_kv_padded_heads(num_heads: int) -> int:
-    """Use native head counts when the installed SM100 kernel supports them."""
+    """Use native head counts when the installed kernel supports them."""
     if _is_cuda and get_platform().is_sm100 and 1 <= num_heads <= 128:
         from sglang.kernels.ops.attention import flash_mla_interface
 
@@ -891,6 +891,8 @@ class DeepseekSparseAttnBackend(
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     _is_ppu_sm89: bool = False
     _ppu_native_flat_fp8: bool = False
+    kimi_k31: bool = False
+    _kimi_mega_allow_fp8_override: Optional[bool] = None
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1206,6 +1208,8 @@ class DeepseekSparseAttnBackend(
         self.device_sm_major = self.device_capability[0]
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self._sail_q8_q_graph_buf: Optional[torch.Tensor] = None
+        self._kimi_mega_sf_out: list = []
+        self._kimi_mega_allow_fp8_override: Optional[bool] = None
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -4300,6 +4304,14 @@ class DeepseekSparseAttnBackend(
         out[:, :width].copy_(topk_indices)
         return out
 
+    def set_kimi_mega_allow_fp8(self, allow: Optional[bool]) -> None:
+        self._kimi_mega_allow_fp8_override = allow
+
+    def pop_kimi_mega_out_sf(self) -> Optional[torch.Tensor]:
+        if not self._kimi_mega_sf_out:
+            return None
+        return self._kimi_mega_sf_out.pop()
+
     def _forward_sail_flashmla_sparse_q8_decode(
         self,
         q_all: torch.Tensor,
@@ -4341,6 +4353,10 @@ class DeepseekSparseAttnBackend(
             q_graph_buf=self._sail_q8_q_graph_buf,
             dcp_partial=dcp_partial,
             attn_sink=attn_sink,
+            kimi_mega_sf_out=getattr(self, "_kimi_mega_sf_out", None),
+            allow_kimi_mega_fp8_epilogue=bool(
+                self.kimi_k31 and self._kimi_mega_allow_fp8_override
+            ),
         )
 
     def _configure_ppu_native_q8(self) -> None:
@@ -4564,6 +4580,47 @@ class DeepseekSparseAttnBackend(
             padded_sink = torch.nn.functional.pad(
                 padded_sink, (0, pad_heads - heads), value=float("-inf")
             )
+
+        if reuse_buffers:
+            from sglang.srt.layers.attention.kimi_dsa_mega import (
+                forward_kimi_mega_dsa_decode,
+                is_kimi_mega_dsa_eligible,
+                should_use_kimi_mega_fp8_epilogue,
+            )
+
+            if is_kimi_mega_dsa_eligible(
+                q_fp8.shape[1],
+                flat_dim,
+                v_head_dim,
+                is_sail=True,
+                dcp_partial=False,
+                has_attn_sink=padded_sink is not None,
+                rows=rows,
+                topk=indices.shape[1],
+                kv_cache=kv_cache,
+            ):
+                allow_fp8 = bool(self.kimi_k31 and self._kimi_mega_allow_fp8_override)
+                emit_fp8 = should_use_kimi_mega_fp8_epilogue(
+                    rows, allow_fp8_epilogue=allow_fp8
+                )
+                out, out_sf, _ = forward_kimi_mega_dsa_decode(
+                    q_fp8=q_fp8,
+                    kv_cache=kv_cache,
+                    indices_2d=indices,
+                    kv_dim=flat_dim,
+                    sm_scale=sm_scale,
+                    v_head_dim=v_head_dim,
+                    topk_length=topk_length,
+                    attn_sink=padded_sink,
+                    emit_fp8=emit_fp8,
+                    convert_lse_base2=False,
+                )
+                sf_out = getattr(self, "_kimi_mega_sf_out", None)
+                if sf_out is not None:
+                    sf_out.clear()
+                    if out_sf is not None:
+                        sf_out.append(out_sf)
+                return out[:, :heads]
 
         if flat_dim == 576 and reuse_buffers and padded_width <= 2048:
             return flash_mla_sparse_quantized_decode_fwd(
