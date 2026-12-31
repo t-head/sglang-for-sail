@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import msgspec
+
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
 from sglang.multimodal_gen.configs.sample.lora import (
@@ -34,6 +36,26 @@ if TYPE_CHECKING:
 
 def generate_request_id() -> str:
     return str(uuid.uuid4())
+
+
+class MediaFieldSpec(msgspec.Struct, frozen=True):
+    """Admission and localization contract for a client-supplied media field."""
+
+    keys: frozenset[str] | None = None
+    localize: bool = False
+
+
+_DEFAULT_REQUEST_MEDIA_FIELDS: dict[str, MediaFieldSpec] = {
+    "image_path": MediaFieldSpec(),
+    "video_path": MediaFieldSpec(),
+    "audio_path": MediaFieldSpec(),
+    "pose_video_path": MediaFieldSpec(),
+    "reference_images": MediaFieldSpec(),
+    "control_path": MediaFieldSpec(),
+    "condition_inputs": MediaFieldSpec(
+        keys=frozenset({"camera_path", "intrinsics_path"})
+    ),
+}
 
 
 # Request-level quality levels, ordered from the strictest numerical contract to
@@ -726,6 +748,12 @@ class SamplingParams:
         """
 
         return frozenset()
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        """Declare request fields carrying client-supplied media sources."""
+
+        return dict(_DEFAULT_REQUEST_MEDIA_FIELDS)
 
     @property
     def num_samples_per_request(self) -> int:

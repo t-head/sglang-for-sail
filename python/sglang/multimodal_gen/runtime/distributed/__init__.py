@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_world_size,
     get_tp_group,
     get_tp_rank,
+    get_tp_sp_group,
     get_tp_world_size,
     get_world_group,
     get_world_rank,
@@ -57,6 +58,7 @@ __all__ = [
     # Tensor parallel group
     "get_tp_group",
     "get_tp_rank",
+    "get_tp_sp_group",
     "get_tp_world_size",
     # Decode parallel group
     "get_decode_parallel_group_coordinator",
