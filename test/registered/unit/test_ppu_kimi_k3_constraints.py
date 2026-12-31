@@ -1021,5 +1021,417 @@ def test_ppu_disables_pdl_and_preserves_megamoe_selection():
         )
 
 
+def test_ppu_flashkda_two_stage_track_split_snapshots_boundary_and_caches_plan():
+    num_tokens, num_heads, head_dim = 150, 4, 128
+    q = torch.randn((1, num_tokens, num_heads, head_dim), dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    g = torch.randn_like(q)
+    beta = torch.randn((1, num_tokens, num_heads), dtype=torch.bfloat16)
+    states = torch.zeros((4, num_heads, head_dim, head_dim), dtype=torch.float32)
+    states[2].fill_(1.0)
+    cache_indices = torch.tensor([2], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, num_tokens], dtype=torch.int32)
+    track_state = torch.zeros((1, num_heads, head_dim, head_dim), dtype=torch.float32)
+    track_chunk_idx = torch.tensor([2], dtype=torch.int32)
+
+    stage_calls = []
+
+    def fake_flashkda_fwd(
+        *,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log,
+        dt_bias,
+        out,
+        scale,
+        lower_bound,
+        cu_seqlens,
+        raw_cu_seqlens,
+        state_pool,
+        state_indices,
+    ):
+        stage_calls.append(raw_cu_seqlens)
+        out.copy_(v)
+        # Advance the in-place state by the segment length so mid and final
+        # states are distinguishable.
+        state_pool[state_indices.long()] += float(q.shape[0])
+
+    pla_module = ModuleType("pla")
+    prefill_module = ModuleType("pla.prefill")
+    flashkda_module = ModuleType("pla.prefill.flashkdapro")
+    pla_module.prefill = prefill_module
+    prefill_module.flashkdapro = flashkda_module
+    flashkda_module.flashkda_fwd = fake_flashkda_fwd
+
+    metadata = ForwardMetadata(
+        query_start_loc=query_start_loc,
+        mamba_cache_indices=cache_indices,
+        track_chunk_idx=track_chunk_idx,
+        track_chunk_idx_cpu=[2],
+    )
+    kernel = kda_flashkda.FlashKDAKernel()
+    with (
+        patch.object(kda_flashkda, "is_sail", return_value=True),
+        envs.SGLANG_SAIL_PLA_CUDA.override(True),
+        envs.SGLANG_SAIL_PLA_TRACK_SPLIT.override(True),
+        patch.dict(
+            sys.modules,
+            {
+                "pla": pla_module,
+                "pla.prefill": prefill_module,
+                "pla.prefill.flashkdapro": flashkda_module,
+            },
+        ),
+    ):
+        out, h = kernel.extend(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_states=states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            A_log=torch.zeros(1, 1, num_heads, 1),
+            dt_bias=torch.zeros(num_heads * head_dim),
+            lower_bound=-5.0,
+            beta_is_raw=True,
+            extend_seq_lens_cpu=[num_tokens],
+            req_pool_indices_cpu=torch.tensor([2], dtype=torch.int64),
+            pla_prefill_metadata=metadata,
+            return_intermediate_states=True,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+        )
+        # Second layer reuses the cached split plan without rebuilding it.
+        first_plan = metadata.pla_track_split_plan
+        with patch.object(
+            kernel, "_build_sail_pla_track_split_plan"
+        ) as rebuild_plan:
+            kernel.extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                A_log=torch.zeros(1, 1, num_heads, 1),
+                dt_bias=torch.zeros(num_heads * head_dim),
+                lower_bound=-5.0,
+                beta_is_raw=True,
+                extend_seq_lens_cpu=[num_tokens],
+                req_pool_indices_cpu=torch.tensor([2], dtype=torch.int64),
+                pla_prefill_metadata=metadata,
+                return_intermediate_states=True,
+                track_state=track_state,
+                track_chunk_idx=track_chunk_idx,
+            )
+            rebuild_plan.assert_not_called()
+
+    assert h is None
+    assert torch.equal(out, v)
+    assert stage_calls[:2] == [(0, 128), (0, 22)]
+    # First layer started at 1.0 -> +128 (snapshot 129.0) -> +22 (final 151.0);
+    # second layer started at 151.0 -> +128 (snapshot 279.0) -> +22 (final 301.0).
+    assert torch.equal(track_state[0], torch.full((num_heads, head_dim, head_dim), 279.0))
+    assert torch.equal(states[2], torch.full((num_heads, head_dim, head_dim), 301.0))
+    assert isinstance(first_plan, dict)
+
+
+def test_ppu_flashkda_two_stage_track_split_guards_and_fallback():
+    cache_indices = torch.tensor([2], dtype=torch.int32)
+    req_slots = torch.tensor([2], dtype=torch.int64)
+    # chunk_idx == 0 snapshots initial state before a single full-length stage.
+    plan_zero = kda_flashkda.FlashKDAKernel._build_sail_pla_track_split_plan(
+        extend_seq_lens_cpu=[40],
+        track_chunk_idx_cpu=[0],
+        cache_indices=cache_indices,
+        req_pool_indices_cpu=req_slots,
+        num_tokens=40,
+    )
+    assert plan_zero is not None
+    assert (plan_zero["t_head"], plan_zero["t_tail"], plan_zero["snapshot_stage"]) == (
+        40,
+        0,
+        "before",
+    )
+    # Multi-sequence batches, out-of-range boundaries, and slot 0 fall back.
+    assert (
+        kda_flashkda.FlashKDAKernel._build_sail_pla_track_split_plan(
+            extend_seq_lens_cpu=[80, 80],
+            track_chunk_idx_cpu=[1, 1],
+            cache_indices=torch.tensor([1, 2], dtype=torch.int32),
+            req_pool_indices_cpu=torch.tensor([1, 2], dtype=torch.int64),
+            num_tokens=160,
+        )
+        is None
+    )
+    assert (
+        kda_flashkda.FlashKDAKernel._build_sail_pla_track_split_plan(
+            extend_seq_lens_cpu=[128],
+            track_chunk_idx_cpu=[2],
+            cache_indices=cache_indices,
+            req_pool_indices_cpu=req_slots,
+            num_tokens=128,
+        )
+        is None
+    )
+    assert (
+        kda_flashkda.FlashKDAKernel._build_sail_pla_track_split_plan(
+            extend_seq_lens_cpu=[150],
+            track_chunk_idx_cpu=[2],
+            cache_indices=cache_indices,
+            req_pool_indices_cpu=torch.tensor([0], dtype=torch.int64),
+            num_tokens=150,
+        )
+        is None
+    )
+
+
+def test_ppu_flashkda_two_stage_track_split_chunk_zero_snapshots_initial_state():
+    num_tokens, num_heads, head_dim = 40, 4, 128
+    # Build strided Q/K/V views (matching _convolve_prefill) to confirm no copy.
+    qkv = torch.randn((1, num_tokens, num_heads, head_dim * 3), dtype=torch.bfloat16)
+    q, k, v = qkv.split(head_dim, dim=-1)
+    g = torch.randn((1, num_tokens, num_heads, head_dim), dtype=torch.bfloat16)
+    beta = torch.randn((1, num_tokens, num_heads), dtype=torch.bfloat16)
+    states = torch.zeros((4, num_heads, head_dim, head_dim), dtype=torch.float32)
+    initial = torch.full((num_heads, head_dim, head_dim), 3.5, dtype=torch.float32)
+    states[2].copy_(initial)
+    cache_indices = torch.tensor([2], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, num_tokens], dtype=torch.int32)
+    track_state = torch.zeros((1, num_heads, head_dim, head_dim), dtype=torch.float32)
+    track_chunk_idx = torch.tensor([0], dtype=torch.int32)
+
+    stage_calls = []
+    saw_strided_q = []
+
+    def fake_flashkda_fwd(
+        *,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        out,
+        raw_cu_seqlens,
+        state_pool,
+        state_indices,
+        **_kwargs,
+    ):
+        stage_calls.append(raw_cu_seqlens)
+        saw_strided_q.append(not q.is_contiguous())
+        out.copy_(v)
+        state_pool[state_indices.long()] += 7.0
+
+    pla_module = ModuleType("pla")
+    prefill_module = ModuleType("pla.prefill")
+    flashkda_module = ModuleType("pla.prefill.flashkdapro")
+    pla_module.prefill = prefill_module
+    prefill_module.flashkdapro = flashkda_module
+    flashkda_module.flashkda_fwd = fake_flashkda_fwd
+
+    metadata = ForwardMetadata(
+        query_start_loc=query_start_loc,
+        mamba_cache_indices=cache_indices,
+        track_chunk_idx=track_chunk_idx,
+        track_chunk_idx_cpu=[0],
+    )
+    kernel = kda_flashkda.FlashKDAKernel()
+    with (
+        patch.object(kda_flashkda, "is_sail", return_value=True),
+        envs.SGLANG_SAIL_PLA_CUDA.override(True),
+        envs.SGLANG_SAIL_PLA_TRACK_SPLIT.override(True),
+        patch.dict(
+            sys.modules,
+            {
+                "pla": pla_module,
+                "pla.prefill": prefill_module,
+                "pla.prefill.flashkdapro": flashkda_module,
+            },
+        ),
+    ):
+        out, h = kernel.extend(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_states=states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+            A_log=torch.zeros(1, 1, num_heads, 1),
+            dt_bias=torch.zeros(num_heads * head_dim),
+            lower_bound=-5.0,
+            beta_is_raw=True,
+            extend_seq_lens_cpu=[num_tokens],
+            req_pool_indices_cpu=torch.tensor([2], dtype=torch.int64),
+            pla_prefill_metadata=metadata,
+            return_intermediate_states=True,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+        )
+
+    assert h is None
+    assert torch.equal(out, v)
+    assert stage_calls == [(0, num_tokens)]
+    assert saw_strided_q == [True]
+    assert torch.equal(track_state[0], initial)
+    assert torch.equal(states[2], initial + 7.0)
+
+
+def test_ppu_flashkda_two_stage_track_split_rejects_low_precision_and_mismatch():
+    num_tokens, num_heads, head_dim = 150, 4, 128
+    q = torch.randn((1, num_tokens, num_heads, head_dim), dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    g = torch.randn_like(q)
+    beta = torch.randn((1, num_tokens, num_heads), dtype=torch.bfloat16)
+    cache_indices = torch.tensor([2], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, num_tokens], dtype=torch.int32)
+    track_chunk_idx = torch.tensor([2], dtype=torch.int32)
+    track_state = torch.zeros((1, num_heads, head_dim, head_dim), dtype=torch.float32)
+    kernel = kda_flashkda.FlashKDAKernel()
+
+    for pool_dtype in (torch.bfloat16, torch.float16):
+        states = torch.zeros((4, num_heads, head_dim, head_dim), dtype=pool_dtype)
+        metadata = ForwardMetadata(
+            query_start_loc=query_start_loc,
+            mamba_cache_indices=cache_indices,
+            track_chunk_idx=track_chunk_idx,
+            track_chunk_idx_cpu=[2],
+        )
+        with (
+            patch.object(kda_flashkda, "is_sail", return_value=True),
+            envs.SGLANG_SAIL_PLA_CUDA.override(True),
+            envs.SGLANG_SAIL_PLA_TRACK_SPLIT.override(True),
+        ):
+            res = kernel._try_sail_flashkda_extend_two_stage_track(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=states,
+                cache_indices=cache_indices,
+                A_log=torch.zeros(1, 1, num_heads, 1),
+                dt_bias=torch.zeros(num_heads * head_dim),
+                lower_bound=-5.0,
+                beta_is_raw=True,
+                extend_seq_lens_cpu=[num_tokens],
+                req_pool_indices_cpu=torch.tensor([2], dtype=torch.int64),
+                pla_prefill_metadata=metadata,
+                track_state=track_state,
+            )
+        assert res is None
+
+    # Mismatched value heads / head dim fall back instead of reshaping wrongly.
+    states_fp32 = torch.zeros((4, num_heads, head_dim, head_dim), dtype=torch.float32)
+    v_bad = torch.randn((1, num_tokens, num_heads * 2, head_dim), dtype=torch.bfloat16)
+    metadata = ForwardMetadata(
+        query_start_loc=query_start_loc,
+        mamba_cache_indices=cache_indices,
+        track_chunk_idx=track_chunk_idx,
+        track_chunk_idx_cpu=[2],
+    )
+    with (
+        patch.object(kda_flashkda, "is_sail", return_value=True),
+        envs.SGLANG_SAIL_PLA_CUDA.override(True),
+        envs.SGLANG_SAIL_PLA_TRACK_SPLIT.override(True),
+    ):
+        assert (
+            kernel._try_sail_flashkda_extend_two_stage_track(
+                q,
+                k,
+                v_bad,
+                g,
+                beta,
+                ssm_states=states_fp32,
+                cache_indices=cache_indices,
+                A_log=torch.zeros(1, 1, num_heads, 1),
+                dt_bias=torch.zeros(num_heads * head_dim),
+                lower_bound=-5.0,
+                beta_is_raw=True,
+                extend_seq_lens_cpu=[num_tokens],
+                req_pool_indices_cpu=torch.tensor([2], dtype=torch.int64),
+                pla_prefill_metadata=metadata,
+                track_state=track_state,
+            )
+            is None
+        )
+
+
+def test_mamba_forward_metadata_wires_track_chunk_idx_cpu_both_paths():
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        MambaAttnBackendBase,
+    )
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    def _make_backend():
+        backend = MambaAttnBackendBase.__new__(MambaAttnBackendBase)
+        backend.device = torch.device("cpu")
+        backend.mamba_chunk_size = 64
+        backend.reuse_prefill_initial_state_mask = False
+        backend.req_to_token_pool = SimpleNamespace(
+            get_mamba_indices=lambda req_pool_indices: req_pool_indices
+        )
+        backend._translate_mamba_indices = lambda idx: idx
+        backend._request_source = lambda req_pool_indices: (None, None, None)
+        backend._init_track_conv_indices = lambda qsl, fb, mask: None
+        return backend
+
+    # Path 1: CPU prefill track plan path.
+    fb_cpu = SimpleNamespace(
+        batch_size=1,
+        forward_mode=ForwardMode.EXTEND,
+        logical_forward_mode=ForwardMode.EXTEND,
+        req_pool_indices=torch.tensor([2], dtype=torch.int64),
+        mamba_track_indices=torch.tensor([3], dtype=torch.int64),
+        mamba_track_mask=torch.tensor([True]),
+        mamba_track_seqlens=torch.tensor([150], dtype=torch.int64),
+        extend_seq_lens=torch.tensor([150], dtype=torch.int32),
+        extend_start_loc=torch.tensor([0], dtype=torch.int32),
+        extend_prefix_lens=torch.tensor([0], dtype=torch.int64),
+        mamba_prefill_track_mask_cpu=[True],
+        mamba_track_seqlens_cpu=[150],
+        extend_seq_lens_cpu=[150],
+        extend_prefix_lens_cpu=[0],
+        tbo_parent_token_range=None,
+        spec_info=None,
+    )
+    meta_cpu = _make_backend()._forward_metadata(fb_cpu)
+    assert meta_cpu.track_chunk_idx_cpu == meta_cpu.track_chunk_idx.tolist()
+    assert meta_cpu.track_chunk_idx_cpu == [2]
+
+    # Path 2: Tensor fallback path (no CPU track metadata lists).
+    fb_tensor = SimpleNamespace(
+        batch_size=1,
+        forward_mode=ForwardMode.EXTEND,
+        logical_forward_mode=ForwardMode.EXTEND,
+        req_pool_indices=torch.tensor([2], dtype=torch.int64),
+        mamba_track_indices=torch.tensor([3], dtype=torch.int64),
+        mamba_track_mask=torch.tensor([True]),
+        mamba_track_seqlens=torch.tensor([150], dtype=torch.int64),
+        extend_seq_lens=torch.tensor([150], dtype=torch.int32),
+        extend_start_loc=torch.tensor([0], dtype=torch.int32),
+        extend_prefix_lens=torch.tensor([0], dtype=torch.int64),
+        mamba_prefill_track_mask_cpu=None,
+        mamba_track_seqlens_cpu=None,
+        extend_seq_lens_cpu=[150],
+        extend_prefix_lens_cpu=None,
+        tbo_parent_token_range=None,
+        spec_info=None,
+    )
+    meta_tensor = _make_backend()._forward_metadata(fb_tensor)
+    assert meta_tensor.track_chunk_idx_cpu == meta_tensor.track_chunk_idx.tolist()
+    assert meta_tensor.track_chunk_idx_cpu == [2]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

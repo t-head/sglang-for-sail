@@ -277,6 +277,7 @@ class MambaAttnBackendBase(AttentionBackend):
         track_conv_indices = None
         track_ssm_h_src = None
         track_chunk_idx = None
+        track_chunk_idx_cpu = None
         track_ssm_h_dst = None
         track_ssm_h_batch_src = None
         track_ssm_final_src = None
@@ -450,6 +451,7 @@ class MambaAttnBackendBase(AttentionBackend):
                         track_ssm_seq_idx,
                         track_ssm_end_locs,
                         track_ssm_recompute_dst,
+                        track_chunk_idx_cpu,
                     ) = self._init_track_ssm_indices(mamba_cache_indices, forward_batch)
         else:
             raise ValueError(f"Invalid forward mode: {forward_batch.forward_mode=}")
@@ -476,6 +478,7 @@ class MambaAttnBackendBase(AttentionBackend):
             track_ssm_final_src=track_ssm_final_src,
             track_ssm_final_dst=track_ssm_final_dst,
             track_chunk_idx=track_chunk_idx,
+            track_chunk_idx_cpu=track_chunk_idx_cpu,
             track_ssm_seq_idx=track_ssm_seq_idx,
             track_ssm_end_locs=track_ssm_end_locs,
             track_ssm_recompute_dst=track_ssm_recompute_dst,
@@ -641,6 +644,7 @@ class MambaAttnBackendBase(AttentionBackend):
         track_chunk_idx[tracked_seqs] = (
             lens_masked[not_aligned] // state_chunk_size
         ).to(torch.int32)
+        track_chunk_idx_cpu = track_chunk_idx.tolist()
 
         return (
             to_device(track_chunk_idx),
@@ -652,6 +656,7 @@ class MambaAttnBackendBase(AttentionBackend):
             to_device(track_ssm_seq_idx),
             to_device(track_ssm_end_locs),
             to_device(track_ssm_recompute_dst),
+            track_chunk_idx_cpu,
         )
 
     def _track_indices_to_device(self, values, dtype=torch.int64):
@@ -674,6 +679,7 @@ class MambaAttnBackendBase(AttentionBackend):
         h_rows = to_device(plan.h_rows)
         recompute_rows = to_device(plan.recompute_rows) if is_mamba2 else None
         destinations = forward_batch.mamba_track_indices
+        track_chunk_idx_cpu = list(plan.chunk_indices)
         return (
             to_device(plan.chunk_indices, torch.int32),
             to_device(plan.h_src),
@@ -684,6 +690,7 @@ class MambaAttnBackendBase(AttentionBackend):
             recompute_rows,
             to_device(plan.recompute_end_locs) if is_mamba2 else None,
             destinations.index_select(0, recompute_rows) if is_mamba2 else None,
+            track_chunk_idx_cpu,
         )
 
     def init_forward_metadata_capture_cpu_graph(

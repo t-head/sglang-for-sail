@@ -9,7 +9,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.utils.device import is_sail
+from sglang.srt.utils.device import async_h2d, is_sail
 from sglang.srt.utils.log_utils import print_info_once
 
 if TYPE_CHECKING:
@@ -174,6 +174,46 @@ class FlashKDAKernel(LinearAttnKernelBase):
         return_intermediate_states: bool = False,
         **kwargs,
     ) -> torch.Tensor:
+        # SAIL PLA two-stage split fast path for tracked single-sequence
+        # unaligned prefills: split at the exact 64-token track chunk boundary
+        # so both prefix (up to checkpoint) and tail run on the SAIL PLA kernel
+        # instead of falling back to Triton.
+        if (
+            return_intermediate_states
+            and is_sail()
+            and ppu_pla_prefill_gate_open()
+            and lower_bound is not None
+            and not is_spec_decode
+            and not kwargs.get("num_state_checkpoints")
+            and envs.SGLANG_SAIL_PLA_TRACK_SPLIT.get()
+            and kwargs.get("track_state") is not None
+            and kwargs.get("track_chunk_idx") is not None
+            and not (
+                torch.is_tensor(query_start_loc)
+                and query_start_loc.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            split_out = self._try_sail_flashkda_extend_two_stage_track(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=lower_bound,
+                beta_is_raw=beta_is_raw,
+                extend_seq_lens_cpu=extend_seq_lens_cpu,
+                req_pool_indices_cpu=kwargs.get("req_pool_indices_cpu"),
+                pla_prefill_metadata=kwargs.get("pla_prefill_metadata"),
+                track_state=kwargs.get("track_state"),
+            )
+            if split_out is not None:
+                return split_out, None
+
         # The fused kernel cannot expose per-chunk states (h), which the mamba
         # radix extra_buffer track path needs; route tracked batches through
         # the Triton chunk_kda fallback instead of silently skipping the
@@ -320,7 +360,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
         # FlashKDA applies sigmoid internally; invert only the already-activated
         # Kimi beta path.
         if not beta_is_raw:
-            beta = torch.logit(beta.float().clamp_(1e-7, 1.0 - 1e-7))
+            beta = torch.logit(beta.float().clamp(1e-7, 1.0 - 1e-7))
         beta = beta.to(torch.bfloat16)
 
         # flash_kda wants A_log [H] fp32 and dt_bias [H, K] fp32. The model
@@ -492,3 +532,236 @@ class FlashKDAKernel(LinearAttnKernelBase):
 
         # out_buf is already [1, packed_seq, HV, V].
         return out_buf
+
+    @staticmethod
+    def _build_sail_pla_track_split_plan(
+        *,
+        extend_seq_lens_cpu: list,
+        track_chunk_idx_cpu: list,
+        cache_indices: torch.Tensor,
+        req_pool_indices_cpu: Optional[torch.Tensor],
+        num_tokens: int,
+    ) -> Optional[dict]:
+        """Build cached per-batch two-stage PLA split metadata for bs == 1."""
+        # Microbenchmarked on ZW-M890P: zero-copy two-stage PLA beats Triton for
+        # single-sequence unaligned batches (bs == 1), while multi-sequence
+        # packed batches (bs >= 2) pay segment-gather overhead and stay on Triton.
+        if (
+            len(extend_seq_lens_cpu) != 1
+            or len(track_chunk_idx_cpu) != 1
+            or cache_indices.numel() != 1
+            or cache_indices.dtype != torch.int32
+            or not cache_indices.is_contiguous()
+            or req_pool_indices_cpu is None
+        ):
+            return None
+        host_slots = req_pool_indices_cpu.tolist()
+        if len(host_slots) != 1 or int(host_slots[0]) <= 0:
+            return None
+        seq_len = extend_seq_lens_cpu[0]
+        if (
+            not isinstance(seq_len, Integral)
+            or isinstance(seq_len, bool)
+            or int(seq_len) <= 0
+            or int(seq_len) != num_tokens
+        ):
+            return None
+
+        chunk_idx = int(track_chunk_idx_cpu[0])
+        if chunk_idx < 0:
+            t_head, t_tail, snapshot_stage = num_tokens, 0, None
+        elif chunk_idx == 0:
+            t_head, t_tail, snapshot_stage = num_tokens, 0, "before"
+        else:
+            split = chunk_idx * _FLASHKDA_CHUNK_SIZE
+            if split <= 0 or split >= num_tokens:
+                return None
+            t_head, t_tail, snapshot_stage = split, num_tokens - split, "mid"
+
+        dev = cache_indices.device
+        return {
+            "t_head": t_head,
+            "t_tail": t_tail,
+            "snapshot_stage": snapshot_stage,
+            "head_raw_cu": (0, t_head),
+            "tail_raw_cu": (0, t_tail),
+            "head_cu_gpu": async_h2d([0, t_head], dtype=torch.int32, device=dev),
+            "tail_cu_gpu": (
+                async_h2d([0, t_tail], dtype=torch.int32, device=dev)
+                if t_tail > 0
+                else None
+            ),
+            "cache_idx": cache_indices,
+            "snap_row": async_h2d([0], dtype=torch.int64, device=dev),
+            "snap_slot": cache_indices.to(torch.int64),
+        }
+
+    @staticmethod
+    def _run_sail_pla_stage(
+        flashkda_fwd,
+        *,
+        q2: torch.Tensor,
+        k2: torch.Tensor,
+        v2: torch.Tensor,
+        g2: torch.Tensor,
+        beta2: torch.Tensor,
+        out_buf: torch.Tensor,
+        start: int,
+        end: int,
+        A_log_f: torch.Tensor,
+        dt_bias_f: Optional[torch.Tensor],
+        scale: float,
+        lower_bound: float,
+        cu_seqlens: torch.Tensor,
+        raw_cu_seqlens: tuple[int, int],
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+    ) -> None:
+        flashkda_fwd(
+            q=q2[start:end],
+            k=k2[start:end],
+            v=v2[start:end],
+            g=g2[start:end],
+            beta=beta2[start:end],
+            A_log=A_log_f,
+            dt_bias=dt_bias_f,
+            out=out_buf[start:end],
+            scale=scale,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens,
+            raw_cu_seqlens=raw_cu_seqlens,
+            state_pool=ssm_states,
+            state_indices=cache_indices,
+        )
+
+    def _try_sail_flashkda_extend_two_stage_track(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        A_log: Optional[torch.Tensor],
+        dt_bias: Optional[torch.Tensor],
+        lower_bound: float,
+        beta_is_raw: bool,
+        extend_seq_lens_cpu: Optional[list],
+        req_pool_indices_cpu: Optional[torch.Tensor],
+        pla_prefill_metadata: Optional[ForwardMetadata],
+        track_state: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        if pla_prefill_metadata is None:
+            return None
+        track_chunk_idx_cpu = getattr(
+            pla_prefill_metadata, "track_chunk_idx_cpu", None
+        )
+        if (
+            track_chunk_idx_cpu is None
+            or extend_seq_lens_cpu is None
+            or A_log is None
+            or ssm_states.dtype != torch.float32
+            or not ssm_states.is_contiguous()
+            or q.ndim != 4
+            or q.shape[0] != 1
+            or k.shape != q.shape
+            or v.shape != q.shape
+            or g.shape != q.shape
+            or beta.numel() != q.shape[1] * q.shape[2]
+        ):
+            return None
+
+        _, num_tokens, num_heads, head_dim = q.shape
+        plan = getattr(pla_prefill_metadata, "pla_track_split_plan", None)
+        if plan is None:
+            plan = self._build_sail_pla_track_split_plan(
+                extend_seq_lens_cpu=extend_seq_lens_cpu,
+                track_chunk_idx_cpu=track_chunk_idx_cpu,
+                cache_indices=cache_indices,
+                req_pool_indices_cpu=req_pool_indices_cpu,
+                num_tokens=num_tokens,
+            )
+            pla_prefill_metadata.pla_track_split_plan = False if plan is None else plan
+        if not plan:
+            return None
+
+        from pla.prefill.flashkdapro import flashkda_fwd
+
+        print_info_once(
+            "USE PPU SAIL CUDA PLA kernel (2-stage track split): flashkda_fwd"
+        )
+
+        scale = head_dim**-0.5
+        if not beta_is_raw:
+            beta = torch.logit(beta.float().clamp(1e-7, 1.0 - 1e-7))
+        beta = beta.to(torch.bfloat16)
+        A_log_f = A_log.reshape(-1).float().contiguous()
+        dt_bias_f = (
+            dt_bias.reshape(num_heads, -1).float().contiguous()
+            if dt_bias is not None
+            else None
+        )
+
+        if plan["snapshot_stage"] == "before":
+            track_state[plan["snap_row"]] = ssm_states[plan["snap_slot"]].to(
+                track_state.dtype, copy=False
+            )
+
+        q2, k2, v2, g2 = q[0], k[0], v[0], g[0]
+        beta2 = beta.reshape(num_tokens, num_heads)
+        out_buf = torch.empty(
+            (num_tokens, num_heads, head_dim), dtype=v.dtype, device=v.device
+        )
+        t_head = plan["t_head"]
+        t_tail = plan["t_tail"]
+
+        if t_head > 0:
+            self._run_sail_pla_stage(
+                flashkda_fwd,
+                q2=q2,
+                k2=k2,
+                v2=v2,
+                g2=g2,
+                beta2=beta2,
+                out_buf=out_buf,
+                start=0,
+                end=t_head,
+                A_log_f=A_log_f,
+                dt_bias_f=dt_bias_f,
+                scale=scale,
+                lower_bound=lower_bound,
+                cu_seqlens=plan["head_cu_gpu"],
+                raw_cu_seqlens=plan["head_raw_cu"],
+                ssm_states=ssm_states,
+                cache_indices=plan["cache_idx"],
+            )
+
+        if plan["snapshot_stage"] == "mid":
+            track_state[plan["snap_row"]] = ssm_states[plan["snap_slot"]].to(
+                track_state.dtype, copy=False
+            )
+
+        if t_tail > 0:
+            self._run_sail_pla_stage(
+                flashkda_fwd,
+                q2=q2,
+                k2=k2,
+                v2=v2,
+                g2=g2,
+                beta2=beta2,
+                out_buf=out_buf,
+                start=t_head,
+                end=num_tokens,
+                A_log_f=A_log_f,
+                dt_bias_f=dt_bias_f,
+                scale=scale,
+                lower_bound=lower_bound,
+                cu_seqlens=plan["tail_cu_gpu"],
+                raw_cu_seqlens=plan["tail_raw_cu"],
+                ssm_states=ssm_states,
+                cache_indices=plan["cache_idx"],
+            )
+
+        return out_buf.unsqueeze(0)

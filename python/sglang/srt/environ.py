@@ -3120,6 +3120,10 @@ class Envs:
     SGLANG_SAIL_PLA_CUDA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
+    # Split tracked single-sequence unaligned KDA prefills at their 64-token
+    # track chunk boundary so both prefix and tail run on the SAIL PLA kernel
+    # instead of falling back to Triton.
+    SGLANG_SAIL_PLA_TRACK_SPLIT = EnvBool(True)
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
