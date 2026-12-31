@@ -1,9 +1,14 @@
 import itertools
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -13,6 +18,146 @@ register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd"
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA or HIP")
 class TestSwaPageFree(CustomTestCase):
+    @staticmethod
+    def make_test_allocator(page_size, mapping):
+        allocator = SWATokenToKVPoolAllocator.__new__(SWATokenToKVPoolAllocator)
+        allocator.page_size = page_size
+        allocator.full_to_swa_index_mapping = mapping
+        allocator.free_group = None
+        allocator.full_attn_allocator = PagedTokenToKVPoolAllocator(
+            1024 * page_size, page_size, torch.int64, "cuda", None, False
+        )
+        allocator.swa_attn_allocator = PagedTokenToKVPoolAllocator(
+            1024 * page_size, page_size, torch.int64, "cuda", None, False
+        )
+        allocator.swa_attn_allocator.free_pages = torch.empty_like(
+            allocator.swa_attn_allocator.free_pages[:0]
+        )
+        return allocator
+
+    def test_grouped_decode_retirement_matches_sequential(self):
+        page_size = 128
+        source = torch.arange(513 * page_size + 1, device="cuda", dtype=torch.int64)
+        source[-1] = -1
+        for sizes in ([], [1], [1] * 64, [1, 3, 0, 2] * 16):
+            with self.subTest(sizes=sizes[:4], requests=len(sizes)):
+                # Leave holes between independently owned requests. Every
+                # request's full and SWA pages are disjoint.
+                segments = [
+                    source[(1 + r * 8) * page_size : (1 + r * 8 + n) * page_size]
+                    for r, n in enumerate(sizes)
+                ]
+                old, new = [
+                    self.make_test_allocator(page_size, source.clone())
+                    for _ in range(2)
+                ]
+                self.assertTrue(new.can_batch_decode_swa_retirement())
+                with patch.object(
+                    SWATokenToKVPoolAllocator,
+                    "_free_swa_pages_cuda",
+                    autospec=True,
+                    side_effect=SWATokenToKVPoolAllocator._free_swa_pages_cuda,
+                ) as resolve:
+                    for allocator, grouped in ((old, False), (new, True)):
+                        resolve.reset_mock()
+                        allocator.free_group_begin()
+                        with (
+                            allocator.batch_decode_swa_retirement()
+                            if grouped
+                            else nullcontext()
+                        ):
+                            for segment in segments:
+                                allocator.free_swa_segment(segment, start_pos=128)
+                            if grouped:
+                                self.assertEqual(resolve.call_count, 0)
+                            self.assertEqual(
+                                allocator.swa_attn_allocator.available_size(), 0
+                            )
+                        allocator.free_group_end()
+                        self.assertEqual(
+                            resolve.call_count,
+                            int(any(sizes)) if grouped else sum(n > 0 for n in sizes),
+                        )
+                torch.testing.assert_close(
+                    new.full_to_swa_index_mapping, old.full_to_swa_index_mapping
+                )
+                torch.testing.assert_close(
+                    new.swa_attn_allocator.free_pages, old.swa_attn_allocator.free_pages
+                )
+                self.assertEqual(
+                    new.swa_attn_allocator.available_size(), sum(sizes) * page_size
+                )
+
+    def test_scheduler_groups_only_supported_decode_retirement(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.managers import schedule_batch
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        page = 256
+        rows = torch.arange(4 * page, device="cuda")
+        for mode, opt_in, release_lock, cp_size, expected_launches in (
+            (ForwardMode.DECODE, True, False, 1, 1),
+            (ForwardMode.DECODE, False, False, 1, 2),
+            (ForwardMode.DECODE, True, True, 1, 2),
+            (ForwardMode.DECODE, True, False, 2, 2),
+            (ForwardMode.EXTEND, True, False, 1, 2),
+        ):
+            with self.subTest(
+                mode=mode, opt_in=opt_in, release_lock=release_lock, cp_size=cp_size
+            ):
+                allocator = self.make_test_allocator(page, rows.clone())
+                reqs = [
+                    SimpleNamespace(
+                        decode_batch_idx=1,
+                        seqlen=1025,
+                        kv=SimpleNamespace(holds_kv=True),
+                        segment=rows[i * page : (i + 1) * page],
+                    )
+                    for i in (1, 3)
+                ]
+                batch = SimpleNamespace(
+                    forward_mode=mode,
+                    tree_cache=SimpleNamespace(
+                        supports_swa=lambda: True,
+                        supports_prefix_sharing=lambda: False,
+                        window_sub_pools=lambda: ("swa",),
+                        swa_retain_window=128,
+                        release_swa_prefix_lock=lambda _: None,
+                    ),
+                    token_to_kv_pool_allocator=allocator,
+                    _window_eviction_trigger=lambda _: (lambda _: True, 128),
+                    _evict_swa=lambda req, _pos, **_: allocator.free_swa_segment(
+                        req.segment, start_pos=256
+                    ),
+                    reqs=reqs,
+                    prefix_lens=[1024] * len(reqs),
+                    enable_overlap=False,
+                )
+                with (
+                    envs.SGLANG_OPT_PPU_BATCH_SWA_RETIREMENT.override(opt_in),
+                    envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(release_lock),
+                    patch.object(
+                        schedule_batch,
+                        "get_parallel",
+                        return_value=SimpleNamespace(attn_cp_size=cp_size),
+                    ),
+                    patch.object(
+                        schedule_batch,
+                        "get_platform",
+                        return_value=SimpleNamespace(is_sail=True),
+                    ),
+                    patch.object(
+                        allocator,
+                        "_free_swa_pages_cuda",
+                        wraps=allocator._free_swa_pages_cuda,
+                    ) as resolve,
+                ):
+                    schedule_batch.ScheduleBatch.maybe_evict_swa(batch)
+                self.assertEqual(resolve.call_count, expected_launches)
+                self.assertEqual(
+                    allocator.swa_attn_allocator.free_pages.tolist(), [1, 3]
+                )
+
     def test_resolve_and_clear_matches_reference(self):
         generator = torch.Generator().manual_seed(0)
         for page_size, num_pages, dtype, stride in itertools.product(
