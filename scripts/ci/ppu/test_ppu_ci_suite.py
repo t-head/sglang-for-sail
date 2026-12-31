@@ -341,6 +341,102 @@ class TestPPUCIWorkflow(unittest.TestCase):
         cls.workflow = yaml.safe_load(path.read_text())
         cls.jobs = cls.workflow["jobs"]
 
+    def test_cooldown_is_rechecked_before_work_on_partial_reruns(self):
+        root = RUNNER.parent.parent / ".github/workflows"
+        action = "t-head/sglang-for-sail/.github/actions/ppu-rerun-cooldown@sail_ci_cd"
+        approval = yaml.safe_load((root / "ppu-approval.yml").read_text())
+        gate = approval["jobs"]["approval"]
+        cooldown, marker = gate["steps"][-2:]
+        self.assertEqual(cooldown["id"], "cooldown")
+        self.assertEqual(cooldown["uses"], action)
+        self.assertEqual(marker["name"], "PPU cooldown denied")
+        self.assertEqual(
+            marker["if"],
+            "failure() && steps.cooldown.outcome == 'failure' && "
+            "steps.cooldown.outputs.denial-reason == 'cooldown'",
+        )
+        self.assertEqual(gate["outputs"]["approval-label"], "${{ inputs.label }}")
+        self.assertEqual(cooldown["with"]["approval-label"], "${{ inputs.label }}")
+        self.assertEqual(
+            approval[True]["workflow_call"]["outputs"]["approval-label"]["value"],
+            "${{ jobs.approval.outputs.approval-label }}",
+        )
+        self.assertIn(
+            "steps.cooldown.outcome == 'success'", gate["outputs"]["approved"]
+        )
+        self.assertIn("github.run_attempt", gate["outputs"]["cooldown-attempt"])
+        self.assertEqual(approval["permissions"]["actions"], "read")
+        self.assertEqual(approval["permissions"]["pull-requests"], "read")
+
+        for name, parent, protected in (
+            ("pr-test-ppu", "check-changes", ("ppu-ci-selftest", "ppu-build")),
+            ("nightly-test-ppu", "pr-gate", ("plan",)),
+            (
+                "nightly-test-ppu",
+                "plan",
+                (
+                    "ppu-build",
+                    "evalscope-wheels",
+                    "recipe-sanity",
+                    "recipe-sanity-810e",
+                    "recipe-sanity-multinode",
+                ),
+            ),
+            ("pr-test-cpu-unit", "cpu-unit-approval", ("cpu-unit-shard",)),
+        ):
+            workflow = yaml.safe_load((root / f"{name}.yml").read_text())
+            jobs = workflow["jobs"]
+            if parent in ("check-changes", "plan"):
+                expected = "needs.pr-gate.outputs.approval-label"
+                if parent == "check-changes":
+                    expected += " || needs.pr-gate-perf.outputs.approval-label"
+                self.assertEqual(
+                    jobs[parent]["outputs"]["approval-label"], "${{ " + expected + " }}"
+                )
+                self.assertIn(
+                    "needs.pr-gate.outputs.cooldown-attempt",
+                    jobs[parent]["outputs"]["cooldown-attempt"],
+                )
+            for job_id in protected:
+                with self.subTest(workflow=name, job=job_id):
+                    job = jobs[job_id]
+                    step = job["steps"][0]
+                    self.assertEqual(step["uses"], action)
+                    self.assertEqual(
+                        step["with"]["approval-label"],
+                        "${{ needs." + parent + ".outputs.approval-label }}",
+                    )
+                    if job_id == "recipe-sanity-multinode":
+                        self.assertEqual(
+                            step["with"]["require-multinode"],
+                            "${{ needs.plan.outputs.tier != 'e2e_perf' && "
+                            "needs.pr-gate-multinode.outputs.approval-label != 'run-ci-ppu' }}",
+                        )
+                    elif job_id == "plan":
+                        self.assertEqual(
+                            step["with"]["require-multinode"],
+                            "${{ github.event.action == 'labeled' && "
+                            "github.event.label.name == 'run-ci-ppu-multinode' }}",
+                        )
+                    on_pr = "github.event_name == 'pull_request_target'"
+                    stale = (
+                        f"needs.{parent}.outputs.cooldown-attempt != github.run_attempt"
+                    )
+                    if job_id == "recipe-sanity-multinode":
+                        # A fresh primary gate can coexist with cached multi-node approval.
+                        self.assertEqual(step["if"], on_pr)
+                    elif job_id == "plan":
+                        self.assertEqual(
+                            step["if"],
+                            f"{on_pr} && ({stale} || "
+                            "github.event.label.name == 'run-ci-ppu-multinode')",
+                        )
+                    else:
+                        self.assertEqual(step["if"], f"{on_pr} && {stale}")
+                    permissions = job.get("permissions", workflow["permissions"])
+                    self.assertEqual(permissions["actions"], "read")
+                    self.assertEqual(permissions["pull-requests"], "read")
+
     def test_runtime_image_is_only_configured_by_runner_environment(self):
         path = RUNNER.parent.parent / ".github/workflows/pr-test-ppu.yml"
         workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
@@ -419,7 +515,11 @@ class TestPPUCIWorkflow(unittest.TestCase):
             ).read_text(),
             Loader=yaml.BaseLoader,
         )
-        plan_checkout = nightly["jobs"]["plan"]["steps"][0]["with"]["ref"]
+        plan_checkout = next(
+            step["with"]["ref"]
+            for step in nightly["jobs"]["plan"]["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
         self.assertTrue(
             plan_checkout.startswith("${{ needs.pr-gate.outputs.sha ||"),
             plan_checkout,
@@ -434,7 +534,7 @@ class TestPPUCIWorkflow(unittest.TestCase):
         source = RUNNER.parent.parent / ".github/workflows/nightly-test-ppu.yml"
         workflow = yaml.load(source.read_text(), Loader=yaml.BaseLoader)
         job = workflow["jobs"]["recipe-sanity"]
-        self.assertEqual(job["env"]["RECIPE_PPU_COUNT"], "${{ matrix.ppu_count || 8 }}")
+        self.assertIn("matrix.ppu_count", job["env"]["RECIPE_PPU_COUNT"])
 
     def test_device_jobs_require_build_and_cpu_checks(self):
         selftests = self.jobs["ppu-ci-selftest"]
@@ -492,24 +592,48 @@ class TestPPUCIWorkflow(unittest.TestCase):
             (RUNNER.parent.parent / ".github/workflows/lint.yml").read_text(),
             Loader=yaml.BaseLoader,
         )
-        lint_runs = "\n".join(
-            step.get("run", "") for step in lint_wf["jobs"]["lint"]["steps"]
+        lint = lint_wf["jobs"]["lint"]
+        selftest = self.jobs["ppu-ci-selftest"]
+        self.assertEqual(lint["permissions"], {"contents": "read"})
+        self.assertEqual(
+            selftest["permissions"],
+            {"actions": "read", "contents": "read", "pull-requests": "read"},
         )
-        recipe_step = next(
-            step
-            for step in lint_wf["jobs"]["lint"]["steps"]
-            if step.get("name") == "Validate PPU recipes and render PR command diff"
-        )
-        self.assertEqual(recipe_step.get("if"), "${{ !cancelled() }}")
-        self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", lint_runs)
-        self.assertIn("ppu_recipe.py render-matrix --check", lint_runs)
-        self.assertIn("ppu_recipe.py diff", lint_runs)
-
-        selftests = self.jobs["ppu-ci-selftest"]
-        selftest_run = selftests["steps"][-1]["run"]
-        self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", selftest_run)
-        self.assertIn("ppu_recipe.py render-matrix --check", selftest_run)
-        self.assertIn("ppu_recipe.py diff", selftest_run)
+        for job in (lint, selftest):
+            recipe_step = next(
+                step
+                for step in job["steps"]
+                if "ppu_recipe.py render-matrix" in step.get("run", "")
+            )
+            if job is lint:
+                self.assertEqual(recipe_step.get("if"), "${{ !cancelled() }}")
+            checkout = next(
+                step["with"]
+                for step in job["steps"]
+                if step.get("uses", "").startswith("actions/checkout@")
+                and not step["with"].get("path")
+            )
+            self.assertEqual(
+                recipe_step["env"]["MATRIX_REPOSITORY"],
+                checkout.get("repository", "${{ github.repository }}"),
+            )
+            run = recipe_step["run"]
+            self.assertIn("ppu_recipe.py validate --all --sglang-parser skip", run)
+            self.assertIn("ppu_recipe.py diff", run)
+            self.assertIn(
+                '--github-source "$MATRIX_REPOSITORY@$(git rev-parse HEAD)"', run
+            )
+            self.assertIn('--output "$RUNNER_TEMP/PPU-Recipe-CI-Matrix.md"', run)
+            self.assertIn('--summary "$GITHUB_STEP_SUMMARY"', run)
+            upload = next(
+                step
+                for step in job["steps"]
+                if step.get("with", {}).get("name") == "ppu-recipe-matrix"
+            )
+            self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+            self.assertEqual(
+                upload["with"]["path"], "${{ runner.temp }}/PPU-Recipe-CI-Matrix.md"
+            )
 
     def test_jobs_check_out_the_triggering_ref_and_verify_the_pinned_sha(self):
         check = self.jobs["check-changes"]

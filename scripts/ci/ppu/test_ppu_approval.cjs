@@ -184,6 +184,37 @@ test("release Fast Sanity authorizes only a fresh, unedited maintainer comment",
   assert.equal(await approved(f), false, "missing edit history cannot approve");
 });
 
+test("author retries can reuse a maintainer's approval but cannot replace it after a push", async () => {
+  const f = fixture();
+  f.pr.base.ref = f.context.payload.pull_request.base.ref = "release/v1.0.0";
+  f.pr.user = {login: "contributor"};
+  f.timeline[0].actor.login = "github-actions[bot]";
+  const comments = [];
+  const paginate = f.github.paginate;
+  f.github.rest.issues.listComments = Symbol("comments");
+  f.github.paginate = async (route, args) => route === f.github.rest.issues.listComments
+    ? [...comments] : paginate(route, args);
+  f.github.graphql = async (_, {id}) => ({
+    node: {lastEditedAt: null, body: comments.find(item => item.node_id === id).body},
+  });
+  function post(user, body, minute) {
+    comments.push({
+      node_id: String(comments.length), user, body,
+      created_at: `2026-11-20T10:0${minute}:00Z`,
+    });
+  }
+  post({login: "maintainer"}, "/approve-ci", 2);
+  post(f.pr.user, "/rerun-failed-ci ppu", 3);
+  assert.equal(await approved(f), true);
+  f.change.timestamp = "2026-11-20T10:04:00Z";
+  for (const body of ["/rerun-failed-ci", "/rerun-failed-ci ppu", "/approve-ci", "/tag-and-rerun-ci ppu"]) {
+    post(f.pr.user, body, 5);
+    assert.equal(await approved(f), false, body);
+  }
+  post({login: "maintainer"}, "/approve-ci", 6);
+  assert.equal(await approved(f), true);
+});
+
 test("reject stale, missing and withdrawn approvals", async () => {
   for (const update of [
     f => { f.pr.draft = true; },
@@ -375,6 +406,67 @@ async function checkCallerProtection(request, sha) {
     else process.env.GITHUB_REF_PROTECTED = original;
   }
 }
+test("manual E2E performance pins full SHAs from protected release history only", async t => {
+  const f = fixture("run-ci-ppu-e2e-perf");
+  const branch = "release/v1.0.0";
+  const sha = "d".repeat(40);
+  const bot = "trusted-app[bot]";
+  const denied = {approved: false, sha: ""};
+  const invalid = /full commit SHA from protected release/;
+  const original = process.env.GITHUB_TRIGGERING_ACTOR;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+    else process.env.GITHUB_TRIGGERING_ACTOR = original;
+  });
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  const request = (ref = sha, overrides = {}, collection = "e2e_perf") => ({
+    ...f, ref, allowedDispatchBots: bot,
+    context: {
+      ...f.context, eventName: "workflow_dispatch", actor: "maintainer",
+      ref: `refs/heads/${branch}`, sha: head,
+      payload: {inputs: {collection, target_ref: ref}}, ...overrides,
+    },
+  });
+  let comparison = {status: "behind", merge_base_commit: {sha}};
+  f.github.rest.repos.compareCommitsWithBasehead = async args => {
+    assert.deepEqual(args, {...f.context.repo, basehead: `${head}...${sha}`, per_page: 1});
+    if (comparison instanceof Error) throw comparison;
+    return {data: comparison};
+  };
+  assert.deepEqual(await approved.resolve(request()), {approved: true, sha});
+  assert.deepEqual(await approved.resolve(request(head)), {approved: true, sha: head, protectedTarget: true});
+  await checkCallerProtection(request(""), head);
+  for (const status of ["diverged", "ahead"]) {
+    comparison = {status, merge_base_commit: {sha: head}};
+    await assert.rejects(approved.resolve(request()), invalid);
+  }
+  comparison = {status: "behind", merge_base_commit: {sha: other}};
+  await assert.rejects(approved.resolve(request()), invalid);
+  comparison = Object.assign(new Error("Not found"), {status: 404});
+  await assert.rejects(approved.resolve(request()), invalid);
+  for (const ref of [sha.slice(0, 8), branch, "1.0.0+v0.1.0"]) {
+    await assert.rejects(approved.resolve(request(ref)), invalid);
+  }
+  for (const candidate of [
+    {...request(), ref: head},
+    {...request(), label: "run-ci-ppu-multinode"},
+    request(sha, {actor: "contributor"}),
+    request(sha, {actor: bot}),
+    request(sha, {ref: `refs/heads/${base}`}),
+    request(sha, {ref: "refs/heads/feature/perf"}),
+    request(sha, {eventName: "schedule"}),
+    request(sha, {}, "ptg"),
+  ]) {
+    assert.deepEqual(await approved.resolve(candidate), denied);
+  }
+  for (const actor of ["contributor", bot]) {
+    process.env.GITHUB_TRIGGERING_ACTOR = actor;
+    assert.deepEqual(await approved.resolve(request()), denied);
+  }
+  process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
+  f.github.rest.repos.getBranch = async () => ({data: {name: branch, protected: false, commit: {sha: head}}});
+  await assert.rejects(approved.resolve(request(head)), invalid);
+});
 
 test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
   const f = fixture();

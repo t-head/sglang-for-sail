@@ -57,25 +57,36 @@ class PublisherTransitionTest(unittest.TestCase):
         self.assertEqual(contract["expected_board"], "ZW-M890P")
         self.assertEqual(contract["golden_model_key"], "base")
 
-    def test_legacy_board_only_and_variant_reference(self):
+    def test_legacy_board_only_and_explicit_policy_reference(self):
         self.policy.write_text("hardware: zhenwu_810e\n")
         self.assertEqual(
             publisher._policy_header(self.policy)["expected_board"], "OAM-810E"
         )
         self.policy.write_text(
-            self.header + "variant: alternate\nhardware: zhenwu_810e\n"
-        )
-        self.recipe.write_text(
-            "ppu:\n  golden_model_key: old_default\nvariants:\n"
-            "  alternate: {precision: bf16, golden_model_key: reference}\n"
+            self.header
+            + "variant: alternate\nhardware: zhenwu_810e\ngolden_model_key: reference\n"
         )
         self.assertEqual(
             publisher._policy_contract(self.policy)["expected_golden_score"], 0.92
         )
-        self.policy.write_text(
-            self.policy.read_text() + "golden_model_key: unrelated\n"
-        )
-        with self.assertRaises(ValueError):
+        for text in (
+            "ppu: {golden_model_key: old_default}\nvariants:\n"
+            "  alternate: {precision: bf16}\n",
+            "ppu:\n  golden_model_key: old_default\nvariants:\n"
+            "  alternate: {precision: bf16}\n",
+            "variants:\n  alternate: {precision: bf16, golden_model_key: old}\n",
+            "variants:\n  alternate:\n    precision: bf16\n    golden_model_key: old\n",
+        ):
+            with (
+                self.subTest(text=text),
+                self.assertRaisesRegex(ValueError, "golden_model_key"),
+            ):
+                self.recipe.write_text(text)
+                publisher._policy_header(self.policy)
+
+    def test_non_mapping_golden_is_rejected(self):
+        self.golden.write_text("[]")
+        with self.assertRaisesRegex(ValueError, "invalid checked-in golden"):
             publisher._policy_contract(self.policy)
 
     def test_bf16_inherits_shared_or_stage_preset_hardware(self):
