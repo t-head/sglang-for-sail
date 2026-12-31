@@ -1781,6 +1781,7 @@ class Envs:
         lambda: 0 if _default_sail() else 2
     )
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    SGLANG_EXPERIMENT_PPU_VERIFY_SHARED_GATE_UP_FIRST = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
