@@ -369,6 +369,8 @@ class StageDeclaration:
     output_transform: Optional[OutputTransform] = None
     reduction: ProducerReduction = ProducerReduction.EXIT_SCOPED
     gathers_attn_tp_input: bool = False
+    gathers_attn_tp_input_on_ordinary: bool = False
+    scatters_attn_tp_output_on_ordinary: bool = False
     tp_group: SumGroup = SumGroup.ATTN_TP
     ordinary_tp_group: Optional[SumGroup] = None
     in_token_order: bool = False
@@ -483,6 +485,8 @@ def declare_attn(
     update=PLAIN_ADD,
     reduction=ProducerReduction.ALWAYS_PARTIAL,
     gathers_attn_tp_input=True,
+    gathers_attn_tp_input_on_ordinary=False,
+    scatters_attn_tp_output_on_ordinary=False,
     output_transform=None,
     tp_group=SumGroup.ATTN_TP,
     ordinary_tp_group=None,
@@ -531,6 +535,8 @@ def declare_attn(
         output_transform=output_transform,
         reduction=reduction,
         gathers_attn_tp_input=gathers_attn_tp_input,
+        gathers_attn_tp_input_on_ordinary=gathers_attn_tp_input_on_ordinary,
+        scatters_attn_tp_output_on_ordinary=scatters_attn_tp_output_on_ordinary,
         tp_group=tp_group,
         ordinary_tp_group=ordinary_tp_group,
         attn_tp_gather=attn_tp_gather,
@@ -773,12 +779,23 @@ def _resolve_stage(
         return _Flow(declaration, arrival, residual, returned)
     sp = variant is BatchVariant.SEQUENCE_PARALLEL
     scattered = variant is BatchVariant.INPUT_SCATTERED
+    ordinary_gather = (
+        variant is BatchVariant.ORDINARY
+        and stage.gathers_attn_tp_input_on_ordinary
+        and not stage.read.reads_after_attn_tp_gather
+    )
     gathers = (
         frozenset({TokenAxis.ATTN_TP})
-        if stage.gathers_attn_tp_input and (sp or scattered or _use_ag_after_qlora)
+        if stage.gathers_attn_tp_input
+        and (sp or scattered or _use_ag_after_qlora or ordinary_gather)
         else frozenset()
     )
-    owes = not sp and axes[TokenAxis.ATTN_TP] > 1
+    ordinary_scatter = (
+        variant is BatchVariant.ORDINARY
+        and stage.scatters_attn_tp_output_on_ordinary
+        and axes[TokenAxis.ATTN_TP] > 1
+    )
+    owes = not sp and not ordinary_scatter and axes[TokenAxis.ATTN_TP] > 1
     group = SumGroup.ATTN_TP
     compute_rows = attention
     tp_group = (
@@ -822,9 +839,12 @@ def _resolve_stage(
             gathered_by_compute=gathers,
             read=stage.read,
             in_token_order=in_token_order,
+            capture_gathers_attn_tp=bool(
+                ordinary_gather and stage.gathers_attn_tp_input
+            ),
         ),
         OutputContract(
-            local if sp else compute_rows,
+            local if (sp or ordinary_scatter) else compute_rows,
             group=group if owes else None,
             always_partial=owes
             and (

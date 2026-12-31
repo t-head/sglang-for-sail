@@ -87,6 +87,9 @@ class InputContract(msgspec.Struct, frozen=True):
     # How the consumer reads its input from the residual.
     read: ResidualReadout = NORM_READOUT
     in_token_order: bool = False
+    # Whether compute deferred the ordinary ATTN_TP gather into its own op, so
+    # auxiliary capture of the gathered residual must explicitly gather ATTN_TP.
+    capture_gathers_attn_tp: bool = False
 
 
 class OutputContract(msgspec.Struct, frozen=True):
@@ -274,6 +277,7 @@ class EntryPath(msgspec.Struct, frozen=True):
     input_move: Optional[Callable] = None
     input_gather_declared: bool = False
     input_retainable: bool = False
+    capture_gathers_attn_tp: bool = False
     # Hands the stage its input once it is on its rows:
     # (hidden_states, forward_batch, qkv_latent_func) -> hidden_states.
     attn_input_adapter: Optional[Callable] = None

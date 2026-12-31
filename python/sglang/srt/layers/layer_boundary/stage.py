@@ -32,7 +32,10 @@ from sglang.srt.layers.layer_boundary.contracts import (
     StagePath,
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
-from sglang.srt.layers.layer_boundary.ops import sum_output
+from sglang.srt.layers.layer_boundary.ops import (
+    attn_tp_gather_input,
+    sum_output,
+)
 from sglang.srt.layers.layer_boundary.prepare import reads_quantized
 from sglang.srt.layers.layer_boundary.residual import bind_update
 from sglang.srt.layers.layer_boundary.residual.access import buffer, from_pp
@@ -167,6 +170,14 @@ class StageBoundary:
     @property
     def input_on_attn_tp_slices(self):
         return self.plan.input_on_attn_tp_slices
+
+    def input_on_attn_tp_slices_for(self, forward_batch) -> bool:
+        entry = self.plan.path_for(forward_batch).entry
+        return TokenAxis.ATTN_TP in entry.input_rows.sharded
+
+    def output_on_attn_tp_slices_for(self, forward_batch) -> bool:
+        output = self.plan.path_for(forward_batch).output
+        return TokenAxis.ATTN_TP in output.layout.sharded
 
     def prepare(self, hidden_states, forward_batch, *, cache=None, **call):
         """Finish the previous contribution and produce this stage's compute input.
@@ -495,23 +506,35 @@ class StageBoundary:
         if capture_gathered is not None:
             residual_value = stream.residual
             move = entry.input_move
-            gathered_last_layer_output = (
-                residual_value
-                if move is None
-                else move(
-                    hidden_states=residual_value,
-                    forward_batch=forward_batch,
+            if (
+                entry.capture_gathers_attn_tp
+                and move is None
+                and TokenAxis.ATTN_TP in entry.input_rows.sharded
+            ):
+                # Compute deferred the attention-TP gather into its own fused op;
+                # gather the residual slice explicitly for auxiliary capture.
+                gathered_last_layer_output = attn_tp_gather_input(
+                    residual_value, forward_batch=forward_batch
                 )
-            )
-            # Without a gather this is the mutable residual, so retention copies.
-            capture_gathered.capture(
-                gathered_last_layer_output,
-                owned=entry.input_retainable
-                or (
+                owned = True
+            else:
+                gathered_last_layer_output = (
+                    residual_value
+                    if move is None
+                    else move(
+                        hidden_states=residual_value,
+                        forward_batch=forward_batch,
+                    )
+                )
+                # Without a gather this is the mutable residual, so retention copies.
+                owned = entry.input_retainable or (
                     move is None
                     and entry.capture_preserves_residual is not None
                     and entry.capture_preserves_residual(residual_value, forward_batch)
-                ),
+                )
+            capture_gathered.capture(
+                gathered_last_layer_output,
+                owned=owned,
             )
         return hidden_states, stream
 
