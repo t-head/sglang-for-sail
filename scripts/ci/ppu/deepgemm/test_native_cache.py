@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -494,6 +495,16 @@ test "$TILELANG_CACHE_DIR" = "$2/tilelang/worker-2-decode/cache"
                 (delta / "BUILD").write_text(build(op))
         with patch.object(os, "access", side_effect=lambda p, m: Path(p) in writable):
             pod.publish(plan)
+            # A second run captured the same deltas before these commits.
+            with (
+                patch.object(writer, "verify") as verify,
+                patch.object(snap, "triton_links") as links,
+                patch.object(writer, "select") as select,
+            ):
+                pod.publish(plan)
+                verify.assert_not_called()
+                links.assert_not_called()
+                select.assert_not_called()
         for op in NATIVE:
             store = self.store(op)
             self.assertEqual(writer.revisions(store / "snapshots"), ["v000000000001"])
@@ -501,6 +512,45 @@ test "$TILELANG_CACHE_DIR" = "$2/tilelang/worker-2-decode/cache"
         for base in bases.values():
             pod.clean_tier(base.parent.parent, base)
             self.assertFalse(base.exists())
+
+    def test_maintenance_overlaps_two_operators_and_isolates_commit_failure(self):
+        plan = dict(
+            root=str(self.root / "deepgemm"),
+            operators=ALL,
+            tier="fast_sanity",
+            run="12-1",
+            eligible=True,
+            cases=[[BOARD, "model", 0, ""]],
+        )
+        bases = pod.scratch_paths(plan)
+        writable = {root / "v1" for root in pod.stores(plan).values()}
+        for op in NATIVE:
+            delta = bases[op] / BOARD / "model/exports/rank-0" / op.name
+            fixture(delta, op, 0)
+            (delta / "BUILD").write_text(build(op))
+
+        # The first two commits must overlap even if one of them fails.
+        barrier = threading.Barrier(2, timeout=5)
+        commit = writer.commit
+
+        def synchronize(batch, **kwargs):
+            if batch.op in (snap.Triton, snap.FlashInfer):
+                barrier.wait()
+            if batch.op is snap.FlashInfer:
+                raise OSError("unavailable store")
+            return commit(batch, **kwargs)
+
+        with (
+            patch.object(os, "access", side_effect=lambda p, m: Path(p) in writable),
+            patch.object(pod, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool,
+            patch.object(writer, "commit", side_effect=synchronize),
+            self.assertRaisesRegex(ValueError, "incomplete publication"),
+        ):
+            pod.publish(plan)
+        pool.assert_called_once_with(max_workers=2)
+        self.assertFalse(self.store(snap.FlashInfer).exists())
+        for op in (snap.Triton, snap.TileLang):
+            self.assertEqual(snap.restore(self.store(op), self.base / op.name, op), 1)
 
     def test_unknown_group_child_cannot_poison_an_active_revision(self):
         op = snap.Triton

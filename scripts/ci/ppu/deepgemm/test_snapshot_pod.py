@@ -191,6 +191,18 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         self.assertEqual(dg.current(store), rev)
         self.assertEqual(dg.restore(store, self.work / "fresh"), 1)
 
+    def test_no_exports_start_no_writers(self):
+        self.plan["cases"] = self.receipt()
+        with (
+            patch.object(os, "access", side_effect=lambda p, m: p == self.root / "v1"),
+            patch.object(pod, "ThreadPoolExecutor") as pool,
+            patch.object(publisher, "writer") as lock,
+        ):
+            pod.publish(self.plan)
+        pool.assert_not_called()
+        lock.assert_not_called()
+        self.assertFalse(self.root.exists())
+
     def test_cleanup_rejects_symlinks_and_invalid_attempts(self):
         for run in ("../42-1", "42-3/..", "42-0"):
             with self.assertRaises(ValueError):

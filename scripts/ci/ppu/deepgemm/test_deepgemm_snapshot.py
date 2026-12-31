@@ -121,6 +121,28 @@ class SnapshotTest(unittest.TestCase):
             writer.publish(self.store, source)
         self.assertEqual(dg.current(self.store), head)
 
+    def test_ci_duplicate_warns_but_a_real_update_still_checks_retained_files(self):
+        source = self.source(1)
+        head = writer.publish(self.store, source)
+        entry = source / "cache" / key(1)
+        (entry / "kernel.cu").write_text("changed")
+        batch = writer.Batch(self.store, dg.DeepGEMM)
+        batch.add(source)
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            self.assertIsNone(writer.commit(batch, skip_unchanged=True))
+            self.assertIn(f"source mismatch for {key(1)}", log.getvalue())
+        self.assertEqual(dg.current(self.store), head)
+        self.assertEqual(dg.restore(self.store, self.root / "original"), 1)
+
+        binary = self.store / "current/cache" / key(1) / "kernel.cubin"
+        binary.unlink()
+        binary.write_bytes(b"corrupt")
+        batch.add(self.source(2))
+        with self.assertRaisesRegex(ValueError, "verification failed"):
+            writer.commit(batch, skip_unchanged=True)
+        self.assertEqual(dg.current(self.store), head)
+        self.assertFalse((self.store / "snapshots/.building").exists())
+
     def test_failed_switch_preserves_head(self):
         first = self.source(1)
         head = writer.publish(self.store, first)

@@ -165,7 +165,8 @@ def publish(store: Path, source: Path, op=snapshot.DeepGEMM) -> str:
     return commit(batch)
 
 
-def commit(batch: Batch) -> str:
+def commit(batch: Batch, *, skip_unchanged: bool = False) -> str | None:
+    """Return the verified revision, or None for a redundant CI delta."""
     store, op = batch.store, batch.op
     incoming = batch.entries.copy()
     if not incoming:
@@ -176,11 +177,17 @@ def commit(batch: Batch) -> str:
         names = revisions(versions)
         if os.path.lexists(store / "current"):
             head = snapshot.current(store)
-            old, previous = snapshot.manifest(store, head, op)
+            old, previous = snapshot.manifest_index(store, head, op)
             # Independent builds can embed different temporary filenames.
             # Keep both the published files and their manifest digests.
             for key in sorted(previous.keys() & incoming.keys()):
                 warn_conflict(op, key, previous[key], incoming.pop(key))
+            # Another publisher may have committed the entire worker delta.
+            # Only a no-op may skip walking old aliases and hashing payloads.
+            if not incoming and skip_unchanged:
+                prune(versions, head)
+                return None
+            snapshot.verify_links(old, previous, op)
             if not incoming:
                 verify(old, previous, op)
                 prune(versions, head)

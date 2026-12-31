@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -163,6 +164,29 @@ def approved(plan, matrix, evidence):
     return cases
 
 
+def publish_operator(batches):
+    """Publish one library's stores serially and report every failed store."""
+    import publish_operator_snapshot as writer
+
+    failed = 0
+    for batch in batches.values():
+        if not batch.entries:
+            continue
+        try:
+            revision = writer.commit(batch, skip_unchanged=True)
+            if revision is None:
+                print(f"{batch.op.label} publication skipped (no new keys)", flush=True)
+            else:
+                print(f"{batch.op.label} publisher verified {revision}", flush=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(
+                f"{batch.op.label} publication failed ({type(exc).__name__})",
+                flush=True,
+            )
+            failed += 1
+    return failed
+
+
 def publish(plan):
     import publish_operator_snapshot as writer
 
@@ -182,7 +206,7 @@ def publish(plan):
         )
     # Rebuild a large snapshot once per operator, SDK, library and board.
     # Keep the approved case order for overlapping keys within this attempt.
-    batches = {}
+    by_operator = {}
     failed = 0
     for board, model, rank, name in plan["cases"]:
         require(
@@ -199,6 +223,7 @@ def publish(plan):
             try:
                 require(not os.access(delta, os.W_OK), "unsafe export mount")
                 store = cache.export_store(delta, root, board, op)
+                batches = by_operator.setdefault(op, {})
                 if store not in batches:
                     batches[store] = writer.Batch(store, op)
                 batches[store].add(delta)
@@ -207,18 +232,10 @@ def publish(plan):
                     f"{op.label} publication skipped ({type(exc).__name__})", flush=True
                 )
                 failed += 1
-    for batch in batches.values():
-        if not batch.entries:
-            continue
-        try:
-            revision = writer.commit(batch)
-            print(f"{batch.op.label} publisher verified {revision}", flush=True)
-        except (OSError, ValueError, RuntimeError) as exc:
-            print(
-                f"{batch.op.label} publication failed ({type(exc).__name__})",
-                flush=True,
-            )
-            failed += 1
+    # Bound NAS traffic and wait for all writers before scratch cleanup.
+    if by_operator:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            failed += sum(pool.map(publish_operator, by_operator.values()))
     require(not failed, "incomplete publication")
 
 

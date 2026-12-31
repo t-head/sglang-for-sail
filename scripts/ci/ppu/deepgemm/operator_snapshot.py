@@ -214,7 +214,8 @@ def current(store: Path) -> str:
     return target[10:]
 
 
-def manifest(store: Path, revision: str, op=DeepGEMM) -> tuple[Path, dict]:
+def manifest_index(store: Path, revision: str, op) -> tuple[Path, dict]:
+    """Read validated keys and digests without walking the kernel directories."""
     if not REVISION.fullmatch(revision):
         raise ValueError("invalid operator revision")
     path = directory(directory(store / "snapshots") / revision)
@@ -230,11 +231,19 @@ def manifest(store: Path, revision: str, op=DeepGEMM) -> tuple[Path, dict]:
         op.validate(key, files)
     if op is RTC:
         RTC.check_sdk(store, entries)
-    cache = directory(path / "cache")
+    return directory(path / "cache"), entries
+
+
+def verify_links(cache: Path, entries: dict, op) -> None:
     if op is Triton:
-        links = json.loads(regular(path / "links.json").read_bytes())
+        links = json.loads(regular(cache.parent / "links.json").read_bytes())
         if links != triton_links(cache, entries):
             raise ValueError("Triton link manifest mismatch")
+
+
+def manifest(store: Path, revision: str, op=DeepGEMM) -> tuple[Path, dict]:
+    cache, entries = manifest_index(store, revision, op)
+    verify_links(cache, entries, op)
     return cache, entries
 
 

@@ -141,9 +141,17 @@ reads in a fresh process and check for recompilation and new files.
    only this attempt's tier. Other tiers, reruns and snapshots are preserved.
 5. The publisher groups approved deltas by operator, SDK, package version
    and board. Each group builds at most one revision per maintenance job.
-   Concurrent producers may compile the same key. Each publisher merges with
-   the latest revision under lock. An unreadable active snapshot disables
-   export for that run. Publication errors leave the Recipe result unchanged.
+   The Pod commits up to two operator libraries concurrently. Stores for the
+   same library run in sequence. A failed commit does not cancel the others.
+   Cleanup waits for all writers. Publication errors leave the Recipe result
+   unchanged.
+6. A worker that cannot restore an existing snapshot skips export for that
+   library. If no worker exports any keys, the Pod starts no writers. Otherwise
+   each writer compares the incoming keys with the latest manifest under lock.
+   If another run already published every key, CI reports any conflicts and
+   skips the payload hashes, Triton alias walk and snapshot rebuild. It still
+   retries deferred cleanup. Restore, rollback, manual publication and any
+   commit with new keys retain their full checks.
 
 ## Optional manual publication and rollback
 
