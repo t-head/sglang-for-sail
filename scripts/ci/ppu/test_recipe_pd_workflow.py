@@ -965,6 +965,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         line.split("=", 1) for line in out.read_text().splitlines()
                     )
                     self.assertEqual(outputs["tier"], "e2e_perf")
+                    self.assertNotIn("nightly_queue_minutes", outputs)
+                    self.assertNotIn("nightly_job_minutes", outputs)
                     self.assertEqual(outputs["has_pd_gsm8k"], "false")
                     self.assertEqual(outputs["source"], SHA)
                     self.assertEqual(outputs["artifact"], artifact)
@@ -1089,6 +1091,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("no_perf_cases", out.read_text())
             self.assertIn("skip_wheel_install=false", out.read_text())
+            self.assertIn("nightly_queue_minutes=720", out.read_text())
+            self.assertIn("nightly_job_minutes=1080", out.read_text())
 
             empty_matrix = json.dumps({"include": []})
             for updates in (
@@ -1221,6 +1225,26 @@ class PerformanceWorkflowTest(unittest.TestCase):
             self.assertEqual(rendered(single["name"], context), f"{title} ({MODEL})")
             self.assertEqual(rendered(single["timeout-minutes"], context), str(timeout))
 
+        multi = jobs["recipe-sanity-multinode"]
+        for tier, minutes, expected in (
+            ("fast_sanity", "", "195"),
+            ("model_sanity", "", "360"),
+            ("e2e_perf", "", "360"),
+            ("model_sanity", "960", "960"),
+            ("e2e_perf", "1080", "1080"),
+        ):
+            outputs = {"tier": tier, "nightly-job-minutes": minutes}
+            context = {
+                "inputs": {"tier": tier},
+                "needs": {"plan": {"outputs": outputs}},
+            }
+            self.assertEqual(rendered(multi["timeout-minutes"], context), expected)
+            if minutes:
+                for job in (single, e810):
+                    self.assertEqual(
+                        rendered(job["timeout-minutes"], context), expected
+                    )
+
     def test_trusted_prepare_reserves_entire_pd_host_and_creates_barrier(self):
         import hashlib
 
@@ -1342,6 +1366,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
                             "PPU_CI_BOARD": board,
                             "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": str(allow).lower(),
                             "PPU_CI_PD_GSM8K": str(model == pd_810e).lower(),
+                            "PPU_CI_NIGHTLY_QUEUE_MINUTES": "720" if nodes == 1 else "",
                             "PPU_CI_GSM8K_PATH": str(root / "gsm8k"),
                         },
                         capture_output=True,
@@ -1393,6 +1418,8 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         )
                     self.assertNotIn("host_pid", output)
                     if tier == "e2e_perf":
+                        queue = 720 if nodes == 1 else 330
+                        self.assertIn(f"\ntimeout_minutes={queue}\n", output)
                         self.assertIn("execution_timeout_minutes=330\n", output)
                         self.assertEqual(
                             {p.parent.name for p in raw.glob("ranks/rank-*/results")},

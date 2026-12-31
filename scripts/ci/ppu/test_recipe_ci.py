@@ -5158,10 +5158,6 @@ exit 1
             "(inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180",
             workflow["jobs"]["recipe-sanity-810e"]["timeout-minutes"],
         )
-        self.assertEqual(
-            workflow["jobs"]["recipe-sanity-multinode"]["timeout-minutes"],
-            "${{ inputs.tier == 'fast_sanity' && 195 || 360 }}",
-        )
         self.assertNotIn("concurrency", workflow)
         self.assertNotIn(
             "recipe-sanity-810e", workflow["jobs"]["recipe-sanity-multinode"]["needs"]
@@ -15087,6 +15083,17 @@ exit 0
             (ew / "SHA256SUMS").write_text(f"{whl_sum}  dummy.whl\n", encoding="utf-8")
             for extra_env, exp_queue, exp_exec in (
                 ({}, "210", "120"),
+                ({"PPU_CI_ONLINE_MODEL_SANITY": "true"}, "120", "210"),
+                (
+                    {
+                        "PPU_CI_ONLINE_MODEL_SANITY": "true",
+                        "PPU_CI_NIGHTLY_QUEUE_MINUTES": "720",
+                        "RECIPE_NNODES": "2",
+                        "PPU_CI_ALLOW_MULTINODE_HOST_ACCESS": "true",
+                    },
+                    "720",
+                    "210",
+                ),
                 (
                     {
                         "PPU_CI_MODEL_SANITY_QUEUE_TIMEOUT_MINUTES": "200",

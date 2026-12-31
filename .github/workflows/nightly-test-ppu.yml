@@ -206,6 +206,8 @@ jobs:
       multinode-models: ${{ steps.plan.outputs.multinode_models }}
       has-multi-node: ${{ steps.plan.outputs.has_multi_node }}
       online-model-sanity: ${{ steps.plan.outputs.online_model_sanity }}
+      nightly-queue-minutes: ${{ steps.plan.outputs.nightly_queue_minutes }}
+      nightly-job-minutes: ${{ steps.plan.outputs.nightly_job_minutes }}
       has-pd-gsm8k: ${{ steps.plan.outputs.has_pd_gsm8k }}
       input-artifact-id: ${{ steps.plan.outputs.artifact }}
       input-run-id: ${{ steps.plan.outputs.run_id }}
@@ -380,6 +382,15 @@ jobs:
           esac
           if [[ "$TIER" == model_sanity && "$PPU_CI_SELECT_SCOPE" == nightly ]]; then
             echo "online_model_sanity=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "${PPU_CI_SELECT_SCOPE:-}" == nightly &&
+                ( "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ) ]]; then
+            # Reserve 30 minutes for setup and cleanup outside cluster-run.
+            queue_minutes=720
+            exec_minutes=210
+            if [[ "$TIER" == e2e_perf ]]; then exec_minutes=330; fi
+            echo "nightly_queue_minutes=$queue_minutes" >> "$GITHUB_OUTPUT"
+            echo "nightly_job_minutes=$((queue_minutes + exec_minutes + 30))" >> "$GITHUB_OUTPUT"
           fi
           select_args=("$TIER" --model-filter "$MODEL_FILTER")
           if [[ -n "$EFFECTIVE_HARDWARE" ]]; then
@@ -746,7 +757,9 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ needs.plan.outputs.tier == 'e2e_perf' && 360 || (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
+    timeout-minutes: >-
+      ${{ fromJSON(needs.plan.outputs.nightly-job-minutes || '0') ||
+          needs.plan.outputs.tier == 'e2e_perf' && 360 || (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
@@ -860,6 +873,7 @@ jobs:
           # Only trusted preparation for collocated PD can opt into host access here.
           PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: ${{ needs.plan.outputs.tier == 'e2e_perf' && 'true' || 'false' }}
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
+          PPU_CI_NIGHTLY_QUEUE_MINUTES: ${{ needs.plan.outputs.nightly-queue-minutes }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
@@ -1009,7 +1023,9 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
+    timeout-minutes: >-
+      ${{ fromJSON(needs.plan.outputs.nightly-job-minutes || '0') ||
+          (inputs.tier == 'light_perf' || inputs.tier == 'fast_sanity') && 180 || inputs.tier == 'ppu_unit_test' && 110 || 360 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.models-810e) }}
@@ -1121,6 +1137,7 @@ jobs:
         id: prepare
         env:
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
+          PPU_CI_NIGHTLY_QUEUE_MINUTES: ${{ needs.plan.outputs.nightly-queue-minutes }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
@@ -1272,7 +1289,9 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: ${{ inputs.tier == 'fast_sanity' && 195 || 360 }}
+    timeout-minutes: >-
+      ${{ fromJSON(needs.plan.outputs.nightly-job-minutes || '0') ||
+          inputs.tier == 'fast_sanity' && 195 || 360 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.multinode-models) }}
@@ -1367,6 +1386,7 @@ jobs:
         id: prepare
         env:
           PPU_CI_FORWARD_EXECUTION_TIMEOUT: 'true'
+          PPU_CI_NIGHTLY_QUEUE_MINUTES: ${{ needs.plan.outputs.nightly-queue-minutes }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest || '' }}
           PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}

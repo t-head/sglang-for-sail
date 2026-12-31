@@ -700,11 +700,10 @@ PY
             fi
             INPUT_NODE_SELECTOR="board-type=$PPU_CI_BOARD"
             WORKER_POD_COUNT=$RECIPE_NNODES
-            # Keep the 330-minute budget. Online Nightly runs two full
-            # serving passes and Decode also scores GSM8K on the same worker.
+            # Online runs include two serving passes and GSM8K for Decode.
             model_queue=210 model_exec=120
             if [[ "${PPU_CI_ONLINE_MODEL_SANITY:-false}" == true ]]; then
-                model_queue=120
+                model_queue=${PPU_CI_NIGHTLY_QUEUE_MINUTES:-120}
                 model_exec=210
             fi
             if [[ "$needs_host_access" == true ]]; then
@@ -717,7 +716,6 @@ PY
                     mkdir -p "$raw/ranks/rank-$_rank/results"
                 done
                 export CONTAINER_OPTIONS=$'privileged: true\nhost_ipc: true\nhost_network: true\nshm_size: "128Gi"'
-                INPUT_TIMEOUT_MINUTES=330
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-120}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_MULTINODE_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-60}
@@ -729,7 +727,6 @@ PY
                 [[ "${PPU_CI_ALLOW_MULTINODE_HOST_ACCESS:-false}" != true ]] || exit 2
                 INPUT_NNODES=0
                 export CONTAINER_OPTIONS='shm_size: "128Gi"'
-                INPUT_TIMEOUT_MINUTES=330
                 if [[ "$mode" == fast_sanity ]]; then
                     QUEUE_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_QUEUE_TIMEOUT_MINUTES:-90}
                     EXEC_TIMEOUT_MINUTES=${PPU_CI_FAST_SANITY_EXEC_TIMEOUT_MINUTES:-75}
@@ -754,6 +751,7 @@ PY
                 fi
             fi
             if [[ "$mode" == e2e_perf ]]; then
+                INPUT_TIMEOUT_MINUTES=${PPU_CI_NIGHTLY_QUEUE_MINUTES:-330}
                 EXEC_TIMEOUT_MINUTES=330
                 if [[ "$forward_exec_timeout" == true ]]; then
                     if ! grep -q '^  execution_timeout_minutes:' "$infra_root/cluster-run/action.yml" 2>/dev/null; then
