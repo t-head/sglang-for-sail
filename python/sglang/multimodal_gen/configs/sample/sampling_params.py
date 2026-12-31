@@ -802,7 +802,18 @@ class SamplingParams:
 
     def prepare_video_request_for_queue(self, req: Any) -> None:
         """Resolve model-specific admission facts before a video job is queued."""
-        del req
+        localize_specs = {
+            name: spec
+            for name, spec in type(self).request_media_fields().items()
+            if spec.localize
+        }
+        if not localize_specs:
+            return
+        from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+            localize_request_media_fields,
+        )
+
+        localize_request_media_fields(self, req, localize_specs)
 
     def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any] | None:
         """Return per-output requests when a model owns grouped execution.
@@ -878,7 +889,11 @@ class SamplingParams:
 
     def cleanup_video_request(self, req: Any) -> None:
         """Release request-scoped resources owned by the model integration."""
-        del req
+        from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+            cleanup_request_media_fields,
+        )
+
+        cleanup_request_media_fields(req)
 
     def refresh_request_extra_after_output_expansion(self, req: Any) -> None:
         """Refresh request identity after assigning a per-output seed."""
