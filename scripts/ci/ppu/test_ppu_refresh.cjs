@@ -20,8 +20,10 @@ function fixture(action = "in_progress") {
   const context = {repo, eventName: "workflow_run", payload: {action, workflow_run: structuredClone(source)}};
   const reads = new Map([source, checks].map(run => [run.id, structuredClone(run)]));
   const restarts = [];
+  const steps = [];
   const actions = {
     listWorkflowRuns: assert.fail,
+    listJobsForWorkflowRunAttempt: () => assert.fail(),
     getWorkflowRun: async ({run_id}) => ({data: reads.get(run_id)}),
     reRunWorkflow: async args => restarts.push(args),
   };
@@ -31,12 +33,17 @@ function fixture(action = "in_progress") {
       return {data: pr};
     }}},
     paginate: async (route, args) => {
+      if (route === actions.listJobsForWorkflowRunAttempt) {
+        assert.equal(args.run_id, checks.id);
+        assert.equal(args.attempt_number, reads.get(checks.id).run_attempt);
+        return [{name: "pr-test-ppu-finish", steps}];
+      }
       assert.equal(route, actions.listWorkflowRuns);
       assert.equal(args.workflow_id, "pr-test-ppu.yml");
       return runs;
     },
   };
-  return {github, context, pr, source, checks, reads, runs, restarts};
+  return {github, context, pr, source, checks, reads, runs, restarts, steps};
 }
 
 test("a rerun refreshes only the newest later metadata run, with completion as a fallback", async () => {
@@ -52,7 +59,49 @@ test("a rerun refreshes only the newest later metadata run, with completion as a
   }
 });
 
-test("ignore original dispatches, metadata itself, other workflows, PRs, heads and stale suites", async () => {
+test("a failed retry during final review supersedes the previous success when metadata completes", async () => {
+  const f = fixture("completed");
+  const current = f.reads.get(f.source.id);
+  const metadata = f.reads.get(f.checks.id);
+  f.steps.push({name: "Verified PPU source / 10 / 2", conclusion: "success"});
+  f.checks.status = metadata.status = "in_progress";
+  // Keep the list responses stale while the individual run APIs advance.
+  current.run_attempt = 3;
+  for (const action of ["in_progress", "completed"]) {
+    current.status = action;
+    current.conclusion = action === "completed" ? "failure" : null;
+    f.context.payload = {action, workflow_run: {...current}};
+    await refresh(f);
+    assert.deepEqual(f.restarts, []);
+  }
+  metadata.status = "completed";
+  metadata.conclusion = "success";
+  f.context.payload = {action: "completed", workflow_run: {...metadata}};
+  await refresh(f);
+  assert.deepEqual(f.restarts, [{...f.context.repo, run_id: metadata.id}]);
+
+  // The refreshed check saw attempt 3's failure. Neither its own completion
+  // nor a late delivery of the previous completion may start another retry.
+  metadata.run_attempt++;
+  metadata.conclusion = "failure";
+  await refresh(f);
+  f.steps[0] = {name: "Verified PPU source / 10 / 3", conclusion: "skipped"};
+  f.context.payload.workflow_run = {...metadata};
+  await refresh(f);
+  assert.equal(f.restarts.length, 1);
+});
+
+test("the verified attempt takes precedence over overlapping or equal start times", async () => {
+  for (const [marker, expected] of [["10 / 1", 1], ["10 / 2", 0], ["9 / 1", 0]]) {
+    const f = fixture("completed");
+    if (expected) f.reads.get(f.checks.id).run_started_at = f.source.run_started_at;
+    f.steps.push({name: "Verified PPU source / " + marker});
+    await refresh(f);
+    assert.equal(f.restarts.length, expected);
+  }
+});
+
+test("ignore original dispatches, active metadata, other workflows, PRs, heads and stale suites", async () => {
   for (const change of [
     f => { f.context.payload.workflow_run.run_attempt = 1; },
     f => { f.context.payload.workflow_run = {...f.checks, run_attempt: 2}; },

@@ -165,6 +165,9 @@ async function findCooldown({github, repo, run, requester, at = Date.now(), runn
   while (pending.length) {
     pending.sort((a, b) => start(a) - start(b));
     const item = pending.pop();
+    // Metadata refreshes can wait for hours but never dispatch PPU work.
+    if (item.path === ".github/workflows/pr-test-ppu.yml" &&
+        /^PPU checks for PR #[1-9]\d*$/.test(item.display_title)) continue;
     const started = start(item);
     if (!Number.isFinite(started)) throw new Error("Missing PPU run time");
     const until = started + minutes * MINUTE;

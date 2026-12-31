@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import io
+import json
 import os
 import subprocess
 import sys
@@ -516,25 +517,41 @@ class TestCopilotReview(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "model-b.*Re-run all jobs"):
                         gate.check("org/repo", 42, "a", 0, **args)
 
-    def test_reused_finish_checks_late_advice_against_executed_models(self):
+    def test_reuse_applies_the_same_eligibility_rules_to_late_advice(self):
         reviews = [[review(1, "a"), review(3, "a")]]
-        marker = 'PPU_SANITY_V1={"model-b":"additional coverage"}'
-        for executed in ({"model-a"}, {"model-b"}):
-            with patch.object(
-                gate,
-                "pages",
-                side_effect=[reviews, [page("a")], [[suggestion(3, marker)]], reviews],
-            ):
-                args = dict(verified_at="2026-12-01T00:00:02Z", executed=executed)
-                if "model-b" in executed:
-                    self.assertTrue(gate.check("org/repo", 42, "a", 0, **args))
-                else:
-                    with self.assertRaisesRegex(SystemExit, "model-b"):
-                        gate.check("org/repo", 42, "a", 0, **args)
-        with patch.object(gate, "pages", side_effect=[reviews, [page("a")], reviews]):
-            self.assertTrue(
-                gate.check("org/repo", 42, "a", 0, verified_at="2026-12-01T00:00:04Z")
+        policies = ["fixture-tp8", "fixture-alt"]
+        for catalog, policy, blocks in (
+            (policies, "typo-unknown", False),
+            ([], "fixture-alt", False),  # Recipe-only plans reject extra presets.
+            (policies, "fixture-tp8", False),
+            (policies, "fixture-alt", True),
+        ):
+            marker = "PPU_SANITY_V1=" + json.dumps({policy: "late advice"})
+            responses = [reviews, [page("a")]]
+            if catalog:
+                responses.append([[suggestion(3, marker)]])
+            responses.append(reviews)
+            env = dict(
+                GITHUB_REPOSITORY="org/repo",
+                PR="42",
+                PR_HEAD="a",
+                GITHUB_OUTPUT=os.devnull,
+                MODEL_SANITY_RESULT="skipped",
+                REUSED_PPU_RESULT=json.dumps(
+                    {"advice_catalog": catalog, "executed": ["fixture-tp8"]}
+                ),
             )
+            with (
+                self.subTest(catalog=catalog, policy=policy),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(sys, "argv", ["gate"]),
+                patch.object(gate, "pages", side_effect=responses),
+            ):
+                if blocks:
+                    with self.assertRaisesRegex(SystemExit, "fixture-alt"):
+                        gate.main()
+                else:
+                    gate.main()
 
     def test_finish_ignores_ineligible_advice_and_rechecks_review_ids(self):
         reviews = [[review(1, "a")]]

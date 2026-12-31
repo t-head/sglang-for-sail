@@ -214,33 +214,126 @@ function reuseFixture(action = "edited", branch = "release/v1.0.0") {
     started_at: "2026-12-01T00:00:05Z",
   };
   const docs = {name: "SKIP PPU tests for documentation-only changes", conclusion: "skipped"};
-  jobs[0].conclusion = "success";
+  Object.assign(jobs[0], {status: "completed", conclusion: "success", run_attempt: 2,
+    started_at: "2026-12-01T00:00:01Z", completed_at: "2026-12-01T00:00:02Z"});
   const finish = Object.assign(jobs[1], {
-    run_id: run.id, run_attempt: run.run_attempt, head_sha: head, status: "completed",
+    id: 200, run_id: run.id, run_attempt: run.run_attempt, head_sha: head, status: "completed",
+    started_at: "2026-12-01T00:00:03Z", completed_at: "2026-12-01T00:00:06Z",
     conclusion: "success", steps: [docs, marker, lane, reviewCheck],
   });
-  return {...f, finish, lane, reviewCheck, docs, review: "success", core: {info() {}, notice() {}},
-    wait: assert.fail, git: assert.fail};
+  const plan = branch === base ? fastSanityFixture(branch) : selectedFixture(branch);
+  const selection = plan.needs["plan-model-sanity"]?.outputs;
+  const selected = plan.rows?.map(row => row.model) || [];
+  if (selection) selection.advice_catalog = JSON.stringify([...selected, "model-extra"]);
+  const history = new Map([[1, plan.jobs], [2, jobs]]);
+  const paginate = github.paginate;
+  github.paginate = async (route, args) => {
+    if (route !== github.rest.actions.listJobsForWorkflowRunAttempt) return paginate(route, args);
+    assert.equal(args.run_id, run.id);
+    return history.get(args.attempt_number);
+  };
+  const request = github.request;
+  const logs = [];
+  github.request = async (route, args) => {
+    if (!route.endsWith("/logs")) return request(route, args);
+    logs.push(args.job_id);
+    const timestamp = "2026-12-01T00:00:03.1234567Z";
+    const needs = JSON.stringify(plan.needs, null, 2);
+    const attempt = args.job_id === 100 ? 1 : 2;
+    return {data: Buffer.from(`${timestamp}   PPU_NEEDS: ${needs}\n${timestamp}   PPU_RUN_ATTEMPT: ${attempt}\n`)};
+  };
+  const outputs = {};
+  const core = {info() {}, notice() {}, setOutput(key, value) { outputs[key] = value; }};
+  return {...f, finish, lane, reviewCheck, docs, review: "success", core, outputs,
+    plan, history, selection, selected, logs, wait: assert.fail, git: assert.fail};
 }
 
 test("PR edits and unrelated label changes reuse the latest real PPU finish without dispatch", async () => {
   for (const [action, branch] of [["edited", "release/v1.0.0"], ["labeled", base], ["unlabeled", "sail/v1.0.1"]]) {
     const f = reuseFixture(action, branch);
     await reuse(f);
+    assert.deepEqual(f.outputs, {run_id: 81, attempt: 2});
     assert.deepEqual(f.restarts, []);
   }
 });
 
-test("only successful Model Sanity jobs from the approved target can cover new advice", async () => {
+test("only cases from the verified plan count, with the original eligibility restrictions", async () => {
+  for (const branch of ["release/v1.0.0", "sail/v1.0.1"]) {
+    const f = reuseFixture("edited", branch);
+    const extra = {...f.plan.cases[0], name: f.plan.cases[0].name.replace(f.selected[0], "model-extra")};
+    f.plan.jobs.push(extra);
+    // Rebuild with a smaller matrix. The old case still has a successful upload.
+    for (const job of f.plan.jobs) {
+      if (job !== extra) f.jobs.push({...job, run_attempt: 2,
+        started_at: "2026-12-01T00:00:01Z", completed_at: "2026-12-01T00:00:02Z"});
+    }
+    f.jobs.push({...extra, run_attempt: 2});
+    f.selection.attempt = "2";
+    assert.deepEqual(await reuse(f), {advice_catalog: [...f.selected, "model-extra"], executed: f.selected});
+    f.selection.advice_catalog = "[]";
+    assert.deepEqual(await reuse(f), {advice_catalog: [], executed: f.selected});
+    f.jobs.splice(f.jobs.findIndex(job => job.name === f.plan.cases[0].name), 1);
+    await assert.rejects(reuse(f), /Missing passing Model Sanity evidence/);
+  }
+});
+
+test("reuse fails closed on a mismatched plan, missing source logs or missing bundle checks", async () => {
+  for (const change of [
+    f => { f.selection.advice_catalog = "null"; },
+    f => { f.plan.needs["pr-gate"].outputs.approved = "false"; },
+    f => { f.selection.push_id = "102"; },
+    f => { f.selection.attempt = "2"; },
+    f => { f.plan.cases[0].steps = [{name: "Upload checked public evidence", conclusion: "success"}]; },
+    f => { f.plan.jobs[3].steps = []; },
+    f => { f.finish.id = 100; },
+    f => {
+      const request = f.github.request;
+      f.github.request = (route, args) => route.endsWith("/logs") ? {data: ""} : request(route, args);
+    },
+  ]) {
+    const f = reuseFixture();
+    change(f);
+    await assert.rejects(reuse(f), /Model Sanity|plan does not match/, String(change));
+  }
+  const advisory = reuseFixture();
+  assert.equal(await reuse({...advisory, checkAdvice: false}), null);
+  assert.deepEqual(advisory.logs, []);
+});
+
+test("a cleanup-only retry may carry a finish only while all relevant executions are unchanged", async () => {
   const f = reuseFixture();
-  const model = {
-    name: "release-v100 / ppu-model-sanity / Model Sanity (model-a, 2x8)",
-    conclusion: "success", steps: [{name: "Upload checked public evidence", conclusion: "success"}],
-  };
-  f.jobs.push(model, {...model, name: model.name.replace("release-v100", "sail-v101")},
-    {...model, name: model.name.replace("model-a", "model-b"), steps: []},
-    {...model, name: model.name.replace("model-a", "model-c"), conclusion: "failure"});
-  assert.deepEqual(await reuse(f), {verified_at: f.reviewCheck.started_at, executed: ["model-a"]});
+  f.marker.name = "Copilot timeout / release/v1.0.0 / 101 / 1";
+  f.jobs.push({name: "pr-gate / approval", status: "completed", conclusion: "success", run_attempt: 2});
+  for (const job of f.plan.jobs) f.jobs.push({...job, run_attempt: 2});
+  for (const job of f.jobs) {
+    job.started_at ??= "2026-12-01T00:00:00Z";
+    job.completed_at ??= "2026-12-01T00:00:01Z";
+  }
+  const original = f.jobs.map(job => ({...structuredClone(job), id: 100, run_attempt: 1}));
+  f.history.set(1, original);
+  original.push({name: "cancel-stale-ppu-runs", run_attempt: 1, conclusion: "failure"});
+  f.jobs.push({name: "cancel-stale-ppu-runs", run_attempt: 2, conclusion: "success"});
+  assert.deepEqual((await reuse(f)).executed, f.selected);
+  assert.deepEqual(f.logs, [100]);
+  for (const name of ["release-v100 / ppu-build", "pr-gate / approval", "copilot-review-gate", f.plan.cases[0].name]) {
+    const job = f.jobs.find(job => job.name === name);
+    const prior = job.completed_at;
+    job.completed_at = "2026-12-01T00:01:01Z";
+    await assert.rejects(reuse(f), /carried PPU finish/, name);
+    job.completed_at = prior;
+  }
+});
+
+test("a failed retry after reuse but during final review invalidates the exact verified attempt", async () => {
+  const f = reuseFixture();
+  await reuse(f);
+  const {run_id, attempt} = f.outputs;
+  await reuse.assertCurrent(f, run_id, attempt);
+  f.run.run_attempt = 3;
+  f.run.conclusion = "failure";
+  await assert.rejects(reuse.assertCurrent(f, run_id, attempt), /changed during verification/);
+  await assert.rejects(reuse(f), /did not pass/);
+  assert.deepEqual(f.outputs, {run_id, attempt: 3});
 });
 
 test("an edit cannot reuse another workflow, PR, revision, lane or metadata check", async () => {
