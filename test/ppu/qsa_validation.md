@@ -1,5 +1,17 @@
 # PPU QSA backends: compatibility and validation
 
+## Native FA3 QSA prefill on release/v1.0.0
+
+Set `SGLANG_SAIL_QSA_FA3_FUSED_SLOTS=1` to fuse the per-row length
+check and logical-to-physical KV slot lookup in non-CP eager prefill.
+This includes chunked `EXTEND` with a cached prefix. It requires
+`SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=1` and a supported native FA3 QSA build.
+Leave the switch unset or set it to `0` to use the reference mapper.
+
+The switch leaves paged decode, target verification, draft extension,
+graph replay, mixed batches, CP and TileLang paths unchanged. An initial
+prompt processed as ordinary `EXTEND` remains eligible on a draft worker.
+
 ## v0.5.24 migration status
 
 The optional AVG scorer is inventoried under `kernels/ops/attention/qsa`, and

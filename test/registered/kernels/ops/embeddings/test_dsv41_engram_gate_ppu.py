@@ -1347,6 +1347,119 @@ class TestEngramGatePPU(CustomTestCase):
         fused_spy2.assert_not_called()
         self.assert_close(fused_state.residual, regular_out)
 
+    def test_materialize_engram_deferred_shared_reaches_fused_gate(self):
+        # The deferred shared add rides materialize_engram into the fused kernel
+        # itself, so the kernel must add it with the same bf16 rounding as the
+        # separate post+gate sequence, without pre-adding or copying the rows.
+        torch = self.torch
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from sglang.srt.environ import envs
+        from sglang.srt.layers import engram as engram_mod
+        from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+        from sglang.srt.layers.moe.mega_moe import DeferredSharedOutput
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+        from sglang.srt.models import deepseek_v4_boundary as boundary
+
+        gate = self.engram_gate
+        t, hc, d = 5, 2, 64
+        x, y, shared, post_mix, comb, kv, qw, kw, _, _ = self.make_inputs(
+            t, hc, d, shared=True, ids_mode=None
+        )
+        original_y, original_shared = y.clone(), shared.clone()
+        ids = torch.arange(t, device="cuda", dtype=torch.int32)
+        pre = torch.randn(t, hc, device="cuda", dtype=torch.float32)
+        triplet = (pre, post_mix, comb)
+        cfg = self.mhc.HcConfig(
+            mult=hc,
+            sinkhorn_iters=0,
+            eps=0.0,
+            rms_eps=0.0,
+            hidden=d,
+            pre_from_prev=True,
+            cp_prefill=False,
+        )
+
+        n_cols = 3
+        emb = torch.randn(t, n_cols, d, device="cuda", dtype=torch.bfloat16)
+        hash_ids = torch.zeros(t, n_cols, device="cuda", dtype=torch.int64)
+        engram = engram_mod.Engram.__new__(engram_mod.Engram)
+        torch.nn.Module.__init__(engram)
+        engram.layer_hash_index = 0
+        engram.image_token_id = None
+        engram.eps = self.eps
+        engram.clamp_value = self.clamp
+        engram.q_weight = qw
+        engram.k_weight = kw
+        engram.embed = Mock(return_value=emb)
+        engram.embed.staged_by_scheduler = False
+        engram.wkv = Mock(return_value=(kv, None))
+
+        layer = SimpleNamespace(
+            boundary_pre_from_prev=True,
+            boundary_mhc_fusions=True,
+            ffn_hc=SimpleNamespace(cfg=cfg),
+        )
+        batch = SimpleNamespace(
+            forward_batch_id=1, residual_stream=None, engram_staged_rows=None
+        )
+        state = SimpleNamespace(
+            streams=x, stats=triplet, stats_stream=None, batch=batch
+        )
+        stream = ResidualStream(state)
+        batch.residual_stream = stream
+        update = boundary.HcUpdate(layer, False)
+        hidden = stream.record(DeferredSharedOutput(y, shared), update)
+        pending = stream.pending
+
+        sail_post = gate._engram_post_gate_sail_module
+        with (
+            self.published_server_context(),
+            envs.SGLANG_SAIL_OPT_ENGRAM_POST_GATE.override(True),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(True),
+            envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.override(False),
+            patch.object(
+                boundary, "get_moe_a2a_backend", return_value=MoeA2ABackend.MEGAMOE
+            ),
+            patch.object(
+                engram_mod,
+                "fused_engram_post_gate",
+                wraps=engram_mod.fused_engram_post_gate,
+            ) as fused_spy,
+            patch.object(
+                engram_mod, "engram_gate", wraps=engram_mod.engram_gate
+            ) as gate_spy,
+            patch.object(
+                gate, "_engram_post_gate_sail_module", wraps=sail_post
+            ) as kernel_spy,
+        ):
+            fused_state = boundary.materialize_engram(
+                hidden, batch, engram=engram, hash_ids=hash_ids, input_ids=ids
+            )
+        self.assertIsNotNone(fused_state)
+        fused_spy.assert_called_once()
+        gate_spy.assert_not_called()
+        self.assertGreaterEqual(kernel_spy.call_count, 1)
+        # Both original tensors reach the fused op untouched: y is not pre-added
+        # and shared is handed over as its own operand, not folded away.
+        self.assertIs(fused_spy.call_args.args[1], y)
+        self.assertIs(fused_spy.call_args.args[2], shared)
+        self.assertTrue(torch.equal(y, original_y))
+        self.assertTrue(torch.equal(shared, original_shared))
+        self.assertIsNone(stream.pending)
+        self.assertIsNone(pending.value)
+        self.assertIsNone(pending.update)
+        self.assertIs(stream.residual, fused_state)
+
+        with (
+            self.published_server_context(),
+            envs.SGLANG_OPT_USE_TILELANG_MHC_POST.override(True),
+        ):
+            # image_token_id is None, so the gate sees no ids on either path.
+            expected = self.separate_post_gate(x, y, shared, post_mix, comb, kv, qw, kw)
+        self.assert_close(fused_state.residual, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

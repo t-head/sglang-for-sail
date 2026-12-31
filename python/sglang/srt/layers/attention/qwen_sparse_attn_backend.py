@@ -16,6 +16,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa.prefill_slots import resolve_qsa_physical_slots
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -67,6 +68,9 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import get_spec, get_stream
 from sglang.srt.utils import is_hip, is_npu, is_sm100_supported, is_sm120
 from sglang.srt.utils.device import is_gfx95_supported, is_sail
@@ -1300,7 +1304,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _stage_extend_lens(self, spec_info, bs: int, num_tokens: int):
-
         extend_lens = getattr(spec_info, "extend_seq_lens_tensor", None)
         if extend_lens is not None and extend_lens.numel() >= bs:
             return extend_lens[:bs]
@@ -1831,16 +1834,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         cu_seqlens_q: Optional[torch.Tensor] = None,
         max_seqlen_q: int = 1,
         *,
-        packed_draft: bool = False,
         row_to_batch: Optional[torch.Tensor] = None,
         num_splits: int = 0,
+        use_fused_slot_mapping: bool = False,
     ) -> torch.Tensor:
         """SAIL FA3 QSA: the per-row top-k table is passed as page_table.
 
-        Entries are physical slots with page size 1. For draft reuse,
-        each query has its own packed row and its own valid column count.
-        Prefill supplies a row-to-request mapping. Its indexer has already
-        enforced causality, so each query can use its own compacted KV length.
+        Prefill already has causal selections. Compact each query separately
+        so FA3 masks padding by sparse column count, not by context length.
         """
         flash_attn_with_kvcache = _resolve_ppu_fa3_qsa_with_kvcache()
         rows = topk_indices.shape[0]
@@ -1850,28 +1851,50 @@ class QwenSparseAttnBackend(AttentionBackend):
         if row_to_batch is not None:
             from sglang.kernels.ops.attention.qsa_flashattn import sparse_qsa_flashattn
 
+            if use_fused_slot_mapping:
+                topk_indices = resolve_qsa_physical_slots(
+                    topk_indices,
+                    metadata.sequence_lengths,
+                    row_to_batch,
+                    metadata.token_slot_table,
+                )
+                mapping = {}
+            else:
+                req_ids = metadata.row_req_pool_indices
+                mapping = dict(
+                    req_to_token=(
+                        self.req_to_token
+                        if req_ids is not None
+                        else metadata.token_slot_table
+                    ),
+                    row_to_batch=row_to_batch,
+                    req_indices=req_ids,
+                    seq_lens=metadata.sequence_lengths,
+                )
             return sparse_qsa_flashattn(
                 q,
                 k_buffer,
                 v_buffer,
                 topk_indices,
                 layer.scaling,
-                req_to_token=self.req_to_token,
-                row_to_batch=row_to_batch,
-                req_indices=metadata.row_req_pool_indices,
-                seq_lens=metadata.sequence_lengths,
                 flash_attn_with_kvcache=flash_attn_with_kvcache,
                 num_splits=0,
+                **mapping,
             ).reshape(rows, -1)
-        # Logical token indices -> physical pool slots, one row per query row.
-        # Eager metadata owns the slot table; graph replay owns a persistent
-        # request-pool mapping instead. Reuse both paths' row-length mask.
+
         slots = self._logical_to_physical(topk_indices, metadata).contiguous()
         cache_seqlens = metadata.sequence_lengths
-        if packed_draft:
-            # Draft reuse returns a packed prefix. FA3 masks sparse columns
-            # by length, not by the physical slot stored in each column.
-            cache_seqlens = (slots >= 0).sum(dim=1, dtype=torch.int32)
+        if max_seqlen_q == 1:
+            # Page-size-one fallback for layouts unsupported by _prepare_qsa.
+            # Pack valid slots left and send holes to distinct positions on the right.
+            valid = (slots >= 0) & (slots < k_buffer.shape[0])
+            prefix = valid.cumsum(dim=1)
+            columns = torch.arange(slots.shape[1], device=slots.device)
+            dest = torch.where(valid, prefix - 1, slots.shape[1] - 1 - columns + prefix)
+            slots = torch.empty_like(slots).scatter_(
+                1, dest, slots.masked_fill(~valid, -1)
+            )
+            cache_seqlens = valid.sum(dim=1, dtype=torch.int32)
         total_slots, num_kv_heads, head_dim = k_buffer.shape
         output = flash_attn_with_kvcache(
             q=q.contiguous(),
@@ -2039,6 +2062,18 @@ class QwenSparseAttnBackend(AttentionBackend):
                     row_to_batch=metadata.token_to_batch_idx[
                         :num_valid_rows
                     ].contiguous(),
+                    use_fused_slot_mapping=(
+                        envs.SGLANG_SAIL_QSA_FA3_FUSED_SLOTS.get()
+                        and forward_batch.forward_mode == ForwardMode.EXTEND
+                        and getattr(forward_batch, "_original_forward_mode", None)
+                        is None
+                        and not metadata.is_cuda_graph
+                        # Breakable replay uses eager metadata even for MIXED
+                        # batches relabeled as EXTEND by the prefill runner.
+                        and not is_in_prefill_graph_scope()
+                        and topk_indices.is_cuda
+                        and metadata.token_slot_table.shape[1] > 0
+                    ),
                 )
                 return self._pad_extend_output(output, num_output_rows)
         cu_seqlens_q = F.pad(
@@ -2729,8 +2764,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
 
             is_fp8 = k_buffer.dtype == torch.float8_e4m3fn
+            sm = torch.cuda.get_device_capability(q.device)
             if is_fp8 or (
-                torch.cuda.get_device_capability(q.device) == (8, 9)
+                sm in ((8, 0), (8, 9))
                 and qsa_flashattn_supported(q, k_buffer, v_buffer)
             ):
                 if topk_indices.numel() == 0:
@@ -2764,6 +2800,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     flash_attn_with_kvcache=_resolve_ppu_fa3_qsa_with_kvcache(),
                     cu_seqlens_q=cu_seqlens_q,
                     dynamic_q_scale=is_fp8,
+                    num_splits=0 if sm == (8, 0) else None,
                 )
                 return output.reshape(q.shape[0], layer.tp_q_head_num * layer.head_dim)
             num_splits = 0
@@ -2788,10 +2825,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 cu_seqlens_q,
                 max_seqlen_q=1,
-                packed_draft=(
-                    forward_batch is not None
-                    and self.should_reuse_mtp_sparse_indices(forward_batch)
-                ),
                 num_splits=num_splits,
             )
         trtllm_decode = _resolve_trtllm_sparse_decode()

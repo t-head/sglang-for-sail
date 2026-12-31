@@ -32,7 +32,25 @@ def test_draft_tail_follows_valid_selection():
             assert (row[len(expected) :] == -1).all()
 
 
-def test_fa3_draft_uses_sparse_lengths(monkeypatch):
+def test_qsa_mtp_draft_decode_rows_keep_valid_entries_first():
+    # The packed K/V gather reads each row's valid entries as a prefix.
+    state = QSAMTPSharedSparseIndices(
+        layer_ids=[3], num_requests=3, token_topk=8, tail_width=4, device="cpu"
+    )
+    selection = torch.tensor(
+        [[0, 1, 2, -1, -1, -1, -1, -1], [9, 2, 5, 7, 0, 4, 1, 3]], dtype=torch.int32
+    )
+    state.capture(selection, torch.tensor([0, 2]), torch.tensor([3, 10]), layer_id=3)
+
+    rows = state.lookup(torch.tensor([0, 2]), torch.tensor([4, 11]), layer_id=3)
+
+    assert rows.tolist() == [
+        [0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1],
+        [9, 2, 5, 7, 0, 4, 1, 3, 10, 11, -1, -1],
+    ]
+
+
+def test_fa3_decode_uses_sparse_lengths(monkeypatch):
     from types import SimpleNamespace
 
     from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend
@@ -53,21 +71,21 @@ def test_fa3_draft_uses_sparse_lengths(monkeypatch):
     )
     q = torch.zeros(2, 16, 256, dtype=torch.bfloat16)
     kv = torch.zeros(2050, 2, 256, dtype=q.dtype)
-    for draft in (True, False):
-        backend.QwenSparseAttnBackend._forward_fa3_qsa_sparse(
-            fake,
-            q,
-            kv,
-            kv,
-            SimpleNamespace(scaling=1 / 16),
-            meta,
-            slots,
-            torch.arange(3, dtype=torch.int32),
-            packed_draft=draft,
-        )
+    slots[0, 2054] = slots[0, 1]
+    slots[0, 1] = -1
+    backend.QwenSparseAttnBackend._forward_fa3_qsa_sparse(
+        fake,
+        q,
+        kv,
+        kv,
+        SimpleNamespace(scaling=1 / 16),
+        meta,
+        slots,
+        torch.arange(3, dtype=torch.int32),
+    )
+    assert calls[0]["page_table"][0, 0, :2049].tolist() == [0, *range(2, 2049), 1]
     assert calls[0]["cache_seqlens"].dtype == torch.int32
     assert calls[0]["cache_seqlens"].tolist() == [2049, 2050]
-    assert calls[1]["cache_seqlens"] is meta.sequence_lengths
     assert calls[0]["page_table"].shape == (2, 1, 2055)
 
 
@@ -132,7 +150,6 @@ def test_draft_reuse_refreshes_physical_slots_and_keeps_padding_separate(monkeyp
                 meta,
                 indices,
                 torch.arange(4, dtype=torch.int32),
-                packed_draft=True,
             )
             assert calls[-1]["cache_seqlens"].tolist() == [4, 3, 1]
             assert calls[-1]["page_table"][:, 0].tolist() == [

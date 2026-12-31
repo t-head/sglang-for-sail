@@ -4,6 +4,7 @@ import json
 import math
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseAttnMetadata,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.utils.device import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_ppu_ci
 
@@ -243,7 +245,10 @@ def test_fa3_slot_mapping_handles_metadata_and_padding(monkeypatch, per_query):
     expected = torch.tensor([[7, -1, -1], [5, 2, -1], [8, 1, -1]], dtype=torch.int32)
     torch.testing.assert_close(captured["page_table"], expected.unsqueeze(1))
     assert captured["qsa_allow_aiu"] is False
-    assert captured["cache_seqlens"] is lengths
+    if per_query:
+        assert captured["cache_seqlens"].tolist() == [1, 2, 2]
+    else:
+        assert captured["cache_seqlens"] is lengths
     assert captured["cu_seqlens_q"] is cu_q
     assert out.shape == (3, 1024)
 
@@ -405,23 +410,36 @@ def test_fa3_graph_replay_refreshes_physical_slots(batch, monkeypatch):
         torch.testing.assert_close(output, expected, rtol=0.02, atol=0.02)
 
 
-@pytest.mark.parametrize("mode", ["decode", "extend"])
+@pytest.mark.parametrize(
+    "mode,fused_slots",
+    [
+        pytest.param("decode", None, id="decode"),
+        pytest.param("extend", None, id="prefill-unset"),
+        pytest.param("extend", "0", id="prefill-baseline"),
+        pytest.param("extend", "1", id="prefill-fused"),
+        pytest.param("chunk", "1", id="prefill-last-token"),
+        pytest.param("mixed", "1", id="mixed-reference"),
+        pytest.param("pseudo", "1", id="dp-pseudo-extend-reference"),
+        pytest.param("replay", "1", id="breakable-mixed-replay-reference"),
+        pytest.param("capture", "1", id="full-prefill-capture-reference"),
+    ],
+)
 @pytest.mark.parametrize("heads", [4, 6])
-def test_fa3_sparse_matches_reference(mode, heads, monkeypatch):
+def test_fa3_sparse_matches_reference(mode, fused_slots, heads, monkeypatch):
     _require_890p()
     if backend_module._resolve_ppu_fa3_qsa_with_kvcache() is None:
         pytest.skip("installed FA3 is not built with QSA support")
     torch.manual_seed(43)
     device = "cuda"
-    rows = 3
+    rows = 1 if mode in ("chunk", "pseudo") else 3
     q = torch.randn(rows, heads, 256, device=device, dtype=torch.bfloat16)
-    k = torch.randn(11, 1, 256, device=device, dtype=q.dtype)
+    k = torch.randn(64, 1, 256, device=device, dtype=q.dtype)
     v = torch.randn_like(k)
     indices = torch.tensor(
         [[0, -1, -1], [1, 0, -1], [2, 0, 1]], device=device, dtype=torch.int32
-    )
+    )[-rows:]
     slots = torch.tensor([7, 2, 9], device=device, dtype=torch.int32)
-    extend = mode == "extend"
+    extend = mode != "decode"
     metadata = QwenSparseAttnMetadata(
         sequence_lengths=torch.tensor(
             [3] if extend else [1, 2, 3], device=device, dtype=torch.int32
@@ -435,7 +453,7 @@ def test_fa3_sparse_matches_reference(mode, heads, monkeypatch):
         indexer_metadata=None,
     )
     cu_q = torch.tensor(
-        [0, 3] if extend else [0, 1, 2, 3], device=device, dtype=torch.int32
+        [0, rows] if extend else [0, 1, 2, 3], device=device, dtype=torch.int32
     )
     scale = 1 / math.sqrt(256)
     backend = QwenSparseAttnBackend()
@@ -456,14 +474,41 @@ def test_fa3_sparse_matches_reference(mode, heads, monkeypatch):
             )
         )
         batch = SimpleNamespace(
-            forward_mode=None,
+            forward_mode=(
+                backend_module.ForwardMode.MIXED
+                if mode == "mixed"
+                else backend_module.ForwardMode.EXTEND
+            ),
+            _original_forward_mode=(
+                backend_module.ForwardMode.DECODE if mode == "pseudo" else None
+            ),
             extend_seq_lens=torch.tensor([rows], device=device, dtype=torch.int32),
             extend_seq_lens_cpu=[rows],
-            seq_lens_cpu=[rows],
+            seq_lens_cpu=[3],
         )
-        actual = backend.forward_extend(
-            q, k, v, layer, batch, save_kv_cache=False, topk_indices=indices
-        )
+        if fused_slots is None:
+            monkeypatch.delenv("SGLANG_SAIL_QSA_FA3_FUSED_SLOTS", raising=False)
+        else:
+            monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_FUSED_SLOTS", fused_slots)
+        # Both cases reach attention as EXTEND with is_cuda_graph=False.
+        # MIXED is normalized before the breakable replay calls this backend.
+        scope = nullcontext()
+        if mode == "replay":
+            scope = prefill_graph_scope(full_graph=False, raw_num_tokens=rows)
+        elif mode == "capture":
+            scope = prefill_graph_scope(full_graph=True)
+        with (
+            scope,
+            patch.object(
+                backend_module,
+                "resolve_qsa_physical_slots",
+                wraps=backend_module.resolve_qsa_physical_slots,
+            ) as mapper,
+        ):
+            actual = backend.forward_extend(
+                q, k, v, layer, batch, save_kv_cache=False, topk_indices=indices
+            )
+        assert mapper.called == (fused_slots == "1" and mode in ("extend", "chunk"))
     else:
         actual = backend._forward_fa3_qsa_sparse(
             q, k, v, layer, metadata, indices, cu_q, 1
@@ -544,39 +589,65 @@ def test_fa3_sparse_padded_production_width(rows):
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
 
 
-def test_fa3_packed_draft_graph_replay():
-    """FA3 must only attend to the live prefix, including after request reuse."""
+@pytest.mark.parametrize("mode", ["decode", "verify", "draft"])
+def test_fa3_paged_graph_replay(monkeypatch, mode):
+    """Exercise live request mapping and sparse counts through paged dispatch."""
     if not is_sail() or get_device_sm() not in (80, 89):
         pytest.skip("requires a supported PPU")
-    assert backend_module._resolve_ppu_fa3_qsa_with_kvcache() is not None
+    native = backend_module._resolve_ppu_fa3_qsa_with_kvcache()
+    if native is None:
+        pytest.skip("installed FA3 is not built with QSA support")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_FA3_SPARSE_ATTN", "1")
+    monkeypatch.setenv("SGLANG_SAIL_QSA_TILELANG_SPARSE_ATTN", "0")
     torch.manual_seed(42)
-    backend = object.__new__(QwenSparseAttnBackend)
-    batch = 48
+    backend = QwenSparseAttnBackend()
+    rows = 8
+    batch = 4 if mode == "verify" else rows
     req = torch.arange(batch, device="cuda", dtype=torch.int32)
-    lengths = torch.full((batch,), 4097, device="cuda", dtype=torch.int32)
-    table = torch.randperm(batch * 4100, device="cuda", dtype=torch.int32).view(
+    req = req.repeat_interleave(rows // batch)
+    lengths = torch.full((rows,), 4097, device="cuda", dtype=torch.int32)
+    if mode == "verify":
+        lengths[::2] -= 1
+    table = torch.randperm(batch * 4112, device="cuda", dtype=torch.int32).view(
         batch, -1
     )
-    meta = SimpleNamespace(
+    mapping = torch.arange(rows, device="cuda", dtype=torch.int32)
+    backend.forward_metadata = SimpleNamespace(
         is_cuda_graph=True,
         sequence_lengths=lengths,
-        token_to_batch_idx=torch.arange(batch, device="cuda"),
+        token_to_batch_idx=mapping,
         row_req_pool_indices=req,
         req_to_token=table,
+        fa2_cu_seqlens_q=torch.arange(rows + 1, device="cuda", dtype=torch.int32),
     )
-    layer = SimpleNamespace(scaling=1 / 16)
-    cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32)
-    indices = torch.full((batch, 2055), -1, device="cuda", dtype=torch.int32)
+    layer = SimpleNamespace(scaling=1 / 16, layer_id=0, head_dim=256, tp_q_head_num=16)
+    width = 2055 if mode == "draft" else 2051
+    indices = torch.full((rows, width), -1, device="cuda", dtype=torch.int32)
     indices[:, :2048] = torch.arange(2048, device="cuda")
     indices[:, 2048] = 4096
-    q = torch.randn(batch, 16, 256, dtype=torch.bfloat16, device="cuda")
+    if mode == "verify":
+        indices[::2, 2048] = -1
+    q = torch.randn(rows, 16, 256, dtype=torch.bfloat16, device="cuda")
     k = torch.randn(table.numel(), 2, 256, dtype=q.dtype, device="cuda")
     v = torch.randn_like(k)
+    backend.token_to_kv_pool = SimpleNamespace(
+        layer_router=SimpleNamespace(
+            read=lambda _: SimpleNamespace(key=lambda: k, value=lambda: v)
+        )
+    )
+    calls = []
+
+    def trace(*args, **kwargs):
+        calls.append(kwargs["cache_seqlens"])
+        assert kwargs["max_seqlen_k"] == width
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(
+        backend_module, "_resolve_ppu_fa3_qsa_with_kvcache", lambda: trace
+    )
 
     def forward():
-        return backend._forward_fa3_qsa_sparse(
-            q, k, v, layer, meta, indices, cu, packed_draft=True
-        )
+        return backend._forward_paged_attention(q, layer, None, indices)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -593,12 +664,14 @@ def test_fa3_packed_draft_graph_replay():
             req.copy_(req.flip(0))
             table.copy_(table.roll(17, dims=1))
             lengths.add_(1)
-            indices[:, 2049] = 4097
+            indices[:, 2049] = lengths - 1
         graph.replay()
-        slots = table[req.long()[:, None], indices[:, :count].long()].long()
+        assert torch.equal(calls[-1], (indices >= 0).sum(1).int())
+        slots = table[req.long()[:, None], indices.clamp_min(0).long()].long()
         keys = k[slots].float().transpose(1, 2)
         values = v[slots].float().transpose(1, 2)
-        scores = q.float().view(batch, 2, 8, 256) @ keys.transpose(2, 3)
+        scores = q.float().view(rows, 2, 8, 256) @ keys.transpose(2, 3)
+        scores.masked_fill_((indices < 0)[:, None, None, :], -torch.inf)
         ref = (scores * layer.scaling).softmax(-1) @ values
         actual = output.float().view_as(ref)
         assert torch.isfinite(actual).all()

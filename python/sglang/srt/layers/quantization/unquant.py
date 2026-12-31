@@ -582,12 +582,15 @@ def sail_deepgemm_bf16_linear(
     *,
     min_sm: int = 89,
     warmup_m_list: Optional[Sequence[int]] = None,
+    out: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> Optional[torch.Tensor]:
     """Route a bias-free 2-D BF16 projection to DeepGEMM on SAIL, or return None.
 
     ``warmup_m_list`` optionally bounds the DeepGEMM JIT precompile sweep to
     the caller's supported row counts; passing ``None`` keeps the generic dense
-    warmup behaviour for existing callers.
+    warmup behaviour for existing callers. ``out`` and ``out_dtype`` optionally
+    write into a caller-supplied buffer and/or request ``torch.float32`` output.
     """
     if not (
         _is_ppu
@@ -606,14 +609,60 @@ def sail_deepgemm_bf16_linear(
         and _is_k_major_bf16_dense(x, weight, None)
     ):
         return None
-    # Default-on route: log_hits=False keeps the success marker quiet during
-    # ordinary serving so it cannot consume the generic dense cadence.
-    if warmup_m_list is None:
-        return _ppu_bf16_dense_linear(x, weight, log_hits=False)
-    bounded_m_list = tuple(sorted({int(m) for m in warmup_m_list}))
-    return _ppu_bf16_dense_linear(
-        x, weight, warmup_m_list=bounded_m_list, log_hits=False
+    if out is None and out_dtype is None:
+        # Default-on route: log_hits=False keeps the success marker quiet during
+        # ordinary serving so it cannot consume the generic dense cadence.
+        if warmup_m_list is None:
+            return _ppu_bf16_dense_linear(x, weight, log_hits=False)
+        bounded_m_list = tuple(sorted({int(m) for m in warmup_m_list}))
+        return _ppu_bf16_dense_linear(
+            x, weight, warmup_m_list=bounded_m_list, log_hits=False
+        )
+
+    target_dtype = out_dtype if out_dtype is not None else torch.bfloat16
+    if target_dtype not in (torch.bfloat16, torch.float32):
+        return None
+    m, n = x.shape[0], weight.shape[0]
+    if out is not None and not (
+        out.dtype == target_dtype
+        and out.shape == (m, n)
+        and out.is_contiguous()
+        and out.device == x.device
+        and out.data_ptr() % 16 == 0
+    ):
+        return None
+    dst = (
+        out
+        if out is not None
+        else torch.empty((m, n), dtype=target_dtype, device=x.device)
     )
+    try:
+        if target_dtype == torch.float32:
+            deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, weight, dst)
+        elif warmup_m_list is None:
+            _ppu_gemm_nt_bf16(x, weight, dst)
+        else:
+            bounded_m_list = sorted({int(row) for row in warmup_m_list})
+            _ppu_gemm_nt_bf16(x, weight, dst, warmup_m_list=bounded_m_list)
+    except Exception as exc:  # noqa: BLE001
+        stats = _ppu_bf16_dense_stats()
+        stats["error"] += 1
+        if stats["error"] == 1:
+            logger.warning(
+                "DeepGEMM bf16 linear fallback (M=%s N=%s K=%s out_dtype=%s): %s",
+                m,
+                n,
+                weight.shape[1],
+                target_dtype,
+                exc,
+            )
+        dst = None
+        exc.with_traceback(None)
+        exc.__cause__ = None
+        exc.__context__ = None
+        return None
+    _ppu_bf16_dense_stats()["hit"] += 1
+    return dst
 
 
 class Bf16GemmBackend(Enum):

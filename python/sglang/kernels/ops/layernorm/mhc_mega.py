@@ -93,22 +93,56 @@ def _doc_has_keyword(doc: str, name: str) -> bool:
 
 
 @functools.cache
-def mega_mhc_capabilities() -> tuple[bool, bool]:
-    """(per-token FP8 output, MXFP4 output) for this DeepGEMM wheel on SAIL SM89+.
+def _mega_mhc_has_kwargs(*names) -> bool:
+    """True when the bound SAIL SM89+ kernel accepts every named keyword.
 
-    Old wheels lack the newer ``y_token_sf`` / ``y_fp4`` / ``y_fp4_sf`` kwargs; the
-    probe never attempts a launch, so a missing capability falls back cleanly."""
+    Old wheels lack the newer kwargs; the probe never attempts a launch, so a
+    missing capability falls back cleanly. ``inspect.signature`` raises on some
+    pybind11 builds, which expose the full signature in ``__doc__`` instead."""
     if not (_is_sail and get_device_sm() >= 89):
-        return False, False
+        return False
     kernel = _mega_mhc_kernel()
     if kernel is None:
-        return False, False
-    names = _kernel_signature_names(kernel)
-    if names is not None:
-        return "y_token_sf" in names, ("y_fp4" in names and "y_fp4_sf" in names)
+        return False
+    sig = _kernel_signature_names(kernel)
+    if sig is not None:
+        return all(name in sig for name in names)
     doc = kernel.__doc__ or ""
-    return _doc_has_keyword(doc, "y_token_sf"), (
-        _doc_has_keyword(doc, "y_fp4") and _doc_has_keyword(doc, "y_fp4_sf")
+    return all(_doc_has_keyword(doc, name) for name in names)
+
+
+@functools.cache
+def mega_mhc_capabilities() -> tuple[bool, bool]:
+    """(per-token FP8 output, MXFP4 output) for this DeepGEMM wheel on SAIL SM89+."""
+    return _mega_mhc_has_kwargs("y_token_sf"), _mega_mhc_has_kwargs("y_fp4", "y_fp4_sf")
+
+
+@functools.cache
+def mega_mhc_supports_shared_expert() -> bool:
+    """True when the wheel's mega_mhc accepts the trailing shared_expert kwarg."""
+    return _mega_mhc_has_kwargs("shared_expert")
+
+
+def can_fuse_mega_mhc_shared_expert(x, shared, sinkhorn_iters) -> bool:
+    """Single contract for folding a shared-expert add into the MegaMHC boundary.
+
+    Shared by ``try_mhc_mega_boundary`` and the mHC post so the capability probe,
+    hidden-size, iteration-count and tensor-layout checks live in one place."""
+    return (
+        shared is not None
+        and mega_mhc_supports_shared_expert()
+        and x.ndim == 2
+        and x.shape[1] == 5120
+        # The DeepGEMM shared-expert extension kernel is built for 20 iterations.
+        and sinkhorn_iters == 20
+        and shared.shape == x.shape
+        and shared.dtype == x.dtype
+        and shared.device == x.device
+        and shared.is_contiguous()
+        # data_ptr() is unsupported by Dynamo; decline under torch.compile so
+        # full-graph capture keeps the regular path (mirrors engram_gate).
+        and not torch.compiler.is_compiling()
+        and shared.data_ptr() % 16 == 0
     )
 
 
@@ -147,6 +181,7 @@ def mhc_mega_boundary(
     y_token_sf=None,
     y_fp4=None,
     y_fp4_sf=None,
+    shared_expert=None,
 ):
     """Update residual, collapse with carried pre, and compute the next stats.
 
@@ -185,6 +220,8 @@ def mhc_mega_boundary(
     if moe_input is not None:
         assert y_fp8 is None and y_fp4 is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
+    if shared_expert is not None:
+        extra_kwargs["shared_expert"] = shared_expert
     # DeepGEMM's shifted BF16 API; FP8/SF outputs remain optional so attention
     # and MoE keep their own quantization contracts, including MXFP8 swizzling.
     kernel(
@@ -240,6 +277,7 @@ def try_mhc_mega_boundary(
     y_token_sf=None,
     y_fp4=None,
     y_fp4_sf=None,
+    shared_expert=None,
 ):
     """Decline unsupported tensor contracts before allocating or launching."""
     if x.ndim != 2 or residual.ndim != 3:
@@ -318,6 +356,10 @@ def try_mhc_mega_boundary(
             or not y_fp4_sf.is_contiguous()
         ):
             return None
+    if shared_expert is not None and not can_fuse_mega_mhc_shared_expert(
+        x, shared_expert, sinkhorn_iters
+    ):
+        return None
     return mhc_mega_boundary(
         x,
         residual,
@@ -338,4 +380,5 @@ def try_mhc_mega_boundary(
         y_token_sf=y_token_sf,
         y_fp4=y_fp4,
         y_fp4_sf=y_fp4_sf,
+        shared_expert=shared_expert,
     )

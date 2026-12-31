@@ -2269,6 +2269,10 @@ class Envs:
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
     # Also fuse the MegaMHC boundary in decode and target-verify batches (SAIL default).
     SGLANG_OPT_DSV41_MEGA_MHC_DECODE = EnvBool(_default_sail)
+    # Fold the MegaMoE shared-expert residual add into the shifted MegaMHC boundary
+    # kernel on SAIL (DeepGEMM shared_expert extension). Enabled by default on SAIL;
+    # set to 0 to restore the explicit in-place add.
+    SGLANG_SAIL_OPT_DSV41_MEGA_MHC_SHARED_ADD = EnvBool(_default_sail)
     # Strict-BF16 SAIL DSpark draft: route pure-SWA draft attention through the
     # fused MegaAttention BF16 decode path. Enabled by default on SAIL SM89+; set
     # to 0 to opt out. The flag alone does not select the fused path: it also
@@ -2842,6 +2846,10 @@ class Envs:
     # `apply()`, so unsetting it only rolls back eager calls; those captured
     # graphs need recapture or a process restart.
     SGLANG_SAIL_DEEPGEMM_DENSE_BF16 = EnvBool(False)
+    # Opt-in DeepGEMM BF16 route for unquantized lm_head projections on SAIL
+    # SM89+ (FP32-out target verify and BF16-out draft/standard lm_head).
+    # Disabled by default; set to 1 to enable.
+    SGLANG_SAIL_DEEPGEMM_LM_HEAD = EnvBool(False)
     # Online channel-wise FP8 W8A8 for eligible BF16 dense projections in the
     # Kimi-K3/K3.1 text decoder on SAIL/PPU (requires SM >= 89, JIT DeepGEMM,
     # and non-deterministic inference). Intended for long-context prefill
@@ -2882,6 +2890,8 @@ class Envs:
     # or FP8 KV. Requires a flash_attn_interface build with QSA support;
     # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    # Fuse KV slot mapping for non-CP native FA3 QSA eager prefill.
+    SGLANG_SAIL_QSA_FA3_FUSED_SLOTS = EnvBool(False)
     # QSA (Qwen sparse attention) TileLang multi-query sparse-attention compute:
     # route eligible prefill (interleave CP and non-CP extend) and decode /
     # speculative-paged (DECODE, TARGET_VERIFY, DRAFT_EXTEND_V2) attention
