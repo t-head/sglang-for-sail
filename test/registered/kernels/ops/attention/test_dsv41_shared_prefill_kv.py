@@ -11,6 +11,7 @@ from sglang.srt.layers.attention import deepseek_v4_backend as backend
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     WORKSPACE_DIM,
     CompressedGather,
+    SparsePrefillChunkCache,
     SparsePrefillKVBuffer,
 )
 from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
@@ -23,6 +24,7 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-l
 def test_shared_compressed_dequant_lifetime():
     device = "cuda"
     obj = object.__new__(backend.DeepseekV4AttnBackend)
+    obj.dsv4_prefill_backend = "auto"
     obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(device)
     obj.shared_compressed_prefill_workspaces = {
         ratio: SparsePrefillKVBuffer(device) for ratio in (1, 2)
@@ -77,8 +79,9 @@ def test_shared_compressed_dequant_lifetime():
             swa_page_size=1,
             c0_combined_indices=indices,
             c0_combined_lens=lengths,
+            invalidate_low_ratio_inputs=Mock(),
         )
-        cache.layer_inputs = lambda ratio, core, page: (
+        cache.layer_inputs = lambda ratio, core, page, *, layer_id, index_sources: (
             gathers[ratio].flat_token_ids,
             indices,
             lengths,
@@ -100,6 +103,7 @@ def test_shared_compressed_dequant_lifetime():
 
     with (
         patch.object(backend, "is_cp_active", side_effect=lambda _: active[0]),
+        patch.object(backend, "use_dsv4_q8kv8_sparse_prefill", return_value=False),
         patch.object(backend, "dequantize_k_cache_paged_dsv4", side_effect=dequant),
         patch(
             "sglang.kernels.ops.attention.flash_mla_interface.flash_mla_sparse_fwd",
@@ -135,6 +139,12 @@ def test_shared_compressed_dequant_lifetime():
                 expected = forward(layer)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+            # The c0 layer must invalidate low-ratio scratch on both forwards.
+            assert (
+                obj.forward_metadata.sparse_prefill_cache.invalidate_low_ratio_inputs.call_count
+                == 2
+            )
+
             # Workspace replacement invalidates even an unchanged source identity.
             obj.shared_compressed_prefill_workspaces[1].get(256 + step * 256)
             active[0] = True
@@ -152,6 +162,92 @@ def test_shared_compressed_dequant_lifetime():
             assert calls[before:] == [0, "swa"]
             active[0] = False
             torch.testing.assert_close(actual, forward(0), rtol=0, atol=0)
+
+
+def test_sparse_prefill_reuses_only_eager_consumer_indices():
+    def ints(data):
+        return torch.tensor(data, dtype=torch.int32, device="cuda")
+
+    def make_cache():
+        cache = SparsePrefillChunkCache(
+            1,
+            1,
+            8,
+            2,
+            1,
+            ints([8]),
+            ints([0, 1]),
+            ints([7]),
+            ints([6, 7]),
+            ints([6]),
+            ints([2]),
+            ints([0, 2]),
+        )
+        cache.compressed[2] = CompressedGather(ints([0, 1, 2, 3]), ints([0]), ints([4]))
+        return cache
+
+    obj = object.__new__(backend.DeepseekV4AttnBackend)
+    obj._prefill_index_sources = frozenset({2, 4})
+    obj.dsv4_prefill_backend = "auto"
+    obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer("cuda")
+    obj.softmax_scale, obj.head_dim_v = 0.1, WORKSPACE_DIM
+    cache = make_cache()
+    obj.forward_metadata = NS(sparse_prefill_cache=cache)
+    pool = Mock()
+    pool.get_extra_key_page_size.return_value = 1
+    pool.get_extra_key_buffer.return_value = ints([0])
+    raw = ints([[0, 1, 2, 3]])
+    core = NS(page_table=None, sparse_raw_indices=lambda ratio: raw)
+    q = torch.empty((1, 1, 1, WORKSPACE_DIM), device="cuda", dtype=torch.bfloat16)
+
+    def forward(layer, *, mode=ForwardMode.EXTEND, parent=None, original=None):
+        batch = NS(
+            forward_mode=mode,
+            tbo_parent_token_range=parent,
+            _original_forward_mode=original,
+        )
+        actual = obj._forward_prefill_sparse(q, layer, 2, batch, pool, core, None)
+        _, indices, lengths = make_cache().layer_inputs(2, core, 1)
+        torch.testing.assert_close(
+            actual, (indices.unsqueeze(1), lengths), rtol=0, atol=0
+        )
+
+    # Keep real scratch and Triton combine; inspect what attention receives.
+    with (
+        patch.object(backend, "is_cp_active", return_value=False),
+        patch.object(backend, "use_dsv4_q8kv8_sparse_prefill", return_value=False),
+        patch.object(backend, "dequantize_k_cache_paged_dsv4"),
+        patch.object(
+            cache, "combine_compressed", wraps=cache.combine_compressed
+        ) as combine,
+        patch(
+            "sglang.kernels.ops.attention.flash_mla_interface.flash_mla_sparse_fwd",
+            side_effect=lambda **kw: ((kw["indices"], kw["topk_length"]), None, None),
+        ),
+    ):
+        forward(2)
+        forward(3)
+        assert combine.call_count == 1
+        raw.copy_(ints([[3, 1, 0, 2]]))
+        forward(4)
+        forward(5)
+        assert combine.call_count == 2
+
+        # Prime the preceding layer so each guard is tested against a would-be hit.
+        for kwargs in (
+            {"parent": (0, 1)},
+            {"original": ForwardMode.EXTEND},
+            {"mode": ForwardMode.MIXED},
+        ):
+            forward(4)
+            before = combine.call_count
+            forward(5, **kwargs)
+            assert combine.call_count == before + 1
+        forward(4)
+        before = combine.call_count
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            forward(5)
+        assert combine.call_count == before + 1
 
 
 def _h200_cp_backend():
@@ -191,6 +287,7 @@ def test_h200_cp_real_forward_dispatches_to_bf16_sparse_prefill():
     obj._forward_prefill_sparse = Mock(return_value=result)
     obj._forward_prefill_sparse_q8kv8 = Mock(side_effect=AssertionError("Q8 bypass"))
     with (
+        patch.object(backend, "is_sail", return_value=False),
         patch.object(backend, "is_cp_active", return_value=True),
         patch.object(
             backend, "get_platform", return_value=NS(is_sm90=True, is_sm120=False)
@@ -229,6 +326,7 @@ def test_h200_cp_sparse_gate_keeps_unsupported_combinations_paged(unsupported):
     if unsupported == "non_v41":
         obj.is_dsv41 = False
     with (
+        patch.object(backend, "is_sail", return_value=False),
         patch.object(backend, "is_cp_active", return_value=True),
         patch.object(
             backend,
