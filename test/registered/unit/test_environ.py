@@ -211,6 +211,29 @@ class TestEnvField(unittest.TestCase):
 
 
 class TestDeprecatedEnvRegistry(unittest.TestCase):
+    def test_dsv41_topk_alias(self):
+        field = envs.SGLANG_OPT_DSV41_TOPK_V2
+        old_name = "SGLANG_OPT_DSV41_DECODE_TOPK_V2"
+        for value in ("0", "1"):
+            with self.subTest(value=value), patch.dict(os.environ, {old_name: value}):
+                os.environ.pop(field.name, None)
+                self.assertTrue(field.is_set())
+                with self.assertWarnsRegex(FutureWarning, old_name):
+                    validate_env_values()
+                self.assertIs(field.get(), value == "1")
+                self.assertEqual(os.environ[field.name], value)
+
+    def test_dsv41_topk_canonical_takes_precedence(self):
+        field = envs.SGLANG_OPT_DSV41_TOPK_V2
+        with (
+            patch.dict(
+                os.environ, {field.name: "0", "SGLANG_OPT_DSV41_DECODE_TOPK_V2": "1"}
+            ),
+            warnings.catch_warnings(),
+        ):
+            warnings.simplefilter("error", FutureWarning)
+            self.assertIs(field.get(), False)
+
     def _apply(self, old_name, deprecation):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
