@@ -1,0 +1,48 @@
+name: PPU release review candidates
+on:
+  workflow_dispatch:
+    inputs:
+      feature:
+        description: Release feature
+        required: true
+        type: choice
+        options: [M01, M04, M05, M07, M11, M12, M13, M14, M16, F04, F06, F10, F13, F14b, F16, F19, F25]
+      runner:
+        description: PPU runner
+        required: true
+        type: choice
+        options: [8-ppu-m890p, 16-ppu-zw810e]
+
+permissions:
+  contents: read
+
+jobs:
+  feature:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    container:
+      image: ${{ vars.PPU_FEATURE_TEST_IMAGE }}
+      # Repository configuration supplies only the devices allocated to this job.
+      options: ${{ vars.PPU_FEATURE_CONTAINER_OPTIONS }}
+      volumes:
+        - ${{ vars.PPU_FEATURE_HF_CACHE }}:/model-cache:ro
+        - ${{ vars.PPU_REVIEW_FIXTURES }}:/fixtures:ro
+    env:
+      HF_HUB_CACHE: /model-cache
+      HF_HUB_OFFLINE: '1'
+      SGLANG_TEST_MAX_RETRY: '0'
+      PPU_REVIEW_RECIPES: /fixtures/recipes.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run selected assertions on PPU
+        env:
+          FEATURE: ${{ inputs.feature }}
+        run: PYTHONPATH="$PWD/python" python3 scripts/ci/ppu/run_review_candidate.py "$FEATURE" --junitxml=candidate-result.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ppu-candidate-${{ inputs.runner }}-${{ inputs.feature }}
+          path: candidate-result.xml
+          if-no-files-found: warn
