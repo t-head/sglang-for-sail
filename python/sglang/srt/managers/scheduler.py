@@ -422,6 +422,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_mps,
+    is_sail,
     kill_itself_when_parent_died,
     rank_consensus_checker,
     set_gpu_proc_affinity,
@@ -7223,10 +7224,15 @@ def run_scheduler_process(
                 scheduler.release_host_resources()
                 logger.info("[shutdown] host resources released")
                 close_custom_all_reduce()
-                # Last: anything above may still need a working communicator.
-                logger.info("[shutdown] starting distributed abort")
-                abort_distributed_environment()
-                logger.info("[shutdown] distributed abort returned")
+                # ProcessGroup.abort() can hang on multi-node PPU workers.
+                if is_sail() and get_parallel().nnodes > 1:
+                    logger.info(
+                        "[shutdown] skipping distributed abort on multi-node PPU"
+                    )
+                else:
+                    logger.info("[shutdown] starting distributed abort")
+                    abort_distributed_environment()
+                    logger.info("[shutdown] distributed abort returned")
                 faulthandler.cancel_dump_traceback_later()
 
     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
