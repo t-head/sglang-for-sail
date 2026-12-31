@@ -139,6 +139,11 @@ class NightlyCacheTest(unittest.TestCase):
                 self.assertIn("env.TIER == 'e2e_perf'", component["if"])
                 if name != "recipe-sanity-multinode":
                     self.assertIn("env.TIER == 'light_perf'", component["if"])
+                evidence = next(s for s in job["steps"] if s.get("id") == "evidence")
+                self.assertEqual(
+                    evidence["env"]["PPU_CI_CACHE_INVOCATION"],
+                    "${{ steps.prepare.outputs.cache_invocation }}",
+                )
                 prepare = next(s for s in job["steps"] if s.get("id") == "prepare")
                 self.assertIn(
                     'mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"',

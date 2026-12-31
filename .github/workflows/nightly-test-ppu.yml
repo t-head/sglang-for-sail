@@ -1011,6 +1011,7 @@ jobs:
         id: evidence
         if: always() && steps.finalize.outcome != 'skipped'
         env:
+          PPU_CI_CACHE_INVOCATION: ${{ steps.prepare.outputs.cache_invocation }}
           CLUSTER_OUTCOME: ${{ (steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success') && 'success' || 'failure' }}
         shell: bash
         run: |
@@ -1271,6 +1272,7 @@ jobs:
         id: evidence
         if: always() && steps.finalize.outcome != 'skipped'
         env:
+          PPU_CI_CACHE_INVOCATION: ${{ steps.prepare.outputs.cache_invocation }}
           CLUSTER_OUTCOME: ${{ (steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success') && 'success' || 'failure' }}
         shell: bash
         run: |
@@ -1526,6 +1528,7 @@ jobs:
         id: evidence
         if: always() && steps.finalize.outcome != 'skipped'
         env:
+          PPU_CI_CACHE_INVOCATION: ${{ steps.prepare.outputs.cache_invocation }}
           CLUSTER_OUTCOME: ${{ (steps.prepare.outcome == 'success' && steps.cluster.outcome == 'success' && steps.finalize.outcome == 'success') && 'success' || 'failure' }}
         shell: bash
         run: |

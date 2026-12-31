@@ -480,7 +480,10 @@ provide that guarantee for privileged containers.
 The worker resolves the SDK and board at runtime. Except for SDK-bundled RTC,
 each operator also uses its exact installed library version. Prebuilt
 snapshots use `<operator>/v1/<sdk>/<library>/<board>/current`, omitting
-`<library>` for RTC. Keep the relative links and hidden directories intact.
+`<library>` for RTC. FlashInfer adds `images/<digest-hex>/` before `current`
+to separate runtime toolchains. An offline FlashInfer seed at the original
+path needs matching image and manifest data in `seed.json`. Keep the
+relative links and hidden directories intact.
 The worker points `TRITON_CACHE_DIR`, `FLASHINFER_WORKSPACE_BASE` and
 `TILELANG_CACHE_DIR` at private copies, relocating indexes before launch.
 Each operator has its own snapshot history, integrity checks and rollback. A
@@ -505,7 +508,10 @@ can supply its `ppu-build` output directly.
 
 Multi-node workers export to separate rank directories. After the
 matrix finishes, the maintenance job selects passing evidence from the
-current attempt and publishes only those deltas. Maintenance
+current attempt and publishes only those deltas. Each eligible launch has
+a fresh `cache_invocation` ID. The CPU runner attaches it to passing evidence
+and verifies it again before upload. The publisher accepts only that launch's
+exports. Missing IDs disable publication. Maintenance
 uses the default digest-pinned image and trusted code from the release workflow
 and default branch. Before requesting shared scratch, each worker launcher
 checks that the trusted default image is pinned by digest. An explicit test

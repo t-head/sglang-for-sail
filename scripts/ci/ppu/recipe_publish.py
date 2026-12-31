@@ -731,6 +731,16 @@ def validate(payload):
         "recipe_tree_sha256",
     }
     tier = payload.get("tier")
+    if "cache_invocation" in payload:
+        invocation = payload["cache_invocation"]
+        if (
+            tier == "unit_test"
+            or payload.get("outcome") != "pass"
+            or not isinstance(invocation, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", invocation)
+        ):
+            raise ValueError("invalid cache invocation")
+        meta.add("cache_invocation")
     if "board" in payload:
         if payload["board"] != "OAM-810E":
             raise ValueError("unexpected Recipe board")
@@ -1082,6 +1092,12 @@ def validate_light_perf_throughput(throughput, case_status):
 
 def publish(payload, artifact, summary, console):
     payload = payload.copy()
+    # Never accept a worker-selected ID, even if it looks like a valid one.
+    if "cache_invocation" in payload:
+        raise ValueError("unexpected cache invocation from worker")
+    invocation = os.environ.get("PPU_CI_CACHE_INVOCATION")
+    if invocation and payload.get("outcome") == "pass":
+        payload["cache_invocation"] = invocation
     throughput = (
         payload.pop("throughput", None) if payload.get("tier") == "light_perf" else None
     )
@@ -1181,6 +1197,10 @@ def main():
             raise ValueError("invalid result file")
         if args.verify_only:
             validate(record)
+            if record["outcome"] == "pass" and record.get(
+                "cache_invocation", ""
+            ) != os.environ.get("PPU_CI_CACHE_INVOCATION", ""):
+                raise ValueError("unmatched cache invocation")
             if record["source_sha"] != os.environ["PPU_CI_SOURCE_SHA"]:
                 raise ValueError("unmatched evidence source revision")
             if record["schema"] == LEGACY_SCHEMA:
