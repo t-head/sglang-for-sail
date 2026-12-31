@@ -1244,10 +1244,17 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
     .map(name => ({name, conclusion: "success"}));
   if (target === "sail-v101") jobs[2].steps.push({name: "Check candidate download", conclusion: "success"});
   jobs[3].steps = [{name: "Upload PPU wheels", conclusion: "success"}];
-  const artifacts = [{name: "ppu-wheels-821-1-" + head, expired: false, size_in_bytes: 2048}];
+  const artifacts = [{
+    name: "ppu-wheels-821-1-" + head, id: 501, workflow_run: {id: 821}, expired: false, size_in_bytes: 2048,
+  }];
   const attemptCalls = [];
   const calls = {attemptCalls, getWorkflowRun: 0};
   f.github.rest.actions = {
+    getArtifact: async ({artifact_id}) => {
+      const data = artifacts.find(a => a.id === artifact_id);
+      if (!data) throw new Error("PPU wheel artifact not found");
+      return {data};
+    },
     listJobsForWorkflowRun: Symbol("run jobs"),
     listJobsForWorkflowRunAttempt: Symbol("attempt jobs"),
     listWorkflowRunArtifacts: Symbol("run artifacts"),
@@ -1280,8 +1287,16 @@ function fastSanityFixture(branch = base, lane = "fast_sanity") {
     "pr-gate": {result: "success", outputs: {approved: "true", sha: head, target_branch: branch, push_id: "101"}},
     [target]: {result: "success"},
   };
+  if (target !== "release-v0523") {
+    f.needs[target].outputs = {
+      "execution-sha": head, "execution-result": lane, "wheel-artifact-id": "501", "wheel-build-attempt": "1",
+      "executed-model-matrix": "[]",
+    };
+  }
   if (lane === "e2e-perf") {
-    f.needs["plan-performance"] = {result: "success", outputs: {has_cases: "true"}};
+    f.needs["plan-performance"] = {result: "success", outputs: {
+      source: head, push_id: "101", attempt: "1", has_cases: "true",
+    }};
   }
   if (target !== "release-v0523" && lane === "fast_sanity") {
     f.needs["plan-model-sanity"] = {result: "success", outputs: {
@@ -1366,38 +1381,38 @@ test("a maintainer slash approval does not refresh a stale performance label", a
   });
 });
 
-test("each lane requires its own successful child, model, finish and approval evidence", async () => {
+test("v1 lanes require their own trusted result and build regardless of display names", async () => {
   for (const lane of ["fast_sanity", "e2e-perf"]) {
-    await requireFastSanity(fastSanityFixture("release/v1.0.0", lane));
+    const f = fastSanityFixture("release/v1.0.0", lane);
+    f.jobs.length = 0;
+    f.artifacts[0].name = "renamed-release-bundle";
+    await requireFastSanity({...f, runAttempt: 2});
+    assert.deepEqual(f.calls.attemptCalls, []);
+    const plan = lane === "fast_sanity" ? "plan-model-sanity" : "plan-performance";
     for (const change of [
       f => { f.needs["pr-gate"].outputs.sha = other; },
       f => { delete f.needs["pr-gate"]; },
-      f => { f.jobs.splice(2, 1); },
-      f => { f.jobs[0].name = f.jobs[0].name.replace(/pr-test-ppu[^ ]*-finish/, "wrong-lane-finish"); },
-      f => { f.jobs[2].name = f.jobs[2].name.replace(/Fast Sanity|E2E Performance/, "Model Sanity"); },
-      f => { f.jobs.push({...f.jobs[2], name: f.jobs[2].name.replace(/Fast Sanity|E2E Performance/, "Model Sanity")}); },
-      f => { f.jobs[2].steps[1].conclusion = "skipped"; },
-      f => { f.artifacts[0].name += "wrong-sha"; },
+      f => { f.needs[plan].outputs.push_id = "99"; },
+      f => { f.needs[plan].outputs.source = other; },
+      f => { f.needs[f.target].result = "skipped"; },
+      f => { delete f.needs[f.target].outputs; },
+      f => { f.needs[f.target].outputs["execution-result"] = lane === "fast_sanity" ? "e2e-perf" : "fast_sanity"; },
+      f => { f.needs[f.target].outputs["execution-sha"] = other; },
+      f => { f.needs[f.target].outputs["wheel-artifact-id"] = "502"; },
+      f => { delete f.needs[f.target].outputs["wheel-artifact-id"]; },
+      f => { delete f.needs[f.target].outputs["wheel-build-attempt"]; },
+      f => { f.needs[f.target].outputs["wheel-build-attempt"] = "0"; },
+      f => { f.needs[f.target].outputs["wheel-build-attempt"] = "2"; },
+      f => { f.github.rest.actions.getArtifact = async () => ({data: {...f.artifacts[0], id: 404}}); },
+      f => { f.artifacts[0].workflow_run.id = 123; },
+      f => { f.artifacts[0].expired = true; },
+      f => { f.artifacts[0].size_in_bytes = 0; },
       f => { f.pr.labels = [{name: f.label === "run-ci-ppu" ? "run-ci-ppu-e2e-perf" : "run-ci-ppu"}]; },
     ]) {
-      const f = fastSanityFixture("release/v1.0.0", lane);
-      change(f);
-      await assert.rejects(requireFastSanity(f), /PPU|Sanity|Performance|approval/, String(change));
+      const invalid = fastSanityFixture("release/v1.0.0", lane);
+      change(invalid);
+      await assert.rejects(requireFastSanity(invalid), /PPU|Sanity|Performance|approval/, String(change));
     }
-    for (const index of [0, 1, 2, 3]) {
-      for (const conclusion of ["failure", "cancelled", "skipped", null]) {
-        const f = fastSanityFixture("release/v1.0.0", lane);
-        f.jobs[index].conclusion = conclusion;
-        await assert.rejects(requireFastSanity(f), /PPU|Sanity|Performance/);
-      }
-    }
-    const f = fastSanityFixture("release/v1.0.0", lane);
-    const otherLane = fastSanityFixture("release/v1.0.0", lane === "fast_sanity" ? "e2e-perf" : "fast_sanity");
-    f.jobs.push(...otherLane.jobs.slice(0, 3).map(job => ({...job, conclusion: "failure"})));
-    await requireFastSanity(f);
-    const wrong = fastSanityFixture("release/v1.0.0", lane);
-    wrong.jobs.splice(0, wrong.jobs.length, ...otherLane.jobs);
-    await assert.rejects(requireFastSanity(wrong), /did not complete/);
   }
 });
 
@@ -1430,25 +1445,17 @@ test("only an approved and successfully computed empty performance plan can skip
   assert.deepEqual(f.calls.attemptCalls, []);
 });
 
-test("performance partial reruns preserve wheel identity but reject carried models after a new plan", async () => {
+test("E2E may reuse a wheel on partial retry, but a new plan needs a fresh build", async () => {
   const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
-  for (const job of f.jobs) {
-    job.started_at = "2026-12-04T00:01:00Z";
-    job.completed_at = "2026-12-04T00:01:30Z";
-  }
-  f.jobs.push(...f.jobs.map(job => ({...job, run_attempt: 2})));
-  await requireFastSanity({...f, runAttempt: 2});
-  const fresh = f.jobs.filter(job => job.run_attempt === 2).map(job => ({...job, run_attempt: 3}));
-  for (const job of fresh.slice(0, 2)) {
-    job.started_at = "2026-12-04T00:03:00Z";
-    job.completed_at = "2026-12-04T00:03:30Z";
-  }
-  f.jobs.push(...fresh);
-  await assert.rejects(requireFastSanity({...f, runAttempt: 3}), /every E2E Performance model/);
-  fresh[2].started_at = "2026-12-04T00:03:00Z";
-  fresh[2].completed_at = "2026-12-04T00:03:30Z";
-  await requireFastSanity({...f, runAttempt: 3});
-  assert.equal(f.artifacts[0].name, "ppu-wheels-821-1-" + head);
+  f.runAttempt = 2;
+  await requireFastSanity(f);
+  f.needs["plan-performance"].outputs.attempt = "2";
+  await assert.rejects(requireFastSanity(f), /approved build/);
+  f.artifacts.push({...f.artifacts[0], id: 502, name: "ppu-wheels-821-2-" + head});
+  await assert.rejects(requireFastSanity(f), /approved build/);
+  f.needs[f.target].outputs["wheel-artifact-id"] = "502";
+  f.needs[f.target].outputs["wheel-build-attempt"] = "2";
+  await requireFastSanity(f);
 });
 
 test("retrying a failed model consumes the wheel from the build's original attempt", async () => {
@@ -1531,7 +1538,7 @@ test("approval and the delegated job alone cannot satisfy the release check", as
 });
 
 test("explicit runAttempt paginates all attempts per attempt without calling getWorkflowRun or filter=all", async () => {
-  const f = fastSanityFixture("release/v1.0.0");
+  const f = fastSanityFixture();
   const [summary, plan, modelA, build] = f.jobs;
   Object.assign(build, {id: 101, started_at: "2026-11-30T10:47:09Z", completed_at: "2026-11-30T10:59:57Z"});
   Object.assign(plan, {id: 102, started_at: "2026-11-30T11:00:10Z", completed_at: "2026-11-30T11:02:27Z"});
@@ -2157,6 +2164,7 @@ test("requireFastSanity surfaces approval revocation reason when delegated workf
     // Counterexample: top-level gate approved, then labeler permission downgraded to read so release gate skipped.
     const revoked = fastSanityFixture(branch);
     revoked.jobs.length = 0;
+    delete revoked.needs[revoked.target].outputs;
     revoked.github.rest.repos.getCollaboratorPermissionLevel = async () => ({data: {permission: "read"}});
     await assert.rejects(
       requireFastSanity(revoked),
@@ -2167,6 +2175,7 @@ test("requireFastSanity surfaces approval revocation reason when delegated workf
     // Control: delegated jobs skipped/missing while approval remains valid still reports incomplete Fast Sanity.
     const validMissingJobs = fastSanityFixture(branch);
     validMissingJobs.jobs.length = 0;
+    delete validMissingJobs.needs[validMissingJobs.target].outputs;
     await assert.rejects(
       requireFastSanity(validMissingJobs),
       /The delegated workflow did not complete Fast Sanity for this PR head\./,
@@ -2236,7 +2245,7 @@ test("performance completion explains live revocation even when delegated jobs a
       [f => { f.timeline[0].actor.login = "contributor"; }, /without repository write permission/],
     ]) {
       const f = fastSanityFixture("release/v1.0.0", "e2e-perf");
-      if (missingJobs) f.jobs.length = 0;
+      if (missingJobs) delete f.needs[f.target].outputs;
       update(f);
       await assert.rejects(requireFastSanity(f), error => {
         assert.match(error.message, /^PR approval or target branch changed while E2E Performance was running\. PPU E2E Performance approval gate/);
@@ -2247,7 +2256,7 @@ test("performance completion explains live revocation even when delegated jobs a
     }
   }
   const valid = fastSanityFixture("release/v1.0.0", "e2e-perf");
-  valid.jobs.length = 0;
+  delete valid.needs[valid.target].outputs;
   await assert.rejects(requireFastSanity(valid), /^Error: The delegated workflow did not complete E2E Performance for this PR head\.$/);
 });
 
@@ -2258,14 +2267,10 @@ function selectedFixture(branch = "release/v1.0.0") {
     {model: "qwen3.8-flash-next", board: "ZW-M890P", nnodes: 1, ppu_count: 8},
     {model: "glm-5.3-flash-810e-w8a8", board: "OAM-810E", nnodes: 1, ppu_count: 8},
   ];
-  const prefix = f.target + " / ppu-model-sanity / ";
-  Object.assign(f.needs["plan-model-sanity"].outputs, {count: "2", matrix: JSON.stringify(rows)});
-  f.needs[f.target].outputs = {"model-sanity-result": "success"};
-  const plan = {...f.jobs[1], name: prefix + "plan",
-    steps: [{name: "Require the exact approved PR matrix and wheel", conclusion: "success"}]};
-  const cases = rows.map(row => ({...f.jobs[2], name: prefix + `Model Sanity (${row.model})`}));
-  f.jobs.push(plan, ...cases);
-  return {...f, rows, plan, cases};
+  const matrix = JSON.stringify(rows);
+  Object.assign(f.needs["plan-model-sanity"].outputs, {count: "2", matrix});
+  Object.assign(f.needs[f.target].outputs, {"model-sanity-result": "success", "executed-model-matrix": matrix});
+  return {...f, rows};
 }
 
 test("a partial rerun cannot reuse a Copilot timeout from another push of the same SHA", async () => {
@@ -2317,9 +2322,9 @@ test("a fresh approval after a force-push back to the same SHA cannot reuse old 
     Object.assign(f.needs["plan-model-sanity"].outputs, {push_id: "103", attempt: "2"});
     await assert.rejects(requireFastSanity(retry), /build|evidence/);
     // A full rerun on the newly approved push can pass with fresh evidence.
-    f.jobs.push(...f.jobs.map(job => ({...job, run_attempt: 2,
-      started_at: "2026-11-20T10:06:00Z", completed_at: "2026-11-20T10:07:00Z"})));
-    f.artifacts.push({...f.artifacts[0], name: "ppu-wheels-821-2-" + head});
+    f.artifacts.push({...f.artifacts[0], id: 502, name: "ppu-wheels-821-2-" + head});
+    f.needs[f.target].outputs["wheel-artifact-id"] = "502";
+    f.needs[f.target].outputs["wheel-build-attempt"] = "2";
     await requireFastSanity(retry);
   }
 });
@@ -2346,7 +2351,8 @@ test("only a verified empty selection can omit PR Model Sanity", async () => {
     f => {f.needs["plan-model-sanity"].outputs.source = other;},
     f => {f.needs["plan-model-sanity"].outputs.matrix = "";},
     f => {f.needs["plan-model-sanity"].outputs.count = "1";},
-    f => {f.needs[f.target].outputs = {"model-sanity-result": "success"};},
+    f => {f.needs[f.target].outputs["model-sanity-result"] = "success";},
+    f => {delete f.needs[f.target].outputs["executed-model-matrix"];},
   ]) {
     const f = fastSanityFixture("release/v1.0.0");
     mutate(f);
@@ -2354,61 +2360,36 @@ test("only a verified empty selection can omit PR Model Sanity", async () => {
   }
 });
 
-test("required selected policies need exact approved build, jobs and checked evidence", async () => {
-  await requireFastSanity(selectedFixture());
-  for (const mutate of [
-    f => {f.needs["plan-model-sanity"].result = "failure";},
-    f => {f.needs["plan-model-sanity"].outputs.matrix = JSON.stringify([f.rows[0], f.rows[0]]);},
-    f => delete f.needs[f.target].outputs,
-    f => {f.needs[f.target].outputs["model-sanity-result"] = "failure";},
-    f => {f.plan.steps = [];},
-    f => {f.plan.conclusion = "skipped";},
-    f => {f.jobs.pop();},
-    f => {f.cases[0].steps = f.cases[0].steps.slice(1);},
-    f => {f.cases[1].steps = f.cases[1].steps.slice(0, 1);},
-    f => {f.cases[0].name = f.cases[0].name.replace("ppu-model-sanity", "ppu-fast-sanity");},
-    ...["failure", "cancelled", "timed_out", "skipped"].map(status => f => {f.cases[0].conclusion = status;}),
-  ]) {
-    const f = selectedFixture();
-    mutate(f);
-    await assert.rejects(requireFastSanity(f));
+test("Model Sanity requires the exact selected matrix on its own delegated workflow", async () => {
+  for (const branch of ["release/v1.0.0", "sail/v1.0.1"]) {
+    await requireFastSanity(selectedFixture(branch));
+    for (const mutate of [
+      f => {f.needs["plan-model-sanity"].result = "failure";},
+      f => {
+        const duplicate = JSON.stringify([f.rows[0], f.rows[0]]);
+        f.needs["plan-model-sanity"].outputs.matrix = f.needs[f.target].outputs["executed-model-matrix"] = duplicate;
+      },
+      f => {f.needs["yuhe-v100"] = f.needs[f.target]; delete f.needs[f.target];},
+      f => {delete f.needs[f.target].outputs["executed-model-matrix"];},
+      f => {f.needs[f.target].outputs["executed-model-matrix"] = JSON.stringify(f.rows.slice(1));},
+      f => {f.needs[f.target].outputs["executed-model-matrix"] = JSON.stringify(f.rows.reverse());},
+      ...["", "failure", "cancelled", "timed_out", "skipped"].map(status =>
+        f => {f.needs[f.target].outputs["model-sanity-result"] = status;}),
+    ]) {
+      const f = selectedFixture(branch);
+      mutate(f);
+      await assert.rejects(requireFastSanity(f));
+    }
   }
 });
 
-test("a retired yuhe-v100 job cannot supply evidence for release-v100", async () => {
-  // Nightly may de-duplicate historical jobs across the #616 cutover. The PR
-  // gate must match the same dispatcher as the approved build and Fast Sanity.
-  for (const kind of ["plan", "case"]) {
-    const f = selectedFixture();
-    const job = kind === "plan" ? f.plan : f.cases[0];
-    job.name = job.name.replace(/^release-v100 \//, "yuhe-v100 /");
-    await assert.rejects(requireFastSanity(f), kind === "plan"
-      ? /Missing successful Model Sanity execution/
-      : /Missing passing Model Sanity evidence/);
-  }
-});
-
-test("selected Model Sanity retries honor the most recent plan", async () => {
-  const f = selectedFixture();
-  f.cases[0].conclusion = "failure";
-  f.jobs.push({...f.cases[0], run_attempt: 2, conclusion: "success",
-    started_at: "2026-12-15T10:01:00Z", completed_at: "2026-12-15T10:02:00Z"});
-  await requireFastSanity({...f, runAttempt: 2});
-  f.jobs.push({...f.plan, run_attempt: 2,
-    started_at: "2026-12-15T10:00:00Z", completed_at: "2026-12-15T10:00:30Z"});
-  await assert.rejects(requireFastSanity({...f, runAttempt: 2}), /Missing passing Model Sanity/);
-});
-
-test("selected multi-node cases require current run-ci-ppu and checked evidence", async () => {
+test("multi-node plans require matching execution and current run-ci-ppu approval", async () => {
   const f = selectedFixture();
   f.rows[0].nnodes = 2;
-  f.cases[0].name = f.cases[0].name.replace(")", ", 2x8)");
   f.needs["plan-model-sanity"].outputs.matrix = JSON.stringify(f.rows);
-  assert.deepEqual(f.pr.labels, [{name: "run-ci-ppu"}]);
+  await assert.rejects(requireFastSanity(f), /approved matrix/);
+  f.needs[f.target].outputs["executed-model-matrix"] = JSON.stringify(f.rows);
   await requireFastSanity(f);
-  f.cases[0].conclusion = "failure";
-  await assert.rejects(requireFastSanity(f), /Missing passing Model Sanity evidence/);
-  f.cases[0].conclusion = "success";
   f.pr.labels = [{name: "run-ci-ppu-multinode"}];
   await assert.rejects(requireFastSanity(f), /PR approval or target branch changed/);
 });
@@ -2457,21 +2438,14 @@ test("one bot notice tracks approved multi-node plans without copying PR markup"
   assert.equal(f.comments[0].body, marker);
 });
 
-test("sail/v1.0.1 uses only its own approved PR evidence, including retried downloads", async () => {
+test("sail/v1.0.1 uses only its own approved PR evidence", async () => {
   const branch = "sail/v1.0.1";
   const f = selectedFixture(branch);
   await requireFastSanity(f);
   await requireFastSanity(fastSanityFixture(branch, "e2e-perf"));
-  const model = f.cases[0];
-  model.steps = [
-    {name: "Retry fetching the exact candidate bundle", conclusion: "success"},
-    {name: "Upload checked public evidence", conclusion: "success"},
-  ];
-  await assert.rejects(requireFastSanity(f), /Missing passing Model Sanity/);
-  model.steps.push({name: "Check candidate download", conclusion: "success"});
-  await requireFastSanity(f);
-  model.name = model.name.replace("sail-v101", "release-v100");
-  await assert.rejects(requireFastSanity(f), /Missing passing Model Sanity/);
+  f.needs["release-v100"] = f.needs[f.target];
+  delete f.needs[f.target];
+  await assert.rejects(requireFastSanity(f), /did not succeed/);
   const stale = selectedFixture(branch);
   stale.change.id++;
   await assert.rejects(requireFastSanity(stale), /previous push/);

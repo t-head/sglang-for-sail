@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
+from ppu_declarations import advice_catalog, declared_models
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "deepgemm"))
 import cleanup_deepgemm_branch as branch_cleanup
@@ -727,14 +728,16 @@ console.log(JSON.stringify(Object.fromEntries(
 
     def test_nightly_performance_schedule_isolated_from_sanity(self):
         workflow = self.dispatch
+        sanity_crons = [f"{minute} 16 * * *" for minute in (0, 1, 2, 5, 6, 7)]
         self.assertEqual(
             [item["cron"] for item in workflow["on"]["schedule"]],
-            ["0 16 * * *", "5 16 * * *", "0 18 * * *"],
+            sanity_crons + ["0 18 * * *"],
         )
         jobs = workflow["jobs"]
         performance = jobs["performance"]
         self.assertEqual(performance["uses"], jobs["release-v100"]["uses"])
         self.assertEqual(performance["with"]["tier"], "e2e_perf")
+        self.assertEqual(performance["with"]["target_ref"], "release/v1.0.0")
         self.assertNotIn("model_filter", performance["with"])
         self.assertNotIn("hardware_filter", performance["with"])
         self.assertEqual(workflow["concurrency"]["queue"], "max")
@@ -743,24 +746,37 @@ console.log(JSON.stringify(Object.fromEntries(
             "sanity": jobs["plan"]["if"],
             "performance": performance["if"],
             "finish": jobs["performance-finish"]["if"],
-            "target": performance["with"]["target_ref"],
         }
+        sanity_slots = [
+            (cron, "schedule", "nightly-dispatch-" + cron, True, False)
+            for cron in sanity_crons
+        ]
         for cron, event, group, sanity, perf in (
-            ("0 16 * * *", "schedule", "nightly-dispatch-m890", True, False),
-            ("5 16 * * *", "schedule", "nightly-dispatch-810e", True, False),
+            *sanity_slots,
             ("0 18 * * *", "schedule", "nightly-pd-perf", False, True),
-            ("", "workflow_dispatch", "nightly-dispatch-m890", True, False),
+            (
+                "",
+                "workflow_dispatch",
+                "nightly-dispatch-m890-release/v1.0.0",
+                True,
+                False,
+            ),
         ):
             with self.subTest(cron=cron, event=event):
-                target = "release/v1.0.1"
                 values = self.evaluate_workflow(
-                    expressions, self.nightly_scope(cron, event=event, target=target)
+                    expressions, self.nightly_scope(cron, event=event)
                 )
                 self.assertEqual(values["group"], f"sglang-ppu-{group}")
-                self.assertEqual(values["target"], target)
                 self.assertEqual(values["sanity"], sanity)
                 self.assertEqual(values["performance"], perf)
                 self.assertEqual(values["finish"], perf)
+        groups = set()
+        for branch in BRANCHES.values():
+            for hardware in ("zhenwu_m890", "zhenwu_810e"):
+                scope = self.nightly_scope(event="workflow_dispatch")
+                scope["inputs"] = {"target_ref": branch, "hardware_filter": hardware}
+                groups.add(self.evaluate_workflow(expressions, scope)["group"])
+        self.assertEqual(len(groups), len(BRANCHES) * 2)
         for override in (
             {"disabled": "true"},
             {"repository": "contributor/fork"},
@@ -778,7 +794,8 @@ console.log(JSON.stringify(Object.fromEntries(
         guard = jobs["verify-sail-v101"]
         self.assertEqual(guard["permissions"], {"contents": "read"})
         self.assertNotIn("secrets", str(guard))
-        self.assertEqual(guard["needs"], ["plan", "release-v0523", "release-v100"])
+        self.assertEqual(guard["needs"], "plan")
+        self.assertEqual(jobs["release-v100"]["needs"], "plan")
         self.assertEqual(guard["outputs"]["sha"], "${{ steps.verify.outputs.result }}")
         self.assertEqual(guard["steps"][0]["with"]["result-encoding"], "string")
         self.assertEqual(jobs["sail-v101"]["needs"], ["plan", "verify-sail-v101"])
@@ -798,8 +815,8 @@ console.log(JSON.stringify(Object.fromEntries(
         for event, cron, selected, perf in (
             ("workflow_dispatch", "", branch, False),
             ("workflow_dispatch", "", sha, False),
-            ("schedule", "0 16 * * *", branch, False),
-            ("schedule", "5 16 * * *", branch, False),
+            ("schedule", "2 16 * * *", branch, False),
+            ("schedule", "7 16 * * *", branch, False),
             ("schedule", "0 18 * * *", "", True),
         ):
             scope = self.nightly_scope(cron, event=event, target=branch if perf else "")
@@ -852,6 +869,9 @@ console.log(JSON.stringify(Object.fromEntries(
         }
         for target, result, evidence in (
             ("", "skipped", ""),
+            ("release/v0.5.23", "success", "success"),
+            ("release/v1.0.1", "success", "success"),
+            ("a" * 40, "success", "success"),
             ("release/v1.0.0", "skipped", ""),
             ("release/v1.0.0", "failure", "success"),
             ("release/v1.0.0", "cancelled", ""),
@@ -866,7 +886,8 @@ console.log(JSON.stringify(Object.fromEntries(
                         target=target, job_result=result, evidence=evidence
                     ),
                 )
-                self.assertEqual(values["performance"], bool(target))
+                supported = target == "release/v1.0.0"
+                self.assertEqual(values["performance"], supported)
                 self.assertTrue(values["finish"])
                 checked = subprocess.run(
                     ["bash", "-e", "-c", step["run"]],
@@ -879,11 +900,15 @@ console.log(JSON.stringify(Object.fromEntries(
                 )
                 self.assertEqual(
                     checked.returncode == 0,
-                    bool(target) and result == evidence == "success",
+                    supported and result == evidence == "success",
                 )
                 if not target:
                     self.assertIn(
                         "PPU_NIGHTLY_TARGET_REF repository variable", checked.stdout
+                    )
+                elif not supported:
+                    self.assertIn(
+                        "must be release/v1.0.0 or sail/v1.0.1", checked.stdout
                     )
 
     def cancel_runs(
@@ -1212,37 +1237,107 @@ const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
             "ppu_lane", self.workflows["pr"]["jobs"]["release-v0523"]["with"]
         )
 
-    def test_policy_resolvers_only_check_out_literal_version_branches(self):
+    def test_declared_tiers_and_recipe_only_exemption_are_independent_of_the_planner(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            models = root / "test/ppu/policy/models"
+            models.mkdir(parents=True)
+            policy = models / "model-a.yaml"
+            policy.write_text("tiers: {model_sanity: {}, e2e_perf: {}}\n")
+            recipe = b"test/ppu/recipes/model.yaml\0"
+            self.assertEqual(advice_catalog(root, recipe + b"README.md\0"), [])
+            self.assertEqual(advice_catalog(root, recipe + b"model.py\0"), ["model-a"])
+            self.assertEqual(declared_models(root, "e2e_perf"), ["model-a"])
+            with self.assertRaises(ValueError):
+                advice_catalog(root, recipe + b"model.py")
+            policy.write_text("tiers: {model_sanity: {}}\n")
+            self.assertEqual(declared_models(root, "e2e_perf"), [])
+            policy.write_text(
+                "tiers: {model_sanity: [a, b], future: true, e2e_perf: null}\n"
+            )
+            self.assertEqual(declared_models(root, "e2e_perf"), ["model-a"])
+            self.assertEqual(advice_catalog(root, b"model.py\0"), ["model-a"])
+            for malformed in (
+                "{}",
+                "tieres: {e2e_perf: {}}",
+                "tiers: [e2e_perf]",
+                "tiers: {e2e_perf: {}}\ntiers: {model_sanity: {}}",
+            ):
+                policy.write_text(malformed)
+                with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                    declared_models(root, "e2e_perf")
+            policy.unlink()
+            with self.assertRaises(ValueError):
+                declared_models(root, "e2e_perf")
+
+    def test_only_the_approved_head_supplies_policy_code(self):
         selection = yaml.load(
             (ROOT / ".github/workflows/ppu-model-selection.yml").read_text(),
             Loader=WorkflowLoader,
         )["jobs"]["test-selection"]
-        versions = ("release/v1.0.0", "sail/v1.0.1")
-        self.assertCountEqual(selection["strategy"]["matrix"]["branch"], versions)
-        for job, selector in (
-            (
-                self.workflows["pr"]["jobs"]["plan-model-sanity"],
-                "needs.pr-gate.outputs.target_branch",
-            ),
-            (selection, "matrix.branch"),
+        self.assertNotIn("refs/heads/", str(selection))
+        self.assertNotIn("PYTHONPATH", str(selection))
+        for name, entrypoint in (
+            ("plan-model-sanity", "pr_model_sanity.py"),
+            ("plan-performance", "recipe_select.py e2e_perf --has-cases"),
         ):
-            with self.subTest(selector=selector):
-                checkouts = [
-                    step
+            with self.subTest(job=name):
+                job = self.workflows["pr"]["jobs"][name]
+                if name == "plan-model-sanity":
+                    self.assertEqual(job["needs"], ["pr-gate", "copilot-review-gate"])
+                    self.assertIn(
+                        "needs.copilot-review-gate.result == 'success'", job["if"]
+                    )
+                else:
+                    self.assertEqual(job["needs"], "pr-gate")
+                self.assertIn("needs.pr-gate.outputs.approved == 'true'", job["if"])
+                self.assertEqual(job["runs-on"], "ubuntu-latest")
+                self.assertEqual(set(job["permissions"].values()), {"read"})
+                self.assertNotIn("secrets.", str(job))
+                self.assertIn("120000|160000", str(job))
+                self.assertNotIn("PYTHONPATH", str(job))
+                checkout, trusted = [
+                    step["with"]
                     for step in job["steps"]
-                    if step.get("with", {}).get("path") == "release"
+                    if step.get("uses", "").startswith("actions/checkout@")
                 ]
-                self.assertCountEqual(
-                    [(step["if"], step["with"]["ref"]) for step in checkouts],
-                    [
-                        (f"{selector} == '{branch}'", f"refs/heads/{branch}")
-                        for branch in versions
-                    ],
+                self.assertEqual(
+                    trusted["repository"], "${{ job.workflow_repository }}"
                 )
-                for step in checkouts:
-                    self.assertTrue(step["uses"].startswith("actions/checkout@"))
-                    self.assertNotIn("repository", step["with"])
-                    self.assertEqual(step["with"]["persist-credentials"], "false")
+                self.assertEqual(trusted["ref"], "${{ job.workflow_sha }}")
+                self.assertEqual(trusted["persist-credentials"], "false")
+                self.assertEqual(
+                    trusted["sparse-checkout"], "/scripts/ci/ppu/ppu_declarations.py"
+                )
+                declarations = job["steps"][-2]
+                self.assertEqual(declarations["id"], "declarations")
+                self.assertIn(
+                    "python3 -I -B " + trusted["path"] + trusted["sparse-checkout"],
+                    declarations["run"],
+                )
+                self.assertEqual(checkout["ref"], "${{ needs.pr-gate.outputs.sha }}")
+                self.assertEqual(checkout["persist-credentials"], "false")
+                for path in ("scripts/ci/ppu", "test/ppu"):
+                    self.assertIn(path, checkout["sparse-checkout"])
+                invoke = job["steps"][-1]
+                self.assertIn("env -i", invoke["run"])
+                self.assertIn("scripts/ci/ppu/" + entrypoint, invoke["run"])
+                self.assertNotIn("GH_TOKEN", str(invoke))
+                if name == "plan-performance":
+                    self.assertEqual(
+                        job["outputs"]["has_cases"],
+                        "${{ steps.declarations.outputs.has_cases }}",
+                    )
+                    self.assertEqual(
+                        invoke["env"]["DECLARED"], job["outputs"]["has_cases"]
+                    )
+                    self.assertIn('[[ "$result" != "$DECLARED" ]]', invoke["run"])
+        planner = self.workflows["pr"]["jobs"]["plan-model-sanity"]
+        self.assertEqual(
+            planner["outputs"]["source"], "${{ needs.pr-gate.outputs.sha }}"
+        )
 
     def test_sail_dispatch_uses_the_approved_version_and_push(self):
         jobs = self.workflows["pr"]["jobs"]
@@ -1636,7 +1731,7 @@ const run = (script, env) => new AsyncFunction('require', 'core', 'github', 'con
         planner = jobs["plan-model-sanity"]
         self.assertEqual(
             planner["outputs"]["advice_catalog"],
-            "${{ steps.plan.outputs.advice_catalog }}",
+            "${{ steps.declarations.outputs.advice_catalog }}",
         )
         steps = jobs["pr-test-ppu-finish"]["steps"]
         install, recheck = steps[-2:]

@@ -76,6 +76,70 @@ async function verifyCurrentApproval({github, context, pr, gate, config}) {
   }
 }
 
+// v0.5.23 predates the reusable workflow's execution outputs.
+async function requireLegacyExecution({github, context, pr, gate, config, target, runAttempt}) {
+  // Fetch per attempt to avoid GitHub 502s on filter=all with many rerun attempts.
+  const jobs = await listRunJobs(github, context, runAttempt);
+  const latestByName = latestExecutions(jobs, target);
+  const passed = job => job?.status === "completed" && job.conclusion === "success" && Number.isInteger(job.executedIn);
+  const stepPassed = (job, name) => job.steps?.some(step => step.name === name && step.conclusion === "success");
+  const sanity = target + " / " + config.workflow;
+  const build = latestByName.get(target + " / ppu-build");
+  const plan = latestByName.get(sanity + " / plan");
+  const summary = latestByName.get(target + " / " + config.finish);
+  // A skipped reusable workflow is recorded under its bare name, with no child jobs.
+  if (!passed(build) || !stepPassed(build, "Upload PPU wheels") || !passed(plan) || !passed(summary) ||
+      build.executedIn > plan.executedIn || summary.executedIn < plan.executedIn ||
+      [target, sanity].some(name => latestByName.get(name)?.run_attempt >= plan.run_attempt)) {
+    await verifyCurrentApproval({github, context, pr, gate, config});
+    throw new Error(`The delegated workflow did not complete ${config.model} for this PR head.`);
+  }
+  // A new plan can change the matrix. Validate every model listed since that
+  // plan, including jobs GitHub carried forward from an older execution.
+  const models = [...latestByName.values()].filter(job =>
+    job.name.startsWith(sanity + " / ") &&
+    /^(Fast Sanity|E2E Performance|Model Sanity) \(/.test(job.name.slice(sanity.length + 3)) &&
+    job.run_attempt >= plan.executedIn
+  );
+  const ranModel = job => job.name.startsWith(sanity + " / " + config.model + " (") &&
+    passed(job) && job.executedIn >= plan.executedIn && job.executedIn <= summary.executedIn &&
+    stepPassed(job, "Fetch exact candidate bundle") && stepPassed(job, "Upload checked public evidence");
+  if (!models.length || !models.every(ranModel)) {
+    throw new Error(`Expected successful PPU execution for every ${config.model} model on this PR head.`);
+  }
+
+  const name = `ppu-wheels-${context.runId}-${build.executedIn}-${pr.head.sha}`;
+  const wheels = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+    ...context.repo, run_id: context.runId, name, per_page: 100,
+  });
+  if (!wheels.some(artifact => artifact.name === name && artifact.expired === false && artifact.size_in_bytes > 0)) {
+    throw new Error(`The ${config.model} wheel bundle is missing for the approved PR head and build attempt.`);
+  }
+}
+
+// Only the protected reusable workflow can attest to execution. An earlier
+// wheel is valid on a partial retry if it belongs to this run and approved plan.
+async function requireReleaseExecution({github, context, pr, gate, config, needs, target, lane, runAttempt, plan}) {
+  const outputs = needs[target].outputs;
+  if (outputs?.["execution-result"] !== lane || outputs["execution-sha"] !== pr.head.sha) {
+    await verifyCurrentApproval({github, context, pr, gate, config});
+    throw new Error(`The delegated workflow did not complete ${config.model} for this PR head.`);
+  }
+  if (lane === "fast_sanity") requireModelSanity(plan, outputs);
+  const id = outputs["wheel-artifact-id"];
+  const built = outputs["wheel-build-attempt"];
+  const attempt = await resolveRunAttempt(github, context, runAttempt);
+  if (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id)) ||
+      !/^[1-9][0-9]*$/.test(built) || Number(built) < Number(plan.attempt) || Number(built) > attempt) {
+    throw new Error("Missing PPU wheel evidence for the approved build.");
+  }
+  const {data: wheel} = await github.rest.actions.getArtifact({...context.repo, artifact_id: Number(id)});
+  if (wheel.id !== Number(id) || wheel.workflow_run?.id !== context.runId ||
+      wheel.expired !== false || !(wheel.size_in_bytes > 0)) {
+    throw new Error("Missing PPU wheel artifact for the approved run.");
+  }
+}
+
 module.exports = async function requirePpuLane({github, context, needs, runAttempt, lane = "fast_sanity"}) {
   const config = lanes.get(lane);
   if (!config) throw new Error(`Unsupported PPU lane: ${lane}`);
@@ -100,10 +164,16 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
     throw new Error("The Copilot timeout does not belong to this approved push. Re-run all jobs.");
   }
   const target = targets.get(targetBranch);
+  const selection = needs[lane === "e2e-perf" ? "plan-performance" : "plan-model-sanity"];
+  const plan = selection?.outputs;
+  if (supportsModelSanity(targetBranch) &&
+      (selection?.result !== "success" || plan?.source !== pr.head.sha ||
+       !plan.push_id || plan.push_id !== gate.outputs.push_id || !/^[1-9][0-9]*$/.test(plan.attempt))) {
+    throw new Error("Missing PPU plan for this approved push.");
+  }
   if (lane === "e2e-perf") {
-    const plan = needs["plan-performance"];
-    const hasCases = plan?.outputs?.has_cases;
-    if (plan?.result !== "success" || !["true", "false"].includes(hasCases)) {
+    const hasCases = plan?.has_cases;
+    if (selection?.result !== "success" || !["true", "false"].includes(hasCases)) {
       throw new Error("E2E Performance could not determine the approved PR's performance cases.");
     }
     if (hasCases === "false" && needs[target]?.result === "skipped") {
@@ -119,58 +189,10 @@ module.exports = async function requirePpuLane({github, context, needs, runAttem
     throw new Error("The target branch's PPU workflow did not succeed.");
   }
 
-  // Fast Sanity and E2E do not export a workflow_call result. On a partial
-  // rerun, successful upstream jobs may belong to an earlier attempt of this run.
-  // Fetch per attempt to avoid GitHub 502s on filter=all with many rerun attempts.
-  const jobs = await listRunJobs(github, context, runAttempt);
-  const latestByName = latestExecutions(jobs, target);
-  const passed = job => job?.status === "completed" && job.conclusion === "success" && Number.isInteger(job.executedIn);
-  const stepPassed = (job, name) => job.steps?.some(step => step.name === name && step.conclusion === "success");
-  // v1.0.1 retries incomplete artifact transfers once, using the same ID.
-  const fetched = job => {
-    const first = stepPassed(job, "Fetch exact candidate bundle");
-    if (target !== "sail-v101") return first;
-    return stepPassed(job, "Check candidate download") &&
-      (first || stepPassed(job, "Retry fetching the exact candidate bundle"));
-  };
-  const sanity = target + " / " + config.workflow;
-  const build = latestByName.get(target + " / ppu-build");
-  const plan = latestByName.get(sanity + " / plan");
-  const summary = latestByName.get(target + " / " + config.finish);
-  // A skipped reusable workflow is recorded under its bare name, with no child jobs.
-  if (!passed(build) || !stepPassed(build, "Upload PPU wheels") || !passed(plan) || !passed(summary) ||
-      build.executedIn > plan.executedIn || summary.executedIn < plan.executedIn ||
-      [target, sanity].some(name => latestByName.get(name)?.run_attempt >= plan.run_attempt)) {
-    await verifyCurrentApproval({github, context, pr, gate, config});
-    throw new Error(`The delegated workflow did not complete ${config.model} for this PR head.`);
+  if (supportsModelSanity(targetBranch)) {
+    await requireReleaseExecution({github, context, pr, gate, config, needs, target, lane, runAttempt, plan});
+  } else {
+    await requireLegacyExecution({github, context, pr, gate, config, target, runAttempt});
   }
-  // A new plan can change the matrix. Validate every model listed since that
-  // plan, including jobs GitHub carried forward from an older execution.
-  const models = [...latestByName.values()].filter(job =>
-    job.name.startsWith(sanity + " / ") &&
-    /^(Fast Sanity|E2E Performance|Model Sanity) \(/.test(job.name.slice(sanity.length + 3)) &&
-    job.run_attempt >= plan.executedIn
-  );
-  const ranModel = job => job.name.startsWith(sanity + " / " + config.model + " (") &&
-    passed(job) && job.executedIn >= plan.executedIn && job.executedIn <= summary.executedIn &&
-    fetched(job) && stepPassed(job, "Upload checked public evidence");
-  if (!models.length || !models.every(ranModel)) {
-    throw new Error(`Expected successful PPU execution for every ${config.model} model on this PR head.`);
-  }
-
-  if (lane === "fast_sanity" && supportsModelSanity(targetBranch)) {
-    requireModelSanity({context, needs, target, latestByName, build, passed, stepPassed, fetched});
-  }
-
-  // Both callees upload an immutable wheel bundle named for the checkout SHA
-  // and pass its artifact ID to the model jobs. The run's head_sha is event metadata.
-  const name = `ppu-wheels-${context.runId}-${build.executedIn}-${pr.head.sha}`;
-  const wheels = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
-    ...context.repo, run_id: context.runId, name, per_page: 100,
-  });
-  if (!wheels.some(artifact => artifact.name === name && artifact.expired === false && artifact.size_in_bytes > 0)) {
-    throw new Error(`The ${config.model} wheel bundle is missing for the approved PR head and build attempt.`);
-  }
-
   await verifyCurrentApproval({github, context, pr, gate, config});
 };

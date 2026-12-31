@@ -2,8 +2,13 @@ name: Nightly Dispatch (PPU)
 
 on:
   schedule:
-    - cron: '0 16 * * *'
-    - cron: '5 16 * * *'
+    # One run per version and pool keeps artifacts isolated even when schedules overlap.
+    - cron: '0 16 * * *' # v0.5.23, 890P
+    - cron: '1 16 * * *' # v1.0.0, 890P
+    - cron: '2 16 * * *' # v1.0.1, 890P
+    - cron: '5 16 * * *' # v0.5.23, 810E
+    - cron: '6 16 * * *' # v1.0.0, 810E
+    - cron: '7 16 * * *' # v1.0.1, 810E
     - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
@@ -76,16 +81,16 @@ permissions:
   contents: read
   pull-requests: read
 
-# Keep the performance queue separate from both Nightly sanity pools.
+# Queue each version and hardware pool independently of E2E and other versions.
 concurrency:
   group: >-
     ${{ (github.event_name == 'schedule' &&
          (github.event.schedule == '0 18 * * *' && 'sglang-ppu-nightly-pd-perf' ||
-          github.event.schedule == '5 16 * * *' && 'sglang-ppu-nightly-dispatch-810e' ||
-          'sglang-ppu-nightly-dispatch-m890')) ||
-        (inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-dispatch-810e') ||
+          format('sglang-ppu-nightly-dispatch-{0}', github.event.schedule))) ||
+        (inputs.hardware_filter == 'zhenwu_810e' &&
+         format('sglang-ppu-nightly-dispatch-810e-{0}', inputs.target_ref || 'release/v1.0.0')) ||
         ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') &&
-         'sglang-ppu-nightly-dispatch-m890') ||
+         format('sglang-ppu-nightly-dispatch-m890-{0}', inputs.target_ref || 'release/v1.0.0')) ||
         format('sglang-ppu-nightly-dispatch-invalid-{0}', github.run_id) }}
   queue: max
 
@@ -147,6 +152,7 @@ jobs:
             };
             const refs = await selectRefs({
               event: context.eventName, activeRefs: process.env.ACTIVE_REFS,
+              scheduleCron: process.env.SCHEDULE_CRON,
               target: process.env.TARGET, getHead,
             });
             core.setOutput("image", JSON.stringify(image));
@@ -177,7 +183,7 @@ jobs:
       PPU_CI_NOTIFY_ROSTER_JSON: ${{ secrets.PPU_CI_NOTIFY_ROSTER_JSON }}
 
   release-v100:
-    needs: [plan, release-v0523]
+    needs: plan
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.v100 != ''
     # GitHub requires a literal reusable-workflow ref. The v1 workflow
@@ -200,10 +206,9 @@ jobs:
       PPU_CI_NOTIFY_SIGNING_SECRET: ${{ secrets.PPU_CI_NOTIFY_SIGNING_SECRET }}
       PPU_CI_NOTIFY_ROSTER_JSON: ${{ secrets.PPU_CI_NOTIFY_ROSTER_JSON }}
 
-  # Run in the trusted caller after earlier releases finish. The performance
-  # schedule skips the sanity planner and needs the same check before secrets.
+  # Both schedules verify the protected head here before passing secrets.
   verify-sail-v101:
-    needs: [plan, release-v0523, release-v100]
+    needs: plan
     if: >-
       !cancelled() && github.repository == 't-head/sglang-for-sail' &&
       github.ref == 'refs/heads/sail_ci_cd' &&
@@ -258,16 +263,16 @@ jobs:
       PPU_CI_NOTIFY_SIGNING_SECRET: ${{ secrets.PPU_CI_NOTIFY_SIGNING_SECRET }}
       PPU_CI_NOTIFY_ROSTER_JSON: ${{ secrets.PPU_CI_NOTIFY_ROSTER_JSON }}
 
+  # v0.5.23 has no e2e_perf tier. Only route to a workflow that owns the target.
   performance:
     if: >-
       github.repository == 't-head/sglang-for-sail' && github.ref_name == 'sail_ci_cd' &&
       github.event_name == 'schedule' && github.event.schedule == '0 18 * * *' &&
-      vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' && vars.PPU_NIGHTLY_TARGET_REF != '' &&
-      vars.PPU_NIGHTLY_TARGET_REF != 'sail/v1.0.1'
+      vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true' && vars.PPU_NIGHTLY_TARGET_REF == 'release/v1.0.0'
     uses: t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@release/v1.0.0
     with:
       tier: e2e_perf
-      target_ref: ${{ vars.PPU_NIGHTLY_TARGET_REF }}
+      target_ref: release/v1.0.0
     secrets:
       PPU_CI_K8S_RUNTIME_DIGEST: ${{ secrets.PPU_CI_K8S_RUNTIME_DIGEST }}
       PPU_CI_RECIPE_IMAGE_REPO: ${{ secrets.PPU_CI_RECIPE_IMAGE_REPO }}
@@ -306,6 +311,10 @@ jobs:
         run: |
           if [[ -z "$TARGET_REF" ]]; then
             echo "::error::Set the PPU_NIGHTLY_TARGET_REF repository variable before running this workflow."
+            exit 1
+          fi
+          if [[ "$TARGET_REF" != release/v1.0.0 && "$TARGET_REF" != sail/v1.0.1 ]]; then
+            echo "::error::PPU_NIGHTLY_TARGET_REF must be release/v1.0.0 or sail/v1.0.1 for e2e_perf."
             exit 1
           fi
           if [[ "$JOB_RESULT" != success || "$PERFORMANCE_RESULT" != success ]]; then

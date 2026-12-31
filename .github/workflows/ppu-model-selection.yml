@@ -15,14 +15,18 @@ on:
     paths:
       - '.github/workflows/ppu-model-selection.yml'
       - '.github/workflows/pr-test-ppu.yml'
+      - '.github/workflows/nightly-dispatch-ppu.yml'
+      - 'scripts/ci/ppu/nightly_dispatch.cjs'
+      - 'scripts/ci/ppu/test_nightly_dispatch.cjs'
       - '.github/workflows/ppu-approval.yml'
       - '.github/workflows/ppu-review-recovery.yml'
       - 'scripts/ci/ppu/ppu_review_recovery.cjs'
       - 'scripts/ci/ppu/ppu_approval.cjs'
       - 'scripts/ci/ppu/*copilot_*.py'
       - 'scripts/ci/ppu/test_workflow_triggers.py'
-      - 'scripts/ci/ppu/*model_sanity*'
+      - 'scripts/ci/ppu/pr_model_sanity.cjs'
       - 'scripts/ci/ppu/ppu_pr_result.cjs'
+      - 'scripts/ci/ppu/ppu_declarations.py'
       - 'scripts/ci/ppu/ppu_targets.cjs'
       - 'scripts/ci/ppu/test_ppu_approval.cjs'
 
@@ -86,10 +90,7 @@ jobs:
           done
 
   test-selection:
-    name: Test Model Sanity selection and gate (${{ matrix.branch }})
-    strategy:
-      matrix:
-        branch: [release/v1.0.0, sail/v1.0.1]
+    name: Test the PPU dispatcher and approval gate
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -107,35 +108,10 @@ jobs:
             /.github/workflows/
             /.github/actions/ppu-rerun-cooldown/
             /.github/CI_PERMISSIONS.json
-      - name: Load the release/v1.0.0 policy resolver
-        if: matrix.branch == 'release/v1.0.0'
-        uses: actions/checkout@v4
-        with:
-          ref: refs/heads/release/v1.0.0
-          path: release
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /scripts/ci/ppu/
-            /test/ppu/
-            /python/sglang/srt/environ.py
-      - name: Load the sail/v1.0.1 policy resolver
-        if: matrix.branch == 'sail/v1.0.1'
-        uses: actions/checkout@v4
-        with:
-          ref: refs/heads/sail/v1.0.1
-          path: release
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /scripts/ci/ppu/
-            /test/ppu/
-            /python/sglang/srt/environ.py
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - run: python3 -I -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
       - run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_copilot_review.py
       - run: python3 -B -m unittest discover -s scripts/ci/ppu -p test_workflow_triggers.py
-      - run: PYTHONPATH=release/scripts/ci/ppu python3 -B -m unittest discover -s scripts/ci/ppu -p test_pr_model_sanity.py
-      - run: node --test scripts/ci/ppu/test_ppu_approval.cjs
+      - run: node --test scripts/ci/ppu/test_ppu_approval.cjs scripts/ci/ppu/test_nightly_dispatch.cjs

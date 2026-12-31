@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {resolve} = require("node:path");
 const test = require("node:test");
-const {resolveHardwarePool, resolveImage, schedulePoolByCron, selectRefs, validateHardwareFilter} = require("./nightly_dispatch.cjs");
+const {resolveHardwarePool, resolveImage, selectRefs, validateHardwareFilter} = require("./nightly_dispatch.cjs");
 const ppuApproved = require("./ppu_approval.cjs");
 
 function extractPlannerScript(stepId = "refs") {
@@ -67,16 +67,12 @@ test("the trusted caller verifies the protected v1.0.1 head even for an explicit
   await assert.rejects(run("sail/other"), /current protected/);
 });
 
-test("scheduled dispatch defaults to all three versions", async () => {
-  assert.deepEqual(await selectRefs({event: "schedule"}), {
-    v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: "sail/v1.0.1",
-  });
-  assert.deepEqual(await selectRefs({
-    event: "schedule", activeRefs: "release/v0.5.23, release/v1.0.0",
-  }), {v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: ""});
-  assert.deepEqual(await selectRefs({
-    event: "schedule", activeRefs: "release/v1.0.0",
-  }), {v0523: "", v100: "release/v1.0.0", v101: ""});
+test("each scheduled slot runs just its active branch even when schedules overlap", async () => {
+  const selected = {v0523: "", v100: "", v101: ""};
+  const slot = {event: "schedule", scheduleCron: "2 16 * * *"};
+  assert.deepEqual(await selectRefs(slot), {...selected, v101: "sail/v1.0.1"});
+  assert.deepEqual(await selectRefs({...slot, activeRefs: "release/v0.5.23, release/v1.0.0"}), selected);
+  await assert.rejects(selectRefs({...slot, scheduleCron: "0 18 * * *"}), /schedule cron/);
 });
 
 test("scheduled dispatch rejects duplicates, retired transition branch and unknown refs", async () => {
@@ -475,13 +471,7 @@ test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enfo
     assert.throws(() => validateHardwareFilter(bad), /hardware_filter/);
   }
 
-  assert.deepEqual(schedulePoolByCron, {
-    "0 16 * * *": "zhenwu_m890",
-    "5 16 * * *": "zhenwu_810e",
-  });
-  assert.equal(resolveHardwarePool({event: "schedule", scheduleCron: "0 16 * * *"}), "zhenwu_m890");
-  assert.equal(resolveHardwarePool({event: "schedule", scheduleCron: "5 16 * * *"}), "zhenwu_810e");
-  assert.equal(resolveHardwarePool({event: "schedule"}), "zhenwu_m890");
+  assert.throws(() => resolveHardwarePool({event: "schedule"}), /schedule cron/);
   assert.throws(() => resolveHardwarePool({event: "schedule", scheduleCron: "10 16 * * *"}), /schedule cron/);
   assert.equal(resolveHardwarePool({event: "workflow_dispatch", hardwareFilter: ""}), "zhenwu_m890");
   assert.equal(resolveHardwarePool({event: "workflow_dispatch", hardwareFilter: "zhenwu_810e"}), "zhenwu_810e");
@@ -492,8 +482,6 @@ test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enfo
     "utf8",
   );
   assert.match(workflow, /^\s+hardware_filter:\s*$/m);
-  assert.match(workflow, /^\s+- cron:\s*'0 16 \* \* \*'\s*$/m);
-  assert.match(workflow, /^\s+- cron:\s*'5 16 \* \* \*'\s*$/m);
   assert.match(workflow, /sglang-ppu-nightly-dispatch-m890/);
   assert.match(workflow, /sglang-ppu-nightly-dispatch-810e/);
   assert.match(workflow, /sglang-ppu-nightly-dispatch-invalid-/);
@@ -566,13 +554,21 @@ test("validateHardwareFilter, resolveHardwarePool, and nightly-dispatch-ppu enfo
     );
   }
 
-  for (const [cron, expectedPool] of [["0 16 * * *", "zhenwu_m890"], ["5 16 * * *", "zhenwu_810e"]]) {
+  const versions = {v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: "sail/v1.0.1"};
+  const seen = new Set();
+  for (const [, cron] of workflow.matchAll(/- cron: '([^']+)'/g)) {
+    if (cron === "0 18 * * *") continue;
     resetEnv({SCHEDULE_CRON: cron});
     await runPlanner(githubStub, {...dispatchCtx, eventName: "schedule"}, core, localRequire);
-    assert.deepEqual(
-      {v0523: outputs.v0523, v100: outputs.v100, v101: outputs.v101, hardware: outputs.hardware},
-      {v0523: "release/v0.5.23", v100: "release/v1.0.0", v101: "sail/v1.0.1", hardware: expectedPool},
-    );
+    const selected = Object.keys(versions).filter(key => outputs[key]);
+    assert.equal(selected.length, 1);
+    assert.equal(outputs[selected[0]], versions[selected[0]]);
+    const slot = outputs.hardware + "/" + selected[0];
+    assert.ok(!seen.has(slot), slot);
+    seen.add(slot);
+  }
+  for (const hardware of ["zhenwu_m890", "zhenwu_810e"]) {
+    for (const key of Object.keys(versions)) assert.ok(seen.has(hardware + "/" + key));
   }
 
   // Native actors (schedule, allowlisted t-head-pr-security-bot[bot], and write maintainer) pass ppu_approval.resolve().

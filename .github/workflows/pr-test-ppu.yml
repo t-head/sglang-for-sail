@@ -276,69 +276,57 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      source: ${{ steps.plan.outputs.source }}
+      source: ${{ needs.pr-gate.outputs.sha }}
       push_id: ${{ needs.pr-gate.outputs.push_id }}
       attempt: ${{ github.run_attempt }}
       matrix: ${{ steps.plan.outputs.matrix }}
-      advice_catalog: ${{ steps.plan.outputs.advice_catalog }}
+      advice_catalog: ${{ steps.declarations.outputs.advice_catalog }}
       count: ${{ steps.plan.outputs.count }}
       multinode_reasons: ${{ steps.plan.outputs.multinode_reasons }}
     env:
       PR_HEAD: ${{ needs.pr-gate.outputs.sha }}
     steps:
-      - name: Check out the trusted dispatcher and selection rules
+      - name: Check out only the approved test revision
         uses: actions/checkout@v4
         with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/ci/ppu/
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ needs.pr-gate.outputs.sha }}
           persist-credentials: false
-      - name: Load the release/v1.0.0 policy resolver
-        if: needs.pr-gate.outputs.target_branch == 'release/v1.0.0'
-        uses: actions/checkout@v4
-        with:
-          ref: refs/heads/release/v1.0.0
-          path: release
+          allow-unsafe-pr-checkout: true
           sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/ci/ppu/
-          persist-credentials: false
-      - name: Load the sail/v1.0.1 policy resolver
-        if: needs.pr-gate.outputs.target_branch == 'sail/v1.0.1'
-        uses: actions/checkout@v4
-        with:
-          ref: refs/heads/sail/v1.0.1
-          path: release
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/ci/ppu/
-          persist-credentials: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+            /test/ppu/
+            /python/sglang/srt/environ.py
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
-      - name: Read the full PR delta and candidate data without checking out PR scripts
+      - run: python3 -I -m pip install --quiet PyYAML 'markdown-it-py>=3,<5'
+      - name: Read the full Git delta for the approved commit
         id: delta
-        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          TARGET_BRANCH: ${{ needs.pr-gate.outputs.target_branch }}
           STACKED: ${{ github.event.pull_request.stack != null }}
         run: |
           set -euo pipefail
           # Include unmerged parent changes on stacked PRs, as the docs gate does.
-          if [[ "$STACKED" == true ]]; then PR_BASE=$(git rev-parse HEAD); fi
+          [[ "$(git rev-parse HEAD)" == "$PR_HEAD" ]]
+          if [[ "$STACKED" == true ]]; then
+            PR_BASE=$(gh api "repos/$GITHUB_REPOSITORY/branches/$TARGET_BRANCH" --jq .commit.sha)
+          fi
           [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]
           base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$PR_BASE...$PR_HEAD?per_page=1" --jq .merge_base_commit.sha)
           [[ "$base" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags --no-write-fetch-head --depth=1 --filter=blob:none origin "$base" "$PR_HEAD"
+          git fetch --no-tags --no-write-fetch-head --depth=1 \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$base"
           git diff --no-renames --name-only -z "$base" "$PR_HEAD" > "$RUNNER_TEMP/changed"
-          data=(test/ppu python/sglang/srt/environ.py)
-          git ls-tree -r "$PR_HEAD" -- "${data[@]}" > "$RUNNER_TEMP/tree"
+          git ls-tree -r "$PR_HEAD" -- scripts/ci/ppu test/ppu python/sglang/srt/environ.py > "$RUNNER_TEMP/tree"
           if grep -qE '^(120000|160000) ' "$RUNNER_TEMP/tree"; then
             echo '::error::Expected regular files in the PR selection inputs.'
             exit 1
           fi
-          git restore --worktree --ignore-skip-worktree-bits --source="$PR_HEAD" -- "${data[@]}"
           printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
       - name: Collect Model Sanity suggestions from a blocking review round
         id: review
@@ -355,6 +343,20 @@ jobs:
             | jq 'add // []' > "$RUNNER_TEMP/reviews.json"
           gh api --paginate --slurp "$api/comments?per_page=100" \
             | jq 'add // []' > "$RUNNER_TEMP/comments.json"
+      - name: Check out the trusted declaration reader
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: trusted-dispatch
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/ppu_declarations.py
+      - name: Derive eligible recommendations before running the planner
+        id: declarations
+        run: |
+          python3 -I -B trusted-dispatch/scripts/ci/ppu/ppu_declarations.py \
+            --changed-files "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
       - name: Freeze the required policies for this approved head
         id: plan
         env:
@@ -372,14 +374,19 @@ jobs:
             echo '[]' > "$RUNNER_TEMP/comments.json"
           fi
           # Keep review text in the report and rule descriptions out of the execution matrix.
-          PYTHONPATH="$GITHUB_WORKSPACE/release/scripts/ci/ppu" \
+          # Run candidate code last on a disposable, read-only runner. Do not pass credentials.
+          test -f scripts/ci/ppu/pr_model_sanity.py || {
+            echo '::error::Rebase onto a revision with the branch-local PPU planner.'
+            exit 1
+          }
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" \
             python3 -B scripts/ci/ppu/pr_model_sanity.py "$PR_HEAD" \
             "$RUNNER_TEMP/reviews.json" "$RUNNER_TEMP/comments.json" \
             --changed-files "$RUNNER_TEMP/changed" --base-ref "$MERGE_BASE" \
             --output "$GITHUB_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
 
   # Run independently of dispatch and the required check. Never check out PR
-  # code or give the read-only planner a token that can comment on a PR.
+  # code in this write-enabled job or grant write access to the planner.
   notify-multinode:
     name: Update multi-node Model Sanity notice
     needs: [pr-gate, plan-model-sanity]
@@ -425,89 +432,68 @@ jobs:
     permissions:
       contents: read
     outputs:
-      has_cases: ${{ steps.cases.outputs.has_cases }}
+      source: ${{ needs.pr-gate.outputs.sha }}
+      push_id: ${{ needs.pr-gate.outputs.push_id }}
+      attempt: ${{ github.run_attempt }}
+      has_cases: ${{ steps.declarations.outputs.has_cases }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out only the approved test revision
+        uses: actions/checkout@v4
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ needs.pr-gate.outputs.sha }}
-          path: candidate
-          sparse-checkout: test/ppu/policy/models
           persist-credentials: false
           allow-unsafe-pr-checkout: true
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/ci/ppu/
+            /test/ppu/
+            /python/sglang/srt/environ.py
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -I -m pip install PyYAML==6.0.3
-      - name: Check for performance policies in the approved Git tree
-        id: cases
+      - run: python3 -I -m pip install --quiet PyYAML
+      - name: Check out the trusted declaration reader
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          path: trusted-dispatch
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci/ppu/ppu_declarations.py
+      - name: Verify the approved policy declarations
+        id: declarations
         env:
           APPROVED_SHA: ${{ needs.pr-gate.outputs.sha }}
+          TARGET_BRANCH: ${{ needs.pr-gate.outputs.target_branch }}
         run: |
-          python -I -B - <<'PY'
-          import os
-          import re
-          import subprocess
-          import yaml
-
-          class PolicyLoader(yaml.SafeLoader):
-              def compose_mapping_node(self, anchor):
-                  node = super().compose_mapping_node(anchor)
-                  seen = set()
-                  for key_node, _ in node.value:
-                      if not isinstance(key_node, yaml.ScalarNode):
-                          continue
-                      # Check explicit keys before YAML merge expansion.
-                      tag = key_node.tag
-                      if tag == "tag:yaml.org,2002:merge":
-                          key = (tag, key_node.value)
-                      elif tag == "tag:yaml.org,2002:value":
-                          key = key_node.value
-                      else:
-                          key = self.construct_object(key_node)
-                      if key in seen:
-                          raise yaml.constructor.ConstructorError(
-                              None, None, "duplicate mapping key", key_node.start_mark
-                          )
-                      seen.add(key)
-                  return node
-
-          def git(*args):
-              return subprocess.check_output(["git", "-C", "candidate", *args])
-
-          def entries(tree, *paths):
-              for entry in git("ls-tree", "-z", tree, "--", *paths).split(b"\0")[:-1]:
-                  metadata, name = entry.split(b"\t", 1)
-                  mode, _, oid = metadata.split()
-                  yield mode, oid.decode("ascii"), name
-
-          tree = os.environ["APPROVED_SHA"]
-          if git("rev-parse", "HEAD").decode().strip() != tree:
-              raise SystemExit("Performance planning requires the approved PR commit.")
-          has_cases = False
-          for directory in ("test", "ppu", "policy", "models"):
-              item = next(entries(tree, directory), None)
-              if item is None:
-                  break
-              mode, tree, _ = item
-              if mode != b"040000":
-                  raise SystemExit(f"Expected a Git directory for {directory}.")
-          else:
-              for mode, oid, name in entries(tree):
-                  if not name.endswith(b".yaml"):
-                      continue
-                  if mode not in (b"100644", b"100755") or not re.fullmatch(rb"[a-z0-9][a-z0-9.-]*\.yaml", name):
-                      raise SystemExit("Invalid model policy file in the approved PR commit.")
-                  try:
-                      policy = yaml.load(git("cat-file", "blob", oid), Loader=PolicyLoader)
-                  except yaml.YAMLError:
-                      raise SystemExit(f"Invalid YAML in model policy {name.decode()}.") from None
-                  if not isinstance(policy, dict) or not isinstance(policy.get("tiers", {}), dict):
-                      raise SystemExit(f"Invalid tiers in model policy {name.decode()}.")
-                  has_cases |= "e2e_perf" in policy.get("tiers", {})
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"has_cases={str(has_cases).lower()}", file=output)
-          PY
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$APPROVED_SHA" ]]
+          git ls-tree -r "$APPROVED_SHA" -- scripts/ci/ppu test/ppu python/sglang/srt/environ.py > "$RUNNER_TEMP/tree"
+          if grep -qE '^(120000|160000) ' "$RUNNER_TEMP/tree"; then
+            echo '::error::Expected regular files in the PR selection inputs.'
+            exit 1
+          fi
+          # The legacy workflow has no E2E lane.
+          if [[ "$TARGET_BRANCH" == release/v0.5.23 ]]; then
+            echo 'has_cases=false' >> "$GITHUB_OUTPUT"
+          else
+            python3 -I -B trusted-dispatch/scripts/ci/ppu/ppu_declarations.py >> "$GITHUB_OUTPUT"
+          fi
+      - name: Require the approved selector to agree with the declarations
+        if: needs.pr-gate.outputs.target_branch != 'release/v0.5.23'
+        env:
+          DECLARED: ${{ steps.declarations.outputs.has_cases }}
+        run: |
+          set -euo pipefail
+          result=$(env -i PATH="$PATH" HOME="$RUNNER_TEMP" \
+            python3 -B scripts/ci/ppu/recipe_select.py e2e_perf --has-cases)
+          [[ "$DECLARED" == true || "$DECLARED" == false ]]
+          if [[ "$result" != "$DECLARED" ]]; then
+            echo '::error::E2E selector disagrees with the approved policy declarations.'
+            exit 1
+          fi
 
   release-v0523:
     needs: [pr-gate, copilot-review-gate]
