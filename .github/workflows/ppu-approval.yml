@@ -9,6 +9,12 @@ on:
       ref:
         type: string
         default: ''
+      source_branch:
+        type: string
+        default: ''
+      dispatch_target:
+        type: string
+        default: ''
       allow_release_target:
         type: boolean
         default: false
@@ -23,6 +29,18 @@ on:
         value: ${{ jobs.approval.outputs.approved }}
       sha:
         value: ${{ jobs.approval.outputs.sha }}
+      source_branch:
+        description: Named source approved for the pinned revision
+        value: ${{ jobs.approval.outputs.source_branch }}
+      protected_branch:
+        description: Exact protected branch to recheck before cache publication
+        value: ${{ jobs.approval.outputs.protected_branch }}
+      protected_sha:
+        description: Current protected head approved for push, scheduled and manual runs
+        value: ${{ jobs.approval.outputs.protected_sha }}
+      protected_attempt:
+        description: Attempt that checked the current branch head
+        value: ${{ jobs.approval.outputs.protected_attempt }}
       target_branch:
         description: Effective PR target (the release root for a stacked PR)
         value: ${{ jobs.approval.outputs.target_branch }}
@@ -41,6 +59,10 @@ jobs:
       approval-label: ${{ inputs.label }}
       cooldown-attempt: ${{ steps.cooldown.outcome == 'success' && github.run_attempt || '' }}
       sha: ${{ steps.policy.outputs.sha }}
+      source_branch: ${{ steps.policy.outputs.source_branch }}
+      protected_branch: ${{ steps.policy.outputs.protected_branch }}
+      protected_sha: ${{ steps.policy.outputs.protected_sha }}
+      protected_attempt: ${{ github.run_attempt }}
       target_branch: ${{ steps.policy.outputs.target_branch }}
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +76,9 @@ jobs:
         env:
           WORKLOAD_LABEL: ${{ inputs.label }}
           CANDIDATE_REF: ${{ inputs.ref }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          DISPATCH_TARGET: ${{ inputs.dispatch_target }}
+          CALLER_WORKFLOW: ${{ github.workflow_ref }}
           ALLOW_RELEASE_TARGET: ${{ inputs.allow_release_target }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
           PPU_CI_ALLOWED_DISPATCH_BOTS: ${{ vars.PPU_CI_ALLOWED_DISPATCH_BOTS }}
@@ -65,11 +90,17 @@ jobs:
               context,
               label: process.env.WORKLOAD_LABEL,
               ref: process.env.CANDIDATE_REF,
+              sourceBranch: process.env.SOURCE_BRANCH,
+              dispatchTarget: process.env.DISPATCH_TARGET,
+              callerWorkflow: process.env.CALLER_WORKFLOW,
               allowReleaseTarget: process.env.ALLOW_RELEASE_TARGET === "true",
               workflowSha: process.env.WORKFLOW_SHA,
               allowedDispatchBots: process.env.PPU_CI_ALLOWED_DISPATCH_BOTS || '',
             });
             core.setOutput('sha', res.sha);
+            core.setOutput('source_branch', res.sourceBranch || '');
+            core.setOutput('protected_branch', res.approved && res.protectedTarget ? res.protectedBranch : '');
+            core.setOutput('protected_sha', res.approved && res.protectedTarget ? res.sha : '');
             core.setOutput('target_branch', res.targetBranch || '');
             return res.approved;
       - name: Check PPU rerun cooldown

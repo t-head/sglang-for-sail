@@ -8,6 +8,8 @@ export SCRIPT_DIR
 # Only the trusted branch publisher needs the read-only branch lookup token.
 ref_lookup_token=${PPU_CI_REF_TOKEN:-}
 unset PPU_CI_REF_TOKEN
+# Only the trusted cache component may identify this launch's exports.
+unset PPU_CI_CACHE_INVOCATION
 subcmd=${1:-}
 if [[ $# -ne 1 ]] || [[ "$subcmd" != "--prepare" && "$subcmd" != "--finalize" ]]; then
     echo "::error::Usage: run_recipe_cluster.sh --prepare|--finalize" >&2
@@ -499,6 +501,7 @@ payload = {
     "expected_image_repo": os.environ.get("EXPECTED_IMAGE_REPO", ""),
     "expected_image_digest": os.environ.get("EXPECTED_IMAGE_DIGEST", ""),
     "deepgemm_seed_publish": os.environ.get("deepgemm_seed_publish", ""),
+    "cache_invocation": os.environ.get("PPU_CI_CACHE_INVOCATION", ""),
     "recipe_tree_sha256": os.environ.get("RECIPE_TREE_SHA256", ""),
     "scratch_root": os.environ.get("PPU_CI_K8S_HOST_SCRATCH_ROOT", ""),
     "has_scratch_root": "PPU_CI_K8S_HOST_SCRATCH_ROOT" in os.environ,
@@ -651,7 +654,6 @@ PY
     PPU_CI_WORKER_ARTIFACT_DIR="${pod_root%/}/${raw##*/}"
     export PPU_CI_WORKER_ARTIFACT_DIR
     [[ "$raw" != *[,:[:cntrl:]]* && "$PPU_CI_WORKER_ARTIFACT_DIR" != *[,:[:cntrl:]]* ]] || exit 2
-    INPUT_HOST_VOLUMES="$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
     case "$mode" in
         fast_sanity|model_sanity|e2e_perf|light_perf|unit_test)
             export PPU_CI_BOARD="${PPU_CI_BOARD:-ZW-M890P}"
@@ -769,7 +771,7 @@ PY
             PPU_CI_RECIPE_IMAGE_KEY=$(jq -er '.image_key' <<< "$resolved_image_json")
             [[ "$PPU_CI_RECIPE_IMAGE_KEY" =~ ^[0-9a-f]{64}$ ]]
             [[ "${PPU_CI_JIT_ROOT:?}" == /* && "$PPU_CI_JIT_ROOT" != *[:,$'\r\n']* ]]
-            INPUT_HOST_VOLUMES+=",$PPU_CI_JIT_ROOT:/recipe-jit"
+            INPUT_HOST_VOLUMES="$PPU_CI_JIT_ROOT:/recipe-jit"
             export PPU_CI_RECIPE_IMAGE_KEY RECIPE_NNODES WORKER_POD_COUNT
             export EXPECTED_IMAGE_REPO EXPECTED_IMAGE_DIGEST
             phase wheel_verification
@@ -824,10 +826,21 @@ PY
         export INPUT_COMMAND="exec bash /workspace/source/scripts/ci/ppu/run_recipe_pod.sh"
     fi
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
-    if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
+    if [[ -n "${PPU_CI_OPERATOR_CACHE_ROOT:-}" && "${PPU_CI_DEEPGEMM_PODS:-}" == true &&
+          "$mode" =~ ^(fast_sanity|model_sanity|light_perf|e2e_perf)$ ]] &&
+        ! python3 -I -B "$SCRIPT_DIR/prepare_deepgemm_maintenance.py" --check; then
+        # Without a cleanup image, never create NAS scratch or fall back to branch seeds.
+        echo "::warning::No pinned cache maintenance image. Using Pod-local JIT only." >&3
+        INPUT_HOST_VOLUMES=""
+        INPUT_COMMAND="mkdir -p /recipe-jit && $INPUT_COMMAND"
+    elif [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
     fi
+
+    # Cache preparation can replace the default JIT mount. Always append the
+    # validated per-job evidence mount after that replacement.
+    export INPUT_HOST_VOLUMES="${INPUT_HOST_VOLUMES:+$INPUT_HOST_VOLUMES,}$raw:$PPU_CI_WORKER_ARTIFACT_DIR:rw"
 
     USER_ENV_JSON=$(python3 -I -B - <<'PY'
 import json
@@ -910,6 +923,7 @@ PY
     export USER_ENV_JSON
     EXTRA_ENV=$(jq -r 'to_entries | map("\(.key)=\(.value)") | join(",")' <<< "$USER_ENV_JSON")
 
+    [[ -z "${PPU_CI_CACHE_INVOCATION:-}" || "$PPU_CI_CACHE_INVOCATION" =~ ^[0-9a-f]{32}$ ]] || exit 2
     # Persist finalized cleanup state BEFORE deleting .ppu-infra or emitting ready output.
     export PREPARE_COMPLETED=true JOB_NAME="" SOURCE_STAGE_DIR=""
     write_cleanup_state true
@@ -965,6 +979,7 @@ PY
         printf 'dmesg_policy=%s\n' "$INPUT_DMESG_POLICY"
         printf 'log_dir=%s\n' "$log_dir"
         printf 'container_options<<%s\n%s\n%s\n' "$_delim" "$CONTAINER_OPTIONS" "$_delim"
+        printf 'cache_invocation=%s\n' "${PPU_CI_CACHE_INVOCATION:-}"
         printf 'ready=true\n'
     } >> "$GITHUB_OUTPUT"
     exit 0
@@ -1007,6 +1022,7 @@ fields = {
     "EXPECTED_IMAGE_REPO": str(doc.get("expected_image_repo", "")),
     "EXPECTED_IMAGE_DIGEST": str(doc.get("expected_image_digest", "")),
     "deepgemm_seed_publish": str(doc.get("deepgemm_seed_publish", "")),
+    "PPU_CI_CACHE_INVOCATION": str(doc.get("cache_invocation", "")),
     "RECIPE_TREE_SHA256": str(doc.get("recipe_tree_sha256", "")),
     "EXEC_TIMEOUT_MINUTES": str(doc.get("exec_timeout_minutes", "")),
     "QUEUE_TIMEOUT_MINUTES": str(doc.get("queue_timeout_minutes", "")),
