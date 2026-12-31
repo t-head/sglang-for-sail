@@ -364,6 +364,24 @@ def _supports_fp4_recv_stats() -> bool:
         return False
 
 
+def _should_start_shared_gate_up_first(moe, hidden_states, forward_batch) -> bool:
+    return (
+        _is_sail
+        and _device_sm == 89
+        and envs.SGLANG_EXPERIMENT_PPU_VERIFY_SHARED_GATE_UP_FIRST.get()
+        and forward_batch is not None
+        and forward_batch.forward_mode.is_target_verify()
+        and forward_batch.spec_algorithm is not None
+        and forward_batch.spec_algorithm.is_dspark()
+        and not moe.topk.is_draft
+        and _mega_moe_mma_type(moe.experts) == "mxf4xmxf4"
+        and moe.shared_experts is not None
+        and not getattr(moe.shared_experts, "_enable_nvfp4_gemm_swiglu_fusion", False)
+        and moe.accepts_ppu_mhc_shared_fp8_input()
+        and should_use_mega_gate(moe, hidden_states, forward_batch)
+    )
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -390,14 +408,30 @@ def forward_mega_moe(
         and mega_moe_mma_type(moe.experts) != SM80_INT8_MMA_TYPE
     )
 
+    shared_gate_up_done = None
     if fork_mega_moe:
         current_stream = torch.cuda.current_stream()
-        moe.alt_stream.wait_stream(current_stream)
+        if not fused_shared and _should_start_shared_gate_up_first(
+            moe, hidden_states, forward_batch
+        ):
+            shared_gate_up_done = torch.cuda.Event()
+        else:
+            moe.alt_stream.wait_stream(current_stream)
         mega_stream_ctx = torch.cuda.stream(moe.alt_stream)
     else:
         mega_stream_ctx = nullcontext()
 
-    shared_output = None if fused_shared else moe._forward_shared_experts(hidden_states)
+    if shared_gate_up_done is not None:
+        shared_output = moe._forward_shared_experts(
+            hidden_states, gate_up_done=shared_gate_up_done
+        )
+        # Keep SwiGLU and DownProj independent of the routed stream. The final
+        # join below still protects both results before the shared add.
+        moe.alt_stream.wait_event(shared_gate_up_done)
+    else:
+        shared_output = (
+            None if fused_shared else moe._forward_shared_experts(hidden_states)
+        )
 
     with mega_stream_ctx, _record_mega_moe_recv_counts(moe) as eplb_load_row:
         y = _run_mega_routed(
