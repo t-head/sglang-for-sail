@@ -6978,6 +6978,9 @@ class Scheduler(
     def handle_shutdown(self, recv_req: ShutdownReq):
         # Break the event loop; the finally in run_scheduler_process releases resources.
         self.gracefully_exit = True
+        logger.info("[shutdown] scheduler received ShutdownReq")
+        # Capture stalled ranks before the tokenizer's 15s grace period runs out.
+        faulthandler.dump_traceback_later(10, repeat=False, exit=False)
         return None
 
     def handle_peer_shutdown(self) -> None:
@@ -6985,6 +6988,7 @@ class Scheduler(
         # gather; leave at the same step boundary as it, before the next gather.
         logger.info("Scheduler exiting with its DP peers: a peer honored ShutdownReq")
         self.gracefully_exit = True
+        faulthandler.dump_traceback_later(10, repeat=False, exit=False)
 
     def configure_logging(self, recv_req: ConfigureLoggingReq):
         if recv_req.log_level is not None:
@@ -7187,6 +7191,7 @@ def run_scheduler_process(
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
+        logger.info("[shutdown] event loop returned")
 
     except Exception:
         logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
@@ -7206,6 +7211,7 @@ def run_scheduler_process(
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()
+            logger.info("[shutdown] metrics stopped")
             # Stop the async D2H copy worker thread if any.
             if scheduler.async_d2h_worker is not None:
                 scheduler.async_d2h_worker.shutdown()
@@ -7213,10 +7219,15 @@ def run_scheduler_process(
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
+                logger.info("[shutdown] releasing host resources")
                 scheduler.release_host_resources()
+                logger.info("[shutdown] host resources released")
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
+                logger.info("[shutdown] starting distributed abort")
                 abort_distributed_environment()
+                logger.info("[shutdown] distributed abort returned")
+                faulthandler.cancel_dump_traceback_later()
 
     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
     if hit_exception:

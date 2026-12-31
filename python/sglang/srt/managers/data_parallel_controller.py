@@ -45,6 +45,7 @@ from sglang.srt.managers.io_struct import (
     BlockReqInput,
     ElasticScaleUpdateReq,
     ProfileReq,
+    ShutdownReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     sock_recv,
@@ -272,10 +273,14 @@ class DataParallelController:
                 sock_send(worker, obj)
 
     def send_control_message(self, obj):
+        if isinstance(obj, ShutdownReq):
+            logger.info("[shutdown] DP controller received ShutdownReq")
         for i in self._active_workers[:: self.control_message_step]:
             worker = self.workers[i]
             if worker is not None:
                 sock_send(worker, obj)
+                if isinstance(obj, ShutdownReq):
+                    logger.info("[shutdown] forwarded to DP worker %d", i)
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
         if len(ranks.status) != self.max_dp_size:
