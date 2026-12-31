@@ -3340,6 +3340,55 @@ class RunEvidenceTest(unittest.TestCase):
                     self.assertFalse(result["private_retention"])
                 validate(result)
 
+    def test_cache_evidence_is_bound_to_the_trusted_prepare_invocation(self):
+        invocation = "a" * 32
+        stale = "b" * 32
+        record = fast_result()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                PPU_CI_SOURCE_SHA=record["source_sha"],
+                MODEL_KEY=record["model"],
+                TIER=record["tier"],
+                PPU_CI_BOARD="ZW-M890P",
+                PPU_CI_CACHE_INVOCATION=invocation,
+            ),
+        ):
+            root = Path(tmp)
+            artifact = root / "recipe.json"
+            summary = root / "summary"
+            console = io.StringIO()
+            for worker_id in (invocation, stale):
+                with self.assertRaises(ValueError):
+                    publish(
+                        dict(record, cache_invocation=worker_id),
+                        artifact,
+                        summary,
+                        console,
+                    )
+            self.assertFalse(artifact.exists())
+            publish(record, artifact, summary, console)
+            evidence = json.loads(artifact.read_text())
+            self.assertEqual(evidence, dict(record, cache_invocation=invocation))
+            for bad in ("", "a" * 31, "a" * 33, "../bad", None):
+                with self.assertRaises(ValueError):
+                    validate(dict(record, cache_invocation=bad))
+            with (
+                patch.object(
+                    sys, "argv", ["recipe_publish.py", "--verify-only", str(artifact)]
+                ),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(publish_recipe(), 0)
+                os.environ["PPU_CI_CACHE_INVOCATION"] = stale
+                self.assertEqual(publish_recipe(), 1)
+                artifact.write_text(json.dumps(record))
+                self.assertEqual(publish_recipe(), 1)
+                # Historical read-only workflows have no cache invocation.
+                del os.environ["PPU_CI_CACHE_INVOCATION"]
+                self.assertEqual(publish_recipe(), 0)
+
     def test_fast_evidence_accepts_direct_full_and_previous_fallback(self):
         result = fast_result()
         validate(result)
@@ -13605,6 +13654,15 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
             fields = _parse_github_output(output)
             worker = _parse_extra_env(fields["extra_env"])
             self.assertEqual(worker["PPU_CI_DEEPGEMM_SEED_MODE"], "shared_update")
+            invocation = fields["cache_invocation"]
+            self.assertRegex(invocation, r"^[0-9a-f]{32}$")
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/INVOCATION").read_text().strip(), invocation
+            )
+            context = Path(env["RUNNER_TEMP"]) / "ppu-cluster-context.json"
+            self.assertEqual(
+                json.loads(context.read_text())["cache_invocation"], invocation
+            )
             *scratch, evidence = fields["host_volumes"].split(",")
             names = env["PPU_CI_OPERATOR_CACHES"].split(",")
             # The shared component can also bind a child of this case's
