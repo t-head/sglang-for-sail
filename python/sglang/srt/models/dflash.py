@@ -1402,6 +1402,24 @@ class DFlashDraftModel(nn.Module):
             for layer in self.layers
         )
 
+    @property
+    def supports_pre_gather_target_hidden_projection(self) -> bool:
+        """Whether ``project_target_hidden`` is purely token-local (no TP
+        collectives), so a target model with sequence-parallel residuals can
+        project each rank's token shard before a single ``1xH`` gather."""
+        if self.fc_tp_columns is not None:
+            return False
+        if (
+            not self.quantizable
+            and self.shards_context_fc
+            and muse_gfx95_like
+            and get_parallel().tp_size > 1
+            and not get_parallel().attn_dp_enabled
+            and self.fc.out_features % get_parallel().tp_size == 0
+        ):
+            return False
+        return True
+
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
         expected = self.target_hidden_width

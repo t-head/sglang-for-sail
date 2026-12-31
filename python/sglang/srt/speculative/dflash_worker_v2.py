@@ -1,4 +1,5 @@
 import functools
+import inspect
 import logging
 import math
 import os
@@ -598,6 +599,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    _target_hidden_projection_enabled: bool = False
     _selector_sampler_cls = _SelectorDraftSampler
 
     @property
@@ -925,6 +927,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
         self._logged_aux_graph_mismatch = False
+        self._target_hidden_projection_enabled = False
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
             is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
@@ -1220,6 +1223,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tp_context(self.draft_parallel_layout),
         ):
             self._draft_worker.init_attention_backends()
+        self._target_hidden_projection_enabled = (
+            self._configure_target_hidden_projection()
+        )
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._need_mamba_verify_commit = mambaish_config(
@@ -1239,6 +1245,64 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"{type(target_attn_backend).__name__} does not support; use "
                 "SGLANG_RAGGED_VERIFY_MODE=cap-accept or static."
             )
+
+    @staticmethod
+    def _setter_accepts_kwarg(setter, name: str) -> bool:
+        params = inspect.signature(setter).parameters
+        return name in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _configure_target_hidden_projection(self) -> bool:
+        split_fn = getattr(type(self), "_split_target_hidden", None)
+        if split_fn is not None and split_fn is not DFlashWorkerV2._split_target_hidden:
+            return False
+        draft_model = self.draft_model
+        if not getattr(
+            draft_model, "supports_pre_gather_target_hidden_projection", False
+        ):
+            return False
+        target_model = self.target_worker.model_runner.model
+        setter = getattr(target_model, "set_dspark_target_hidden_projector", None)
+        predicate = getattr(target_model, "should_project_dspark_target_hidden", None)
+        if setter is None or predicate is None:
+            return False
+        project_decode = self._megakernel_dflash_runtime is None
+        kwargs = {"num_context_features": int(draft_model.num_context_features)}
+        if DFlashWorkerV2._setter_accepts_kwarg(setter, "project_decode"):
+            kwargs["project_decode"] = project_decode
+        if DFlashWorkerV2._setter_accepts_kwarg(setter, "projected_width"):
+            draft_hidden = getattr(
+                getattr(draft_model, "config", None), "hidden_size", None
+            )
+            if draft_hidden is None:
+                fc = getattr(draft_model, "fc", None)
+                draft_hidden = getattr(fc, "out_features", None)
+            if draft_hidden is not None:
+                kwargs["projected_width"] = int(draft_hidden)
+        enabled = bool(setter(draft_model.project_target_hidden, **kwargs))
+        if enabled and self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH target-hidden projection runs before sequence-parallel "
+                "gather (project_decode=%s).",
+                project_decode,
+            )
+        return enabled
+
+    def _is_target_hidden_projected(
+        self,
+        *,
+        forward_mode: ForwardMode,
+        capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.FULL,
+    ) -> bool:
+        if not self._target_hidden_projection_enabled:
+            return False
+        return bool(
+            self.target_worker.model_runner.model.should_project_dspark_target_hidden(
+                forward_mode=forward_mode,
+                capture_hidden_mode=capture_hidden_mode,
+            )
+        )
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
@@ -2792,7 +2856,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         running = int(target_runner.max_running_requests)
         buckets = [bs for bs in decode_bs if bs < running]
         buckets.append(next((bs for bs in decode_bs if bs >= running), decode_bs[-1]))
-        projected = self.draft_model.fc_tp_columns is not None
+        decode_pre_projected = self._is_target_hidden_projected(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+        projected = self.draft_model.fc_tp_columns is not None or decode_pre_projected
         width = self.draft_model.target_hidden_width
         hidden_dtype = target_runner.dtype
         if projected:
@@ -2848,6 +2916,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         commit_lens: torch.Tensor,
         swa_cache_loc: Optional[torch.Tensor] = None,
         corrector_locs: Optional[torch.Tensor] = None,
+        projected: bool = False,
     ) -> None:
         runner = self._aux_graph_runner
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
@@ -2859,15 +2928,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
                 swa_cache_loc=swa_cache_loc,
+                projected=projected,
                 corrector_locs=corrector_locs,
             )
             return
         # A TP-split fc all-reduces, so project on the main stream in program order;
         # the aux graph may replay on a side stream beside other collectives.
-        projected = self.draft_model.fc_tp_columns is not None
-        if projected:
+        if not projected and self.draft_model.fc_tp_columns is not None:
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.draft_model.project_target_hidden(target_hidden)
+            projected = True
         bs = int(cache_loc_2d.shape[0])
         if not runner.can_run_graph(bs, target_hidden):
             # Past the largest bucket the target decode is eager too.
@@ -3501,6 +3571,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_hidden, extra_hidden = self._split_target_hidden(
                 logits_output.hidden_states
             )
+            target_hidden_is_projected = self._is_target_hidden_projected(
+                forward_mode=batch.forward_mode,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+            )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
@@ -3513,6 +3587,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=target_hidden_is_projected,
                 corrector_locs=(
                     self.corrector_context.extend_locs(
                         batch,
@@ -4229,6 +4304,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             if ring_block_locs is not None
             else self._draft_write_ids(iteration_ids)
         )
+        target_hidden_is_projected = self._is_target_hidden_projected(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
         self._append_target_hidden_decode(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -4249,6 +4328,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 if ring_block_locs is not None
                 else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
             ),
+            projected=target_hidden_is_projected,
         )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
