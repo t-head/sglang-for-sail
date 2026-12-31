@@ -15,6 +15,7 @@ import operator_snapshot as snapshot
 
 TIERS = {"fast_sanity", "model_sanity", "light_perf", "e2e_perf"}
 BOARDS = {"ZW-M890P", "OAM-810E"}
+INVOCATION = re.compile("[0-9a-f]{32}")
 PLAN = Path(".deepgemm-maintenance.json")
 
 
@@ -136,12 +137,15 @@ def approved(plan, matrix, evidence):
         if not record.is_file():
             continue
         row = json.loads(snapshot.regular(record).read_bytes())
+        invocation = row.get("cache_invocation")
         if not (
             row.get("outcome") == "pass"
             and row.get("source_sha") == plan["source"]
             and row.get("tier") == tier
             and row.get("model") == model
             and row.get("board", "ZW-M890P") == board
+            and isinstance(invocation, str)
+            and INVOCATION.fullmatch(invocation)
             and re.fullmatch("@sha256:[0-9a-f]{64}", row.get("runtime_image", ""))
         ):
             continue
@@ -157,7 +161,9 @@ def approved(plan, matrix, evidence):
             ]
         for rank in range(count):
             for name in suffixes:
-                cases.append((board, model, rank, name))
+                cases.append(
+                    (board, model, rank, name, invocation, row["runtime_image"][1:])
+                )
     return cases
 
 
@@ -205,21 +211,35 @@ def publish(plan):
     # Keep the approved case order for overlapping keys within this attempt.
     by_operator = {}
     failed = 0
-    for board, model, rank, name in plan["cases"]:
+    for board, model, rank, name, invocation, image in plan["cases"]:
         require(
             type(rank) is int
             and 0 <= rank < 128
+            and INVOCATION.fullmatch(invocation)
+            and snapshot.IMAGE.fullmatch(image)
             and (not name or re.fullmatch("[a-z0-9][a-z0-9_-]{0,127}", name)),
             "invalid case",
         )
+        relative = Path("exports") / invocation / f"rank-{rank}" / name
+        # All libraries share the first mount's exclusive reservation. A
+        # duplicate worker cannot authorize a previous worker's files.
+        slot = case_path(next(iter(bases.values())), board, model) / relative
+        if slot.resolve() != slot or not slot.is_dir():
+            continue
+        try:
+            (slot / ".duplicate").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            print("Duplicate operator worker. Skipping ambiguous exports.", flush=True)
+            continue
         for op, root in roots.items():
-            folder = case_path(bases[op], board, model) / "exports" / f"rank-{rank}"
-            delta = folder / name / op.name
+            delta = case_path(bases[op], board, model) / relative / op.name
             if not os.path.lexists(delta / "BUILD"):
                 continue
             try:
                 require(not os.access(delta, os.W_OK), "unsafe export mount")
-                store = cache.export_store(delta, root, board, op)
+                store = cache.export_store(delta, root, board, op, image=image)
                 batches = by_operator.setdefault(op, {})
                 if store not in batches:
                     batches[store] = writer.Batch(store, op)

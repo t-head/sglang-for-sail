@@ -60,11 +60,31 @@ deepgemm_worker_prepare() {
             local -a operators
             IFS=, read -r -a operators < "$source_dir/.ppu-deepgemm-seed/OPERATORS" || return 1
             cache_parent=/recipe-jit
-            cache_export="$cache_parent/exports/rank-$rank${1:+/$1}"
             for op in "${operators[@]}"; do
                 case "$op" in deepgemm|rtc|triton|flashinfer|tilelang) ;; *) return 1 ;; esac
                 [[ -d "$cache_parent/$op" && ! -L "$cache_parent/$op" ]] || return 1
             done
+            local invocation="" slot
+            export PPU_CI_FLASHINFER_IMAGE=""
+            if [[ -f "$source_dir/.ppu-deepgemm-seed/IMAGE" ]]; then
+                read -r PPU_CI_FLASHINFER_IMAGE < "$source_dir/.ppu-deepgemm-seed/IMAGE" || return 1
+            fi
+            if [[ "$seed_mode" == shared_update ]]; then
+                read -r invocation < "$source_dir/.ppu-deepgemm-seed/INVOCATION" || return 1
+                [[ "$invocation" =~ ^[0-9a-f]{32}$ ]] || return 1
+                cache_export="$cache_parent/exports/$invocation/rank-$rank${1:+/$1}"
+                # Reserve before running, even if this worker exports zero keys.
+                # A second execution under the same launch receipt invalidates
+                # the entire rank/case, including any earlier successful exports.
+                slot="$cache_parent/${operators[0]}/${cache_export#"$cache_parent"/}"
+                mkdir -p -- "${slot%/*}" || return 1
+                if ! mkdir -- "$slot" 2>/dev/null; then
+                    [[ -d "$slot" && ! -L "$slot" ]] || return 1
+                    mkdir -- "$slot/.duplicate" 2>/dev/null || [[ -d "$slot/.duplicate" ]] || return 1
+                    seed_mode=shared
+                    echo 'Duplicate operator worker. Skipping cache publication.' >&2
+                fi
+            fi
             cache_work=$(_deepgemm_pod_workdir "$cache_parent" "$rank${1:+-$1}" "${operators[@]}") || return 1
             for op in "${operators[@]}"; do
                 work="$cache_parent/$op/${cache_work##*/}"
@@ -147,10 +167,11 @@ deepgemm_worker_prepare() {
 }
 
 deepgemm_worker_run() {
-    python3 -I -B "$_deepgemm_component/worker.py" "$@" || return $?
+    local workload_rc=0
+    python3 -I -B "$_deepgemm_component/worker.py" "$@" || workload_rc=$?
     local -a export_args=(export)
-    # Put the private workspace back before scanning for new keys. Leave
-    # shared files and the other workers' scratch untouched.
+    # Release the build path even on failure so later cases can claim it.
+    # Leave shared files and the other workers' scratch untouched.
     if [[ -n "${flashinfer_relocated:-}" ]]; then
         local native="${flashinfer_relocated%/*}/offline/native"
         if mv -T -- "$native/flashinfer" "$flashinfer_relocated/cache"; then
@@ -161,6 +182,9 @@ deepgemm_worker_run() {
             echo 'FlashInfer workspace move failed. Skipping FlashInfer export.' >&2
             export_args+=(--skip-flashinfer)
         fi
+    fi
+    if (( workload_rc != 0 )); then
+        return "$workload_rc"
     fi
     if [[ "$seed_mode" == shared_update ]]; then
         python3 -I -B "$_deepgemm_component/operator_cache.py" "${export_args[@]}" \

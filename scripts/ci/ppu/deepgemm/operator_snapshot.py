@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_cache import DirectoryCache, FlashInfer, TileLang, Triton
 
 REVISION = re.compile(r"v[0-9]{12}")
+IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 KEY = re.compile(r"kernel\.[a-zA-Z0-9_.-]+\.[0-9a-f]{32}")
 BINARIES = {"kernel.cubin", "kernel.hgbin"}
 
@@ -122,13 +123,19 @@ OPERATORS = {op.name: op for op in (DeepGEMM, RTC, Triton, FlashInfer, TileLang)
 
 
 def namespace(
-    root: Path, sdk: str, version: str | None, board: str, op=DeepGEMM
+    root: Path, sdk: str, version: str | None, board: str, op=DeepGEMM, *, image=None
 ) -> Path:
     fields = (*op.versions(sdk, version), board)
     for part in fields:
         if not part or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", part):
             raise ValueError("invalid operator compatibility field")
     path = root.joinpath("v1", *fields)
+    if op is FlashInfer:
+        if not IMAGE.fullmatch(image or ""):
+            raise ValueError("FlashInfer requires a pinned runtime image")
+        path = path / "images" / image.removeprefix("sha256:")
+    elif image is not None:
+        raise ValueError("only FlashInfer uses an image namespace")
     if not root.is_absolute() or path.resolve() != path:
         raise ValueError("expected a canonical snapshot root")
     return path
@@ -221,12 +228,20 @@ def current(store: Path) -> str:
     return target[10:]
 
 
-def manifest_index(store: Path, revision: str, op) -> tuple[Path, dict]:
+def manifest_index(
+    store: Path, revision: str, op, *, expected_digest=None
+) -> tuple[Path, dict]:
     """Read validated keys and digests without walking the kernel directories."""
     if not REVISION.fullmatch(revision):
         raise ValueError("invalid operator revision")
     path = directory(directory(store / "snapshots") / revision)
-    entries = json.loads(regular(path / "manifest.json").read_bytes())
+    data = regular(path / "manifest.json").read_bytes()
+    if (
+        expected_digest is not None
+        and hashlib.sha256(data).hexdigest() != expected_digest
+    ):
+        raise ValueError("offline seed manifest mismatch")
+    entries = json.loads(data)
     if not isinstance(entries, dict) or not entries:
         raise ValueError("empty operator snapshot")
     for key, files in entries.items():
@@ -239,6 +254,33 @@ def manifest_index(store: Path, revision: str, op) -> tuple[Path, dict]:
     if op is RTC:
         RTC.check_sdk(store, entries)
     return directory(path / "cache"), entries
+
+
+def flashinfer_seed(store: Path):
+    """Bootstrap only from the exact offline revision built in this image."""
+    if store.parent.name != "images" or not re.fullmatch("[0-9a-f]{64}", store.name):
+        return None
+    legacy = store.parent.parent
+    try:
+        revision = current(legacy)
+        path = directory(directory(legacy / "snapshots") / revision)
+        seed = json.loads(regular(path / "seed.json").read_bytes())
+    except FileNotFoundError:
+        return None
+    # Older incremental snapshots have no verified per-image provenance.
+    expected = {
+        "operator": FlashInfer.name,
+        "sdk": legacy.parent.parent.name,
+        "version": legacy.parent.name,
+        "board": legacy.name,
+        "image": "sha256:" + store.name,
+    }
+    if not isinstance(seed, dict) or any(seed.get(k) != v for k, v in expected.items()):
+        return None
+    checksum = seed.get("manifest_sha256")
+    if not isinstance(checksum, str) or not re.fullmatch("[a-f0-9]{64}", checksum):
+        return None
+    return manifest_index(legacy, revision, FlashInfer, expected_digest=checksum)
 
 
 def verify_links(cache: Path, entries: dict, op) -> None:
@@ -258,7 +300,9 @@ def restore(store: Path, private: Path, op=DeepGEMM) -> int:
     return len(restore_entries(store, private, op))
 
 
-def restore_entries(store: Path, private: Path, op=DeepGEMM) -> dict:
+def restore_entries(
+    store: Path, private: Path, op=DeepGEMM, *, allow_missing=False
+) -> dict:
     """Never write to the mount. Retry if retention overtakes a slow copy."""
     private.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory(private)
@@ -266,8 +310,17 @@ def restore_entries(store: Path, private: Path, op=DeepGEMM) -> dict:
         raise ValueError("private cache already exists")
     for attempt in range(2):
         try:
-            revision = current(store)
-            source, entries = manifest(store, revision, op)
+            try:
+                revision = current(store)
+            except FileNotFoundError:
+                seed = flashinfer_seed(store) if op is FlashInfer else None
+                if seed is None:
+                    if allow_missing:
+                        return {}
+                    raise
+                source, entries = seed
+            else:
+                source, entries = manifest(store, revision, op)
             with tempfile.TemporaryDirectory(dir=private) as tmp:
                 staged = Path(tmp) / "cache"
 
@@ -329,6 +382,7 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--operator", choices=OPERATORS, default="deepgemm")
     cli.add_argument("--version", help="Exact library build (omit only for RTC)")
     cli.add_argument("--board", required=True)
+    cli.add_argument("--image", help="Pinned runtime sha256 digest (FlashInfer only)")
     return cli
 
 
@@ -339,7 +393,9 @@ if __name__ == "__main__":
     op = OPERATORS[args.operator]
     try:
         count = restore(
-            namespace(args.root, args.sdk, args.version, args.board, op),
+            namespace(
+                args.root, args.sdk, args.version, args.board, op, image=args.image
+            ),
             args.private,
             op,
         )

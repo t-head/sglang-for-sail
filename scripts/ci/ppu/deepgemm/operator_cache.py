@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,15 +42,23 @@ def runtime_build(op):
     if not sdk:
         raise ValueError("unrecognized SAIL SDK build")
     library = version(op.package) if op.package else None
-    return "".join(f"{v}\n" for v in op.versions(sdk[1], library))
+    fields = op.versions(sdk[1], library)
+    if op is snapshot.FlashInfer:
+        # The pinned image identifies the SDK headers and toolchain even
+        # when a rebuild preserved package versions, paths and mtimes.
+        fields = (*fields, os.environ["PPU_CI_FLASHINFER_IMAGE"])
+    return "".join(f"{v}\n" for v in fields)
 
 
 def store_for(root, build, board, op):
     fields = build.splitlines()
+    image = fields.pop() if op is snapshot.FlashInfer and fields else None
     if len(fields) != (2 if op.package else 1):
         raise ValueError("unexpected operator build metadata")
     sdk, *libraries = fields
-    return snapshot.namespace(root, sdk, libraries[0] if libraries else None, board, op)
+    return snapshot.namespace(
+        root, sdk, libraries[0] if libraries else None, board, op, image=image
+    )
 
 
 def configure_rtc(private: Path):
@@ -107,19 +116,33 @@ def seed_shared(root, target, baseline, op):
         raise PermissionError("writable worker snapshot store")
     if not os.access(mount, os.R_OK | os.X_OK):
         raise PermissionError("unreadable worker snapshot store")
-    try:
-        (store / "current").lstat()
-    except FileNotFoundError:
-        count = 0
-        entries = []
-    else:
-        entries = sorted(snapshot.restore_entries(store, target, op))
-        count = len(entries)
+    entries = sorted(snapshot.restore_entries(store, target, op, allow_missing=True))
     # Retention can collect the revision before this worker finishes.
     baseline.mkdir(mode=0o700, parents=True)
     (baseline / "CURRENT").write_text("\n".join(entries))
     (baseline / "BUILD").write_text(build)
-    print(f"{op.label} snapshot restored_keys={count}", flush=True)
+    print(f"{op.label} snapshot restored_keys={len(entries)}", flush=True)
+
+
+def copy_delta_key(cache, pending, op, key, files):
+    dest = pending / "cache" / op.folder(key)
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        origin = snapshot.entry_dir(cache, op, key)
+        for name in files:
+            snapshot.copy_artifact(origin / name, dest / name, files, op)
+        if op is snapshot.Triton:
+            # Check child references on the staged copy before admitting a
+            # group. The trusted publisher repeats this check independently.
+            op.relocate(dest, None, files)
+    except (ValueError, FileNotFoundError):
+        # Native keys own their entire directory. Never remove a shared
+        # chip directory (RTC) or mask storage and permission failures.
+        if not issubclass(op, snapshot.DirectoryCache):
+            raise
+        shutil.rmtree(dest)
+        return False
+    return True
 
 
 def export_delta(source, target, baseline, op):
@@ -137,37 +160,44 @@ def export_delta(source, target, baseline, op):
         added = {
             k: files for k, files in op.scan(cache, strict=False) if k not in previous
         }
-    print(f"{op.label} shared export_keys={len(added)}", flush=True)
     if not added:
+        print(f"{op.label} shared export_keys=0", flush=True)
         return
     target.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
         pending = Path(tmp) / "export"
         pending.mkdir()
         (pending / "BUILD").write_text(build)
-        for key, files in added.items():
-            folder = op.folder(key)
-            dest = pending / "cache" / folder
-            dest.mkdir(parents=True, exist_ok=True)
-            for name in files:
-                snapshot.copy_artifact(cache / folder / name, dest / name, files, op)
-        pending.rename(target)
+        exported = sum(
+            copy_delta_key(cache, pending, op, key, files)
+            for key, files in added.items()
+        )
+        if skipped := len(added) - exported:
+            print(f"{op.label} skipped {skipped} incomplete cache entries", flush=True)
+        if exported:
+            pending.rename(target)
+    print(f"{op.label} shared export_keys={exported}", flush=True)
 
 
-def export_store(source, root, board, op):
+def export_store(source, root, board, op, *, image=None):
     if source.resolve() != source:
         raise ValueError("invalid export path")
     build = snapshot.regular(snapshot.directory(source) / "BUILD")
     if build.stat().st_size > 512:
         raise ValueError("oversize build metadata")
-    return store_for(root, build.read_text(), board, op)
+    metadata = build.read_text()
+    if op is snapshot.FlashInfer and metadata.splitlines()[-1:] != [image]:
+        raise ValueError("FlashInfer export does not match the verified runtime")
+    return store_for(root, metadata, board, op)
 
 
 def publish_shared(source, root, board, op):
     # Imported only on the trusted side. Never ship the writer to a worker.
     import publish_operator_snapshot as writer
 
-    store = export_store(source, root, board, op)
+    store = export_store(
+        source, root, board, op, image=os.environ.get("PPU_CI_FLASHINFER_IMAGE")
+    )
     revision = writer.publish(store, source, op)
     print(f"{op.label} publisher verified {revision}", flush=True)
 

@@ -41,6 +41,7 @@ _deepgemm_shared_target() {
 }
 
 deepgemm_prepare() {
+    export PPU_CI_CACHE_INVOCATION=""
     local mode=$1 root=$2
     local scope base_scope="" case_path target fallback="" stage worker_component
     local can_publish=false case_id case_mode seed_mode publish=""
@@ -97,10 +98,16 @@ deepgemm_prepare() {
                 # read-only root and the runner separately mounts recipe evidence.
                 export INPUT_HOST_VOLUMES="$scratch"
                 printf '%s\n' operator-mounts > "$stage/POD" || return 1
+                printf '%s\n' "$EXPECTED_IMAGE_DIGEST" > "$stage/IMAGE" || return 1
             fi
             printf '%s\n' "$operators" > "$stage/OPERATORS" || return 1
             shared_mode=shared
             if shared_target=$(_deepgemm_shared_target); then
+                if [[ "${PPU_CI_DEEPGEMM_PODS:-}" == true ]]; then
+                    # Bind the worker's exports to the trusted launcher receipt.
+                    PPU_CI_CACHE_INVOCATION=$(python3 -I -B -c 'import uuid; print(uuid.uuid4().hex)') || return 1
+                    printf '%s\n' "$PPU_CI_CACHE_INVOCATION" > "$stage/INVOCATION" || return 1
+                fi
                 shared_mode=shared_update
                 publish="shared:$shared_target"
             fi

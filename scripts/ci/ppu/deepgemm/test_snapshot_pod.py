@@ -18,6 +18,7 @@ BOARD = "ZW-M890P"
 MODEL = "model-a"
 SHA = "b" * 40
 DIGEST = "sha256:" + "a" * 64
+INVOCATION = "c" * 32
 
 
 class SnapshotPodTest(unittest.TestCase):
@@ -47,6 +48,7 @@ class SnapshotPodTest(unittest.TestCase):
             tier=tier,
             runtime_image="@" + DIGEST,
             outcome="pass",
+            cache_invocation=INVOCATION,
         )
         row.update(overrides)
         evidence.write_text(json.dumps(row))
@@ -103,6 +105,14 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
                 str(self.cache_root),
             )
             self.assertTrue((ws / ".ppu-deepgemm-seed/POD").is_file())
+            launch = ws / ".ppu-deepgemm-seed/INVOCATION"
+            if expected == "shared_update":
+                self.assertRegex(launch.read_text().strip(), r"^[0-9a-f]{32}$")
+            else:
+                self.assertFalse(launch.exists())
+            self.assertEqual(
+                (ws / ".ppu-deepgemm-seed/IMAGE").read_text().strip(), DIGEST
+            )
             self.assertFalse(self.root.exists())
 
     def test_only_trusted_source_may_request_a_writer(self):
@@ -138,11 +148,17 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
             dict(tier="fast_sanity"),
             dict(board="OAM-810E"),
             dict(runtime_image="latest"),
+            dict(cache_invocation=""),
+            dict(cache_invocation=None),
+            dict(cache_invocation="../invalid"),
             dict(model="another"),
         ):
             self.assertFalse(self.receipt(**row))
         self.matrix["include"][0]["nnodes"] = 2
-        self.assertEqual(self.receipt(), [(BOARD, MODEL, i, "") for i in range(2)])
+        self.assertEqual(
+            self.receipt(),
+            [(BOARD, MODEL, i, "", INVOCATION, DIGEST) for i in range(2)],
+        )
         self.plan["run"] = "42-4"
         self.assertFalse(pod.approved(self.plan, self.matrix, self.work))
 
@@ -151,15 +167,18 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         self.matrix["include"][0]["light_perf_case_ids"] = "prefill decode"
         self.assertEqual(
             self.receipt(case_status={"prefill": True, "decode": False, "other": True}),
-            [(BOARD, MODEL, 0, "prefill")],
+            [(BOARD, MODEL, 0, "prefill", INVOCATION, DIGEST)],
         )
 
     def test_publication_and_cleanup_are_bounded(self):
         self.plan["cases"] = self.receipt()
         base = self.root / ".ci-runs/42-3/model_sanity"
-        export = base / BOARD / MODEL / "exports/rank-0/deepgemm"
+        export = base / BOARD / MODEL / f"exports/{INVOCATION}/rank-0/deepgemm"
         key = "kernel.gemm." + "1" * 32
-        for folder in (export, base / BOARD / "unapproved/exports/rank-0/deepgemm"):
+        for folder in (
+            export,
+            base / BOARD / f"unapproved/exports/{INVOCATION}/rank-0/deepgemm",
+        ):
             entry = folder / "cache" / key
             entry.mkdir(parents=True)
             (folder / "BUILD").write_text("sdk\nlib+1\n")
@@ -198,6 +217,39 @@ deepgemm_finalize 0 "$GITHUB_WORKSPACE" ""
         self.assertTrue(retained.exists() and other.exists())
         self.assertEqual(dg.current(store), rev)
         self.assertEqual(dg.restore(store, self.work / "fresh"), 1)
+
+    def test_repeated_launch_only_publishes_the_approved_invocation(self):
+        self.plan["cases"] = self.receipt()
+        exports = self.root / ".ci-runs/42-3/model_sanity" / BOARD / MODEL / "exports"
+        store = dg.namespace(self.root, "sdk", "lib", BOARD)
+        old = "a" * 32
+
+        def export(invocation):
+            slot = exports / invocation / "rank-0"
+            delta = slot / "deepgemm"
+            entry = delta / "cache" / f"kernel.gemm.{invocation}"
+            entry.mkdir(parents=True)
+            (delta / "BUILD").write_text("sdk\nlib\n")
+            (entry / "kernel.cu").write_text("source")
+            (entry / "kernel.cubin").write_bytes(b"compiled")
+            return slot
+
+        export(old)
+        with patch.object(os, "access", side_effect=lambda p, m: p == self.root / "v1"):
+            # The new, passing invocation may have no delta at all.
+            pod.publish(self.plan)
+            self.assertFalse(store.exists())
+            slot = export(INVOCATION)
+            pod.publish(self.plan)
+            self.assertEqual(
+                set(dg.restore_entries(store, self.work / "hot")),
+                {f"kernel.gemm.{INVOCATION}"},
+            )
+            # If two workers use one receipt, neither may nominate a binary.
+            (slot / ".duplicate").mkdir()
+            with patch.object(publisher, "inspect_input") as inspect:
+                pod.publish(self.plan)
+                inspect.assert_not_called()
 
     def test_no_exports_start_no_writers(self):
         self.plan["cases"] = self.receipt()

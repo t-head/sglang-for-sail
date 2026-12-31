@@ -50,6 +50,30 @@ class OperatorCacheTest(unittest.TestCase):
         write(source, binary(i))
         return writer.publish(self.store, source, RTC)
 
+    def test_only_flashinfer_build_includes_the_pinned_image(self):
+        digest = "sha256:" + "d" * 64
+        with (
+            patch.object(
+                cache.subprocess,
+                "check_output",
+                return_value=f"Release version {SDK}\n",
+            ),
+            patch.object(cache, "version", return_value="1.0"),
+            patch.dict(os.environ, PPU_CI_FLASHINFER_IMAGE=digest),
+        ):
+            for op in snap.OPERATORS.values():
+                metadata = cache.runtime_build(op)
+                self.assertEqual(digest in metadata, op is snap.FlashInfer)
+                self.assertEqual(metadata.splitlines()[0], SDK)
+            os.environ["PPU_CI_FLASHINFER_IMAGE"] = "unknown"
+            with self.assertRaisesRegex(ValueError, "pinned runtime"):
+                cache.store_for(
+                    self.root,
+                    cache.runtime_build(snap.FlashInfer),
+                    BOARD,
+                    snap.FlashInfer,
+                )
+
     def test_native_layout_additive_merge_rollback_and_retention(self):
         revisions = [self.publish(i) for i in range(4)]
         versions = self.store / "snapshots"
@@ -367,16 +391,17 @@ deepgemm_worker_run -- bash bench.sh "$3" "$4" "$5"
             tier="model_sanity",
             run="42-1",
             eligible=True,
-            cases=[[BOARD, "model", 0, ""]],
+            cases=[[BOARD, "model", 0, "", "c" * 32, "sha256:" + "a" * 64]],
         )
         base = self.dg / ".ci-runs/42-1/model_sanity"
-        exports = base / BOARD / "model/exports"
+        exports = base / BOARD / "model/exports" / ("c" * 32)
         for i in (0, 1):
             source = (
                 self.rtc
                 / ".ci-runs/42-1/model_sanity"
                 / BOARD
                 / "model/exports"
+                / ("c" * 32)
                 / f"rank-{i}/rtc"
             )
             write(source, binary(i))

@@ -36,7 +36,12 @@ Each worker writes its cache and baseline under `worker-<rank>` in each
 operator mount. Light Perf appends the case ID to the worker directory.
 No operator uses a sibling's scratch. Cleanup removes only the requested
 attempt and tier, leaving other jobs and all `v1/` snapshots intact. Worker exports
-use `exports/rank-<index>/[<light-perf-case>/]<operator>` within that mount.
+use `exports/<invocation>/rank-<index>/[<light-perf-case>/]<operator>` within
+that mount. The trusted runner generates a fresh invocation ID per eligible
+launch and binds it to the checked `recipe.json`. The publisher ignores older
+exports, including those left by another launch in the same attempt. A
+second worker under the very same ID, rank and case invalidates that slot
+before execution, even when the second worker has no new kernels.
 The publisher and cleaner run trusted code in separate Pods with the default
 digest-pinned maintenance image. Neither checks out
 the PR head. Use a common storage identity for publishers so each can lock,
@@ -56,7 +61,7 @@ and `tilelang` distributions.
 | DeepGEMM | `deepgemm/v1/<sdk>/<library>/<board>` | `cache/kernel.<name>.<hash>/kernel.cu` and one `kernel.cubin` or `kernel.hgbin` |
 | RTC | `rtc/v1/<sdk>/<board>` | `cache/PPU<four digits>/<native filename>.bin` |
 | Triton | `triton/v1/<sdk>/<library>/<board>` | `cache/<hash>/` with kernel groups, launchers or tuning data |
-| FlashInfer | `flashinfer/v1/<sdk>/<library>/<board>` | `cache/.cache/flashinfer/<version>/<arch>/{cached_ops,generated}/<module>/` |
+| FlashInfer | `flashinfer/v1/<sdk>/<library>/<board>/images/<digest-hex>` | `cache/.cache/flashinfer/<version>/<arch>/{cached_ops,generated}/<module>/` |
 | TileLang | `tilelang/v1/<sdk>/<library>/<board>` | `cache/<version>/<platform>/kernels/<hash>/` |
 
 ### Import an offline seed
@@ -66,6 +71,17 @@ The copy must preserve hidden paths and relative symlinks. Each new board
 directory contains `current -> snapshots/v000000000001`. The revision holds
 `cache/`, `manifest.json` and, for Triton, `links.json`. Optional `seed.json`
 records offline provenance. Verify the transfer before making it visible.
+
+FlashInfer additionally uses the pinned image digest to isolate toolchain and
+header changes that preserve package versions and file timestamps. The
+publisher checks the exported build against the verified runtime image in the
+test result. For an existing offline bundle at `<board>/current`, the worker
+and first publisher can bootstrap from that revision only when its
+`seed.json` matches the operator, SDK, library, board, image digest and
+manifest SHA-256. The first publication copies those verified files into
+the image-specific namespace along with the delta. The original revision
+stays untouched. An unlabelled legacy revision or a different image starts
+cold. Each image has its own retention history and rollback pointer.
 If a namespace already exists, use the trusted publisher to merge a verified
 revision from a separate staging tree. Never overwrite a live pointer or file.
 
@@ -118,7 +134,8 @@ before any tensor-parallel process starts. This prevents older SDKs from
 falling back to the default cache when simultaneous directory creation
 returns `EEXIST`. Empty directories add no keys to the exported delta.
 
-There is no framework, image, PR, model or shape in the namespace. The
+Namespaces are independent of the framework, PR, model and shape.
+Only FlashInfer also partitions by image. The
 operator library decides which restored artifacts it can actually use.
 The full RTC filename and chip directory form one key. One shape need not
 correspond to one key. Each store has its own lock, current revision,
@@ -134,7 +151,10 @@ reads in a fresh process and check for recompilation and new files.
 2. Each worker remembers the restored keys and builds in its own temporary
    directory. Successful eligible runs export only new keys and the operator’s
    build identifiers. The worker checks the versions again before export. A change
-   skips export. No new keys means no export and no new revision.
+   skips export. Triton, FlashInfer and TileLang discard incomplete directory
+   keys individually so valid siblings can still publish. A failed workload
+   releases its FlashInfer build path without exporting. No new keys means
+   no export and no new revision.
 3. After the matrix finishes, the maintenance job checks the source SHA and
    trigger again. For pushes, scheduled and manual jobs, the release gate must
    confirm the tested SHA is the current head of a protected branch. Stale
@@ -195,6 +215,10 @@ rtc=(python3 -IB scripts/ci/ppu/deepgemm/publish_operator_snapshot.py
 native=(python3 -IB scripts/ci/ppu/deepgemm/publish_operator_snapshot.py
     --operator "$operator" --root "$operator_root/$operator" --sdk "$sdk"
     --version "$library" --board "$PPU_CI_BOARD")
+if [[ "$operator" == flashinfer ]]; then
+    # Use the exact sha256:<hex> digest of the runtime that built these files.
+    native+=(--image "$runtime_image_digest")
+fi
 "${native[@]}" --publish "$TRUSTED_REVISION_DIR"
 "${native[@]}" --rollback v000000000001
 ```

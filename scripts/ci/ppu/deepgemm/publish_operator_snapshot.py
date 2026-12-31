@@ -175,9 +175,19 @@ def commit(batch: Batch, *, skip_unchanged: bool = False) -> str | None:
         # Another machine may have published while the current job compiled.
         previous = {}
         names = revisions(versions)
+        head = None
         if os.path.lexists(store / "current"):
             head = snapshot.current(store)
             old, previous = snapshot.manifest_index(store, head, op)
+        elif names:
+            raise ValueError("missing current pointer; select a verified revision")
+        elif op is snapshot.FlashInfer:
+            # First publication into an image-specific store must preserve
+            # compatible offline modules omitted from the worker's delta.
+            seed = snapshot.flashinfer_seed(store)
+            if seed is not None:
+                old, previous = seed
+        if previous:
             # Independent builds can embed different temporary filenames.
             # Keep both the published files and their manifest digests.
             for key in sorted(previous.keys() & incoming.keys()):
@@ -192,16 +202,14 @@ def commit(batch: Batch, *, skip_unchanged: bool = False) -> str | None:
                 warn_conflict(op, key, previous[key], incoming.pop(key))
             # Another publisher may have committed the entire worker delta.
             # Only a no-op may skip walking old aliases and hashing payloads.
-            if not incoming and skip_unchanged:
+            if head is not None and not incoming and skip_unchanged:
                 prune(versions, head)
                 return None
             snapshot.verify_links(old, previous, op)
-            if not incoming:
+            if head is not None and not incoming:
                 verify(old, previous, op)
                 prune(versions, head)
                 return head
-        elif names:
-            raise ValueError("missing current pointer; select a verified revision")
         revision = f"v{1 + (int(names[-1][1:]) if names else 0):012d}"
         if not snapshot.REVISION.fullmatch(revision):
             raise OverflowError("snapshot sequence exhausted")
@@ -215,10 +223,11 @@ def commit(batch: Batch, *, skip_unchanged: bool = False) -> str | None:
                 old if key in previous else batch.origins[key], op, key
             )
             for name in files:
+                linked = head is not None and key in previous
                 snapshot.copy_artifact(
-                    origin / name, dest / name, files, op, hardlink=key in previous
+                    origin / name, dest / name, files, op, hardlink=linked
                 )
-                if key not in previous and not (dest / name).is_symlink():
+                if not linked and not (dest / name).is_symlink():
                     (dest / name).chmod(0o444)
         if op is snapshot.Triton:
             links = snapshot.triton_links(cache, entries)
@@ -250,7 +259,9 @@ if __name__ == "__main__":
     action.add_argument("--rollback", metavar="REVISION")
     args = cli.parse_args()
     op = snapshot.OPERATORS[args.operator]
-    root = snapshot.namespace(args.root, args.sdk, args.version, args.board, op)
+    root = snapshot.namespace(
+        args.root, args.sdk, args.version, args.board, op, image=args.image
+    )
     if args.publish:
         print(publish(root, args.publish, op))
     else:

@@ -21,10 +21,13 @@ NATIVE = (snap.Triton, snap.FlashInfer, snap.TileLang)
 ALL = "deepgemm,rtc,triton,flashinfer,tilelang"
 BOARD = "ZW-M890P"
 SDK = "2.2.2-abcdef"
+IMAGE = "sha256:" + "a" * 64
+INVOCATION = "c" * 32
 
 
 def build(op):
-    return SDK + "\n" + (f"1.0+{op.name}\n" if op.package else "")
+    value = SDK + "\n" + (f"1.0+{op.name}\n" if op.package else "")
+    return value + (IMAGE + "\n" if op is snap.FlashInfer else "")
 
 
 def fixture(root, op, i, payload=b"data"):
@@ -59,7 +62,7 @@ class NativeCacheTest(unittest.TestCase):
         self.root = self.base / "operators"
         for mock in (
             patch.object(cache, "runtime_build", side_effect=build),
-            patch.dict(os.environ, PPU_CI_BOARD=BOARD),
+            patch.dict(os.environ, PPU_CI_BOARD=BOARD, PPU_CI_FLASHINFER_IMAGE=IMAGE),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -103,7 +106,8 @@ class NativeCacheTest(unittest.TestCase):
                 initial = snap.current(store)
                 self.assertEqual(
                     store.relative_to(self.root).parts,
-                    (op.name, "v1", SDK, "1.0+" + op.name, BOARD),
+                    (op.name, "v1", SDK, "1.0+" + op.name, BOARD)
+                    + (("images", IMAGE[7:]) if op is snap.FlashInfer else ()),
                 )
                 warm = root / "warm"
                 self.prepare(warm, op)
@@ -179,6 +183,90 @@ class NativeCacheTest(unittest.TestCase):
         primary.symlink_to(self.base)
         self.assertNotEqual(allocate("0"), primary)
         self.assertTrue(primary.is_symlink())
+
+    def test_flashinfer_uses_verified_image_for_restore_and_publish(self):
+        op = snap.FlashInfer
+        root = self.root / op.name
+        source = self.base / "export"
+        key = fixture(source, op, 1)
+        (source / "BUILD").write_text(build(op))
+        other = "sha256:" + "b" * 64
+        with self.assertRaisesRegex(ValueError, "verified runtime"):
+            cache.export_store(source, root, BOARD, op, image=other)
+        with self.assertRaisesRegex(ValueError, "pinned runtime"):
+            snap.namespace(root, SDK, "1.0+flashinfer", BOARD, op)
+        store = cache.export_store(source, root, BOARD, op, image=IMAGE)
+        writer.publish(store, source, op)
+        other_store = cache.store_for(root, build(op).replace(IMAGE, other), BOARD, op)
+        self.assertNotEqual(store, other_store)
+        with patch.object(
+            cache, "runtime_build", return_value=build(op).replace(IMAGE, other)
+        ):
+            private = self.base / "new-image"
+            self.prepare(private, op)
+            self.assertFalse((private / "cache" / key).exists())
+            self.assertEqual((private / "baseline/CURRENT").read_text(), "")
+            fixture(private, op, 1, b"new image")
+            delta = self.base / "new-build"
+            cache.export_delta(private, delta, private / "baseline", op)
+            writer.publish(other_store, delta, op)
+        self.assertEqual((store / "current/cache" / key / "a.so").read_bytes(), b"data")
+        self.assertEqual(
+            (other_store / "current/cache" / key / "a.so").read_bytes(), b"new image"
+        )
+
+    def test_flashinfer_bootstraps_only_a_matching_verified_offline_seed(self):
+        op = snap.FlashInfer
+        store = self.store(op)
+        legacy = store.parent.parent
+        source = self.base / "offline"
+        key = fixture(source, op, 1)
+        writer.publish(legacy, source, op)
+        index = legacy / "current/manifest.json"
+        seed = legacy / "current/seed.json"
+        record = dict(
+            image=IMAGE,
+            operator=op.name,
+            sdk=SDK,
+            version="1.0+flashinfer",
+            board=BOARD,
+            manifest_sha256=snap.digest(index),
+        )
+        # An unlabelled legacy delta cannot be attributed to this image.
+        self.assertIsNone(snap.flashinfer_seed(store))
+        for field in (
+            "image",
+            "board",
+            "sdk",
+            "version",
+            "operator",
+            "manifest_sha256",
+        ):
+            seed.write_text(json.dumps({**record, field: "unknown"}))
+            self.assertIsNone(snap.flashinfer_seed(store))
+        seed.write_text(json.dumps(dict(record, manifest_sha256="0" * 64)))
+        with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+            self.prepare(self.base / "bad", op)
+        self.assertFalse((self.base / "bad/baseline/BUILD").exists())
+        seed.write_text(json.dumps(record))
+        worker = self.base / "worker"
+        self.prepare(worker, op)
+        self.assertEqual((worker / "baseline/CURRENT").read_text(), key)
+        new = fixture(worker, op, 2)
+        delta = self.base / "delta"
+        cache.export_delta(worker, delta, worker / "baseline", op)
+        self.assertEqual(set(writer.inspect_input(delta, op)), {new})
+        writer.publish(store, delta, op)
+        self.assertEqual(
+            set(snap.restore_entries(store, self.base / "hot", op)), {key, new}
+        )
+        self.assertEqual(snap.digest(index), record["manifest_sha256"])
+        self.assertFalse((legacy / "current/cache" / new).exists())
+        self.assertFalse(
+            (legacy / "current/cache" / key / "a.so").samefile(
+                store / "current/cache" / key / "a.so"
+            )
+        )
 
     def test_flashinfer_partial_module_can_finish_on_a_later_worker(self):
         op = snap.FlashInfer
@@ -520,6 +608,8 @@ test ! -e "$artifact_dir"
         stage = self.base / ".ppu-deepgemm-seed"
         stage.mkdir()
         (stage / "POD").touch()
+        (stage / "INVOCATION").write_text(INVOCATION + "\n")
+        (stage / "IMAGE").write_text(IMAGE + "\n")
         (stage / "ROOT").write_text(str(self.root))
         (stage / "OPERATORS").write_text(ALL + "\n")
         mounts = self.base / "mounts"
@@ -539,6 +629,8 @@ artifact_dir=$PWD/out
 cleanup_dirs=()
 source "$1/worker.sh"
 deepgemm_worker_prepare prefill
+test "$PPU_CI_FLASHINFER_IMAGE" = "$(cat .ppu-deepgemm-seed/IMAGE)"
+test "$cache_export" = "$2/exports/$(cat .ppu-deepgemm-seed/INVOCATION)/rank-2/prefill"
 test "$DG_JIT_CACHE_DIR" = "$2/deepgemm/worker-2-prefill"
 test "$TRITON_CACHE_DIR" = "$2/triton/worker-2-prefill/cache"
 test "$ALIPPU_CONFIG_PATH" = "$2/rtc/worker-2-prefill/config"
@@ -561,6 +653,11 @@ for op in deepgemm rtc triton flashinfer tilelang; do
     test -d "$2/$op/$name"
     if [[ "$op" != flashinfer ]]; then test ! -e "$2/$op/worker-2-repeat"; fi
 done
+# A repeated call under the same receipt must invalidate older deltas
+# before it runs, even if it later produces no new kernels.
+deepgemm_worker_prepare prefill
+test "$seed_mode" = shared
+test -d "$2/deepgemm/exports/$(cat .ppu-deepgemm-seed/INVOCATION)/rank-2/prefill/.duplicate"
 """
         subprocess.run(
             ["bash", "-euc", script, "test", component, mounts],
@@ -573,7 +670,7 @@ done
             check=True,
         )
         private = mounts / "deepgemm/worker-2-prefill"
-        dest = mounts / "exports/rank-2/prefill"
+        dest = mounts / f"exports/{INVOCATION}/rank-2/prefill"
         for name in ALL.split(","):
             work = mounts / name / "worker-2-prefill"
             self.assertTrue(work.is_dir())
@@ -581,7 +678,7 @@ done
             self.assertEqual(cache.baseline_dir(private, name), work / "baseline")
             self.assertEqual(
                 cache.export_dir(private, dest, name),
-                mounts / name / "exports/rank-2/prefill" / name,
+                mounts / name / f"exports/{INVOCATION}/rank-2/prefill" / name,
             )
 
     def test_flashinfer_teardown_preserves_workload_status_and_other_exports(self):
@@ -604,9 +701,15 @@ python3() {
 mv() { [[ ! -e "$4" ]] && command mv "$3" "$4"; }
 deepgemm_worker_run -- bash -c "exit $2"
 """
-        for failure in ("move", "rmdir", "workload"):
-            with self.subTest(failure=failure):
-                root = self.base / failure
+        for failure, status in (
+            ("move", 0),
+            ("rmdir", 0),
+            ("none", 17),
+            ("move", 17),
+            ("rmdir", 17),
+        ):
+            with self.subTest(failure=failure, status=status):
+                root = self.base / f"{failure}-{status}"
                 private = root / "work"
                 private.mkdir(parents=True)
                 (private / "OPERATORS").write_text("flashinfer,triton")
@@ -618,10 +721,13 @@ deepgemm_worker_run -- bash -c "exit $2"
                     fixture(private / op.name, op, 1)
                 native = private / "offline/native"
                 native.mkdir(parents=True)
-                if failure == "rmdir":
-                    (private / "flashinfer/cache").rename(native / "flashinfer")
+                workspace = private / "flashinfer/cache"
+                workspace.rename(native / "flashinfer")
+                if failure == "move":
+                    workspace.mkdir()
+                    (workspace / "occupied").touch()
+                elif failure == "rmdir":
                     (native / "busy").touch()
-                status = 17 if failure == "workload" else 0
                 result = subprocess.run(
                     [
                         "bash",
@@ -636,11 +742,21 @@ deepgemm_worker_run -- bash -c "exit $2"
                     text=True,
                 )
                 self.assertEqual(result.returncode, status, result.stderr)
+                if failure != "none":
+                    self.assertIn("FlashInfer", result.stderr)
+                if failure == "move":
+                    self.assertTrue((workspace / "occupied").exists())
+                    self.assertTrue((native / "flashinfer").is_dir())
+                else:
+                    self.assertTrue((workspace / ".cache/flashinfer").is_dir())
+                    if failure == "rmdir":
+                        self.assertTrue((native / "busy").exists())
+                    else:
+                        self.assertFalse(native.exists())
                 args = root / "args"
                 if status:
                     self.assertFalse(args.exists())
                     continue
-                self.assertIn("FlashInfer", result.stderr)
                 with patch("sys.argv", args.read_text().splitlines()):
                     cache.main()
                 self.assertTrue((root / "export/triton/BUILD").exists())
@@ -655,13 +771,28 @@ deepgemm_worker_run -- bash -c "exit $2"
             tier="light_perf",
             run="12-1",
             eligible=True,
-            cases=[[BOARD, "model", 0, "prefill"], [BOARD, "model", 0, "decode"]],
+            cases=[
+                [BOARD, "model", 0, "prefill", INVOCATION, IMAGE],
+                [BOARD, "model", 0, "decode", INVOCATION, IMAGE],
+            ],
         )
         bases = pod.scratch_paths(plan)
         writable = {root / "v1" for root in pod.stores(plan).values()}
         for i, case in enumerate(("prefill", "decode", "unapproved")):
+            (
+                bases[snap.DeepGEMM]
+                / BOARD
+                / f"model/exports/{INVOCATION}/rank-0"
+                / case
+            ).mkdir(parents=True)
             for op in NATIVE:
-                delta = bases[op] / BOARD / "model/exports/rank-0" / case / op.name
+                delta = (
+                    bases[op]
+                    / BOARD
+                    / f"model/exports/{INVOCATION}/rank-0"
+                    / case
+                    / op.name
+                )
                 fixture(delta, op, i)
                 (delta / "BUILD").write_text(build(op))
         with patch.object(os, "access", side_effect=lambda p, m: Path(p) in writable):
@@ -691,12 +822,15 @@ deepgemm_worker_run -- bash -c "exit $2"
             tier="fast_sanity",
             run="12-1",
             eligible=True,
-            cases=[[BOARD, "model", 0, ""]],
+            cases=[[BOARD, "model", 0, "", INVOCATION, IMAGE]],
         )
         bases = pod.scratch_paths(plan)
         writable = {root / "v1" for root in pod.stores(plan).values()}
+        (bases[snap.DeepGEMM] / BOARD / f"model/exports/{INVOCATION}/rank-0").mkdir(
+            parents=True
+        )
         for op in NATIVE:
-            delta = bases[op] / BOARD / "model/exports/rank-0" / op.name
+            delta = bases[op] / BOARD / f"model/exports/{INVOCATION}/rank-0" / op.name
             fixture(delta, op, 0)
             (delta / "BUILD").write_text(build(op))
 
@@ -722,6 +856,71 @@ deepgemm_worker_run -- bash -c "exit $2"
         self.assertFalse(self.store(snap.FlashInfer).exists())
         for op in (snap.Triton, snap.TileLang):
             self.assertEqual(snap.restore(self.store(op), self.base / op.name, op), 1)
+
+    def test_native_delta_skips_incomplete_keys_and_counts_only_exported_keys(self):
+        self.root.mkdir()
+        for op, filename in (
+            (snap.Triton, "launcher.so"),
+            (snap.TileLang, "params.pkl"),
+            (snap.FlashInfer, "kernel.o"),
+        ):
+            with self.subTest(op=op.name):
+                private = self.base / op.name
+                self.prepare(private, op)
+                bad = fixture(private, op, 1)
+                (private / "cache" / bad / filename).write_bytes(b"")
+                delta = private / "export"
+                with patch("builtins.print") as log:
+                    cache.export_delta(private, delta, private / "baseline", op)
+                log.assert_any_call(f"{op.label} shared export_keys=0", flush=True)
+                self.assertFalse(delta.exists())
+                good = fixture(private, op, 2)
+                with patch("builtins.print") as log:
+                    cache.export_delta(private, delta, private / "baseline", op)
+                log.assert_any_call(f"{op.label} shared export_keys=1", flush=True)
+                self.assertEqual(set(writer.inspect_input(delta, op)), {good})
+                self.assertFalse((delta / "cache" / bad).exists())
+
+    def test_triton_delta_rejects_broken_groups_without_losing_valid_aliases(self):
+        self.root.mkdir()
+        op = snap.Triton
+        private = self.base / "worker"
+        self.prepare(private, op)
+        good, missing, invalid, redirected = (fixture(private, op, i) for i in range(4))
+        src = private / "cache"
+        (src / missing / "a.json").unlink()  # still listed in child_paths
+        (src / invalid / "a.json").write_text("{")
+        alias = src / redirected / "a.cubin"
+        alias.unlink()
+        alias.symlink_to(src / good / "a.hgbin")
+        delta = self.base / "export"
+        cache.export_delta(private, delta, private / "baseline", op)
+        self.assertEqual(set(writer.inspect_input(delta, op)), {good})
+        self.assertEqual(os.readlink(delta / "cache" / good / "a.cubin"), "a.hgbin")
+
+    def test_native_delta_skips_a_vanished_file_but_propagates_storage_errors(self):
+        self.root.mkdir()
+        op = snap.TileLang
+        private = self.base / "worker"
+        self.prepare(private, op)
+        gone, good = (fixture(private, op, i) for i in range(2))
+        delta = self.base / "export"
+        copy = snap.copy_artifact
+
+        def disappear(src, dst, files, operator):
+            if src.parent.name == Path(gone).name and src.name == "params.pkl":
+                src.unlink()
+            copy(src, dst, files, operator)
+
+        with (
+            patch.object(snap, "copy_artifact", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            cache.export_delta(private, delta, private / "baseline", op)
+        self.assertFalse(delta.exists())
+        with patch.object(snap, "copy_artifact", side_effect=disappear):
+            cache.export_delta(private, delta, private / "baseline", op)
+        self.assertEqual(set(writer.inspect_input(delta, op)), {good})
 
     def test_unknown_group_child_cannot_poison_an_active_revision(self):
         op = snap.Triton
