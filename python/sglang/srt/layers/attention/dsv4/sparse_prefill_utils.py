@@ -37,6 +37,7 @@ from typing import Dict, Optional, Tuple
 
 import torch
 
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import async_h2d
@@ -48,6 +49,7 @@ DSV4_Q8KV8_PREFILL_LOG_ENV = "SGLANG_DSV4_Q8KV8_PREFILL_LOG"
 
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
     SPARSE_PREFILL_TOPK_ALIGNMENT,
+    build_compressed_token_ids,
     build_swa_token_ids,
     combine_topk_swa_indices,
     combined_topk_width,
@@ -447,19 +449,44 @@ class SparsePrefillChunkCache:
         compressed_base = ends - lengths
         swa_base = total_compressed + self.swa_offsets[:-1]
 
-        # output_size is known on the host, so repeat_interleave does not need
-        # to synchronize the device to determine its output allocation.
-        request_ids = torch.repeat_interleave(
-            torch.arange(self.num_reqs, device=device),
-            lengths,
-            output_size=total_compressed,
-        )
-        positions = (
-            torch.arange(total_compressed, device=device) - compressed_base[request_ids]
-        )
-        pages = page_table[first_q_per_req[request_ids], positions // c_page_size]
-        flat_ids = (pages * c_page_size + positions % c_page_size).to(torch.int32)
-        flat_ids.clamp_min_(0)
+        longest = max(lengths_cpu, default=0)
+        # The rectangular launch wastes blocks on highly skewed batches.
+        if (
+            total_compressed > 0
+            and self.num_reqs <= 65535
+            and longest * self.num_reqs <= 4 * total_compressed
+            and page_table.ndim == 2
+            and page_table.dtype in (torch.int32, torch.int64)
+            and page_table.is_cuda
+            and page_table.device == device
+            and first_q_per_req.is_contiguous()
+            and lengths.is_contiguous()
+            and compressed_base.is_contiguous()
+            and is_sail_runtime()
+        ):
+            flat_ids = build_compressed_token_ids(
+                page_table,
+                first_q_per_req,
+                lengths,
+                compressed_base,
+                total_compressed,
+                longest,
+                c_page_size,
+            )
+        else:
+            # Supply the host size to avoid a device synchronization.
+            request_ids = torch.repeat_interleave(
+                torch.arange(self.num_reqs, device=device),
+                lengths,
+                output_size=total_compressed,
+            )
+            positions = (
+                torch.arange(total_compressed, device=device)
+                - compressed_base[request_ids]
+            )
+            pages = page_table[first_q_per_req[request_ids], positions // c_page_size]
+            flat_ids = (pages * c_page_size + positions % c_page_size).to(torch.int32)
+            flat_ids.clamp_min_(0)
 
         gather = CompressedGather(
             flat_token_ids=flat_ids,
