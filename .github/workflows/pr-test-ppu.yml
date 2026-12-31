@@ -614,6 +614,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-ppu.yml
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
+      source_branch: ${{ needs.pr-gate.outputs.source_branch }}
       tier: model_sanity
       pr_model_matrix: ${{ inputs.pr_model_matrix }}
       skip_wheel_build: true
@@ -638,6 +639,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-ppu.yml
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
+      source_branch: ${{ needs.pr-gate.outputs.source_branch }}
       tier: ${{ inputs.preflight_only && 'cluster_preflight' || (github.event_name == 'workflow_dispatch' && inputs.run_model_sanity && 'model_sanity' || 'fast_sanity') }}
       model_filter: ${{ github.event_name == 'workflow_dispatch' && inputs.model_filter || '' }}
       skip_wheel_build: true
@@ -661,6 +663,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-ppu.yml
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
+      source_branch: ${{ needs.pr-gate-perf.outputs.source_branch }}
       tier: e2e_perf
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
@@ -697,6 +700,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-ppu.yml
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
+      source_branch: ${{ needs.pr-gate.outputs.source_branch }}
       tier: ppu_unit_test
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}
@@ -720,6 +724,7 @@ jobs:
     uses: ./.github/workflows/nightly-test-ppu.yml
     with:
       ref: ${{ needs.check-changes.outputs.source-sha }}
+      source_branch: ${{ needs.pr-gate.outputs.source_branch }}
       tier: light_perf
       skip_wheel_build: true
       wheel_artifact_id: ${{ needs.ppu-build.outputs.wheel-artifact-id }}

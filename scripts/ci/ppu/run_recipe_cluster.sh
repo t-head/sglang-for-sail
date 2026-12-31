@@ -827,7 +827,14 @@ PY
     export PPU_CI_WORKER_ARTIFACT_DIR
 
     export deepgemm_seed_publish="" PPU_CI_DEEPGEMM_SEED_MODE=""
-    if [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
+    if [[ -n "${PPU_CI_OPERATOR_CACHE_ROOT:-}" && "${PPU_CI_DEEPGEMM_PODS:-}" == true &&
+          "$mode" =~ ^(fast_sanity|model_sanity|light_perf|e2e_perf)$ ]] &&
+        ! python3 -I -B "$SCRIPT_DIR/prepare_deepgemm_maintenance.py" --check; then
+        # Without a cleanup image, never create NAS scratch or fall back to branch seeds.
+        echo "::warning::No pinned cache maintenance image. Using Pod-local JIT only." >&3
+        INPUT_HOST_VOLUMES=""
+        INPUT_COMMAND="mkdir -p /recipe-jit && $INPUT_COMMAND"
+    elif [[ -f "$SCRIPT_DIR/deepgemm/runner.sh" ]]; then
         source "$SCRIPT_DIR/deepgemm/runner.sh"
         deepgemm_prepare "$mode" "$root"
     fi
