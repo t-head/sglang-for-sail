@@ -226,6 +226,199 @@ class TestMegaAttentionPpu(CustomTestCase):
                 self.assertGreater(_cos(actual, expected), MIN_COS)
                 self.assertLess(_rel(actual, expected), MAX_REL_ONE_FP8)
 
+    def test_dspark_commit_skips_unaccepted_slots(self):
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            DeepSeekV4TokenToKVPool,
+            select_dsv4_kv_layout,
+        )
+
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        with (
+            envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True),
+            envs.SGLANG_DSV4_KV_LAYOUT.override("auto"),
+            envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.override("auto"),
+            patch(
+                "sglang.srt.mem_cache.deepseek_v4_memory_pool.get_exec",
+                return_value=SimpleNamespace(
+                    kernel=SimpleNamespace(dsv4_attn_backend="flashmla_mega")
+                ),
+            ),
+        ):
+            pool.kv_layout, _ = select_dsv4_kv_layout(is_dspark_draft=True)
+        pool.swa_page_size = 256
+        pool.uniform_fp8 = pool.kv_layout.value == "uniform_fp8"
+        self.assertEqual(pool.kv_layout.value, "v41_new")
+        cache = torch.full(
+            (2, pool.kv_layout.page_bytes(256)), 42, device="cuda", dtype=torch.uint8
+        )
+        pool.get_swa_raw_buffer = lambda _: cache
+        pool.set_swa_key_buffer_radix_fused_norm_rope(
+            0,
+            torch.tensor([3, -1, -1], dtype=torch.int32, device="cuda"),
+            torch.randn(3, HEAD_DIM, device="cuda", dtype=torch.bfloat16),
+            torch.ones(HEAD_DIM, device="cuda", dtype=torch.bfloat16),
+            1e-6,
+            self.freqs_cis.cuda(),
+            torch.arange(3, device="cuda"),
+        )
+        self.assertTrue((cache[0] != 42).any())
+        self.assertTrue((cache[1] == 42).all())
+
+    def test_native_fp8_attention(self):
+        from sglang.kernels.ops.attention import flash_mla_interface as api
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import pack_query
+
+        if not api.supports_native_fp8_decode():
+            self.skipTest("FlashMLA lacks native FP8 decode")
+        fp8 = torch.float8_e4m3fn
+        for _, width in LAYER_KINDS:
+            q, kv, ids, lens, pos, sink = _make_attention_inputs(width, seed=3)
+            kv = kv.to(fp8)
+            # Decode needs page-aligned allocation. Both operations use the
+            # same physical rows, including the compressed indices.
+            pages = torch.zeros(
+                (len(kv) + 255) // 256, 256, 1, HEAD_DIM, device="cuda", dtype=fp8
+            )
+            pages.flatten(0, 1)[: len(kv)].copy_(kv)
+            expected = _attention_cpu(
+                q, kv, ids, lens, pos, sink, self.freqs_cis, self.scale
+            )
+            rotated = (
+                _rope_cpu(
+                    q.float().cpu(), self.freqs_cis[pos.long().cpu()], inverse=False
+                )
+                .cuda()
+                .to(fp8)
+            )
+            args = dict(attn_sink=sink, topk_length=lens, use_fp8_compute=True)
+            for prefill in (False, True):
+                if prefill and not api.supports_native_fp8_prefill():
+                    continue
+                supports_rotated = (
+                    api.supports_native_fp8_rotated_prefill(width)
+                    if prefill
+                    else api.supports_native_fp8_rotated_query()
+                )
+                for query in (q, rotated) if supports_rotated else (q,):
+                    with self.subTest(width=width, prefill=prefill, dtype=query.dtype):
+                        call = (
+                            api.flash_mla_mega_prefill
+                            if prefill
+                            else api.flash_mla_mega_decode
+                        )
+                        data, scales, *_ = call(
+                            pack_query(query, HEADS),
+                            kv if prefill else pages,
+                            ids if prefill else ids[:, 0],
+                            pos,
+                            self.cos_sin,
+                            self.scale,
+                            **args,
+                        )
+                        self.assertEqual(data.dtype, fp8)
+                        self.assertEqual(scales.dtype, torch.float32)
+                        actual = (
+                            (data.float() * scales)
+                            .view(TOKENS, GROUPS, HEAD_DIM // 32, HEADS // GROUPS, 32)
+                            .transpose(2, 3)
+                            .reshape_as(q)
+                            .cpu()
+                        )
+                        self.assertGreater(_cos(actual, expected), MIN_COS)
+                        self.assertLess(_rel(actual, expected), MAX_REL_TWO_FP8)
+
+    def test_native_q_packet_projection(self):
+        import deep_gemm
+
+        from sglang.kernels.ops.attention import flash_mla_interface as api
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            interleave_query_rows,
+        )
+        from sglang.srt.layers.quantization.w8a8_fp8 import (
+            W8A8Fp8Config,
+            W8A8Fp8LinearMethod,
+        )
+        from sglang.srt.models.deepseek_v4 import MQALayer
+
+        if not (
+            api.supports_native_fp8_rotated_query()
+            or api.supports_native_fp8_rotated_prefill()
+        ):
+            self.skipTest("FlashMLA lacks rotated Q")
+        torch.manual_seed(5)
+        fp8 = torch.float8_e4m3fn
+        rows = HEADS * HEAD_DIM
+        weight = (torch.randn(rows, Q_LORA_RANK, device="cuda") * 32).to(fp8)
+        scale = torch.rand(rows, 1, device="cuda") * 0.001 + 0.0001
+        layer = torch.nn.Module()
+        layer.params_dtype, layer.bias = torch.bfloat16, None
+        layer.weight = torch.nn.Parameter(
+            interleave_query_rows(weight, HEADS), requires_grad=False
+        )
+        layer.weight_scale = torch.nn.Parameter(
+            interleave_query_rows(scale, HEADS), requires_grad=False
+        )
+        module = SimpleNamespace(
+            wq_b=layer,
+            n_local_heads=HEADS,
+            head_dim=HEAD_DIM,
+            q_head_norm=False,
+            attn_tp_size=1,
+            qk_rope_head_dim=ROPE_DIM,
+            compress_ratio=2,
+        )
+        with envs.SGLANG_OPT_DSV41_MEGA_FP8.override(True):
+            for name in ("prepare_q_b_packet_weights", "fp8_gemm_nt_q_b"):
+                with patch.object(deep_gemm, name, None, create=True):
+                    MQALayer._prepare_native_q_projection(module)
+                    self.assertFalse(hasattr(layer, "mega_q_b_project"))
+                    self.assertTrue(
+                        torch.equal(
+                            layer.weight.view(torch.uint8),
+                            interleave_query_rows(weight, HEADS).view(torch.uint8),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            layer.weight_scale, interleave_query_rows(scale, HEADS)
+                        )
+                    )
+            if not all(
+                hasattr(deep_gemm, k)
+                for k in ("prepare_q_b_packet_weights", "fp8_gemm_nt_q_b")
+            ):
+                self.skipTest("DeepGEMM lacks Q packet projection")
+            MQALayer._prepare_native_q_projection(module)
+        self.assertTrue(hasattr(layer, "mega_q_b_project"))
+        method = W8A8Fp8LinearMethod(W8A8Fp8Config(is_checkpoint_fp8_serialized=True))
+        method.process_weights_after_loading(layer)
+        self.assertEqual(layer.weight.shape, (Q_LORA_RANK, rows))
+        pos = torch.arange(TOKENS, device="cuda", dtype=torch.int32)
+        x = torch.randn(TOKENS, Q_LORA_RANK, device="cuda", dtype=torch.bfloat16)
+        per_row = x.float().abs().amax(-1, keepdim=True) / 448
+        ref_weight = weight.float() * scale
+        for sf in (None, per_row, per_row.max()):
+            inp = x if sf is None else ((x.float() / sf).to(fp8), sf)
+            ref_x = x.float() if sf is None else inp[0].float() * sf
+            expected = (ref_x @ ref_weight.T).view(TOKENS, HEADS, HEAD_DIM).cpu()
+            for rotate in (False, True):
+                if rotate:
+                    result = method.project_mega_q(layer, inp, pos, self.cos_sin)
+                    ref = _rope_cpu(expected, self.freqs_cis[:TOKENS], inverse=False)
+                else:
+                    result = method.apply(layer, inp)
+                    ref = expected
+                self.assertEqual(result.dtype, fp8 if rotate else torch.bfloat16)
+                actual = (
+                    result.float()
+                    .view(TOKENS, 32, HEADS, 16)
+                    .transpose(1, 2)
+                    .reshape_as(ref)
+                    .cpu()
+                )
+                self.assertGreater(_cos(actual, ref), MIN_COS)
+                self.assertLess(_rel(actual, ref), MAX_REL_TWO_FP8)
+
     def test_interleave_cp_sparse_prefill_matches_paged_attention(self):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.layers.attention import deepseek_v4_backend as backend
@@ -307,6 +500,7 @@ class TestMegaAttentionPpu(CustomTestCase):
             kv_pages(page_size, swa_layout, tq.quantize_k_cache_v41) for _ in range(4)
         ]
         pool = Mock(spec=backend.DeepSeekV4TokenToKVPool, request_window=None)
+        pool.uniform_fp8 = False
         pool.full_to_swa_index_mapping = swa_mapping
         pool.get_swa_key_buffer_radix.side_effect = swa.__getitem__
         pool.get_swa_key_page_size.return_value = page_size
@@ -346,6 +540,7 @@ class TestMegaAttentionPpu(CustomTestCase):
                 self.mtp_enabled = self.trtllm_attn = False
                 self.is_dsv41 = self._swa_interleaved = True
                 self.is_dspark_draft = False
+                self._init_native_fp8()
                 self.dsv4_prefill_backend = "auto"
 
         obj = MegaBackend()
@@ -841,6 +1036,8 @@ class TestDSparkAttentionMegaPpu(CustomTestCase):
         obj.mtp_enabled = obj.trtllm_attn = False
         obj.is_dsv41 = obj._swa_interleaved = True
         obj.is_dspark_draft = True
+        if obj.mega_attn:
+            obj._init_native_fp8()
         obj.dsv4_prefill_backend = "auto"
         obj.softmax_scale = HEAD_DIM**-0.5
         obj.head_dim_v = HEAD_DIM

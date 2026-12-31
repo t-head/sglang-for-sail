@@ -163,6 +163,7 @@ def _h200_cp_backend():
     obj.dsv4_prefill_backend = "auto"
     obj.token_to_kv_pool = Mock(spec=backend.DeepSeekV4TokenToKVPool)
     obj.token_to_kv_pool.request_window = None
+    obj.token_to_kv_pool.uniform_fp8 = False
     obj.forward_metadata = NS(late_layer_tail=None)
     batch = NS(
         forward_mode=ForwardMode.EXTEND,
