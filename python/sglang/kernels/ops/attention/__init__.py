@@ -75,6 +75,22 @@ for _mod, _fn in _TRITON_KERNELS:
     )
 del _mod, _fn
 
+register_kernel(
+    KernelSpec(
+        op="attention.compact_paged_swa_indices",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels:compact_paged_swa_indices",
+        # Multi-request tail compaction is enabled only for SAIL MegaAttention.
+        capabilities=frozenset(
+            {
+                CapabilityRequirement.cuda(
+                    min_sm=(8, 9), max_sm=(8, 9), require_sail=True
+                )
+            }
+        ),
+    )
+)
+
 for _fn in (
     "sail_uniform_verify_layout",
     "sail_prepare_indexer_rows",
@@ -92,6 +108,32 @@ for _fn in (
         )
     )
 del _fn
+
+# The selectors combine Triton preprocessing with JIT kernels. Physical union
+# also needs DeepGEMM's paged MQA metadata and FP4 physical-union scorer.
+for _mod, _fn, _backend in (
+    ("source_topk_sail", "prepare_source_topk", KernelBackend.JIT),
+    ("sampled_topk_sail", "topk_transform_sampled", KernelBackend.JIT),
+    ("ordered_block_topk_sail", "select_ordered_blocks", KernelBackend.JIT),
+    ("physical_union_sail", "prepare_physical_union", KernelBackend.DEEPGEMM),
+    ("physical_union_sail", "physical_union_logits", KernelBackend.DEEPGEMM),
+    ("physical_union_sail", "physical_union_topk", KernelBackend.DEEPGEMM),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=_backend,
+            target=f"sglang.kernels.ops.attention.dsv4.{_mod}:{_fn}",
+            capabilities=frozenset(
+                {
+                    CapabilityRequirement.cuda(
+                        min_sm=(8, 9), max_sm=(8, 9), require_sail=True
+                    )
+                }
+            ),
+        )
+    )
+del _mod, _fn, _backend
 
 register_kernel(
     KernelSpec(

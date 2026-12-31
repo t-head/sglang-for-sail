@@ -373,7 +373,7 @@ Select the deployment with a Model filter in Nightly Test (PPU), using the `e2e_
 
 | Model filter | Deployment | Workload |
 | --- | --- | --- |
-| `deepseek-v4.1-flash-1017` | `1p1d-chat`: one CP4 prefill and one EP4 decode on a single 8-device host | Streaming Chat with a shared prefix, 100K input and 1K output tokens, at concurrency 64, 128, and 256 |
+| `deepseek-v4.1-flash-1017` | `1p1d-chat`: EP4 / attention DP4 on both roles on one 8-device host, with cache-aware, DP-aware `sgl-router` | Streaming Chat with a shared prefix, 100K input and 1K output tokens, at concurrency 64, 128, and 256 |
 
 The three-host `1p1d` deployment remains available in the [1017 recipe](../../../test/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash-1017.yaml) for manual use and is not selected by `e2e_perf`.
 

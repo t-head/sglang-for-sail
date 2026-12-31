@@ -28,6 +28,7 @@ class TestDSV4MegaCPDispatch(CustomTestCase):
         self.attn.is_dspark_draft = False
         self.attn.dsv4_prefill_backend = "auto"
         pool = mock.Mock(spec=mod.DeepSeekV4TokenToKVPool, request_window=None)
+        pool.uniform_fp8 = False
         pool.get_swa_key_buffer_radix.return_value = torch.zeros((1, 528))
         pool.get_swa_key_page_size.return_value = 1
         pool.get_swa_key_bytes_per_token.return_value = 528
