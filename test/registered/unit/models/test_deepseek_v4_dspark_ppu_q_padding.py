@@ -176,6 +176,7 @@ def _make_fake_dspark_attn():
         o_lora_rank=o_lora_rank,
         alt_streams=None,
         _multi_stream_bs_limit=64,
+        _joint_qkva=lambda *_: None,
         _use_fast_kernel=False,
         freqs_cis=torch.complex(
             torch.ones(64, rope_head_dim // 2), torch.zeros(64, rope_head_dim // 2)
@@ -363,6 +364,7 @@ def _make_mega_attn(
         wq_b.input_scale = torch.ones(1)
     attn = cls()
     attn.mega_decode_enabled = True
+    attn._refresh_joint_qkva_weights = lambda: None
     attn.mega_wo_a = None
     attn.mega_wq_b = None
     attn.n_local_heads = _MEGA_HEADS
@@ -724,11 +726,14 @@ class TestDSparkMegaDerivedWeightCache(CustomTestCase):
         # a bound post_load_weights the delegation raises AttributeError. Run the
         # real fixture helper, extracted so this check needs no GPU.
         calls = []
-        attn = SimpleNamespace(setup_mega_attention=lambda: calls.append("setup"))
+        attn = SimpleNamespace(
+            setup_mega_attention=lambda: calls.append("setup"),
+            _refresh_joint_qkva_weights=lambda: calls.append("refresh"),
+        )
         _ppu_method("_load_hook")(
             None, attn, dspark.DeepseekV4ForCausalLMDSpark.post_presharded_load
         )
-        self.assertEqual(calls, ["setup"])
+        self.assertEqual(calls, ["setup", "refresh"])
 
 
 class TestDSparkDirectWeightUpdateGuard(CustomTestCase):
