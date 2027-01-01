@@ -207,6 +207,7 @@ class DenseBlocksBackend:
             topk_blocks=self.topk_blocks,
             block_size=self.block_size,
             fast_block_topk=self.use_sm90_deep_gemm_consume,
+            cp_active=inputs.cp_active,
         )
         data.write_selection(selected, inputs)
         return BlockIds(blocks=blocks, rows_per_request=data.rows_per_request)
@@ -368,6 +369,7 @@ def _publish_prefill_blocks(
     topk_blocks: int,
     block_size: int,
     fast_block_topk: bool = False,
+    cp_active: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     selected = data.empty_selection(topk)
     width = min(topk_blocks, -(-max(data.lens_per_request, default=0) // block_size))
@@ -390,6 +392,7 @@ def _publish_prefill_blocks(
                 blocks=blocks[tile],
                 topk_blocks=topk_blocks,
                 block_size=block_size,
+                cp_active=cp_active,
             )
         # Publishing leaves the causal tail untouched; token selection remains length-aware.
         topk_ragged(
@@ -437,6 +440,7 @@ def _publish_tile_blocks(
     blocks: torch.Tensor,
     topk_blocks: int,
     block_size: int,
+    cp_active: bool = False,
 ) -> None:
     lens = data.compress_lens[tile]
     for rows, lc in _requests_in_tile(data, tile):
@@ -449,6 +453,7 @@ def _publish_tile_blocks(
             compress_lens=lens[rows, None],
             topk_blocks=topk_blocks,
             block_size=block_size,
+            prefill_publisher=cp_active,
         )
         blocks[rows, : ids.shape[1]] = ids
 
