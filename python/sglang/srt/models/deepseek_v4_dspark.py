@@ -1148,6 +1148,19 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
     @property
+    def _direct_weight_update_error(self) -> Optional[str]:
+        if (
+            _is_sail
+            and self._opt_markov_w2_tp_shard
+            and envs.SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE.get()
+        ):
+            return (
+                "Update Draft Markov weights with the default load format "
+                "to invalidate cached W2 projections."
+            )
+        return None
+
+    @property
     def enable_confidence_head(self) -> bool:
         return self.confidence_head is not None
 
@@ -1437,6 +1450,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        cache = getattr(self.markov_head, "_draft_w2_cache", None)
+        if cache is not None:
+            cache.reset()
         for stage in self.stages:
             stage.self_attn.setup_mega_attention()
             stage.refresh_mhc_norm_weight_cache()

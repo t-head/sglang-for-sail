@@ -212,6 +212,7 @@ def _draft_step(
     *,
     hidden_states: Optional[torch.Tensor],
     state: Optional[torch.Tensor],
+    precomputed_bias: Optional[torch.Tensor],
     temperatures: torch.Tensor,
     noise: DraftNoise,
     step: int,
@@ -229,9 +230,12 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    bias, state = markov_head.step_bias(
-        prev_tokens, hidden_states=hidden_states, state=state
-    )
+    if precomputed_bias is None:
+        bias, state = markov_head.step_bias(
+            prev_tokens, hidden_states=hidden_states, state=state
+        )
+    else:
+        bias = precomputed_bias
     shard = markov_head.vocab_shard
     sharded = (
         {}
@@ -270,6 +274,7 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
+    cached_bias=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
     to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
@@ -286,12 +291,19 @@ def draft_markov_block(
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
     for step in range(gamma):
+        bias = None
+        if step > 0 and cached_bias is not None:
+            cache, weight = cached_bias
+            bias, _ = cache.project(
+                prev_tokens, markov_head.get_prev_embeddings, weight
+            )
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
             base_logits[:, step],
             hidden_states=None if draft_hidden is None else draft_hidden[:, step],
             state=state,
+            precomputed_bias=bias,
             temperatures=step_temperatures,
             noise=noise,
             step=step,

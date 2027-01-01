@@ -641,6 +641,7 @@ class Envs:
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
+    SGLANG_EXPERIMENT_PPU_DSV41_DRAFT_MARKOV_W2_CACHE = EnvBool(False)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
     # Route-local opt-out for the DSpark Markov w2 SAIL DeepGEMM BF16 projection
     # (project_bias and TP-sharded step_bias); set to 0 to keep F.linear.
