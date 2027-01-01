@@ -891,18 +891,24 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "import json, os, sys\n"
                 "assert sys.argv[1] == os.environ['TIER']\n"
                 "assert '--topology' not in sys.argv\n"
+                "if '--has-cases' in sys.argv:\n"
+                "    assert sys.argv[2:] == ['--has-cases', '--model-filter', os.environ['MODEL_FILTER']]\n"
+                "    print(os.environ['PROBE_RESULT'])\n"
+                "    sys.exit(int(os.environ.get('PROBE_EXIT', '0')))\n"
                 "assert os.environ['PPU_CI_SELECT_GENERATE_ONLY'] == os.environ['EXPECT_MARKER']\n"
                 "print(os.environ['MATRIX'])\n",
                 encoding="utf-8",
             )
             (root / "git").write_text(
-                f"#!/bin/sh\nprintf '%s\\n' '{SHA}'\n", encoding="utf-8"
+                f"#!/bin/sh\nprintf '%s\\n' '{SHA}'\n", encoding="utf-8", newline="\n"
             )
             (root / "git").chmod(0o700)
+            (root / "plan.sh").write_text(
+                'export PATH="$PWD:$PATH"\n' + run, encoding="utf-8", newline="\n"
+            )
             out = root / "out"
             env = {
                 **os.environ,
-                "PATH": f"{root}:{os.environ['PATH']}",
                 "TIER": "e2e_perf",
                 "APPROVED_SHA": SHA,
                 "MULTINODE_APPROVED": "false",
@@ -931,7 +937,7 @@ class PerformanceWorkflowTest(unittest.TestCase):
             def run_plan(**updates):
                 out.unlink(missing_ok=True)
                 return subprocess.run(
-                    ["bash", "-c", run],
+                    ["bash", "plan.sh"],
                     cwd=root,
                     env={**env, **updates},
                     capture_output=True,
@@ -1000,11 +1006,11 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 "SKIP_BUILD": "false",
                 "WHEEL_ID": "",
                 "GITHUB_STEP_SUMMARY": str(root / "summary"),
+                "PROBE_RESULT": "true",
             }
-            policies = root / "test/ppu/policy/models"
 
             def assert_no_cases(**updates):
-                result = run_plan(**(manual | updates))
+                result = run_plan(**(manual | {"PROBE_RESULT": "false"} | updates))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("no matching e2e_perf policy", result.stdout)
                 self.assertIn(
@@ -1040,15 +1046,18 @@ class PerformanceWorkflowTest(unittest.TestCase):
                         job_enabled(self.nightly["jobs"][name], {}, needs), name
                     )
 
+            # A historical revision without the planner must not silently skip.
+            result = run_plan(**manual)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("lacks the branch-local planner", result.stderr)
+            self.assertNotIn("no_perf_cases", out.read_text())
+            (scripts / "recipe_contract.py").touch()
+
+            # Discovery comes from the tested revision, even when the workflow
+            # has no knowledge of that revision's policy layout.
             (scripts / "recipe_image.py").unlink()
             assert_no_cases()
             (scripts / "recipe_image.py").write_text("# Input validation is mocked.\n")
-            policies.mkdir(parents=True)
-            (policies / "sanity-only.yaml").write_text("tiers: {fast_sanity: {}}\n")
-            assert_no_cases()
-            perf_policy = policies / f"{MODEL}.yaml"
-            with use_catalog() as catalog:
-                shutil.copyfile(catalog / perf_policy.relative_to(root), perf_policy)
             assert_no_cases(MODEL_FILTER="sanity-only")
             assert_no_cases(MODEL_FILTER="absent-model")
             result = run_plan(**manual, MODEL_FILTER=MODEL)
@@ -1059,7 +1068,9 @@ class PerformanceWorkflowTest(unittest.TestCase):
             empty_matrix = json.dumps({"include": []})
             for updates in (
                 {**manual, "MATRIX": empty_matrix},
-                {**manual, "MODEL_FILTER": f"{MODEL},{MODEL}"},
+                {**manual, "PROBE_RESULT": "false", "PROBE_EXIT": "1"},
+                {**manual, "PROBE_RESULT": ""},
+                {**manual, "PROBE_RESULT": "false\ntrue"},
                 {**manual, "APPROVED_SHA": "b" * 40, "MODEL_FILTER": "absent-model"},
                 {**manual, "APPROVED_SHA": "", "MODEL_FILTER": "absent-model"},
                 {**manual, "INPUT_REF": "b" * 40, "MODEL_FILTER": "absent-model"},
@@ -1069,19 +1080,6 @@ class PerformanceWorkflowTest(unittest.TestCase):
                 with self.subTest(updates=updates):
                     result = run_plan(**updates)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
-                    self.assertNotIn("no matching e2e_perf policy", result.stdout)
-
-            for malformed in (
-                "tiers: [",
-                "tiers: []",
-                "tiers: {e2e_perf: null}",
-                "tiers: {e2e_perf: {}}\ntiers: {}",
-                "tiers: {unsupported: {}}",
-            ):
-                with self.subTest(malformed=malformed):
-                    perf_policy.write_text(malformed)
-                    result = run_plan(**manual, MODEL_FILTER=MODEL)
-                    self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn("no matching e2e_perf policy", result.stdout)
 
     def test_plan_selects_upstream_workloads_without_evaluator(self):

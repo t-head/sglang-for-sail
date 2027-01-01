@@ -22,7 +22,7 @@ on:
           - cpu_unit_test
           - ppu_unit_test
       target_ref:
-        description: Full SHA from protected release/v1.0.0 history for E2E performance on that branch; otherwise a supported branch or head SHA (blank uses selected branch)
+        description: Leave blank for the selected branch. For E2E on release/v1.0.0, optionally pin a full SHA from its protected history. Otherwise only the selected branch or its exact SHA is allowed.
         type: string
         default: ''
       model_filter:
@@ -51,6 +51,11 @@ on:
         default: ''
   workflow_call:
     outputs:
+      executed:
+        description: True only after a nonempty plan runs and publishes verified results
+        value: >-
+          ${{ jobs.plan.result == 'success' && jobs.recipe-sanity-finish.result == 'success' &&
+            jobs.recipe-sanity-finish.outputs.result == 'success' && 'true' || 'false' }}
       sanity-result:
         value: ${{ inputs.tier == 'cluster_preflight' && jobs.cluster-preflight.outputs.result || (jobs.plan.outputs.deduped-noop == 'true' && 'success' || jobs.recipe-sanity-finish.outputs.result) }}
     inputs:
@@ -110,20 +115,23 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Serialize Nightly runs per hardware pool; omitted hardware_filter on Nightly
-  # defaults to zhenwu_m890 so legacy callers share sglang-ppu-nightly-m890.
+  # Serialize only runs of this release on the same hardware pool.
   group: ${{ inputs.collection != 'e2e_perf' && (inputs.tier || 'model_sanity') == 'model_sanity' &&
     (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
     (startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@') ||
      startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@')) &&
-    ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e') ||
-     ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890') ||
+    ((inputs.hardware_filter == 'zhenwu_810e' && 'sglang-ppu-nightly-810e-v100') ||
+     ((inputs.hardware_filter == '' || inputs.hardware_filter == 'zhenwu_m890') && 'sglang-ppu-nightly-m890-v100') ||
      format('sglang-ppu-nightly-invalid-{0}', github.run_id)) ||
     format('ppu-{0}-{1}-{2}', inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier || 'model_sanity', github.ref, github.run_id) }}
   queue: max
 
 env:
-  PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+  # Only a repository administrator can stage a different pin for this release and exact head.
+  PPU_CI_K8S_CONFIG_SHA256: >-
+    ${{ (github.event_name == 'pull_request_target' &&
+      vars[format('PPU_CI_CONFIG_V100_{0}', github.event.pull_request.head.sha)]) ||
+      '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7' }}
   GIT_CONFIG_NOSYSTEM: '1'
   TIER: ${{ inputs.collection == 'e2e_perf' && 'e2e_perf' || inputs.tier == 'ppu_unit_test' && 'unit_test' || inputs.tier || 'model_sanity' }}
 
@@ -150,7 +158,6 @@ jobs:
            (github.event_name == 'pull_request_target' && inputs.tier == 'model_sanity' &&
             inputs.pr_model_matrix != '')) && 'run-ci-ppu' || 'run-ci-ppu-nightly' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   pr-gate-multinode:
     if: >-
@@ -166,7 +173,6 @@ jobs:
           startsWith(github.workflow_ref, 't-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@') &&
           'run-ci-ppu' || 'run-ci-ppu-multinode' }}
       ref: ${{ inputs.target_ref || inputs.ref || '' }}
-      allow_release_target: ${{ inputs.collection != 'e2e_perf' && github.event_name == 'workflow_dispatch' && (inputs.tier == 'light_perf' || inputs.tier == 'ppu_unit_test') }}
 
   cluster-preflight:
     outputs:
@@ -212,6 +218,8 @@ jobs:
       tier: ${{ steps.plan.outputs.tier }}
       source-sha: ${{ steps.plan.outputs.source }}
       pr-target-branch: ${{ needs.pr-gate.outputs.target_branch }}
+      contracts: ${{ steps.contracts.outputs.cases }}
+      timeouts: ${{ steps.timeouts.outputs.json }}
       all-models: ${{ steps.plan.outputs.all_models }}
       models: ${{ steps.plan.outputs.models }}
       has-single-node: ${{ steps.plan.outputs.has_single_node }}
@@ -225,6 +233,7 @@ jobs:
       skip-wheel-install: ${{ steps.plan.outputs.skip_wheel_install }}
       deduped-noop: ${{ steps.plan.outputs.deduped_noop }}
       no-perf-cases: ${{ steps.plan.outputs.no_perf_cases }}
+      evalscope-version: ${{ steps.plan.outputs.evalscope_version }}
       unit-test-deps: ${{ steps.unit-test-deps.outputs.artifact-id }}
     steps:
       - name: Recheck PPU approval and cooldown on partial reruns
@@ -249,6 +258,11 @@ jobs:
       - name: Validate policies and public failure fixtures
         if: github.event_name != 'workflow_dispatch' || inputs.collection != 'e2e_perf'
         run: python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+      - name: Read test budgets from the selected commit
+        id: timeouts
+        run: |
+          limits=$(jq -ce -s 'if length == 1 then .[0] else error("Invalid budgets") end' scripts/ci/ppu/job_timeouts.json)
+          echo "json=$limits" >> "$GITHUB_OUTPUT"
       - name: Select models and candidate wheel inputs
         id: plan
         env:
@@ -328,51 +342,17 @@ jobs:
             [[ -n "$MODEL_FILTER" ]] || exit 1
           fi
           if [[ "${MANUAL_E2E_PERF:-}" == true ]]; then
-            # Check declarations before invoking tools that older revisions may lack.
-            has_perf_cases=$(python3 -P -B - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          import yaml
-
-          class PolicyLoader(yaml.SafeLoader):
-              def construct_mapping(self, node, deep=False):
-                  mapping = super().construct_mapping(node, deep=deep)
-                  if len(mapping) != len(node.value):
-                      raise ValueError("Duplicate keys in model policy")
-                  return mapping
-
-          slug = re.compile(r"[a-z0-9][a-z0-9.-]*")
-          model_filter = os.environ["MODEL_FILTER"]
-          requested = [key.strip() for key in model_filter.split(",")] if model_filter else []
-          if len(requested) != len(set(requested)) or any(not slug.fullmatch(key) for key in requested):
-              raise SystemExit("Invalid E2E performance model_filter")
-
-          supported_tiers = {"fast_sanity", "model_sanity", "nightly", "release", "e2e_perf", "light_perf"}
-          policy_root = Path("test/ppu/policy/models")
-          if any(path.is_symlink() for path in (policy_root, *policy_root.parents)):
-              raise SystemExit("Invalid model policy directory")
-          try:
-              policies = sorted(policy_root.iterdir())
-          except FileNotFoundError:
-              policies = []
-          has_cases = False
-          for path in policies:
-              if path.suffix != ".yaml" or (requested and path.stem not in requested):
-                  continue
-              if not slug.fullmatch(path.stem) or path.is_symlink():
-                  raise SystemExit(f"Invalid model policy path: {path}")
-              policy = yaml.load(path.read_text(encoding="utf-8"), Loader=PolicyLoader)
-              tiers = policy.get("tiers") if isinstance(policy, dict) else None
-              if not isinstance(tiers, dict) or any(not isinstance(cfg, dict) for cfg in tiers.values()):
-                  raise SystemExit(f"Invalid tier declarations in {path}")
-              if tiers.keys() - supported_tiers:
-                  raise SystemExit(f"Unsupported tier declarations in {path}")
-              has_cases |= "e2e_perf" in tiers
-          print("true" if has_cases else "false")
-          PY
-            )
+            # Only the approved checkout knows its policy schema. An old or
+            # broken selector must not turn a failed probe into a successful skip.
+            if [[ ! -f scripts/ci/ppu/recipe_select.py || ! -f scripts/ci/ppu/recipe_contract.py ]]; then
+              echo "::error::Selected E2E revision $source lacks the branch-local planner. Choose a revision with recipe_select.py and recipe_contract.py." >&2
+              exit 1
+            fi
+            has_perf_cases=$(python3 -B scripts/ci/ppu/recipe_select.py e2e_perf --has-cases --model-filter "$MODEL_FILTER")
+            if [[ "$has_perf_cases" != true && "$has_perf_cases" != false ]]; then
+              echo "::error::Invalid E2E discovery result from $source" >&2
+              exit 1
+            fi
             if [[ "$has_perf_cases" == false ]]; then
               message="Skipping E2E performance: no matching e2e_perf policy at $source."
               printf '::notice::%s\n' "$message"
@@ -396,7 +376,14 @@ jobs:
               --jq '.[].filename' > "$changed_files_tmp"
             select_args+=(--changed-files-file "$changed_files_tmp")
           fi
-          # Call the existing selector interface once so older PR heads remain compatible.
+          if [[ "$TIER" == model_sanity ]]; then
+            version=1.15.0
+            if [[ -f scripts/ci/ppu/evalscope_version ]]; then
+              version=$(<scripts/ci/ppu/evalscope_version)
+            fi
+            [[ "$version" =~ ^[0-9]+(\.[0-9]+){2}$ ]] || exit 2
+            printf 'evalscope_version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          fi
           if [[ "$TIER" == unit_test ]]; then
             if [[ ! -f scripts/ci/ppu/run_unit_suite.sh ]]; then
               echo "::error::The target revision must contain the PPU unit-test runner" >&2
@@ -405,9 +392,9 @@ jobs:
             # Older target revisions run two shards per board.
             shard_count=2
             if [[ -f scripts/ci/ppu/ppu_unit_shard_count ]]; then
-              read -r shard_count < scripts/ci/ppu/ppu_unit_shard_count
+              shard_count=$(<scripts/ci/ppu/ppu_unit_shard_count)
             fi
-            [[ "$shard_count" == 2 || "$shard_count" == 4 ]] || exit 2
+            [[ "$shard_count" =~ ^[1-4]$ ]] || exit 2
             all_models=$(jq -cn --argjson count "$shard_count" '{include: [
               ("ZW-M890P", "OAM-810E") as $board | range($count) as $shard |
               (if $board == "OAM-810E" then "ppu-unit-810e" else "ppu-unit" end) as $prefix |
@@ -607,11 +594,35 @@ jobs:
       - name: Validate policies and public failure fixtures for manual E2E
         if: github.event_name == 'workflow_dispatch' && inputs.collection == 'e2e_perf' && steps.plan.outputs.no_perf_cases != 'true'
         run: python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+      - name: Freeze evidence inputs from the tested revision
+        id: contracts
+        if: steps.plan.outputs.no_perf_cases != 'true'
+        env:
+          SOURCE_SHA: ${{ steps.plan.outputs.source }}
+          PLAN: ${{ steps.plan.outputs.all_models }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          contracts=$(python3 -B scripts/ci/ppu/recipe_contract.py)
+          jq -e 'type == "object"' <<< "$contracts" >/dev/null
+          printf 'cases=%s\n' "$(jq -c . <<< "$contracts")" >> "$GITHUB_OUTPUT"
       - name: Prepare offline test dependencies for PPU workers
         if: env.TIER == 'unit_test'
+        env:
+          SHARD_COUNT: ${{ steps.plan.outputs.ppu_unit_shard_count }}
         run: |
-          python3 -m pip wheel --only-binary=:all: --wheel-dir unit-test-deps pytest tabulate
-          echo "${{ steps.plan.outputs.ppu_unit_shard_count }}" > unit-test-deps/ppu_unit_shard_count
+          set -euo pipefail
+          [[ "$SHARD_COUNT" =~ ^[1-4]$ ]] || exit 2
+          packages=(pytest tabulate)
+          if [[ -f scripts/ci/ppu/ppu_unit_requirements.txt ]]; then
+            mapfile -t packages < scripts/ci/ppu/ppu_unit_requirements.txt
+          fi
+          (( ${#packages[@]} > 0 )) || exit 2
+          for package in "${packages[@]}"; do
+            [[ "$package" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(==[0-9]+(\.[0-9]+)*)?$ ]] || exit 2
+          done
+          python3 -m pip wheel --only-binary=:all: --wheel-dir unit-test-deps "${packages[@]}"
+          printf '%s\n' "$SHARD_COUNT" > unit-test-deps/ppu_unit_shard_count
       - name: Upload offline test dependencies
         if: env.TIER == 'unit_test'
         id: unit-test-deps
@@ -702,17 +713,20 @@ jobs:
         with:
           python-version: '3.12'
       - name: Prepare the isolated offline EvalScope wheelhouse
+        env:
+          VERSION: ${{ needs.plan.outputs.evalscope-version }}
         run: |
           set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){2}$ ]] || exit 2
           umask 077
           mkdir evalscope-wheels
           test_env="$RUNNER_TEMP/evalscope-check"
           if ! {
             python3 -m pip wheel --index-url https://pypi.org/simple \
-              --wheel-dir evalscope-wheels 'evalscope==1.15.0' &&
+              --wheel-dir evalscope-wheels "evalscope==$VERSION" &&
             python3 -m venv "$test_env" &&
             "$test_env/bin/python" -m pip install --no-index \
-              --find-links evalscope-wheels 'evalscope==1.15.0' &&
+              --find-links evalscope-wheels "evalscope==$VERSION" &&
             "$test_env/bin/python" -c 'from evalscope import TaskConfig, run_task'
           } > "$RUNNER_TEMP/evalscope-wheelhouse.log" 2>&1; then
             echo "::error::Offline EvalScope wheelhouse validation failed"
@@ -755,6 +769,8 @@ jobs:
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || (needs.plan.outputs.tier != 'e2e_perf' && '8' || '') }}
+      PPU_CI_JOB_TIMEOUTS: ${{ needs.plan.outputs.timeouts || 'invalid' }}
+      PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
@@ -845,16 +861,6 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
-        uses: actions/checkout@v4
-        with:
-          repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
-          path: .ppu-trusted-ci/.deepgemm-ci
-          sparse-checkout: /scripts/ci/ppu/deepgemm/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -874,11 +880,6 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
-          trusted="$RUNNER_TEMP/ppu-trusted-ci"
-          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
-          if [[ -d "$component" ]]; then
-            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
-          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
@@ -1021,6 +1022,8 @@ jobs:
       RECIPE_VALIDATION_ERROR: ${{ matrix.validation_error || false }}
       PPU_CI_BOARD: ${{ matrix.board || 'OAM-810E' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
+      PPU_CI_JOB_TIMEOUTS: ${{ needs.plan.outputs.timeouts || 'invalid' }}
+      PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       RECIPE_NNODES: '1'
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'false'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
@@ -1111,16 +1114,6 @@ jobs:
             scripts/ci/ppu
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - name: Fetch DeepGEMM cache component from the default branch
-        if: env.TIER == 'fast_sanity' || env.TIER == 'light_perf'
-        uses: actions/checkout@v4
-        with:
-          repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
-          path: .ppu-trusted-ci/.deepgemm-ci
-          sparse-checkout: /scripts/ci/ppu/deepgemm/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - name: Prepare private Cluster Run inputs
         id: prepare
         env:
@@ -1138,11 +1131,6 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/ppu-trusted-ci"
           mv .ppu-trusted-ci "$RUNNER_TEMP/ppu-trusted-ci"
-          trusted="$RUNNER_TEMP/ppu-trusted-ci"
-          component="$trusted/.deepgemm-ci/scripts/ci/ppu/deepgemm"
-          if [[ -d "$component" ]]; then
-            mv -T -- "$component" "$trusted/scripts/ci/ppu/deepgemm"
-          fi
           export PPU_PUBLIC_SUMMARY="$GITHUB_STEP_SUMMARY"
           exec bash "$RUNNER_TEMP/ppu-trusted-ci/scripts/ci/ppu/run_recipe_cluster.sh" --prepare
       - name: Run PPU job via Cluster Run action
@@ -1287,6 +1275,8 @@ jobs:
       PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count }}
       RECIPE_NNODES: ${{ matrix.nnodes }}
+      PPU_CI_JOB_TIMEOUTS: ${{ needs.plan.outputs.timeouts || 'invalid' }}
+      PPU_CI_CASE_CONTRACT: ${{ toJSON(fromJSON(needs.plan.outputs.contracts)[matrix.model]) }}
       PPU_CI_ALLOW_MULTINODE_HOST_ACCESS: 'true'
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_SKIP_WHEEL_INSTALL: ${{ needs.plan.outputs.skip-wheel-install }}

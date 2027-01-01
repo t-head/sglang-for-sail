@@ -83,17 +83,27 @@ def validate_performance_golden_metrics(metrics, engine):
                 raise ValueError(f"invalid performance Golden limit: {name}")
 
 
-def performance_meets_golden(metrics, rules):
+def performance_limits(rules):
+    limits = {}
     for name, rule in rules.items():
-        if "tolerance_pct" not in rule:
-            continue
-        tolerance = rule["tolerance_pct"] / 100
-        if rule["direction"] == "higher":
-            if metrics[name] < rule["value"] * (1 - tolerance):
-                return False
-        elif metrics[name] > rule["value"] * (1 + tolerance):
-            return False
-    return True
+        if "tolerance_pct" in rule:
+            delta = rule["tolerance_pct"] / 100
+            factor = 1 - delta if rule["direction"] == "higher" else 1 + delta
+            limits[name] = rule["value"] * factor
+    return limits
+
+
+def within_limits(metrics, limits):
+    return all(
+        metrics[name] >= bound
+        if BENCH_METRICS[name][0] == "higher"
+        else metrics[name] <= bound
+        for name, bound in limits.items()
+    )
+
+
+def performance_meets_golden(metrics, rules):
+    return within_limits(metrics, performance_limits(rules))
 
 
 def validate_performance_workload(workload):

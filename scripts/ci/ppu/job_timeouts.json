@@ -1,0 +1,27 @@
+{
+  "fast_sanity": {
+    "queue": 90,
+    "execution": 75
+  },
+  "multinode_fast_sanity": {
+    "queue": 120,
+    "execution": 60
+  },
+  "model_sanity": {
+    "queue": 210,
+    "execution": 120
+  },
+  "multinode_model_sanity": {
+    "queue": 210,
+    "execution": 120
+  },
+  "light_perf": {
+    "execution": 170
+  },
+  "unit_test": {
+    "execution": 100
+  },
+  "e2e_perf": {
+    "execution": 330
+  }
+}

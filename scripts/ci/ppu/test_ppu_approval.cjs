@@ -245,6 +245,7 @@ test("same-repo dispatch binds the tested revision and checks both actors", asyn
   f.context.ref = "refs/heads/validation";
   f.context.sha = head;
   f.context.actor = "maintainer";
+  f.workflowSha = head;
   // Node's test runner isolates this file's process.
   const original = process.env.GITHUB_TRIGGERING_ACTOR;
   t.after(() => {
@@ -254,6 +255,8 @@ test("same-repo dispatch binds the tested revision and checks both actors", asyn
   process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
   assert.equal(await approved({...f, ref: head}), true);
   assert.equal(await approved({...f, ref: other}), false);
+  assert.equal(await approved({...f, workflowSha: other}), false);
+  assert.equal(await approved({...f, workflowSha: ""}), false);
   process.env.GITHUB_TRIGGERING_ACTOR = "contributor";
   assert.equal(await approved(f), false);
   f.context.actor = "contributor";
@@ -271,8 +274,12 @@ test("a protected main schedule can call the protected release workflow", async 
   f.context.ref = "refs/heads/main";
   f.context.eventName = "schedule";
   process.env.GITHUB_REF_PROTECTED = "true";
-  assert.equal(await approved({...f, ref: base}), true);
-  assert.equal(await approved({...f, ref: "release/unprotected"}), false);
+  assert.equal(await approved({...f, ref: base, workflowSha: head}), true);
+  assert.equal(await approved({...f, ref: base, workflowSha: other}), false);
+  assert.equal(await approved({...f, ref: base}), false);
+  assert.equal(await approved({...f, workflowSha: head}), false);
+  assert.equal(await approved({...f, workflowSha: other}), true);
+  assert.equal(await approved({...f, ref: "release/unprotected", workflowSha: head}), false);
   f.context.eventName = "push";
   assert.equal(await approved({...f, ref: f.context.sha}), true);
   assert.equal(await approved({...f, ref: base}), false);
@@ -295,9 +302,11 @@ test("default branch sail_ci_cd schedule can call yuhe/v1.0.0 and protected rele
   f.context.ref = "refs/heads/sail_ci_cd";
   f.context.eventName = "schedule";
   process.env.GITHUB_REF_PROTECTED = "false";
+  f.workflowSha = yuheSha;
   assert.equal(await approved({...f, ref: "yuhe/v1.0.0"}), true);
-  assert.equal(await approved({...f, ref: "release/v1.0.0"}), true);
-  assert.equal(await approved({...f, ref: "release/unprotected"}), false);
+  assert.equal(await approved({...f, ref: "release/v1.0.0", workflowSha: head}), true);
+  assert.equal(await approved({...f, ref: "release/v1.0.0"}), false);
+  assert.equal(await approved({...f, ref: "release/unprotected", workflowSha: head}), false);
   assert.equal(await approved({...f, ref: "feature/untrusted"}), false);
 
   // Reject when sail_ci_cd is not the repository default branch.
@@ -325,11 +334,14 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
   f.context.eventName = "schedule";
   process.env.GITHUB_REF_PROTECTED = "false";
 
+  f.workflowSha = yuheSha;
   const parentGate = await approved.resolve({...f, ref: "yuhe/v1.0.0"});
   assert.deepEqual(parentGate, {approved: true, sha: yuheSha});
   const nestedGate = await approved.resolve({...f, ref: parentGate.sha});
   assert.deepEqual(nestedGate, {approved: true, sha: yuheSha});
 
+  f.workflowSha = head;
+  assert.equal(await approved({...f, ref: parentGate.sha}), false);
   const releaseGate = await approved.resolve({...f, ref: "release/v1.0.0"});
   assert.deepEqual(releaseGate, {approved: true, sha: head});
   const nestedReleaseGate = await approved.resolve({...f, ref: releaseGate.sha});
@@ -337,6 +349,7 @@ test("resolve returns pinned target SHA and admits nested schedule SHA but rejec
 
   // Unapproved 40-char SHA must fail closed.
   const unapprovedSha = "d".repeat(40);
+  f.workflowSha = unapprovedSha;
   assert.deepEqual(await approved.resolve({...f, ref: unapprovedSha}), {approved: false, sha: ""});
 });
 
@@ -351,6 +364,7 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
   f.context.eventName = "workflow_dispatch";
   f.context.ref = "refs/heads/sail_ci_cd";
   f.context.sha = other;
+  f.workflowSha = yuheSha;
   f.context.actor = "maintainer";
   process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
 
@@ -358,7 +372,9 @@ test("default branch sail_ci_cd workflow_dispatch can target yuhe/v1.0.0 and pro
     approved: true,
     sha: yuheSha,
   });
-  assert.deepEqual(await approved.resolve({...f, ref: "release/v1.0.0"}), {
+  assert.equal(await approved({...f, ref: "release/v1.0.0"}), false);
+  assert.equal(await approved({...f, ref: head}), false);
+  assert.deepEqual(await approved.resolve({...f, ref: "release/v1.0.0", workflowSha: head}), {
     approved: true,
     sha: head,
   });
@@ -407,7 +423,7 @@ test("manual E2E performance pins full SHAs from protected release history only"
   });
   process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
   const request = (ref = sha, overrides = {}, collection = "e2e_perf") => ({
-    ...f, ref, allowedDispatchBots: bot,
+    ...f, ref, workflowSha: head, allowedDispatchBots: bot,
     context: {
       ...f.context, eventName: "workflow_dispatch", actor: "maintainer",
       ref: `refs/heads/${branch}`, sha: head,
@@ -456,7 +472,7 @@ test("manual E2E performance pins full SHAs from protected release history only"
   await assert.rejects(approved.resolve(request(head)), invalid);
 });
 
-test("manual unit tests and light perf can pin an approved release from a workflow branch", async t => {
+test("manual runs on a feature branch only test its own workflow commit", async t => {
   const f = fixture();
   const original = process.env.GITHUB_TRIGGERING_ACTOR;
   t.after(() => {
@@ -469,25 +485,17 @@ test("manual unit tests and light perf can pin an approved release from a workfl
   process.env.GITHUB_TRIGGERING_ACTOR = "maintainer";
 
   const denied = {approved: false, sha: ""};
-  assert.deepEqual(await approved.resolve({...f, ref: base}), denied);
-  for (const label of ["run-ci-ppu", "run-ci-ppu-multinode"]) {
-    const request = {...f, label, allowReleaseTarget: true};
-    assert.deepEqual(await approved.resolve(request), {approved: true, sha: other});
-    for (const [ref, sha] of [[base, head], [head, head], ["yuhe/v1.0.0", yuheSha]]) {
-      assert.deepEqual(await approved.resolve({...request, ref}), {approved: true, sha});
+  for (const label of ["run-ci-ppu", "run-ci-ppu-multinode", "run-ci-ppu-nightly", "run-ci-ppu-e2e-perf"]) {
+    const request = {...f, label, workflowSha: other};
+    for (const ref of ["", "ci/ut_perf", f.context.ref, other]) {
+      assert.deepEqual(await approved.resolve({...request, ref}), {approved: true, sha: other});
     }
-    for (const ref of ["feature/untrusted", "release/unprotected", "d".repeat(40)]) {
+    for (const ref of [base, head, "yuhe/v1.0.0", "feature/untrusted", "release/unprotected", "d".repeat(40)]) {
       assert.deepEqual(await approved.resolve({...request, ref}), denied);
     }
+    // Even a matching release workflow requires a trusted default-branch caller.
+    assert.deepEqual(await approved.resolve({...request, ref: base, workflowSha: head}), denied);
   }
-  const request = {...f, ref: base, allowReleaseTarget: true};
-  assert.deepEqual(await approved.resolve({...request, label: "run-ci-ppu-nightly"}), denied);
-  process.env.GITHUB_TRIGGERING_ACTOR = "contributor";
-  assert.deepEqual(await approved.resolve(request), denied);
-  process.env.GITHUB_TRIGGERING_ACTOR = "trusted-app[bot]";
-  assert.deepEqual(await approved.resolve({
-    ...request, allowedDispatchBots: "trusted-app[bot]",
-  }), denied);
 });
 
 test("allowlisted GitHub App bots can dispatch trusted release targets without weakening PR or feature-branch gates", async t => {
@@ -510,6 +518,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   f.context.eventName = "workflow_dispatch";
   f.context.ref = "refs/heads/sail_ci_cd";
   f.context.sha = other;
+  f.workflowSha = yuheSha;
   f.context.actor = bot;
   process.env.GITHUB_TRIGGERING_ACTOR = bot;
   delete process.env.PPU_CI_ALLOWED_DISPATCH_BOTS;
@@ -527,9 +536,10 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
     {approved: true, sha: yuheSha},
   );
   assert.deepEqual(
-    await approved.resolve({...f, ref: "release/v1.0.0", allowedDispatchBots: allowlist}),
+    await approved.resolve({...f, ref: "release/v1.0.0", workflowSha: head, allowedDispatchBots: allowlist}),
     {approved: true, sha: head},
   );
+  assert.equal(await approved({...f, ref: "release/v1.0.0", allowedDispatchBots: allowlist}), false);
   // Still denied for untrusted cross-branch target.
   assert.deepEqual(
     await approved.resolve({...f, ref: "feature/untrusted", allowedDispatchBots: allowlist}),
@@ -574,6 +584,7 @@ test("allowlisted GitHub App bots can dispatch trusted release targets without w
   );
   f.context.ref = "refs/heads/release/v1.0.0";
   f.context.sha = head;
+  f.workflowSha = head;
   assert.deepEqual(
     await approved.resolve({...f, ref: "", allowedDispatchBots: allowlist}),
     {approved: true, sha: head},

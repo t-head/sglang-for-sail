@@ -40,6 +40,27 @@ on:
         default: false
   workflow_call:
     outputs:
+      # The dispatcher only consumes the verified outputs of this trusted workflow.
+      execution-sha:
+        value: ${{ jobs.check-changes.outputs.source-sha }}
+      wheel-artifact-id:
+        value: ${{ jobs.ppu-build.outputs.wheel-artifact-id }}
+      wheel-build-attempt:
+        value: ${{ jobs.ppu-build.outputs.build-attempt }}
+      execution-result:
+        value: >-
+          ${{ jobs.ppu-build.result == 'success' &&
+            ((inputs.ppu_lane == 'fast_sanity' && jobs.pr-test-ppu-finish.result == 'success' &&
+              jobs.ppu-fast-sanity.outputs.executed == 'true' && 'fast_sanity') ||
+             (inputs.ppu_lane == 'e2e-perf' && jobs.pr-test-ppu-e2e-perf-finish.result == 'success' &&
+              jobs.ppu-e2e-perf.outputs.executed == 'true' && 'e2e-perf')) || '' }}
+      executed-model-matrix:
+        value: >-
+          ${{ (jobs.lane-validation.outputs.model-requested == 'true' &&
+               jobs.ppu-model-sanity.result == 'success' &&
+               jobs.ppu-model-sanity.outputs.executed == 'true' && inputs.pr_model_matrix) ||
+              (jobs.lane-validation.outputs.model-requested == 'false' &&
+               jobs.ppu-model-sanity.result == 'skipped' && '[]') || '' }}
       model-sanity-result:
         description: Success, failure or cancellation for requested cases, empty for an omitted or empty matrix
         # Planning can fail before the nested summary job ever runs.
@@ -104,7 +125,11 @@ defaults:
     shell: bash
 
 env:
-  PPU_CI_K8S_CONFIG_SHA256: '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7'
+  # Only a repository administrator can stage a different pin for this release and exact head.
+  PPU_CI_K8S_CONFIG_SHA256: >-
+    ${{ (github.event_name == 'pull_request_target' &&
+      vars[format('PPU_CI_CONFIG_V100_{0}', github.event.pull_request.head.sha)]) ||
+      '099f15492a5e3f9e413beb12a29ad2c064f07c766929cd644d3b6de8086b2ed7' }}
   GIT_CONFIG_NOSYSTEM: "1"
 
 jobs:
@@ -290,15 +315,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Fetch DeepGEMM component for Recipe integration tests
-        uses: actions/checkout@v4
-        with:
-          repository: t-head/sglang-for-sail
-          ref: refs/heads/sail_ci_cd
-          path: .ppu-deepgemm-selftest
-          sparse-checkout: /scripts/ci/ppu/deepgemm/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - name: Validate PPU recipes and render the matrix
         env:
           MATRIX_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
@@ -328,10 +344,9 @@ jobs:
           path: ${{ runner.temp }}/PPU-Recipe-CI-Matrix.md
           if-no-files-found: error
       - name: Run Recipe and PPU infrastructure selftests
-        env:
-          PPU_CI_TEST_DEEPGEMM_COMPONENT: ${{ github.workspace }}/.ppu-deepgemm-selftest/scripts/ci/ppu/deepgemm
         run: |
           python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+          python3 -B scripts/ci/ppu/deepgemm/test_recipe_deepgemm_cache.py
           node --test scripts/ci/ppu/test_ppu_approval.cjs
           bash scripts/ci/ppu/run_selftests.sh
 
@@ -386,6 +401,7 @@ jobs:
       SGL_KERNEL_COMPILE_THREADS: "2"
     outputs:
       wheel-artifact-id: ${{ steps.wheels.outputs.artifact-id }}
+      build-attempt: ${{ steps.build-meta.outputs.attempt }}
     steps:
       - name: Recheck PPU approval and cooldown on partial reruns
         if: github.event_name == 'pull_request_target' && needs.check-changes.outputs.cooldown-attempt != github.run_attempt
@@ -393,7 +409,9 @@ jobs:
         with:
           approval-label: ${{ needs.check-changes.outputs.approval-label }}
       - name: Initialize private build directories and Git configuration
+        id: build-meta
         run: |
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           work="$(mktemp -d "${RUNNER_TEMP}/ppu-build.XXXXXX")"
           touch "$work/gitconfig"
           mkdir "$work/wheels" "$work/artifacts"

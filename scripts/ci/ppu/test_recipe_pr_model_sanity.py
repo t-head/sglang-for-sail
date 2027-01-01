@@ -326,6 +326,50 @@ class RequiredDispatchTest(unittest.TestCase):
                     expected,
                 )
 
+    def test_release_outputs_only_confirm_executed_jobs(self):
+        from test_recipe_pd_workflow import rendered, workflow
+
+        outputs = workflow("pr-test-ppu.yml")["on"]["workflow_call"]["outputs"]
+        nested = workflow("nightly-test-ppu.yml")["on"]["workflow_call"]["outputs"]
+        for lane, finish, test in (
+            ("fast_sanity", "pr-test-ppu-finish", "ppu-fast-sanity"),
+            ("e2e-perf", "pr-test-ppu-e2e-perf-finish", "ppu-e2e-perf"),
+        ):
+            for result in ("success", "skipped", "cancelled", "failure"):
+                executed = rendered(
+                    nested["executed"]["value"],
+                    {
+                        "jobs": {
+                            "plan": {"result": "success"},
+                            "recipe-sanity-finish": {
+                                "result": result,
+                                "outputs": {"result": "success"},
+                            },
+                        }
+                    },
+                )
+                ctx = {
+                    "inputs": {"ppu_lane": lane, "pr_model_matrix": "[{}]"},
+                    "jobs": {
+                        "lane-validation": {"outputs": {"model-requested": "true"}},
+                        "ppu-build": {"result": "success"},
+                        finish: {"result": "success"},
+                        test: {"outputs": {"executed": executed}},
+                        "ppu-model-sanity": {
+                            "result": result,
+                            "outputs": {"executed": executed},
+                        },
+                    },
+                }
+                self.assertEqual(
+                    rendered(outputs["execution-result"]["value"], ctx),
+                    lane if result == "success" else "",
+                )
+                self.assertEqual(
+                    rendered(outputs["executed-model-matrix"]["value"], ctx),
+                    "[{}]" if result == "success" else "",
+                )
+
     def test_optional_execution_is_scoped_to_routine_approved_prs(self):
         from test_recipe_pd_workflow import caller_context, job_enabled, workflow
 

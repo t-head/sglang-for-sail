@@ -13,7 +13,9 @@ For manual reruns only the triggering user is charged, even if someone else star
 The release branch owns the SGLang serving recipes, test policies and chip-specific accuracy references (`accuracy_<key>_<chip>.json`) in `test/ppu`. Native SAIL wheels and their Recipe bundle carry the same source revision. The runner verifies the wheel inventory, archive and recipe tree before installation and records the release runtime's manifest digest.
 
 - **Fast Sanity** runs single-node `fast_sanity` policies (all `ZW-M890P` policies plus the `OAM-810E` core subset on routine PRs, expanding touched `OAM-810E` models on recipe/policy changes). The current models start directly with full-layer dummy weights. The model policy controls prefix caching. Both non-streaming and streaming probes must complete.
-- **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. The runner asks 10 independent questions before GSM8K and requires at least 6 correct final answers. It compares answers case-insensitively after stripping surrounding formatting and any reasoning through the last `</think>`. Only `stop` responses can score. A `length` response scores zero. Missing or unexpected finish reasons fail the probe. The runner stores the score and responses privately in `results/chat-probe-response.json` and checks streaming completion separately. It then runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band (or publishes the measured score with `baseline_established: false` on `OAM-810E` while awaiting a golden), verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
+- **Model Sanity** runs real weights across all runnable `ZW-M890P` and `OAM-810E` policies. The runner asks 10 independent questions before GSM8K and requires at least 6 correct final answers. It compares answers case-insensitively after stripping surrounding formatting and any reasoning through the last `</think>`. Only `stop` responses can score. A `length` response scores zero. Missing or unexpected finish reasons fail the probe. The runner stores the score and responses privately in `results/chat-probe-response.json` and checks streaming completion separately. It then runs GSM8K main (1,319 questions), reconciles each scored sample with the reference band, verifies the KV gauge after a cache flush, and runs the native microbench at concurrency 1 and 16. The same-server performance measurements are diagnostic.
+
+Planned Model Sanity jobs require a checked-in accuracy Golden on both boards. Missing keys or files fail before cluster submission. Only standalone 810E runs can collect a score without an accuracy baseline. The plan carries the public checkpoint repository ID. The trusted launcher validates the ID and resolves private paths locally.
 - **Legacy single-device sanity** runs EAGLE3 and DFlash on both board types when explicitly requested. Each test reports its original result and the runner retains the raw output privately.
 
 For PRs targeting `release/x.x.x`, review the latest push before approving PPU CI. Replace `x.x.x` with the full release version, including any `v` prefix.
@@ -45,6 +47,50 @@ gh workflow run pr-test-ppu.yml --repo t-head/sglang-for-sail \
 
 The reusable workflow accepts the same boolean input and a candidate `ref`.
 
+## Revision used for tests
+
+PR approval pins a commit. The hosted planner runs that commit's
+`pr_model_sanity.py`, `recipe_select.py` and policy resolver together. The PR
+merge base supplies comparison data only. By default, PR and Nightly jobs build
+the wheel, select the matrix and run the workload from the tested commit.
+
+Manual image-only runs are an exception. Where supported, a blank `target_ref`
+with `skip_wheel_build=true`, an explicit image and no wheel artifact runs the
+SGLang version installed in the image. The tests come from the selected commit,
+but the image's SGLang source SHA is unverified. Build or supply the matching
+wheel when validating a serving change.
+
+The plan describes the case, checkpoint, allocation, measurement limits and
+expected workloads. The trusted workflow checks that the
+case matches the requested SHA, tier, model, board and allocation. It checks
+metrics against the tested commit's Golden files without importing its scripts
+or parsing its Recipe and Policy YAML. Approval, private image settings, job
+submission and public evidence validation stay in the trusted workflow.
+
+A PR opened before these entry points were introduced must rebase to include
+them. A missing planner fails the run. No other version supplies a fallback.
+
+### What follows the tested commit
+
+Files in `scripts/ci/ppu/` control CPU and PPU test partitioning
+(`cpu_unit_shard_count`, `ppu_unit_shard_count`), offline packages
+(`ppu_unit_requirements.txt`, `evalscope_version`) and test budgets in minutes
+(`job_timeouts.json`). Each tier can set `execution` and, for sanity jobs,
+`queue`. A `models` map can override these values by policy key. The cluster
+runner enforces the approved resource ceilings. Each release has its own
+Nightly concurrency group per hardware pool.
+
+The protected workflow owns cluster admission, image validation and the
+private configuration digest. To validate a new private configuration before
+merging, an administrator can set the repository variable
+`PPU_CI_CONFIG_V100_<HEAD_SHA>` to the exact 64-character digest of a
+provisioned configuration. Replace `<HEAD_SHA>` with the full PR commit ID.
+Start a new PR run and remove the variable after testing. Both the PR
+preflight and the nested Nightly executor use this pin. New commits, pushes
+and scheduled runs use the release default unless separately authorized.
+The PR cannot supply a private path, grant itself access, or disable checksum
+verification.
+
 ## Model Sanity execution interface for approved PRs
 
 The default-branch dispatcher can pass `pr_model_matrix` to the reusable
@@ -68,11 +114,17 @@ required group cannot produce a successful `model-sanity-result` output.
 The caller owns case selection, the empty-plan decision and the required
 merge check. Manual dispatch and full Nightly keep their existing inputs.
 
+The dispatcher verifies `execution-result`, `execution-sha`, `wheel-artifact-id`,
+`wheel-build-attempt` and `executed-model-matrix` from the protected release.
+It checks the artifact ID against the Actions run. Renaming display labels
+does not change this interface. A preflight or a deduplicated skip cannot
+attest to execution.
+
 ## Registered Unit Tests
 
 In GitHub Actions, open **Nightly Test (PPU)**, click **Run workflow**,
 select the workflow branch, and set `tier` to `cpu_unit_test` or
-`ppu_unit_test`. The CPU suite starts 16 shards on hosted Linux runners.
+`ppu_unit_test`. By default, the CPU suite starts 16 shards on hosted Linux runners.
 PPU CI starts four single-card shards on each board. Both boards use
 `extra-test-1-gpu-ppu`. In a test file's `register_ppu_ci` call, use a single
 `est_time` in seconds when the boards share an estimate, or a mapping such as
@@ -82,8 +134,7 @@ estimate for each file.
 Tests with chip requirements use their existing device checks to skip unsupported cases.
 Set `hardware_filter` to `zhenwu_810e` or `zhenwu_m890` to select one board
 on manual runs. Raw logs are kept in the private results archive under
-`unit_test`. Use `target_ref` to test
-another supported branch as described below.
+`unit_test`. Select the branch that contains the tests you want to run.
 
 The single-card jobs include serving tests. They prepare the offline Hugging Face
 and MMLU caches using the configured target, EAGLE3, DFlash and evaluation
@@ -247,11 +298,15 @@ The job summary shows case status and measured throughput for each input shape.
 Benchmark logs and JSONL measurements are retained in the private results
 directory under the `light_perf` tier.
 
-For manual Light Perf and Unit Tests in Nightly, **Use workflow from** selects the
-workflow revision. Leave `target_ref` blank to test that revision, or enter
-a protected release branch supported by the workflow or its current head SHA. Cross-branch dispatch requires repository write access.
-The target revision must already contain the selected tests and their CI
-scripts. CI pins the approved SHA for checkout, wheel build, and test execution.
+For manual Nightly runs, **Use workflow from** selects both the workflow and
+the code under test. Leave `target_ref` blank, or specify the same branch name
+or exact commit SHA. To test another branch, select it in **Use workflow from**.
+Manual E2E runs on `release/v1.0.0` can also pin a full SHA from its
+protected history. The selected revision must include the local E2E selector
+and evidence planner. An empty selection skips the run. If the revision lacks
+the required entry points, CI reports the missing support without borrowing
+a newer resolver. CI uses the approved SHA for checkout, wheel build and test
+execution.
 For Light Perf and PPU Unit Tests, build the wheel or supply a wheel artifact
 from that SHA.
 
@@ -385,11 +440,10 @@ Each worker tries its best local device group for a common address family. The f
 
 ### DeepGEMM snapshots for single-node Fast Sanity and Light Perf
 
-The cache component is maintained on `sail_ci_cd` under
-`scripts/ci/ppu/deepgemm/`. Each eligible job checks it out once into the
-trusted runner directory, then stages the worker files from that checkout into
-the Pod source bundle. The runner uses that same checkout to publish after
-result validation. Release workflow triggers accept `release/**`; protected
+DeepGEMM workers use `scripts/ci/ppu/deepgemm/` from the tested commit.
+Only the trusted runner can restore shared snapshots and publish new ones
+after validating the results.
+Release workflow triggers accept `release/**`; protected
 pushes publish only for their own ref.
 
 With a pinned runtime digest, the runner looks under its private scratch root
@@ -454,6 +508,7 @@ For local structure checks, install PyYAML and use these commands. Lint and PR T
 python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
 python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
+python3 -B scripts/ci/ppu/deepgemm/test_recipe_deepgemm_cache.py
 ```
 
 The release runtime validates these flags again using the installed candidate's `ServerArgs` parser before serving.

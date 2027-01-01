@@ -97,6 +97,7 @@ def setUpModule():
 
 CI_INFRA_PIN = "497f428746aa63fa29d2035c2f2063a7c64aad6a"
 CI_INFRA_ACTION = f"t-head/ci-infra/cluster-run@{CI_INFRA_PIN}"
+DEEPGEMM_COMPONENT = Path(__file__).resolve().with_name("deepgemm")
 
 
 def _chat_response(content, *, reasoning=None, finish="stop"):
@@ -663,13 +664,17 @@ class TestLightPerf(unittest.TestCase):
                 job["env"]["PPU_CI_LIGHT_PERF_CASE_IDS"],
                 "${{ matrix.light_perf_case_ids }}",
             )
-            component = next(
-                step
-                for step in job["steps"]
-                if step.get("with", {}).get("path") == ".ppu-trusted-ci/.deepgemm-ci"
-            )
-            self.assertIn("env.TIER == 'light_perf'", component["if"])
-            self.assertIn("env.TIER == 'fast_sanity'", component["if"])
+            # DeepGEMM ships with the trusted runner. No extra branch checkout.
+            for step in job["steps"]:
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    self.assertIn(
+                        step["with"]["ref"],
+                        {
+                            "${{ needs.plan.outputs.source-sha }}",
+                            "${{ job.workflow_sha }}",
+                            CI_INFRA_PIN,
+                        },
+                    )
             finalize = next(
                 step for step in job["steps"] if step.get("id") == "finalize"
             )
@@ -677,8 +682,6 @@ class TestLightPerf(unittest.TestCase):
                 "github.event.pull_request.head.repo.id == github.event.repository.id",
                 finalize["env"]["PPU_CI_REF_TOKEN"],
             )
-            self.assertNotIn("matrix.model", component["if"])
-            self.assertEqual(component["with"]["ref"], "refs/heads/sail_ci_cd")
         self.assertIn("model_filter", dispatch)
         self.assertCountEqual(
             [entry["model"] for entry in select("light_perf")["include"]],
@@ -719,14 +722,20 @@ class TestLightPerf(unittest.TestCase):
             self.assertEqual(
                 inputs["ref"], "${{ inputs.target_ref || inputs.ref || '' }}"
             )
-            self.assertIn(
-                "github.event_name == 'workflow_dispatch'",
-                inputs["allow_release_target"],
-            )
-            for tier in ("light_perf", "ppu_unit_test"):
-                self.assertIn(
-                    f"inputs.tier == '{tier}'", inputs["allow_release_target"]
-                )
+            self.assertEqual(set(inputs), {"ref", "label"})
+        approval = yaml.load(
+            (REPO_ROOT / nightly["jobs"]["pr-gate"]["uses"]).read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        self.assertEqual(
+            set(approval["on"]["workflow_call"]["inputs"]), {"ref", "label"}
+        )
+        policy = next(
+            step
+            for step in approval["jobs"]["approval"]["steps"]
+            if step.get("id") == "policy"
+        )
+        self.assertEqual(policy["env"]["WORKFLOW_SHA"], "${{ job.workflow_sha }}")
         plan_checkout = next(
             step["with"]
             for step in nightly["jobs"]["plan"]["steps"]
@@ -743,10 +752,24 @@ class TestLightPerf(unittest.TestCase):
         cpu_jobs = cpu_workflow["jobs"]
         self.assertEqual(set(cpu_workflow["on"]), {"workflow_call"})
         self.assertEqual(cpu_jobs["cpu-unit-approval"]["with"]["label"], "run-ci-ppu")
+        self.assertEqual(set(cpu_jobs["cpu-unit-approval"]["with"]), {"label", "ref"})
         cpu_shard = cpu_jobs["cpu-unit-shard"]
+        checkouts = [
+            step["with"]
+            for step in cpu_shard["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkouts), 1)
+        self.assertEqual(
+            checkouts[0]["ref"], "${{ needs.cpu-unit-approval.outputs.sha }}"
+        )
+        self.assertEqual(checkouts[0]["persist-credentials"], "false")
+        self.assertIn(
+            "bash scripts/ci/ppu/run_unit_suite.sh cpu", cpu_shard["steps"][-1]["run"]
+        )
         self.assertEqual(
             cpu_shard["strategy"]["matrix"]["shard"],
-            [str(shard) for shard in range(16)],
+            "${{ fromJSON(needs.cpu-unit-plan.outputs.shards) }}",
         )
         self.assertEqual(
             cpu_shard["steps"][-1]["env"]["UNIT_TEST_SHARD_COUNT"],
@@ -1199,7 +1222,7 @@ class TestLightPerf(unittest.TestCase):
                                         "bash",
                                         str(
                                             FIXTURE_ROOT
-                                            / ".ppu-deepgemm-runtime/worker.sh"
+                                            / "scripts/ci/ppu/deepgemm/worker.sh"
                                         ),
                                         case_id,
                                     ],
@@ -1207,7 +1230,8 @@ class TestLightPerf(unittest.TestCase):
                             else:
                                 self.assertNotIn(
                                     str(
-                                        FIXTURE_ROOT / ".ppu-deepgemm-runtime/worker.sh"
+                                        FIXTURE_ROOT
+                                        / "scripts/ci/ppu/deepgemm/worker.sh"
                                     ),
                                     argv,
                                 )
@@ -1216,7 +1240,7 @@ class TestLightPerf(unittest.TestCase):
         return subprocess.check_output(
             [
                 "bash",
-                str(root / ".ppu-deepgemm-runtime/worker.sh"),
+                str(root / "scripts/ci/ppu/deepgemm/worker.sh"),
                 case,
                 sys.executable,
                 "-I",
@@ -1241,13 +1265,10 @@ class TestLightPerf(unittest.TestCase):
         )
 
     def test_decode_borrows_only_missing_prefill_kernels_and_exports_only_hits(self):
-        component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
-        if not component or not (Path(component) / "worker.sh").is_file():
-            self.skipTest("DeepGEMM component checkout is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            runtime = root / ".ppu-deepgemm-runtime"
-            shutil.copytree(component, runtime)
+            runtime = root / "scripts/ci/ppu/deepgemm"
+            shutil.copytree(DEEPGEMM_COMPONENT, runtime)
             stage = root / ".ppu-deepgemm-seed"
             publishing = sys.platform == "linux"
             for case, mode in (
@@ -1294,13 +1315,10 @@ assert (cache / "kernel.needed/kernel.cubin").read_text() == "prefill"
                 )
 
     def test_incomplete_decode_report_preserves_snapshot_and_benchmark_status(self):
-        component = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
-        if not component or not (Path(component) / "worker.sh").is_file():
-            self.skipTest("DeepGEMM component checkout is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            runtime = root / ".ppu-deepgemm-runtime"
-            shutil.copytree(component, runtime)
+            runtime = root / "scripts/ci/ppu/deepgemm"
+            shutil.copytree(DEEPGEMM_COMPONENT, runtime)
             # Keep the outer worker's trace valid. Vary just the borrowed-kernel report.
             (runtime / "recipe_deepgemm_usage.py").write_text(
                 """from contextlib import contextmanager
@@ -1373,7 +1391,7 @@ deepgemm_seed_publish=$2
 deepgemm_finalize "$3" "$4" ""
 """,
                             "test",
-                            component,
+                            DEEPGEMM_COMPONENT,
                             shared.parent,
                             str(status),
                             artifacts,
@@ -9772,6 +9790,7 @@ class PresetCatalogContractTest(unittest.TestCase):
                     scripts_dir.mkdir(parents=True)
                     for mod in (
                         "recipe_publish.py",
+                        "recipe_performance.py",
                         "recipe_diagnostics.py",
                         "recipe_performance.py",
                         "unit_test_summary.py",
@@ -13077,7 +13096,10 @@ const policy = req('./ppu_approval.cjs');
                 proc, output = exec_plan(hardware, tier="unit_test")
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 unit_jobs = json.loads(output["all_models"])["include"]
-                self.assertEqual(output["ppu_unit_shard_count"], "4")
+                shard_count = int(
+                    (REPO_ROOT / "scripts/ci/ppu/ppu_unit_shard_count").read_text()
+                )
+                self.assertEqual(int(output["ppu_unit_shard_count"]), shard_count)
                 prefixes = {"ZW-M890P": "ppu-unit", "OAM-810E": "ppu-unit-810e"}
                 self.assertCountEqual(
                     [
@@ -13087,7 +13109,7 @@ const policy = req('./ppu_approval.cjs');
                     [
                         (board, f"{prefixes[board]}-{shard}", 1)
                         for board in expected_boards
-                        for shard in range(4)
+                        for shard in range(shard_count)
                     ],
                 )
 
@@ -13471,10 +13493,7 @@ class ClusterRunR1RegressionTest(unittest.TestCase):
         return ws, runner_temp, fake_bin, gh_out, env, run_id
 
     def test_deepgemm_branch_fallback_and_cross_trigger_reuse(self):
-        source = os.environ.get("PPU_CI_TEST_DEEPGEMM_COMPONENT")
-        if not source or not (Path(source) / "runner.sh").is_file():
-            self.skipTest("DeepGEMM component checkout is unavailable")
-        component = Path(source)
+        component = DEEPGEMM_COMPONENT
         sys.path.insert(0, str(component))
         self.addCleanup(sys.path.remove, str(component))
         from recipe_deepgemm_cache import keys, snapshot
