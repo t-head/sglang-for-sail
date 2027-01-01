@@ -95,6 +95,18 @@ del _fn
 
 register_kernel(
     KernelSpec(
+        op="attention.build_compressed_token_ids",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels:"
+            "build_compressed_token_ids"
+        ),
+        capabilities=frozenset({CapabilityRequirement.cuda(require_sail=True)}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.gdn_chunk_kkt_solve_wu",
         backend=KernelBackend.TRITON,
         target=(

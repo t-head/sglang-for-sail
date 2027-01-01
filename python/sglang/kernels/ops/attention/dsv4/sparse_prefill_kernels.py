@@ -16,6 +16,58 @@ from sglang.srt.utils import ceil_align
 SPARSE_PREFILL_TOPK_ALIGNMENT = 128
 
 
+@triton.jit(do_not_specialize=["stride_req", "stride_page"])
+def _compressed_token_ids_kernel(
+    pages,
+    first_q,
+    lengths,
+    bases,
+    out,
+    stride_req,
+    stride_page,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(1)
+    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = pos < tl.load(lengths + req)
+    row = tl.load(first_q + req).to(tl.int64)
+    base = tl.load(bases + req).to(tl.int64)
+    offsets = row * stride_req + (pos // PAGE).to(tl.int64) * stride_page
+    page = tl.load(pages + offsets, mask=valid, other=0)
+    slots = (page.to(tl.int64) * PAGE + pos % PAGE).to(tl.int32)
+    tl.store(out + base + pos, tl.maximum(slots, 0), mask=valid)
+
+
+def build_compressed_token_ids(
+    page_table: torch.Tensor,
+    first_q: torch.Tensor,
+    lengths: torch.Tensor,
+    bases: torch.Tensor,
+    total: int,
+    longest: int,
+    page_size: int,
+) -> torch.Tensor:
+    """Expand the first page-table row per request directly into packed slots."""
+    out = torch.empty(total, dtype=torch.int32, device=page_table.device)
+    if total:
+        block = 256
+        grid = (triton.cdiv(longest, block), lengths.numel())
+        _compressed_token_ids_kernel[grid](
+            page_table,
+            first_q,
+            lengths,
+            bases,
+            out,
+            page_table.stride(0),
+            page_table.stride(1),
+            page_size,
+            block,
+            num_warps=1,
+        )
+    return out
+
+
 @triton.jit
 def _build_swa_token_ids_kernel(
     out_ptr,
