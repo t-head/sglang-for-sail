@@ -612,6 +612,7 @@ register_kernel(
 )
 
 for _fn in (
+    "build_prefill_k_slots",
     "fp4_index_logits_paged",
     "finish_paged_indexer_topk",
     "store_index_k_norm_rope_fp4",
