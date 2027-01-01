@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 
 import torch
-from setuptools import find_namespace_packages, setup
+from setuptools import Extension, find_namespace_packages, setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 root = Path(__file__).parent.resolve()
@@ -236,6 +236,63 @@ extra_link_args = ["-Wl,-rpath,$ORIGIN/../../torch/lib"]
 
 
 # ======================= Extension Modules ======================= #
+def _make_hggc_memory_saver():
+    """Native HGGC VMM pluggable allocator backing SAIL TorchMemorySaver."""
+    from torch.utils import cpp_extension
+
+    def _cpp_ext_paths(name):
+        getter = getattr(cpp_extension, name, None)
+        if getter is None:
+            return []
+        for args, kwargs in (
+            (("cuda",), {"torch_include_dirs": False}),
+            (("cuda",), {}),
+            ((), {"cuda": True}),
+        ):
+            try:
+                return [str(p) for p in getter(*args, **kwargs) if p]
+            except TypeError:
+                continue
+        return []
+
+    sdk_roots = [
+        Path(p)
+        for p in (
+            os.environ.get("PPU_SDK"),
+            os.environ.get("PPU_HOME"),
+            getattr(cpp_extension, "CUDA_HOME", None),
+            os.environ.get("CUDA_HOME"),
+            os.environ.get("CUDA_PATH"),
+            "/usr/local/PPU_SDK",
+        )
+        if p
+    ]
+    cpp_inc = _cpp_ext_paths("include_paths")
+    cpp_lib = _cpp_ext_paths("library_paths")
+    raw_inc = cpp_inc + [str(r / "include") for r in sdk_roots]
+    raw_lib = cpp_lib + [str(r / sub) for r in sdk_roots for sub in ("lib", "lib64")]
+    ext_include_dirs = list(
+        dict.fromkeys(p for p in raw_inc if (Path(p) / "hggc.h").is_file())
+    ) or list(dict.fromkeys(p for p in cpp_inc if Path(p).is_dir()))
+    ext_library_dirs = list(
+        dict.fromkeys(
+            p for p in raw_lib if Path(p).is_dir() and any(Path(p).glob("libhggc*"))
+        )
+    ) or list(dict.fromkeys(p for p in cpp_lib if Path(p).is_dir()))
+
+    return Extension(
+        name="sgl_kernel._hggc_memory_saver",
+        sources=["csrc/memory/hggc_memory_saver.cpp"],
+        include_dirs=ext_include_dirs,
+        library_dirs=ext_library_dirs,
+        libraries=["hggcrt1", "hggc"],
+        define_macros=[("Py_LIMITED_API", "0x030A0000")],
+        extra_compile_args={"cxx": ["-O3", "-std=c++17", "-fPIC"], "nvcc": []},
+        extra_link_args=extra_link_args,
+        py_limited_api=True,
+    )
+
+
 def _make_common_ops():
     """common_ops for SM80/SM89."""
     nvcc_flags = sgl_kernel_cuda_flags + ["-use_fast_math"]
@@ -502,6 +559,7 @@ else:
 # ======================= Build Extension Modules List ======================= #
 ext_modules = [
     _make_common_ops(),
+    _make_hggc_memory_saver(),
 ]
 
 

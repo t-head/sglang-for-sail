@@ -27,6 +27,14 @@ _warned_xpu_cuda_graph = False
 class TorchMemorySaverAdapter(ABC):
     @staticmethod
     def create(enable: bool):
+        if enable:
+            from sglang.srt.hardware_backend.sail.memory_saver import (
+                create_sail_memory_saver_adapter,
+                is_sail_memory_saver_runtime,
+            )
+
+            if is_sail_memory_saver_runtime():
+                return create_sail_memory_saver_adapter()
         if enable and import_error is not None:
             if is_xpu():
                 # XPU ships no prebuilt wheel; it is built from source against the
