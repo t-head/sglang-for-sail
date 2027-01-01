@@ -2264,6 +2264,7 @@ class Envs:
     SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
+    SGLANG_OPT_DSV4_Q_ONLY_ROPE_FREQ_REUSE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
