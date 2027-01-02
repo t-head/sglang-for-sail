@@ -2264,6 +2264,10 @@ class Envs:
     SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
+    # Project DSV4.1 C1/C2 on rank-local interleave-CP shards before gather and
+    # dispatch to fused low-ratio KV/Index-K stores on SAIL SM89 when deterministic
+    # inference is off; set =0 to revert to full-hidden gather + torch compression.
+    SGLANG_OPT_DSV41_SAIL_CP_LOCAL_COMPRESS = EnvBool(_default_sail)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
