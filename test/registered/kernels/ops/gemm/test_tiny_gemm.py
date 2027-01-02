@@ -25,6 +25,7 @@ SHAPES = [
     (384, 7168),
     (256, 6144),
     (256, 4096),
+    (128, 5120),
     (384, 5120),
     (896, 7168),
     (288, 4096),
@@ -115,6 +116,8 @@ TINY_GEMM_CASES = get_ci_test_range(
         ("simt", 384, 7168, torch.float32),
         ("simt", 1536, 128, torch.bfloat16),
         ("simt", 32, 5120, torch.bfloat16),
+        ("mma", 128, 5120, torch.float32),
+        ("mma", 384, 5120, torch.float32),
         ("mma", 256, 7168, torch.float32),
         ("mma", 896, 7168, torch.float32),
         ("mma", 32, 2880, torch.float32),
@@ -129,6 +132,12 @@ def test_tiny_gemm(impl, n, k, out_dtype):
     """Both templates against FP64, and batch invariance: a row's result is
     bitwise the same whatever the batch it is computed in."""
     _skip_unsupported()
+    if (
+        impl == "mma"
+        and tg.is_sail_runtime()
+        and torch.cuda.get_device_capability() == (9, 0)
+    ):
+        assert tg._mma_schedule(n, k).cluster_size == 1
     if not _supported(impl, n, k):
         pytest.skip(f"{impl} does not support N={n}, K={k}")
     torch.manual_seed(0)

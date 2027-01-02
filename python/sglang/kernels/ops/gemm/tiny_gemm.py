@@ -179,6 +179,11 @@ def _mma_schedule(n: int, k: int) -> MMASchedule:
     num_tiles = n // _MMA_TILE_N
     num_chunks = k // _MMA_CHUNK_K
 
+    # PPU 1.7 lacks the cluster st.async used for split-K reduction.
+    # Keep the MMA kernel and reduce K across warps within one CTA.
+    ppu17 = is_sail_runtime() and torch.cuda.get_device_capability() == (9, 0)
+    max_cluster = 1 if ppu17 else 8
+
     # About two chunks per warp, then an even K split, then one CTA per SM, then the
     # most CTAs, then fewer warps (B200 measurements). Clusters of 3 to 8 keep two
     # CTAs per SM to stay co-resident, so at most 8 warps; clusters of 1 or 2 fit one
@@ -209,7 +214,7 @@ def _mma_schedule(n: int, k: int) -> MMASchedule:
     cluster, warps = max(
         (
             (cluster, warps)
-            for cluster in range(1, min(8, num_chunks) + 1)
+            for cluster in range(1, min(max_cluster, num_chunks) + 1)
             for warps in range(1, (16 if cluster <= 2 else 8) + 1)
             if cluster * warps <= num_chunks and fits(cluster, warps)
         ),
