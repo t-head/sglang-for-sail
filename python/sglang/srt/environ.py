@@ -2264,6 +2264,8 @@ class Envs:
     SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
+    # Auto-enable decoder SWA bounded replay under SAIL interleave CP.
+    SGLANG_OPT_DSV41_SAIL_CP_BOUNDED_REPLAY = EnvBool(_default_sail)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)

@@ -372,6 +372,43 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
         )
 
 
+def _can_enable_sail_cp_bounded_replay(cfg, hf_config) -> bool:
+    """Auto-enable decoder SWA bounded replay under SAIL interleave CP.
+
+    Aligns SAIL interleave CP with the non-CP default policy ("Defaults on for
+    supported configurations. Not numerically equivalent to full prefill; use
+    --no-enable-decoder-swa-bounded-replay to retain full prefill") when every
+    layer after the final KV source has compress_ratio == 1 so full-sequence
+    shared C1 KV is written across 0..last_source.
+    """
+    if not (
+        get_platform().is_sail
+        and envs.SGLANG_OPT_DSV41_SAIL_CP_BOUNDED_REPLAY.get()
+        and bool(cfg.enable_prefill_cp)
+        and cfg.cp_strategy == "interleave"
+        and cfg.dcp_size == 1
+    ):
+        return False
+    kv_sources = getattr(hf_config, "kv_source_layer_ids", None) or ()
+    ratios = getattr(hf_config, "compress_ratios", None) or ()
+    num_layers = getattr(hf_config, "num_hidden_layers", None)
+    if not kv_sources or not ratios or not num_layers:
+        return False
+    last_source = max(kv_sources)
+    engram_layers = getattr(hf_config, "engram_layer_ids", None) or ()
+    index_sources = getattr(hf_config, "index_source_layer_ids", None) or ()
+    candidate_source = getattr(hf_config, "candidate_source_layer_id", -1)
+    if (
+        last_source in engram_layers
+        or last_source not in index_sources
+        or candidate_source not in (-1, last_source)
+        or getattr(hf_config, "num_hash_layers", 0) > last_source
+    ):
+        return False
+    late_ratios = ratios[last_source + 1 : num_layers]
+    return bool(late_ratios) and set(late_ratios) == {1}
+
+
 def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
         is_unified_kv_triton,
@@ -527,11 +564,18 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     if cfg.enable_decoder_swa_bounded_replay is False:
         return
 
+    sail_cp_bounded_replay = _can_enable_sail_cp_bounded_replay(
+        cfg, model_config_of(server_args).hf_config
+    )
+    cp_allowed = (
+        not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
+        or sail_cp_bounded_replay
+    )
     enabled = (
         (get_platform().is_cuda or get_platform().is_hip)
         # Both PD roles run it on CUDA; PD on ROCm has not been run with it.
         and (cfg.disaggregation_mode == "null" or get_platform().is_cuda)
-        and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
+        and cp_allowed
         # Returning every hidden state runs every prompt row: nothing to trim.
         and not cfg.enable_return_hidden_states
         and not any(enabled for _, enabled in incompatible)
