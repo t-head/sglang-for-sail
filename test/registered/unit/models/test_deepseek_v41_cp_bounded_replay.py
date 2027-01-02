@@ -458,5 +458,101 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
                         deepseek_v4_hook.validate_deepseek_v41_features(object())
 
 
+    def test_sail_interleave_cp_auto_resolution_and_opt_out(self):
+        flash_hf = SimpleNamespace(
+            model_type="deepseek_v41",
+            num_hidden_layers=40,
+            kv_source_layer_ids=[2, 8, 14, 20],
+            index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+            candidate_source_layer_id=20,
+            engram_layer_ids=[1, 14],
+            num_hash_layers=0,
+            compress_ratios=[0, 0, 2] * 6 + [0, 0, 1] + [1] * 19,
+        )
+        swa_late_hf = SimpleNamespace(
+            model_type="deepseek_v41",
+            num_hidden_layers=40,
+            kv_source_layer_ids=[2, 8, 14, 20],
+            index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+            candidate_source_layer_id=20,
+            engram_layer_ids=[1, 14],
+            num_hash_layers=0,
+            compress_ratios=[0, 0, 2] * 6 + [0, 0, 1] + [1] * 18 + [0],
+        )
+
+        def resolve(
+            *,
+            replay=None,
+            enable_prefill_cp=True,
+            prefill_backend=Backend.DISABLED,
+            cp_strategy="interleave",
+            dcp_size=1,
+            hf=flash_hf,
+            is_sail=True,
+            env_on=True,
+        ):
+            cfg = SimpleNamespace(
+                enable_encoder_swa_bounded_replay=False,
+                dsv4_attn_backend="auto",
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend=prefill_backend)
+                ),
+                enable_hisparse=False,
+                enable_two_batch_overlap=False,
+                pp_size=1,
+                speculative_algorithm=None,
+                disaggregation_mode="null",
+                enable_decoder_swa_bounded_replay=replay,
+                enable_prefill_cp=enable_prefill_cp,
+                cp_strategy=cp_strategy,
+                attn_cp_size=8,
+                dcp_size=dcp_size,
+                enable_return_hidden_states=False,
+            )
+            declared = {}
+            platform = SimpleNamespace(is_cuda=True, is_hip=False, is_sail=is_sail)
+            with (
+                mock.patch.object(deepseek_v4_hook, "resolving_view", return_value=cfg),
+                mock.patch.object(
+                    deepseek_v4_hook,
+                    "model_config_of",
+                    return_value=SimpleNamespace(hf_config=hf),
+                ),
+                mock.patch(
+                    "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
+                    return_value=False,
+                ),
+                mock.patch.object(
+                    deepseek_v4_hook, "attn_dp_enabled_of", return_value=False
+                ),
+                mock.patch.object(deepseek_v4_hook, "get_platform", return_value=platform),
+                mock.patch.object(
+                    deepseek_v4_hook,
+                    "declare_resolution",
+                    side_effect=lambda _sa, _src, **kw: declared.update(kw),
+                ),
+                deepseek_v4_hook.envs.SGLANG_OPT_DSV41_SAIL_CP_BOUNDED_REPLAY.override(env_on),
+            ):
+                deepseek_v4_hook.validate_deepseek_v41_features(object())
+            return declared.get("enable_decoder_swa_bounded_replay", replay)
+
+        # Auto-resolves True on SAIL interleave CP for DeepSeek-V4.1 Flash
+        self.assertIs(resolve(), True)
+        # Honors --no-enable-decoder-swa-bounded-replay and env opt-out
+        self.assertIs(resolve(replay=False), False)
+        self.assertIs(resolve(env_on=False), False)
+        # Rejects attn_cp_size > 1 when enable_prefill_cp is disabled
+        self.assertIs(resolve(enable_prefill_cp=False), False)
+        # Rejects prefill CUDA graph backends during auto-resolution under CP
+        for graph_backend in (Backend.BREAKABLE, Backend.FULL):
+            with self.subTest(prefill_backend=graph_backend):
+                self.assertIs(resolve(prefill_backend=graph_backend), False)
+        # Rejects non-SAIL, non-interleave CP, DCP > 1, or ratio==0 late layers
+        self.assertIs(resolve(is_sail=False), False)
+        self.assertIs(resolve(cp_strategy="zigzag"), False)
+        self.assertIs(resolve(dcp_size=2), False)
+        self.assertIs(resolve(hf=swa_late_hf), False)
+
+
 if __name__ == "__main__":
     unittest.main()
