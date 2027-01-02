@@ -1924,6 +1924,8 @@ class Envs:
     # keeps the community kernels. State/Graph compatibility guards and
     # explicitly selected non-Triton GDN prefill backends still apply.
     SGLANG_SAIL_PLA = EnvBool(False)
+    # Opt in to the SAIL FA3 per-query slot table for QSA with BF16/FP16 KV.
+    SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
 
     # Per-file overrides for packaged MoE LoRA plans, tiles, and base GEMM configs.
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)

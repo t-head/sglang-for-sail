@@ -2085,6 +2085,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        fp4_kv = self._fp4_kv(layer.layer_id)
+        if fp4_kv is not None and not save_kv_cache:
+            raise NotImplementedError("FP4 QSA KV is read back from the cache")
+        output = self._forward_sparse_prefill(
+            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, fp4_kv
+        )
+        return self._pad_extend_output(output, num_output_rows)
+
+    def _forward_sparse_prefill(
+        self, q, k, v, layer, forward_batch, save_kv_cache, topk_indices, fp4_kv
+    ):
+        """Compute non-CP prefill on the valid query rows after KV storage."""
+        metadata = self.forward_metadata
+        num_valid_rows = q.shape[0]
         extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
         sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
         prefix_lens = [
@@ -2094,9 +2108,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
-        fp4_kv = self._fp4_kv(layer.layer_id)
-        if fp4_kv is not None and not save_kv_cache:
-            raise NotImplementedError("FP4 QSA KV is read back from the cache")
         max_seqlen = max(sequence_lens, default=1)
         has_prefix = any(prefix_lens)
         # Only a fresh, unpadded SM120 prefill of more than 512 rows takes the kernel.
@@ -2150,7 +2161,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     cu_seqlens_q,
                     layer.scaling,
                 )
-            return self._pad_extend_output(output, num_output_rows)
+            return output
 
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
@@ -2181,7 +2192,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
-            output = sparse_gqa_paged_prefill_triton(
+            return sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
                 kv_layer.key(),
                 kv_layer.value(),
@@ -2192,7 +2203,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
             )
-            return self._pad_extend_output(output, num_output_rows)
 
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         req_to_token = self.req_to_token_pool.req_to_token
@@ -2261,7 +2271,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lens_tensor,
                 layer.scaling,
             )
-        return self._pad_extend_output(output, num_output_rows)
+        return output
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
         """Run ``layer``'s prefill-CP K/V gather on a side stream; the layer's
@@ -2410,7 +2420,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     @staticmethod
     def _pad_extend_output(output: torch.Tensor, num_rows: int) -> torch.Tensor:
-        output = output.reshape(output.shape[0], -1)
+        output = output.flatten(1)
         if output.shape[0] == num_rows:
             return output
         if output.shape[0] > num_rows:
@@ -2818,6 +2828,30 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        return self._forward_sparse_decode(
+            q,
+            k_buffer,
+            v_buffer,
+            layer,
+            forward_batch,
+            metadata,
+            topk_indices,
+            kv_scales=kv_scales,
+        )
+
+    def _forward_sparse_decode(
+        self,
+        q,
+        k_buffer,
+        v_buffer,
+        layer,
+        forward_batch,
+        metadata,
+        topk_indices,
+        *,
+        kv_scales,
+    ):
+        """Compute paged decode and speculative attention with expanded indices."""
         if (
             _sm120_fp4_sparse_decode()
             # One request's rows (a decode token or its verify tokens); larger
@@ -3106,6 +3140,8 @@ class QwenSparseMultiStepDraftBackend:
     needs_cpu_seq_lens: bool = False
 
     def __init__(self, model_runner, topk: int, speculative_num_steps: int):
+        from sglang.srt.layers.attention.attention_registry import create_qsa_backend
+
         if topk != 1:
             raise NotImplementedError(
                 "Qwen4-Exp QSA MTP currently supports speculative_eagle_topk=1"
@@ -3115,8 +3151,7 @@ class QwenSparseMultiStepDraftBackend:
         self.speculative_num_steps = speculative_num_steps
         self._draft_graph_metadata_args = {}
         self.attn_backends = [
-            QwenSparseAttnBackend(model_runner)
-            for _ in range(speculative_num_steps - 1)
+            create_qsa_backend(model_runner) for _ in range(speculative_num_steps - 1)
         ]
         if _is_npu:
             self.use_npu_qsa_block_path = (
