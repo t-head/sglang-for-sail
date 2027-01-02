@@ -1193,7 +1193,7 @@ def try_ppu_engram_wkv_bf16(
 ) -> Optional[torch.Tensor]:
     """Use the default SAIL BF16 GEMM for an eligible Engram WKV projection."""
     if (
-        _PPU_BF16_DENSE_DEVICE_SM == 89
+        _PPU_BF16_DENSE_DEVICE_SM in (89, 90)
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and get_bf16_gemm_backend().is_auto()
         and not is_batch_invariant_mode_enabled()
@@ -1286,6 +1286,16 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            getattr(layer, "_dsv41_engram_wkv", False)
+            and envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.get()
+            and not torch.compiler.is_compiling()
+            and bias is None
+        ):
+            result = try_ppu_engram_wkv_bf16(layer, x)
+            if result is not None:
+                return result
+
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None

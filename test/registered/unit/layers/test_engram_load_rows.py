@@ -197,27 +197,87 @@ class TestEngramLoadRows(unittest.TestCase):
         self.assertFalse(embed._int8_payload)
 
 
-class TestEngramWkvFastPathGuard(unittest.TestCase):
-    def test_hooks_or_profiling_fall_back_to_module_call(self):
+class TestEngramWkvDispatch(unittest.TestCase):
+    def test_wkv_switch_preserves_generic_dense_policy(self):
         from unittest.mock import patch
 
-        from sglang.srt.layers import engram as engram_mod
-        from sglang.srt.layers import linear as linear_mod
+        from sglang.srt.layers.quantization import unquant
 
-        module = nn.Module()
-        self.assertFalse(engram_mod._engram_wkv_fast_path_blocked(module))
-        handle = module.register_forward_hook(lambda m, i, o: o)
-        self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
-        handle.remove()
-        handle = module.register_forward_pre_hook(lambda m, i: i)
-        self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
-        handle.remove()
-        with patch.object(torch.autograd, "_profiler_enabled", return_value=True):
-            self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
-        with engram_mod.envs.SGLANG_PROFILE_NVTX.override(True):
-            self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
-        with patch.object(linear_mod, "SGLANG_PROFILE_NVTX", True):
-            self.assertTrue(engram_mod._engram_wkv_fast_path_blocked(module))
+        layer = nn.Module()
+        layer.weight = nn.Parameter(torch.ones(32, 64, dtype=torch.bfloat16))
+        layer.bias = None
+        layer.quant_method = unquant.UnquantizedLinearMethod()
+        layer._dsv41_engram_wkv = True
+        x = torch.ones(4, 64, dtype=torch.bfloat16)
+        with (
+            torch.no_grad(),
+            patch.object(unquant, "_is_ppu", True),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(unquant, "get_bf16_gemm_backend", return_value=unquant.Bf16GemmBackend.AUTO),
+            patch.object(unquant, "is_batch_invariant_mode_enabled", return_value=False),
+            patch.object(unquant, "_ppu_bf16_dense_linear") as dense,
+        ):
+            for sm in (89, 90):
+                for generic in (False, True):
+                    for wkv in (False, True):
+                        with (
+                            self.subTest(sm=sm, generic=generic, wkv=wkv),
+                            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", sm),
+                            unquant.envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.override(generic),
+                            unquant.envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.override(wkv),
+                        ):
+                            dense.reset_mock()
+                            out = layer.quant_method.apply(layer, x)
+                            if wkv:
+                                dense.assert_called_once_with(x, layer.weight, engram_wkv=True)
+                            elif generic:
+                                dense.assert_called_once_with(x, layer.weight, decode_only=False)
+                            else:
+                                dense.assert_not_called()
+                                self.assertTrue(torch.equal(out, torch.full_like(out, 64)))
+
+    def test_nvtx_and_hooks_wrap_the_same_wkv_kernel(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers import linear
+        from sglang.srt.layers.quantization import unquant
+
+        # Construct the real module without distributed setup or a PPU.
+        layer = linear.ReplicatedLinear.__new__(linear.ReplicatedLinear)
+        nn.Module.__init__(layer)
+        layer.weight = nn.Parameter(torch.ones(32, 64, dtype=torch.bfloat16))
+        layer.bias = None
+        layer.skip_bias_add = False
+        layer.quant_method = unquant.UnquantizedLinearMethod()
+        layer._dsv41_engram_wkv = True
+        events = []
+        layer.register_forward_pre_hook(lambda *_: events.append("pre"))
+        layer.register_forward_hook(lambda *_: events.append("post"))
+
+        def gemm(a, b, c):
+            events.append("wkv")
+            c.copy_(a @ b.T)
+
+        x = torch.ones(4, 64, dtype=torch.bfloat16)
+        with (
+            torch.no_grad(),
+            patch.object(unquant, "_PPU_BF16_DENSE_DEVICE_SM", 90),
+            patch.object(unquant.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(unquant, "get_bf16_gemm_backend", return_value=unquant.Bf16GemmBackend.AUTO),
+            patch.object(unquant, "is_batch_invariant_mode_enabled", return_value=False),
+            patch.object(unquant, "_ppu_engram_wkv_gemm_nt_bf16", gemm),
+            patch.object(unquant, "_ppu_bf16_dense_stats", return_value={"hit": 0, "error": 0}),
+            unquant.envs.SGLANG_SAIL_OPT_DSV41_ENGRAM_BF16_DEEPGEMM.override(True),
+            patch.object(linear, "nvtx_push_range_for_gemm", lambda *_: events.append("push"), create=True),
+            patch.object(linear, "nvtx_pop_range_for_gemm", lambda *_: events.append("pop"), create=True),
+        ):
+            for profile in (False, True):
+                events.clear()
+                with patch.object(linear, "SGLANG_PROFILE_NVTX", profile):
+                    out, _ = layer(x)
+                expected = ["push", "wkv", "pop"] if profile else ["wkv"]
+                self.assertEqual(events, ["pre", *expected, "post"])
+                self.assertTrue(torch.equal(out, torch.full_like(out, 64)))
 
 
 if __name__ == "__main__":
