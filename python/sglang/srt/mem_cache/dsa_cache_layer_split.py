@@ -94,7 +94,11 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
             self.pool.layer_transfer_counter.wait_until(
                 layer_id - self.pool.start_layer
             )
-        return self.get_broadcastable_buffer(layer_id)
+        buf = self.get_broadcastable_buffer(layer_id)
+        # Prefetch latent KV on every index-buffer read path (not only
+        # get_k_and_scale); prefetch_kv_buffer is idempotent for the same layer.
+        self.pool.prefetch_kv_buffer(layer_id)
+        return buf
 
     def get_k_and_scale(
         self,
@@ -105,7 +109,6 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         max_seq_len: int,
     ):
         buf = self.get_buffer(layer_id)
-        self.pool.prefetch_kv_buffer(layer_id)
         return dsa_index_k_cache.GetKAndS.execute(
             self.pool,
             buf,
@@ -477,6 +480,10 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         src_tensor = (
             self.kv_buffer[local_idx] if self._is_layer_owned(layer_id) else None
         )
+        # Invalidate the cached layer tag before overwriting the shared
+        # remote_kv_buffer so a subsequent read of the previously cached layer
+        # cannot mistake overwritten bytes for a cache hit.
+        self.remote_kv_layer_id = None
         if self.layer_broadcast_comm is None:
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
@@ -510,6 +517,7 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             src_tensor = (
                 self.kv_buffer[local_idx] if self._is_layer_owned(layer_id) else None
             )
+            self.remote_kv_layer_id = None
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
                 layer_id,
