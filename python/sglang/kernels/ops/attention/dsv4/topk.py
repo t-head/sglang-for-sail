@@ -97,7 +97,13 @@ def _jit_topk_bf16_small_module():
         make_name("topk_bf16_small"),
         *args,
         cuda_files=["deepseek_v4/topk_bf16_small.cuh"],
-        cuda_wrappers=[("topk_transform", f"TopKBF16Kernel<{args}>::transform")],
+        cuda_wrappers=[
+            ("topk_transform", f"TopKBF16Kernel<{args}>::transform"),
+            (
+                "topk_transform_candidate_blocks",
+                f"TopKBF16Kernel<{args}>::transform_candidate_blocks",
+            ),
+        ],
     )
 
 
@@ -670,4 +676,42 @@ def topk_transform_candidates(
         )
     _jit_topk_v2_module().topk_transform_candidate_blocks(
         scores, seq_lens, blocks, out_offsets, out_indices
+    )
+
+
+def topk_transform_bf16_candidates(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    blocks: torch.Tensor,
+    *,
+    out_offsets: Optional[torch.Tensor] = None,
+    out_indices: torch.Tensor,
+    drop_neg_inf: bool = False,
+) -> None:
+    """BF16 ragged top-k restricted to each row's 8-element candidate blocks.
+
+    Args:
+        scores: ``[rows, max_cols]`` bfloat16 score matrix with contiguous columns.
+            When ``max_cols > 0``, ``scores.data_ptr()`` must be 16-byte aligned and
+            ``scores.stride(0)`` must be a multiple of 8 so full 8-element blocks can
+            issue 16-byte vectorized loads.
+        seq_lens: ``[rows]`` int32 causal column limit per row (clamped to ``[0, max_cols]``).
+        blocks: ``[rows, num_blocks]`` int32 candidate block IDs (``block_size == 8``,
+            ``num_blocks <= 2048``). Negative or out-of-range block IDs are ignored.
+        out_offsets: Optional ``[rows]`` int32 per-row index bias added to valid
+            selected column indices; defaults to zero when ``None``.
+        out_indices: ``[rows, k]`` int32 output buffer (``0 < k <= 2048``). Unfilled
+            slots when fewer than ``k`` valid candidates exist are padded with ``-1``.
+        drop_neg_inf: NaN scores are always excluded; ``-inf`` scores are excluded
+            when ``True`` and retained as selectable candidates when ``False``.
+    """
+    if is_xpu() or is_hip_runtime():
+        raise NotImplementedError("bf16 candidate top-k requires the CUDA/PPU JIT path")
+    _jit_topk_bf16_small_module().topk_transform_candidate_blocks(
+        scores,
+        seq_lens,
+        blocks,
+        out_offsets,
+        out_indices,
+        1 if drop_neg_inf else 0,
     )

@@ -954,6 +954,15 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="attention.topk_transform_bf16_candidates",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.dsv4.topk:topk_transform_bf16_candidates",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qsa_index_k_interleave_compress_store",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.qsa_indexer:qsa_index_k_interleave_compress_store",

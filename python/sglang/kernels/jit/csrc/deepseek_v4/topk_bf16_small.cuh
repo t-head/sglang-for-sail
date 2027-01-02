@@ -63,6 +63,7 @@ struct TopKBF16Config {
   static_assert(kElemsPerThread == 32);
 
   struct Smem {
+    uint32_t num_valid;
     uint32_t count_gt_eq;  // packed (gt << 16 | eq), the block-wide census prefix
     uint32_t pivot_bin;
     uint32_t pivot_remain;
@@ -369,6 +370,296 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
   }
 }
 
+struct TopKBF16CandidateParams {
+  const bf16_t* __restrict__ scores;
+  const int32_t* __restrict__ seq_lens;
+  const int32_t* __restrict__ blocks;
+  const int32_t* __restrict__ out_offsets;
+  int32_t* __restrict__ out_indices;
+  int64_t score_stride;
+  int64_t blocks_stride;
+  int64_t out_indices_stride;
+  uint32_t max_cols;
+  uint32_t num_blocks;
+  uint32_t topk;
+  uint32_t drop_neg_inf;
+};
+
+template <bool kUsePDL>
+__global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupancy)  //
+    void topk_bf16_candidate_blocks_kernel(const __grid_constant__ TopKBF16CandidateParams params) {
+  using namespace device;
+  using C = TopKBF16Config;
+  using vec_t = C::vec_t;
+  __shared__ C::Smem smem;
+
+  const auto bx = blockIdx.x;
+  const auto tx = threadIdx.x;
+  const auto lane_id = warp::get_lane_id();
+  const auto warp_id = tx / kWarpThreads;
+  const auto topk = params.topk;
+  auto* __restrict__ out = params.out_indices + bx * params.out_indices_stride;
+
+  PDLWaitPrimary<kUsePDL>();
+  const int32_t row_offset = params.out_offsets != nullptr ? params.out_offsets[bx] : 0;
+  const int32_t raw_seq_len = params.seq_lens[bx];
+  if (raw_seq_len <= 0 || params.num_blocks == 0) {
+    for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
+      out[t] = -1;
+    }
+    return PDLTriggerSecondary<kUsePDL>();
+  }
+
+  {
+    using zero_vec_t = AlignedVector<uint32_t, 4>;
+    static_assert(sizeof(smem.histogram) % sizeof(zero_vec_t) == 0);
+    constexpr uint32_t kZeroVecs = sizeof(smem.histogram) / sizeof(zero_vec_t);
+    zero_vec_t zeros;
+    zeros.fill(0);
+#pragma unroll
+    for (uint32_t idx = tx; idx < kZeroVecs; idx += C::kBlockSize) {
+      zeros.store(smem.histogram, idx);
+    }
+    if (tx == 0) {
+      smem.num_valid = 0;
+      smem.count_gt_eq = 0;
+    }
+  }
+
+  const uint32_t seq_len = min(static_cast<uint32_t>(raw_seq_len), params.max_cols);
+  const auto* __restrict__ scores_row = params.scores + bx * params.score_stride;
+  const auto* __restrict__ blocks_row = params.blocks + bx * params.blocks_stride;
+
+  const uint32_t num_vecs = params.num_blocks;
+  const uint32_t vecs_per_thread = num_vecs / C::kBlockSize;
+  const uint32_t vecs_rem = num_vecs % C::kBlockSize;
+  const uint32_t vec_start = tx * vecs_per_thread + min(tx, vecs_rem);
+  const uint32_t num_my = vecs_per_thread + (tx < vecs_rem ? 1u : 0u);
+
+  const auto is_valid_bits = [&](uint16_t bits) -> bool {
+    const uint32_t mag = bits & 0x7FFFu;
+    if (mag > 0x7F80u) return false;
+    if (params.drop_neg_inf != 0 && bits == 0xFF80u) return false;
+    return true;
+  };
+
+  vec_t vecs[C::kMaxVecs];
+  int32_t blk_ids[C::kMaxVecs];
+  uint32_t valid_mask = 0;
+
+#pragma unroll
+  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
+    blk_ids[i] = -1;
+    if (i >= num_my) break;
+    const int32_t b = blocks_row[vec_start + i];
+    blk_ids[i] = b;
+    const uint64_t col_base =
+        b >= 0 ? static_cast<uint64_t>(static_cast<uint32_t>(b)) * C::kVecSize : UINT64_MAX;
+    if (b >= 0 && col_base + C::kVecSize <= seq_len) {
+      vecs[i].load(scores_row, static_cast<uint32_t>(b));
+#pragma unroll
+      for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+        const uint32_t raw = bitcast<uint32_t>(vecs[i][j]);
+        const uint16_t u0 = static_cast<uint16_t>(raw & 0xFFFFu);
+        const uint16_t u1 = static_cast<uint16_t>(raw >> 16);
+        if (is_valid_bits(u0)) {
+          valid_mask |= (1u << (8u * i + 2u * j + 0u));
+        } else {
+          vecs[i][j].x = bitcast<bf16_t>(static_cast<uint16_t>(C::kPadElem));
+        }
+        if (is_valid_bits(u1)) {
+          valid_mask |= (1u << (8u * i + 2u * j + 1u));
+        } else {
+          vecs[i][j].y = bitcast<bf16_t>(static_cast<uint16_t>(C::kPadElem));
+        }
+      }
+    } else if (b >= 0 && col_base < seq_len) {
+      const uint32_t n = static_cast<uint32_t>(seq_len - col_base);
+      const auto* ptr = reinterpret_cast<const uint16_t*>(scores_row) + col_base;
+#pragma unroll
+      for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+        const uint32_t e0 = 2u * j + 0u;
+        const uint32_t e1 = 2u * j + 1u;
+        if (e0 < n && is_valid_bits(ptr[e0])) {
+          vecs[i][j].x = bitcast<bf16_t>(ptr[e0]);
+          valid_mask |= (1u << (8u * i + e0));
+        } else {
+          vecs[i][j].x = bitcast<bf16_t>(static_cast<uint16_t>(C::kPadElem));
+        }
+        if (e1 < n && is_valid_bits(ptr[e1])) {
+          vecs[i][j].y = bitcast<bf16_t>(ptr[e1]);
+          valid_mask |= (1u << (8u * i + e1));
+        } else {
+          vecs[i][j].y = bitcast<bf16_t>(static_cast<uint16_t>(C::kPadElem));
+        }
+      }
+    } else {
+#pragma unroll
+      for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+        vecs[i][j].x = bitcast<bf16_t>(static_cast<uint16_t>(C::kPadElem));
+        vecs[i][j].y = bitcast<bf16_t>(static_cast<uint16_t>(C::kPadElem));
+      }
+    }
+  }
+
+  __syncthreads();
+
+  const uint32_t my_valid = __popc(valid_mask);
+  const uint32_t warp_valid_inc = warp::inclusive_sum(my_valid, lane_id);
+  if (lane_id == kWarpThreads - 1 && warp_valid_inc > 0) {
+    atomicAdd(&smem.num_valid, warp_valid_inc);
+  }
+  __syncthreads();
+
+  const uint32_t total_valid = smem.num_valid;
+  if (total_valid == 0) {
+    PDLTriggerSecondary<kUsePDL>();
+    for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
+      out[t] = -1;
+    }
+    return;
+  }
+
+  if (total_valid <= topk) {
+    uint32_t warp_base = 0;
+    if (lane_id == kWarpThreads - 1 && warp_valid_inc > 0) {
+      warp_base = atomicAdd(&smem.count_gt_eq, warp_valid_inc);
+    }
+    warp_base = __shfl_sync(warp::kFullMask, warp_base, kWarpThreads - 1);
+    auto* dst = smem.stage + (warp_base + warp_valid_inc - my_valid);
+    uint32_t hits = valid_mask;
+    while (hits != 0) {
+      const uint32_t e = __ffs(hits) - 1;
+      hits &= hits - 1;
+      *dst++ = (static_cast<uint32_t>(blk_ids[e >> 3]) << 3) | (e & 7u);
+    }
+    PDLTriggerSecondary<kUsePDL>();
+    __syncthreads();
+    for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
+      out[t] = t < total_valid ? static_cast<int32_t>(smem.stage[t]) + row_offset : -1;
+    }
+    return;
+  }
+
+  // Pass 1: histogram of raw high byte across valid elements only.
+  const auto hist_msb = smem.histogram[0];
+#pragma unroll
+  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
+    if (i >= num_my) break;
+#pragma unroll
+    for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+      const uint32_t raw = bitcast<uint32_t>(vecs[i][j]);
+      const uint32_t bit0 = 1u << (8u * i + 2u * j + 0u);
+      const uint32_t bit1 = 1u << (8u * i + 2u * j + 1u);
+      if ((valid_mask & bit0) != 0) {
+        const uint32_t b0 = __byte_perm(raw, 0, 0x4441);
+        atomicAdd(hist_msb + b0 + (b0 >> 7) * C::kNegShift, 1);
+      }
+      if ((valid_mask & bit1) != 0) {
+        const uint32_t b1 = __byte_perm(raw, 0, 0x4443);
+        atomicAdd(hist_msb + b1 + (b1 >> 7) * C::kNegShift, 1);
+      }
+    }
+  }
+  __syncthreads();
+
+  const auto pivot_of = [&](const uint32_t* hist, uint32_t k, bool msb_mode, bool neg) -> TopKBF16Pivot {
+    if (warp_id == 0) topk_bf16_find_pivot_warp(hist, k, msb_mode, neg, lane_id, smem);
+    __syncthreads();
+    return {smem.pivot_bin, smem.pivot_remain};
+  };
+  const auto msb = pivot_of(hist_msb, topk, true, false);
+  const bool negative = msb.bin < 0x80;
+  const uint32_t pivot_hi = negative ? 0xFF - msb.bin : msb.bin - 0x80;
+
+  // Pass 2: histogram of raw low byte among valid elements matching pivot_hi.
+  const auto hist_lsb = smem.histogram[1];
+#pragma unroll
+  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
+    if (i >= num_my) break;
+#pragma unroll
+    for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+      const uint32_t raw = bitcast<uint32_t>(vecs[i][j]);
+      const uint32_t bit0 = 1u << (8u * i + 2u * j + 0u);
+      const uint32_t bit1 = 1u << (8u * i + 2u * j + 1u);
+      if ((valid_mask & bit0) != 0 && ((raw >> 8) & 0xFFu) == pivot_hi) {
+        atomicAdd(hist_lsb + (raw & 0xFFu), 1);
+      }
+      if ((valid_mask & bit1) != 0 && ((raw >> 24) & 0xFFu) == pivot_hi) {
+        atomicAdd(hist_lsb + ((raw >> 16) & 0xFFu), 1);
+      }
+    }
+  }
+  __syncthreads();
+
+  const auto lsb = pivot_of(hist_lsb, msb.remain, false, negative);
+  const uint32_t pivot_lo = negative ? 0xFF - lsb.bin : lsb.bin;
+  const uint32_t pivot_bits = pivot_hi << 8 | pivot_lo;
+  const auto pivot_x2 = bitcast<bf16x2_t>(pivot_bits << 16 | pivot_bits);
+
+  uint32_t gt_mask = 0;
+  uint32_t eq_mask = 0;
+#pragma unroll
+  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
+    if (i >= num_my) break;
+    uint32_t gt[4], eq[4];
+#pragma unroll
+    for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+      gt[j] = __hgt2_mask(vecs[i][j], pivot_x2);
+      eq[j] = __heq2_mask(vecs[i][j], pivot_x2);
+    }
+    constexpr uint32_t kInsert[4] = {0x3214, 0x3240, 0x3410, 0x4210};
+    gt_mask = __byte_perm(gt_mask, topk_bf16_pack_hits(gt), kInsert[i]);
+    eq_mask = __byte_perm(eq_mask, topk_bf16_pack_hits(eq), kInsert[i]);
+  }
+  gt_mask &= valid_mask;
+  eq_mask &= valid_mask;
+  const uint32_t cnt_gt = __popc(gt_mask);
+  const uint32_t cnt_eq = __popc(eq_mask);
+
+  const uint32_t local = cnt_gt << 16 | cnt_eq;
+  const uint32_t warp_inc = warp::inclusive_sum(local, lane_id);
+  uint32_t warp_base = 0;
+  if (lane_id == kWarpThreads - 1) warp_base = atomicAdd(&smem.count_gt_eq, warp_inc);
+  warp_base = __shfl_sync(warp::kFullMask, warp_base, kWarpThreads - 1);
+  const uint32_t before = warp_base + warp_inc - local;
+
+  uint32_t eq_total = lsb.remain;
+  if (pivot_bits == C::kNegZeroBits) {
+    __syncthreads();
+    eq_total = topk - (smem.count_gt_eq >> 16);
+  }
+  const uint32_t gt_before = before >> 16;
+  const uint32_t eq_before = before & 0xFFFF;
+  const uint32_t eq_start = min(eq_before, eq_total);
+  const uint32_t eq_quota = min(eq_before + cnt_eq, eq_total) - eq_start;
+  if (eq_quota == 0) {
+    eq_mask = 0;
+  } else {
+#pragma unroll 1
+    for (uint32_t n = cnt_eq; n > eq_quota; --n) {
+      eq_mask &= eq_mask - 1;
+    }
+  }
+
+  uint32_t hits = gt_mask | eq_mask;
+  auto* dst = smem.stage + gt_before + eq_start;
+  while (hits != 0) {
+    const uint32_t e = __ffs(hits) - 1;
+    hits &= hits - 1;
+    *dst++ = (static_cast<uint32_t>(blk_ids[e >> 3]) << 3) | (e & 7u);
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+
+  const uint32_t totals = smem.count_gt_eq;
+  const uint32_t num_staged = (totals >> 16) + min(totals & 0xFFFFu, eq_total);
+  for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
+    out[t] = t < num_staged ? static_cast<int32_t>(smem.stage[t]) + row_offset : -1;
+  }
+}
+
 /// Host entry: bf16 top-k over rows of at most kMaxSeqLen, selected indices
 /// written through a per-row table as `table[i >> log2(page_size)] << log2(page_size)
 /// | (i & mask)`, -1 past min(topk, seq_len).
@@ -428,6 +719,80 @@ struct TopKBF16Kernel {
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
         .launch(topk_bf16_small_kernel<kPDL>, params);
+  }
+
+  static void transform_candidate_blocks(
+      const tvm::ffi::TensorView scores,
+      const tvm::ffi::TensorView seq_lens,
+      const tvm::ffi::TensorView blocks,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
+      const tvm::ffi::TensorView out_indices,
+      const uint32_t drop_neg_inf) {
+    using namespace host;
+    using C = TopKBF16Config;
+    auto B = SymbolicSize{"batch_size"};
+    auto L = SymbolicSize{"max_cols"};
+    auto S = SymbolicSize{"score_stride"};
+    auto NB = SymbolicSize{"num_blocks"};
+    auto BS = SymbolicSize{"blocks_stride"};
+    auto K = SymbolicSize{"topk"};
+    auto O = SymbolicSize{"out_indices_stride"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    TensorMatcher({B, L})
+        .with_strides({S, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .verify(scores);
+    TensorMatcher({B})
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(seq_lens);
+    TensorMatcher({B, NB})
+        .with_strides({BS, 1})
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(blocks);
+    const int32_t* out_offsets_ptr = nullptr;
+    if (out_offsets.has_value()) {
+      TensorMatcher({B})
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(out_offsets.value());
+      out_offsets_ptr = static_cast<const int32_t*>(out_offsets.value().data_ptr());
+    }
+    TensorMatcher({B, K})
+        .with_strides({O, 1})
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(out_indices);
+    constexpr uint32_t kMaxBlocks = C::kMaxSeqLen / C::kVecSize;
+    constexpr uintptr_t kVecAlignBytes = sizeof(typename C::vec_t);
+    CHECK_HOST(NB.unwrap() <= kMaxBlocks) << "num_blocks must be <= " << kMaxBlocks;
+    CHECK_HOST(
+        L.unwrap() == 0 ||
+        (S.unwrap() % C::kVecSize == 0 && reinterpret_cast<uintptr_t>(scores.data_ptr()) % kVecAlignBytes == 0))
+        << "scores base pointer and row stride must keep every row 16-byte vector-aligned";
+    const auto topk = static_cast<uint32_t>(K.unwrap());
+    CHECK_HOST(topk > 0 && topk <= C::kMaxTopK) << "topk must be in (0, " << C::kMaxTopK << "]";
+    if (B.unwrap() == 0) return;
+    const auto params = TopKBF16CandidateParams{
+        .scores = static_cast<const bf16_t*>(scores.data_ptr()),
+        .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
+        .blocks = static_cast<const int32_t*>(blocks.data_ptr()),
+        .out_offsets = out_offsets_ptr,
+        .out_indices = static_cast<int32_t*>(out_indices.data_ptr()),
+        .score_stride = S.unwrap(),
+        .blocks_stride = BS.unwrap(),
+        .out_indices_stride = O.unwrap(),
+        .max_cols = static_cast<uint32_t>(L.unwrap()),
+        .num_blocks = static_cast<uint32_t>(NB.unwrap()),
+        .topk = topk,
+        .drop_neg_inf = drop_neg_inf,
+    };
+    LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
+        .config({.use_pdl = kPDL})
+        .launch(topk_bf16_candidate_blocks_kernel<kPDL>, params);
   }
 };
 
