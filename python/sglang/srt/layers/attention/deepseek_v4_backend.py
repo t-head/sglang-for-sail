@@ -1368,6 +1368,16 @@ class _GraphBucket(enum.Enum):
         raise NotImplementedError(f"unsupported {forward_mode=}")
 
 
+
+def _should_enable_cp_local_compress(*, is_draft_runner: bool) -> bool:
+    return (
+        get_platform().is_sail
+        and not is_draft_runner
+        and envs.SGLANG_OPT_DSV41_SAIL_CP_LOCAL_COMPRESS.get()
+        and get_platform().device_sm == 89
+        and not get_exec().deterministic.enable_deterministic_inference
+    )
+
 class DeepseekV4AttnBackend(
     AttentionBackend, C4IndexerBackendMixin, CompressorBackendMixin
 ):
@@ -1565,6 +1575,9 @@ class DeepseekV4AttnBackend(
 
         self.is_dspark_draft = model_runner.is_draft_worker and spec_alg.is_dspark()
         self.is_draft_runner = model_runner.is_draft_worker
+        self.cp_local_compress = _should_enable_cp_local_compress(
+            is_draft_runner=self.is_draft_runner
+        )
         self._verify_mask = None
         self.cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
         # Once a draft runner glues this prep (glue_draft_metadata): the draft
@@ -3996,10 +4009,41 @@ class DeepseekV4AttnBackend(
             pos_global = forward_batch.positions[:total].to(torch.int64)
         num_local = sum(q_lens_cpu)
         if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
-            self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
+            stream = torch.cuda.current_stream()
+            if DeepseekV4AttnBackend._can_local_compress_before_cp_gather(
+                self, layer, forward_batch, total
+            ):
+                x_local = x[:num_local].contiguous()
+                if layer.compress_ratio == 1:
+                    local = layer.compressor.wkv(x_local)
+                    packed = cp_materialize_global_token_order(
+                        local, forward_batch, stream
+                    )[:total]
+                    self._low_ratio_compress_fused(
+                        layer, None, req_global, pos_global, projected=packed
+                    )
+                else:
+                    local = layer.compressor.project_fused(x_local)
+                    packed = cp_materialize_global_token_order(
+                        local, forward_batch, stream
+                    )[:total]
+                    start_loc = forward_batch.extend_start_loc.to(torch.int32)
+                    seq_lens = forward_batch.extend_seq_lens[: start_loc.shape[0]].to(
+                        torch.int32
+                    )
+                    self._low_ratio_compress_fused(
+                        layer,
+                        None,
+                        req_global,
+                        pos_global,
+                        extend_offsets=(start_loc, seq_lens),
+                        projected=packed,
+                    )
+            else:
+                x_global = cp_materialize_global_token_order(
+                    x.contiguous(), forward_batch, stream
+                )[:total]
+                self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
         if run_indexer and layer.indexer is not None:
             # A rank's local rows are not the batch's, so no req_rows to pass.
             self._low_ratio_index_topk(
@@ -4016,6 +4060,33 @@ class DeepseekV4AttnBackend(
                     else None
                 ),
             )
+
+    def _can_local_compress_before_cp_gather(
+        self, layer, forward_batch: ForwardBatch, total: int
+    ) -> bool:
+        if (
+            not getattr(self, "cp_local_compress", False)
+            or total <= 0
+            or layer.compress_ratio not in (1, 2)
+            or not layer.compressor.use_fused_compress
+            or (layer.compress_ratio == 2 and not layer.compressor.use_fused_gate)
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or forward_batch.extend_start_loc is None
+            or self.forward_metadata.late_layer_tail is not None
+            or forward_batch.tbo_parent_token_range is not None
+            or get_parallel().cp_strategy != "interleave"
+        ):
+            return False
+        meta = forward_batch.attn_cp_metadata
+        return (
+            isinstance(meta, InterleaveContextParallelMetadata)
+            and meta.gather_index is None
+            and meta.local_index is None
+            and meta.graph_num_tokens is None
+            and not is_in_breakable_cuda_graph()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not torch.cuda.is_current_stream_capturing()
+        )
 
     def _low_ratio_compress(self, layer, x, req, pos, forward_batch) -> None:
         if forward_batch.forward_mode.is_decode():
@@ -4173,6 +4244,8 @@ class DeepseekV4AttnBackend(
             else pool.get_extra_key_layout(layer_id)
         )
         assert kv_cache is not None
+        num_tokens = pos.shape[0]
+        raw_out_loc = core.raw_out_loc[:num_tokens]
 
         if layer.compress_ratio == 1:
             # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.
@@ -4180,14 +4253,14 @@ class DeepseekV4AttnBackend(
                 compressor.wkv(x) if projected is None else projected,
                 compressor.norm.weight.data,
                 pos,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
                 page_size=page_size,
                 layout=kv_layout,
             )
-            out_loc = core.c1_out_loc
+            out_loc = core.c1_out_loc[:num_tokens]
         else:
             # CompressStatePool stores each request's pending pairs in a position ring.
             # KVAndScore rows use | kv | score |, addressed as req * ring_size + pos % ring_size.
@@ -4198,10 +4271,18 @@ class DeepseekV4AttnBackend(
                 compressor.norm.weight.data,
                 pos,
                 req,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
+            )
+            indexer = layer.indexer
+            c2_out = (
+                args[0].new_zeros(
+                    (num_tokens, args[0].shape[1] // 2), dtype=torch.bfloat16
+                )
+                if indexer is not None and indexer.owns_k
+                else None
             )
             if extend_offsets is None:
                 latent = c2_decode_norm_rope_store(
@@ -4210,6 +4291,7 @@ class DeepseekV4AttnBackend(
                     ring_size=state.ring_size,
                     draft_len=draft_len,
                     layout=kv_layout,
+                    out=c2_out,
                 )
             else:
                 latent = c2_prefill_norm_rope_store(
@@ -4218,8 +4300,9 @@ class DeepseekV4AttnBackend(
                     page_size=page_size,
                     ring_size=state.ring_size,
                     layout=kv_layout,
+                    out=c2_out,
                 )
-            out_loc = core.c2_out_loc
+            out_loc = core.c2_out_loc[:num_tokens]
 
         indexer = layer.indexer
         if indexer is not None and indexer.owns_k:
