@@ -80,6 +80,41 @@ def rmsnorm_per_token_quant_int8(
     )
 
 
+@cache_once
+def _jit_q_lora_verify():
+    args = make_cpp_args(torch.bfloat16)
+    return load_jit(
+        "ppu_q_lora_verify",
+        *args,
+        cuda_files=["gemm/per_token_quant_fp8.cuh", "gemm/q_lora_verify.cuh"],
+        cuda_wrappers=[("run", f"q_lora_verify<{args}>")],
+        extra_cuda_cflags=["-DSGL_PER_TOKEN_QUANT_SAIL", "--use_fast_math"],
+    )
+
+
+@register_custom_op(op_name="ppu_q_lora_verify", mutates_args=["y", "q", "scales"])
+def _ppu_q_lora_verify(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    y: torch.Tensor,
+    q: torch.Tensor,
+    scales: torch.Tensor,
+    eps: float,
+) -> None:
+    _jit_q_lora_verify().run(input, weight, y, q, scales, eps)
+
+
+def fused_q_lora_verify_fp8(
+    input: torch.Tensor, weight: torch.Tensor, eps: float, *, write_y: bool
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Quantize the 32 strided Verify rows, optionally materializing normalized BF16."""
+    y = input.new_empty(input.shape if write_y else (0,))
+    q = input.new_empty(input.shape, dtype=torch.float8_e4m3fn)
+    scales = input.new_empty((input.shape[0], 1), dtype=torch.float32)
+    _ppu_q_lora_verify(input, weight, y, q, scales, eps)
+    return (y if write_y else None), q, scales
+
+
 def fused_rmsnorm_per_token_quant_fp8(
     input: torch.Tensor,
     weight: torch.Tensor,
