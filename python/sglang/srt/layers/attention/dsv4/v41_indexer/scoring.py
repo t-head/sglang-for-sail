@@ -505,11 +505,19 @@ def dense_prefill_topk(
     because nothing is published: the block window is ``k + 1`` (one slot reserves the newest block), so the
     second level reads ``(k + 1) * 8`` of the row's columns instead of all of them.
     """
-    from sglang.kernels.ops.attention.dsv4 import topk_transform_candidates
+    from sglang.kernels.ops.attention.dsv4 import (
+        topk_transform_bf16_candidates,
+        topk_transform_candidates,
+    )
 
     # Score columns are request-relative, so a zero offset emits request-local positions.
     zero_offsets = torch.zeros_like(data.request_starts)
     two_level = two_level and 0 < out.shape[1] < 2048
+    sail_bf16_two_level = (
+        two_level
+        and is_sail()
+        and envs.SGLANG_OPT_DSV41_SAIL_FAST_CANDIDATE_TOPK.get()
+    )
     if two_level:
         from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
             candidate_block_ids,
@@ -524,6 +532,21 @@ def dense_prefill_topk(
             nblocks = (lens + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
             blocks = candidate_block_ids(logits, lens, nblocks, out.shape[1] + 1)
             topk_transform_candidates(
+                logits,
+                lens,
+                blocks,
+                out_offsets=zero_offsets[tile],
+                out_indices=out[tile],
+            )
+            del blocks
+        elif (
+            sail_bf16_two_level
+            and logits.dtype == torch.bfloat16
+            and logits.shape[1] > 16384
+        ):
+            nblocks = (lens + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+            blocks = candidate_block_ids(logits, lens, nblocks, out.shape[1] + 1)
+            topk_transform_bf16_candidates(
                 logits,
                 lens,
                 blocks,

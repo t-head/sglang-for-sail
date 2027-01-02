@@ -10,6 +10,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     amax_topk_blocks,
+    candidate_block_ids,
     candidate_block_mask,
     candidate_row_lens,
     candidate_topk,
@@ -18,6 +19,9 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_bf16_candidates
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_sail
 
 from .scoring import (
     DeepGEMMPrefillData,
@@ -200,13 +204,20 @@ class DenseBlocksBackend:
         data = get_deep_gemm_prefill_data(inputs)
         if data is None:
             return None
+        sail_fast = (
+            is_sail()
+            and envs.SGLANG_OPT_DSV41_SAIL_FAST_CANDIDATE_TOPK.get()
+            and self.block_size == CANDIDATE_BLOCK_SIZE
+            and 0 < self.topk_blocks <= 2048
+        )
         selected, blocks = _publish_prefill_blocks(
             data=data,
             kv=get_low_ratio_index_k(self.token_to_kv_pool, inputs, data.k_slots),
             topk=inputs.indexer.index_topk,
             topk_blocks=self.topk_blocks,
             block_size=self.block_size,
-            fast_block_topk=self.use_sm90_deep_gemm_consume,
+            fast_block_topk=self.use_sm90_deep_gemm_consume or sail_fast,
+            sort_blocks=self.use_sm90_deep_gemm_consume,
         )
         data.write_selection(selected, inputs)
         return BlockIds(blocks=blocks, rows_per_request=data.rows_per_request)
@@ -360,6 +371,55 @@ class DenseBlocksBackend:
                 )
 
 
+def _sail_select_prefill_block_ids(
+    logits: torch.Tensor,
+    lens: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    offsets: torch.Tensor,
+) -> None:
+    """Select top-k size-8 block IDs while preserving torch.amax NaN propagation
+    and excluding non-finite (-inf / NaN) block maxima even when nblocks <= k."""
+    width = logits.size(-1)
+    padding = -width % CANDIDATE_BLOCK_SIZE
+    scores = (
+        torch.nn.functional.pad(logits, (0, padding), value=-torch.inf)
+        if padding
+        else logits
+    )
+    keys = scores.unflatten(-1, (-1, CANDIDATE_BLOCK_SIZE)).amax(dim=-1)
+    num_blocks = keys.size(-1)
+    if num_blocks == 0 or out.size(1) == 0:
+        out.fill_(-1)
+        return
+    nblocks = (
+        (lens + CANDIDATE_BLOCK_SIZE - 1)
+        .div(CANDIDATE_BLOCK_SIZE, rounding_mode="floor")
+        .clamp_min(0)
+    )
+    last = (lens - 1).div(CANDIDATE_BLOCK_SIZE, rounding_mode="floor")
+    row_ids = torch.arange(keys.size(0), device=keys.device)
+    clamped_last = last.clamp(0, num_blocks - 1)
+    pos_inf = torch.tensor(torch.inf, dtype=keys.dtype, device=keys.device)
+    keys[row_ids, clamped_last] = torch.where(
+        (lens > 0) & (last < num_blocks),
+        pos_inf,
+        keys[row_ids, clamped_last],
+    )
+    topk_keys = keys
+    if topk_keys.dtype != torch.bfloat16:
+        key_pad = -topk_keys.size(-1) % 4
+        if key_pad:
+            topk_keys = torch.nn.functional.pad(
+                topk_keys, (0, key_pad), value=-torch.inf
+            )
+    topk_ragged(topk_keys, nblocks, out=out, offsets=offsets)
+    rel = out - offsets[:, None]
+    picked = rel.clamp(0, num_blocks - 1).to(torch.int64)
+    keep = (out >= 0) & (rel >= 0) & (rel < nblocks[:, None]) & (keys.gather(1, picked) > -torch.inf)
+    out.masked_fill_(~keep, -1)
+
+
 def _publish_prefill_blocks(
     *,
     data: DeepGEMMPrefillData,
@@ -368,20 +428,37 @@ def _publish_prefill_blocks(
     topk_blocks: int,
     block_size: int,
     fast_block_topk: bool = False,
+    sort_blocks: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     selected = data.empty_selection(topk)
     width = min(topk_blocks, -(-max(data.lens_per_request, default=0) // block_size))
+    use_fast_blocks = (
+        fast_block_topk
+        and block_size == CANDIDATE_BLOCK_SIZE
+        and 0 < width <= 2048
+    )
     blocks = torch.full(
         (data.num_rows, width), -1, dtype=torch.int32, device=selected.device
     )
-    zero_offsets = torch.zeros_like(data.compress_lens) if fast_block_topk else None
+    zero_offsets = torch.zeros_like(data.compress_lens) if use_fast_blocks else None
+    sail_fast_candidates = (
+        is_sail()
+        and envs.SGLANG_OPT_DSV41_SAIL_FAST_CANDIDATE_TOPK.get()
+        and block_size == CANDIDATE_BLOCK_SIZE
+        and 0 < topk < 2048
+    )
     for tile, logits in score_tiles(data, kv):
-        if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
-            lens = data.compress_lens[tile]
-            nblocks, _ = candidate_row_lens(lens, width)
-            select_prefill_block_ids(
-                logits, lens, nblocks, blocks[tile], offsets=zero_offsets[tile]
-            )
+        lens = data.compress_lens[tile]
+        if use_fast_blocks:
+            if sort_blocks:
+                nblocks, _ = candidate_row_lens(lens, width)
+                select_prefill_block_ids(
+                    logits, lens, nblocks, blocks[tile], offsets=zero_offsets[tile]
+                )
+            else:
+                _sail_select_prefill_block_ids(
+                    logits, lens, blocks[tile], offsets=zero_offsets[tile]
+                )
         else:
             _publish_tile_blocks(
                 data=data,
@@ -392,15 +469,32 @@ def _publish_prefill_blocks(
                 block_size=block_size,
             )
         # Publishing leaves the causal tail untouched; token selection remains length-aware.
-        topk_ragged(
-            logits,
-            data.compress_lens[tile],
-            out=selected[tile],
-            offsets=data.request_starts[tile],
-        )
+        if (
+            use_fast_blocks
+            and sail_fast_candidates
+            and logits.dtype == torch.bfloat16
+            and logits.shape[1] > 16384
+        ):
+            nblocks_tok = (lens + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+            tok_blocks = candidate_block_ids(logits, lens, nblocks_tok, topk + 1)
+            topk_transform_bf16_candidates(
+                logits,
+                lens,
+                tok_blocks,
+                out_offsets=data.request_starts[tile],
+                out_indices=selected[tile],
+            )
+            del tok_blocks
+        else:
+            topk_ragged(
+                logits,
+                lens,
+                out=selected[tile],
+                offsets=data.request_starts[tile],
+            )
         # Free this tile's logits before the generator scores the next one.
         del logits
-    if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
+    if use_fast_blocks and sort_blocks:
         padding = torch.iinfo(torch.int32).max
         blocks = blocks.masked_fill_(blocks < 0, padding).sort(dim=-1).values
         blocks.masked_fill_(blocks == padding, -1)
@@ -489,7 +583,43 @@ def _consume_tile_blocks(
 ) -> None:
     lens = data.compress_lens[tile]
     starts = data.request_starts[tile]
+    use_bf16_jit = (
+        is_sail()
+        and envs.SGLANG_OPT_DSV41_SAIL_FAST_CANDIDATE_TOPK.get()
+        and logits.is_cuda
+        and logits.dtype == torch.bfloat16
+        and block_size == CANDIDATE_BLOCK_SIZE
+        and 0 < out.shape[1] <= 2048
+        and blocks.shape[1] <= 2048
+    )
+    if use_bf16_jit and len(data.rows_per_request) == 1:
+        lc = data.lens_per_request[0]
+        if lc <= 0 or blocks.shape[1] == 0:
+            out.fill_(-1)
+        else:
+            topk_transform_bf16_candidates(
+                logits[:, : -(-lc // block_size) * block_size],
+                lens,
+                blocks,
+                out_offsets=starts,
+                out_indices=out,
+                drop_neg_inf=True,
+            )
+        return
     for rows, lc in _requests_in_tile(data, tile):
+        if use_bf16_jit:
+            if lc <= 0 or blocks.shape[1] == 0:
+                out[rows].fill_(-1)
+            else:
+                topk_transform_bf16_candidates(
+                    logits[rows, : -(-lc // block_size) * block_size],
+                    lens[rows],
+                    blocks[rows],
+                    out_offsets=starts[rows],
+                    out_indices=out[rows],
+                    drop_neg_inf=True,
+                )
+            continue
         # Columns past a row's length hold garbage; topk_among_blocks drops them.
         # The slice is block-aligned (the tile is), so the op gathers in place.
         positions = topk_among_blocks(
