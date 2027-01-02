@@ -70,7 +70,7 @@ from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
-from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata, SWA_WINDOW
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
@@ -86,6 +86,7 @@ from sglang.srt.layers.attention.graph_utils import (
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
@@ -112,7 +113,11 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    extend_reads_input_logprobs,
+)
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.mega_moe_sm80 import validate_sm80_int8_expert_tensor
@@ -233,13 +238,17 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     materialize_image_gpu,
 )
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import uses_draft_swa_ring
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
     get_lora,
+    get_memory,
+    get_model,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -251,7 +260,7 @@ from sglang.srt.utils import (
     log_info_on_rank0,
 )
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.device import get_device_sm
+from sglang.srt.utils.device import async_h2d, get_device_sm
 
 # NPU-only: bind torch_npu here so _compute_q_b / _forward_prepare can call
 # torch_npu.npu_rms_norm directly (imports elsewhere aren't visible in this module).
@@ -6104,10 +6113,104 @@ class DeepseekV4ForCausalLM(
             return get_attn_backend().tail_forward_metadata.late_layer_tail
         return None
 
+    def _dspark_draft_uses_swa128_only(self) -> bool:
+        cached = getattr(self, "_cached_dspark_swa128_only", None)
+        if cached is not None:
+            return bool(cached)
+        import json
+
+        from sglang.srt.configs.model_config import uses_compressed_kv_attention
+        from sglang.srt.hf_transformers import get_config
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            checkpoint_bundles_dspark_draft,
+        )
+
+        spec = get_spec()
+        model_cfg = get_model()
+        target_path = getattr(model_cfg, "model_path", None)
+        draft_path = getattr(spec, "speculative_draft_model_path", None) or target_path
+        target_rev = getattr(model_cfg, "revision", None)
+        draft_rev = getattr(spec, "speculative_draft_model_revision", None)
+        effective_rev = draft_rev if draft_rev is not None else target_rev
+        if draft_path == target_path and effective_rev == target_rev:
+            draft_hf = getattr(self, "config", None)
+            if draft_hf is None or not checkpoint_bundles_dspark_draft(draft_hf):
+                self._cached_dspark_swa128_only = False
+                return False
+        else:
+            if not draft_path:
+                self._cached_dspark_swa128_only = False
+                return False
+            raw_override = getattr(model_cfg, "json_model_override_args", None) or "{}"
+            draft_hf = get_config(
+                draft_path,
+                trust_remote_code=bool(getattr(model_cfg, "trust_remote_code", False)),
+                revision=effective_rev,
+                model_override_args=json.loads(raw_override),
+                model_config_parser=getattr(model_cfg, "model_config_parser", None),
+            )
+        window = int(
+            getattr(draft_hf, "sliding_window", None)
+            or getattr(draft_hf, "window_size", 0)
+            or 0
+        )
+        ok = (
+            draft_hf is not None
+            and uses_compressed_kv_attention(draft_hf)
+            and window == SWA_WINDOW
+        )
+        self._cached_dspark_swa128_only = ok
+        return ok
+
+    def _cp_gather_selected_interleave_rows(
+        self, x: torch.Tensor, global_indices: List[int]
+    ) -> torch.Tensor:
+        cp_size = get_parallel().attn_cp_size
+        cp_rank = get_parallel().attn_cp_rank
+        rank_local_rows: List[List[int]] = [[] for _ in range(cp_size)]
+        rank_slots: List[Tuple[int, int]] = []
+        for g in global_indices:
+            r = g % cp_size
+            rank_slots.append((r, len(rank_local_rows[r])))
+            rank_local_rows[r].append(g // cp_size)
+        max_c = max(len(rows) for rows in rank_local_rows)
+        my_rows = rank_local_rows[cp_rank]
+        if (
+            len(my_rows) == max_c
+            and my_rows
+            and my_rows[-1] - my_rows[0] + 1 == len(my_rows)
+        ):
+            local_buf = x[my_rows[0] : my_rows[-1] + 1]
+        elif len(my_rows) == max_c:
+            idx_gpu = async_h2d(my_rows, dtype=torch.int64, device=x.device)
+            local_buf = x.index_select(0, idx_gpu)
+        else:
+            local_buf = x.new_zeros((max_c, *x.shape[1:]))
+            if my_rows:
+                if my_rows[-1] - my_rows[0] + 1 == len(my_rows):
+                    local_buf[: len(my_rows)] = x[my_rows[0] : my_rows[-1] + 1]
+                else:
+                    idx_gpu = async_h2d(my_rows, dtype=torch.int64, device=x.device)
+                    local_buf[: len(my_rows)] = x.index_select(0, idx_gpu)
+        with use_symmetric_memory(
+            get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
+        ):
+            gathered = x.new_empty((cp_size * max_c, *x.shape[1:]))
+        attn_cp_all_gather_into_tensor(gathered, local_buf.contiguous())
+        gather_idx = async_h2d(
+            [r * max_c + slot for r, slot in rank_slots],
+            dtype=torch.int64,
+            device=x.device,
+        )
+        return gathered.index_select(0, gather_idx)
+
     def postprocess_cp_output(self, hidden_states, forward_batch, *, input_ids=None):
         """Gather the model's output layout before logits and DSpark KV injection."""
         tail = self._get_dspark_prefill_tail(forward_batch)
         full_cp_metadata = forward_batch.attn_cp_metadata
+        prune_cp = envs.SGLANG_OPT_DSV41_CP_PRUNE_POSTPROCESS.get()
+        pruned_last_only = False
+        pruned_aux_token_indices = None
         if tail is not None:
             if tail.cp_metadata is None or tail.global_token_indices is None:
                 raise RuntimeError(
@@ -6118,14 +6221,101 @@ class DeepseekV4ForCausalLM(
             aux_hidden_states = None
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
-            stream = torch.cuda.current_stream()
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream
+            hs, pre_hc_head = hidden_states
+            capture_mode = getattr(forward_batch, "capture_hidden_mode", None)
+
+            can_prune_interleave = (
+                prune_cp
+                and tail is None
+                and isinstance(full_cp_metadata, InterleaveContextParallelMetadata)
+                and full_cp_metadata.gather_index is None
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and getattr(forward_batch, "extend_seq_lens_cpu", None) is not None
+                and len(forward_batch.extend_seq_lens_cpu) > 0
+                and all(int(n) > 0 for n in forward_batch.extend_seq_lens_cpu)
             )
-            if aux_hidden_states is not None:
-                aux_hidden_states = cp_gather_after_forward(
-                    aux_hidden_states, forward_batch, stream
+            if can_prune_interleave and (
+                aux_hidden_states is not None
+                or (capture_mode is not None and not capture_mode.need_capture())
+            ):
+                pre_hc_head = None
+            extend_lens = (
+                [int(n) for n in forward_batch.extend_seq_lens_cpu]
+                if can_prune_interleave
+                else None
+            )
+
+            stream = torch.cuda.current_stream()
+            if (
+                can_prune_interleave
+                and pre_hc_head is None
+                and not extend_reads_input_logprobs(forward_batch)
+                and getattr(forward_batch, "token_indices_to_pool", None) is None
+                and getattr(forward_batch, "multi_item_delimiter_indices", None) is None
+                and not getattr(self.logits_processor, "keep_last_hidden_states", False)
+                and (
+                    aux_hidden_states is not None
+                    or (capture_mode is not None and not capture_mode.is_full())
                 )
+            ):
+                end = 0
+                last_globals: List[int] = []
+                for n in extend_lens:
+                    end += n
+                    last_globals.append(end - 1)
+                hs = self._cp_gather_selected_interleave_rows(hs, last_globals)
+                hidden_states = (hs, None)
+                pruned_last_only = True
+            elif pre_hc_head is None:
+                hs = cp_gather_after_forward(hs, forward_batch, stream)
+                hidden_states = (hs, None)
+            else:
+                hidden_states = cp_gather_after_forward(
+                    (hs, pre_hc_head), forward_batch, stream
+                )
+
+            if aux_hidden_states is not None:
+                is_folded_replay = (
+                    getattr(forward_batch, "encoder_swa_compress_rows", None)
+                    is not None
+                    or getattr(forward_batch, "encoder_swa_row_floor", None)
+                    is not None
+                )
+                features = get_exec().features
+                dspark_window_only = (
+                    pruned_last_only
+                    and not is_folded_replay
+                    and getattr(self.model, "dspark_layers_to_capture", None)
+                    is not None
+                    and getattr(features, "aux_hidden_state_capture", None) is None
+                    and not bool(
+                        getattr(features, "enable_return_aux_hidden_states", False)
+                    )
+                    and (
+                        bool(get_memory().disable_radix_cache)
+                        or uses_draft_swa_ring()
+                    )
+                    and self._dspark_draft_uses_swa128_only()
+                )
+                if dspark_window_only and sum(extend_lens) > sum(
+                    min(n, SWA_WINDOW) for n in extend_lens
+                ):
+                    start = 0
+                    aux_globals: List[int] = []
+                    for n in extend_lens:
+                        win_start = max(start, start + n - SWA_WINDOW)
+                        aux_globals.extend(range(win_start, start + n))
+                        start += n
+                    aux_hidden_states = self._cp_gather_selected_interleave_rows(
+                        aux_hidden_states, aux_globals
+                    )
+                    pruned_aux_token_indices = async_h2d(
+                        aux_globals, dtype=torch.int64, device=hs.device
+                    )
+                else:
+                    aux_hidden_states = cp_gather_after_forward(
+                        aux_hidden_states, forward_batch, stream
+                    )
         finally:
             forward_batch.attn_cp_metadata = full_cp_metadata
         if self.capture_aux_hidden_states:
@@ -6134,9 +6324,19 @@ class DeepseekV4ForCausalLM(
             hidden_states,
             forward_batch.input_ids if input_ids is None else input_ids,
             forward_batch,
+            pruned_last_only=pruned_last_only,
+            pruned_aux_token_indices=pruned_aux_token_indices,
         )
 
-    def _postprocess_output(self, hidden_states, input_ids, forward_batch):
+    def _postprocess_output(
+        self,
+        hidden_states,
+        input_ids,
+        forward_batch,
+        *,
+        pruned_last_only: bool = False,
+        pruned_aux_token_indices: Optional[torch.Tensor] = None,
+    ):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
@@ -6144,7 +6344,7 @@ class DeepseekV4ForCausalLM(
 
         logits_metadata = forward_batch
         tail = self._get_dspark_prefill_tail(forward_batch)
-        token_indices = None
+        token_indices = pruned_aux_token_indices
         if tail is not None:
             # CP output has been gathered into compact global request order.
             # Ordinary prefill retains the rank-local/graph tail selector.
@@ -6161,7 +6361,8 @@ class DeepseekV4ForCausalLM(
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 token_indices = token_indices[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = aux_hidden_states[:n]
@@ -6181,6 +6382,15 @@ class DeepseekV4ForCausalLM(
                 if forward_batch.return_logprob
                 else tail.extend_seq_lens_cpu
             )
+        elif pruned_last_only:
+            bs = len(forward_batch.extend_seq_lens_cpu)
+            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_metadata.extend_seq_lens = torch.ones(
+                (bs,), dtype=torch.int32, device=hidden_states.device
+            )
+            logits_metadata.extend_seq_lens_cpu = [1] * bs
+            logits_metadata.extend_logprob_start_lens_cpu = [1] * bs
+            logits_metadata.extend_return_logprob = False
 
         output = self.logits_processor(
             input_ids,
@@ -6192,7 +6402,7 @@ class DeepseekV4ForCausalLM(
                 None if aux_hidden_states is not None else pre_hc_head
             ),
         )
-        if tail is not None:
+        if token_indices is not None:
             output.hidden_states_token_indices = token_indices
         return output
 

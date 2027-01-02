@@ -2264,6 +2264,10 @@ class Envs:
     SGLANG_SAIL_OPT_ENGRAM_POST_GATE = EnvBool(_default_sail)
 
     # Kernels and indexer
+    # Prune unused pre_hc_head, non-final hidden_states, and pre-window internal
+    # DSpark SWA-128 aux_hidden_states CP all-gathers under interleave prefill CP
+    # (enabled by default on SAIL; set =0 to gather full tensors).
+    SGLANG_OPT_DSV41_CP_PRUNE_POSTPROCESS = EnvBool(_default_sail)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     # Auto-enable only on SAIL; requires vendor-supported SM80+ and MegaMHC API.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(_default_sail)
