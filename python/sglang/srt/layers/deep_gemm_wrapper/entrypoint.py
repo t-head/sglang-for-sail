@@ -1014,6 +1014,10 @@ def grouped_gemm_nt_bf16i4bf16_nopad(
         )
 
 
+def _infer_fused_top_k(m: int, out: torch.Tensor) -> int:
+    return max(1, out.shape[0] // m) if m > 0 else 1
+
+
 def grouped_gemm_nt_bf16i4bf16_fused(
     lhs: torch.Tensor,
     rhs: Tuple[torch.Tensor, torch.Tensor],
@@ -1039,7 +1043,9 @@ def grouped_gemm_nt_bf16i4bf16_fused(
     else:
         kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_BF16I4BF16_FUSED
 
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, top_k=_infer_fused_top_k(m, out)
+    ):
         deep_gemm.m_grouped_gemm_w4a16_fused(
             lhs,
             rhs,
@@ -1072,7 +1078,9 @@ def grouped_gemm_nt_bf16bf16bf16_fused(
     num_groups, n, _ = rhs.shape
     kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_BF16_FUSED
 
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, top_k=_infer_fused_top_k(m, out)
+    ):
         deep_gemm.m_grouped_gemm_bf16_bf16_bf16_nt_fused(
             lhs,
             rhs,
@@ -1101,7 +1109,9 @@ def grouped_gemm_nt_i8i8bf16_fused(
     num_groups, n, _ = rhs[0].shape
     kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_I8I8BF16_FUSED
 
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, top_k=_infer_fused_top_k(m, out)
+    ):
         deep_gemm.m_grouped_gemm_int8_int8_bf16_nt_fused(
             lhs,
             rhs,
@@ -1134,7 +1144,9 @@ def grouped_gemm_nt_f8f8bf16_fused(
             compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_FUSED_CHANNEL
         )
 
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, top_k=_infer_fused_top_k(m, out)
+    ):
         deep_gemm.m_grouped_gemm_fp8_fp8_bf16_nt_fused(
             lhs,
             rhs,
@@ -1163,7 +1175,9 @@ def grouped_gemm_nt_f4f4bf16_fused(
     num_groups, n, _ = rhs[0].shape
     kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F4F4BF16_FUSED
 
-    with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, num_groups, kernel_type, top_k=_infer_fused_top_k(m, out)
+    ):
         deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_fused(
             lhs,
             rhs,

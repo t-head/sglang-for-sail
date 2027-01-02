@@ -578,6 +578,7 @@ class TestPpuMxfp4W4A16(CustomTestCase):
             64,
             4,
             kernel_type,
+            top_k=8,
         )
         deep_gemm.m_grouped_gemm_w4a16_fused.assert_called_once_with(
             lhs,
@@ -619,6 +620,7 @@ class TestPpuMxfp4W4A16(CustomTestCase):
             64,
             4,
             kernel_type,
+            top_k=8,
         )
         deep_gemm.m_grouped_gemm_w4a16_fused.assert_called_once_with(
             lhs,
@@ -660,6 +662,7 @@ class TestPpuMxfp4W4A16(CustomTestCase):
             64,
             4,
             kernel_type,
+            top_k=8,
         )
         deep_gemm.m_grouped_gemm_w4a16_fused.assert_called_once_with(
             lhs,
